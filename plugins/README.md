@@ -33,12 +33,12 @@ own route sets (`contract/routes/*.json`).
 Every plug-in has its own store: JSON values by key, kept by the hub across restarts, updates and
 removing the plug-in. No program and no permission are needed.
 
-| Route         | Input          | Does                                                  |
-| ------------- | -------------- | ----------------------------------------------------- |
-| `data.get`    | `{key}`        | `{value}`, null when not set                          |
-| `data.set`    | `{key, value}` | writes it; followers see it                           |
-| `data.delete` | `{key}`        | removes it                                            |
-| `data.list`   | `{prefix?}`    | `{sequence, entries: [{key, value}]}`, ordered by key |
+| Route         | Input          | Does                                                          |
+| ------------- | -------------- | ------------------------------------------------------------- |
+| `data.get`    | `{key}`        | `{value}`, null when not set                                  |
+| `data.set`    | `{key, value}` | writes it; followers see it. With `was`, only over that value |
+| `data.delete` | `{key}`        | removes it                                                    |
+| `data.list`   | `{prefix?}`    | `{sequence, entries: [{key, value}]}`, ordered by key         |
 
 A screen follows a prefix live with `data.list`: a write from
 anywhere (a screen, its program, an agent's tool) shows at once. Keys are any text; use one prefix

@@ -287,3 +287,83 @@ func TestCodeFindsShowsAndOpensProjectFolders(t *testing.T) {
 		t.Fatalf("an editor that isn't there: %q", msg)
 	}
 }
+
+// An agent arranges the person's thread groups through one tool. Everything else the sidebar keeps stays
+// as it was, agents that do it at the same moment lose nothing of each other, and the plug-in's data
+// itself stays closed to them.
+func TestCodeArrangesThreadGroupsForAnAgent(t *testing.T) {
+	t.Parallel()
+	w := startCodeWorld(t)
+	folder := realTemp(t)
+	chats := make([]string, 9)
+	for i := range chats {
+		chats[i] = w.thread(folder)
+	}
+	agent := w.run.book.IssueBrowserAgent()
+	call := func(params string) (string, string) {
+		out, rerr := contractCaller(t, w.run)(agent, "code.thread-groups", params)
+		if rerr != nil {
+			return "", rerr.Message
+		}
+		return string(out), ""
+	}
+	must := func(params string, wants ...string) string {
+		t.Helper()
+		out, why := call(params)
+		if why != "" {
+			t.Fatalf("%s: %s", params, why)
+		}
+		contains(t, params, json.RawMessage(out), wants...)
+		return out
+	}
+	refused := func(params, want string) {
+		t.Helper()
+		if out, why := call(params); !strings.Contains(why, want) {
+			t.Fatalf("%s: %q %s, want %q", params, why, out, want)
+		}
+	}
+	saved := func() string {
+		return string(w.must("data.get", `{"plugin":"code","key":"sidebar"}`))
+	}
+
+	if got := must(`{}`); got != `{"groups":[]}` {
+		t.Fatalf("no groups yet: %s", got)
+	}
+	w.must("data.set", fmt.Sprintf(`{"plugin":"code","key":"sidebar","value":{"folded":{"threads":true},"since":"2026-01-01","groups":[{"id":"g1","name":"Mine","threads":[%q]}],"grouped":1,"later":[1,2]}}`, chats[0]))
+
+	must(fmt.Sprintf(`{"group":"Release","threads":[%q,%q],"color":"green","icon":"rocket-launch","into":"Mine"}`, chats[1], chats[2]),
+		`"name":"Release","threads":[{"id":"`+chats[1]+`","title":"Engine workspace"},{"id":"`+chats[2]+`"`, `"color":"green","icon":"rocket-launch","into":"g1"`)
+	contains(t, "the sidebar's value", json.RawMessage(saved()), `"folded":{"threads":true}`, `"since":"2026-01-01"`, `"grouped":1`, `"later":[1,2]`, `"look":{"color":3,"icon":"rocket-launch"}`, `"within":"g1"`)
+	refused(`{"group":"Mine","into":"Release"}`, "can't go in itself")
+	refused(`{"group":"Nowhere","name":"X"}`, "none is called")
+	refused(`{"group":"Mine","threads":["nobody"]}`, "no thread is")
+	refused(`{"group":"Mine","color":"beige"}`, "purple, pink")
+	refused(fmt.Sprintf(`{"threads":[%q]}`, chats[3]), "which one")
+	must(`{"group":"Release","name":"0.1.0"}`, `"name":"0.1.0"`)
+	if got := must(fmt.Sprintf(`{"out":[%q]}`, chats[0])); !strings.Contains(got, `"id":"g1","name":"Mine","threads":[]`) {
+		t.Fatalf("a group that holds another stays: %s", got)
+	}
+	if got := must(`{"group":"g1","apart":true}`); strings.Contains(got, "Mine") || strings.Contains(got, `"into"`) || !strings.Contains(got, "0.1.0") {
+		t.Fatalf("taken apart: %s", got)
+	}
+
+	// Six at once.
+	done := make(chan string, 6)
+	for i := range 6 {
+		go func() {
+			_, why := call(fmt.Sprintf(`{"group":"G%d","threads":[%q]}`, i, chats[3+i]))
+			done <- why
+		}()
+	}
+	for range 6 {
+		if why := <-done; why != "" {
+			t.Fatalf("one of six at once: %s", why)
+		}
+	}
+	for i := range 6 {
+		contains(t, "after six at once", json.RawMessage(saved()), fmt.Sprintf(`"name":"G%d","threads":[%q]`, i, chats[3+i]))
+	}
+	if _, rerr := contractCaller(t, w.run)(agent, "data.set", `{"plugin":"code","key":"sidebar","value":{}}`); rerr == nil {
+		t.Fatal("an agent wrote the plug-in's data")
+	}
+}

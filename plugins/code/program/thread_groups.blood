@@ -1,0 +1,204 @@
+/// The groups of threads in the sidebar, for agents. The sidebar keeps them with the rest of how the person left it, under
+/// `sidebar` in Code's data (ui/screens/code/sidebar.blood). Only the groups are touched here, and only while nobody changed the
+/// value since it was read.
+namespace program
+
+const SIDEBAR: str = "sidebar"
+/// The hub's word for a value somebody changed since it was read.
+const CHANGED: i64 = -32005
+const TRIES: u64 = 20
+
+/// In the order the sidebar has them, which keeps the place.
+const HUES: [str; 6] = ["purple", "pink", "orange", "green", "blue", "yellow"]
+
+@derive(std.Json, Eq)
+struct Look { @std.Json(omit_empty: true) color: Option<u64> = .None, @std.Json(omit_empty: true) icon: str = "" }
+
+/// As the sidebar keeps one. `within`: the group it is in.
+@derive(std.Json, Eq)
+struct Group {
+    id: str,
+    @std.Json(omit_empty: true) name: str = "",
+    threads: Vec<str> = [],
+    @std.Json(omit_empty: true) look: Option<Look> = .None,
+    @std.Json(omit_empty: true) within: str = "",
+}
+
+@derive(std.Json)
+struct HeldGroups { groups: Vec<Group> = [] }
+
+@derive(std.Json)
+struct RawHeld { @std.Json(raw: true) value: str }
+
+@derive(std.Json)
+struct RawSwap { key: str, @std.Json(raw: true) value: str, @std.Json(raw: true) was: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Listed { id: str, title: str = "", archived: bool = false, child_kind: Option<str> = .None }
+
+@derive(std.Json)
+struct AllListed { threads: Vec<Listed> = [] }
+
+@derive(std.Json)
+struct GroupInput {
+    group: Option<str>, threads: Option<Vec<str>>, out: Option<Vec<str>>, name: Option<str>, color: Option<str>, icon: Option<str>, into: Option<str>, apart: Option<bool>,
+}
+
+@derive(std.Json)
+struct ShownThread { id: str, title: str }
+
+@derive(std.Json)
+struct ShownGroup {
+    id: str, name: str, threads: Vec<ShownThread>,
+    @std.Json(omit_empty: true) color: Option<str>,
+    @std.Json(omit_empty: true) icon: Option<str>,
+    @std.Json(omit_empty: true) into: Option<str>,
+}
+
+@derive(std.Json)
+struct ShownGroups { groups: Vec<ShownGroup> }
+
+fn thread_groups(call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Random } fails { intra.Refusal } {
+    let input = intra.input<GroupInput>(call)?
+    // As whoever called: only the threads they may see are known.
+    let known = ask_as<Nothing, AllListed>(call, "threads.list", Nothing {})?.threads.clone()
+    for _ in 0..TRIES {
+        let was = ask<Key, RawHeld>("data.get", Key { key: SIDEBAR.clone() })?.value.clone()
+        let had = if was == "null" { HeldGroups {} } else { read_answer<HeldGroups>(was)? }
+        let groups = had.groups.clone()
+        arrange(mut groups, input, known)?
+        if groups == had.groups { return shown_groups(groups, known) }
+        let swap = RawSwap { key: SIDEBAR.clone(), value: with_groups(was, groups)?, was: was.clone() }
+        let done = try intra.Hub.call("data.set", std.json.encode(swap))
+        match done {
+            .Ok(_) => { return shown_groups(groups, known) },
+            .Err(why) => if why.code != CHANGED { fail why.clone() },
+        }
+    }
+    fail broke("the sidebar keeps changing: try again")
+}
+
+/// All of the sidebar's value as it was, but for its groups.
+fn with_groups(was: str, groups: Vec<Group>) -> str fails { intra.Refusal } {
+    let out = std.json.object()
+    let all = read_answer<std.json.Value>(if was == "null" { "{\"folded\":{}}" } else { was })?
+    if all is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "groups" { out.push(keys[i], values[i]) } } }
+    out.push("groups", read_answer<std.json.Value>(std.json.encode(groups))?)
+    std.json.encode(out.finish())
+}
+
+fn arrange(mut all: Vec<Group>, input: GroupInput, known: Vec<Listed>) needs { std.sys.Clock, std.sys.Random } fails { intra.Refusal } {
+    let (coming, leaving) = (input.threads.clone() ?? [], input.out.clone() ?? [])
+    for id in coming {
+        let .Some(thread) = known.find({ t => t.id == id }) else { fail intra.bad_input("threads: no thread is ${std.json.encode(id)}") }
+        if thread.archived { fail intra.bad_input("threads: ${std.json.encode(id)} is archived") }
+        if thread.child_kind == .Some("subagent") { fail intra.bad_input("threads: ${std.json.encode(id)} is a sub-agent, which stands with the thread it works for") }
+        if leaving.contains(id) { fail intra.bad_input("${std.json.encode(id)} is in both threads and out") }
+    }
+    take_out(mut all, leaving)
+    let marks = input.name.is_some() || input.color.is_some() || input.icon.is_some() || input.into.is_some() || (input.apart ?? false)
+    let .Some(which) = said(input.group) else {
+        if marks || !coming.is_empty() { fail intra.bad_input("group: which one? Give its id or name") }
+        drop_empty(mut all)
+        return
+    }
+    let at = match group_at(all, which, "group")? {
+        .Some(i) => i,
+        .None => {
+            if coming.is_empty() || (input.apart ?? false) { fail intra.bad_input("group: none is called ${std.json.encode(which)}. Give threads to make it") }
+            all.push(Group { id: "g${base36(now_ms())}${random_letters()?}", name: which.clone() })
+            all.len() - 1
+        },
+    }
+    if input.apart ?? false {
+        if marks_more(input) || !coming.is_empty() { fail intra.bad_input("apart: goes alone, with nothing else for that group") }
+        take_apart(mut all, at)
+        drop_empty(mut all)
+        return
+    }
+    if !coming.is_empty() {
+        take_out(mut all, coming)
+        for id in coming { if !all[at].threads.contains(id) { all[at].threads.push(id.clone()) } }
+    }
+    if input.name is .Some(_) { all[at].name = need(input.name, "name")? }
+    if input.color is .Some(name) {
+        let hue = 0
+        while hue < HUES.len() && HUES[hue] != name { hue += 1 }
+        if hue == HUES.len() { fail intra.bad_input("color: ${std.text.join([h.clone() for h in HUES], ", ")}") }
+        let look = all[at].look.clone() ?? Look {}
+        look.color = .Some(hue)
+        all[at].look = .Some(look)
+    }
+    if input.icon is .Some(_) {
+        let look = all[at].look.clone() ?? Look {}
+        look.icon = need(input.icon, "icon")?
+        all[at].look = .Some(look)
+    }
+    if input.into is .Some(into) { put_in(mut all, at, into)? }
+    drop_empty(mut all)
+}
+
+fn marks_more(input: GroupInput) -> bool { input.name.is_some() || input.color.is_some() || input.icon.is_some() || input.into.is_some() }
+
+/// The group of that id, or else of that name.
+fn group_at(all: Vec<Group>, which: str, field: str) -> Option<u64> fails { intra.Refusal } {
+    if all.find_index({ g => g.id == which }) is .Some(i) { return .Some(i) }
+    let named = all.filter({ g => g.name == which })
+    if named.len() > 1 { fail intra.bad_input("$field: ${named.len()} are called ${std.json.encode(which)}. Give the id: ${std.text.join(named.map({ g => g.id.clone() }), ", ")}") }
+    if named.is_empty() { .None } else { all.find_index({ g => g.id == named[0].id }) }
+}
+
+fn put_in(mut all: Vec<Group>, at: u64, into: str) fails { intra.Refusal } {
+    if into.trim().is_empty() { all[at].within = ""; return }
+    let .Some(over) = group_at(all, into.trim(), "into")? else { fail intra.bad_input("into: no group is called ${std.json.encode(into)}") }
+    // It, and all it is in: none of them may be the one that moves.
+    let up = all[over].id.clone()
+    for _ in 0..=all.len() {
+        if up == all[at].id { fail intra.bad_input("into: a group can't go in itself or in one that is in it") }
+        let .Some(next) = all.find({ g => g.id == up }) else { break }
+        up = next.within.clone()
+    }
+    all[at].within = all[over].id.clone()
+}
+
+fn take_out(mut all: Vec<Group>, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    for i in 0..all.len() { all[i].threads = all[i].threads.filter({ id => !ids.contains(id) }) }
+}
+
+/// Its threads and the groups in it stand where it stood: in the one it was in, or by themselves.
+fn take_apart(mut all: Vec<Group>, at: u64) {
+    let gone = all[at].clone()
+    all.retain(|g: Group| -> bool { g.id != gone.id })
+    for i in 0..all.len() {
+        if all[i].within == gone.id { all[i].within = gone.within.clone() }
+        if !gone.within.is_empty() && all[i].id == gone.within { for id in gone.threads { all[i].threads.push(id.clone()) } }
+    }
+}
+
+/// A group goes with the last thread in it and in its groups, as in the sidebar.
+fn drop_empty(mut all: Vec<Group>) {
+    for _ in 0..all.len() {
+        let holds = all.map({ g => g.within.clone() })
+        all.retain(|g: Group| -> bool { !g.threads.is_empty() || holds.contains(g.id) })
+    }
+}
+
+/// Without the threads that are gone since.
+fn shown_groups(all: Vec<Group>, known: Vec<Listed>) -> str {
+    let groups = all.map({ g => ShownGroup {
+        id: g.id.clone(), name: g.name.clone(),
+        threads: [ShownThread { id: t.id.clone(), title: t.title.clone() } for t in known_in(g, known)],
+        color: if g.look is .Some(look) && look.color is .Some(hue) && hue < HUES.len() { .Some(HUES[hue].clone()) } else { .None },
+        icon: if g.look is .Some(look) { said(.Some(look.icon.clone())) } else { .None },
+        into: said(.Some(g.within.clone())),
+    } })
+    std.json.encode(ShownGroups { groups })
+}
+
+fn known_in(g: Group, known: Vec<Listed>) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for id in g.threads { if known.find({ t => t.id == id }) is .Some(t) { out.push(t.clone()) } }
+    out
+}

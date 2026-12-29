@@ -95,8 +95,9 @@ func TestContractErrorsConform(t *testing.T) {
 		"viewer.page":               `{"src":"/never/opened.pdf","page":0}`,
 	}
 
-	// One input per route for which the browser says changed.
+	// One input per route for which what it goes by has changed since.
 	changedInputs := map[string]string{
+		"data.set":                `{"plugin":"code","key":"k","value":1,"was":2}`,
 		"browser-native.navigate": `{"tab":"7","kind":"page","page":"gone"}`,
 	}
 	withBrowser, _ := startBrowserPackageStub(t)

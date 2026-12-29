@@ -83,16 +83,20 @@ func TestWhichChatsHaveMergedTheirPullRequest(t *testing.T) {
 		return fmt.Sprintf(`{"nodes":[{"state":%q,"mergedAt":%s,"headRepository":{"nameWithOwner":%q}}]}`, state, at, from)
 	}
 	w.command(t, "gh", fmt.Sprintf(`cat <<'END'
-{"data":{"pr0":{"ofBranch":%s},"pr1":{"ofBranch":%s},"pr2":{"ofBranch":%s},"pr3":{"byNumber":{"state":"MERGED","mergedAt":"2026-12-12T11:00:00Z","headRepository":null}}}}
+{"data":{"pr0":{"ofBranch":%s},"pr1":{"ofBranch":%s},"pr2":{"ofBranch":%s},"pr3":{"byNumber":{"state":"MERGED","mergedAt":"2026-12-12T11:00:00Z","headRepository":null}},"pr4":{"byNumber":{"state":"MERGED","mergedAt":"2026-12-12T09:00:00Z","headRepository":null}},"pr5":{"byNumber":{"state":"MERGED","mergedAt":"2026-12-12T12:00:00Z","headRepository":null}}}}
 END`, node("MERGED", `"2026-12-12T10:00:00Z"`, "acme/app"), node("OPEN", "null", "acme/app"), node("MERGED", `"2026-12-12T10:00:00Z"`, "eve/app")))
-	ask := fmt.Sprintf(`{"chats":[{"threadId":"done","cwd":%q},{"threadId":"going","cwd":%q},{"threadId":"forked","cwd":%q},{"threadId":"linked","cwd":%q,"urls":["https://github.com/acme/app/pull/7"]},{"threadId":"plain","cwd":%q}]}`,
-		trees["done"], trees["going"], trees["forked"], shared, shared)
+	ask := fmt.Sprintf(`{"chats":[{"threadId":"done","cwd":%q},{"threadId":"going","cwd":%q},{"threadId":"forked","cwd":%q},{"threadId":"linked","cwd":%q,"urls":["https://github.com/acme/app/pull/7"]},{"threadId":"lead","cwd":%q,"urls":["https://github.com/acme/app/pull/8","https://github.com/acme/app/pull/9"]},{"threadId":"plain","cwd":%q}]}`,
+		trees["done"], trees["going"], trees["forked"], shared, shared, shared)
 	var got struct {
 		Merged []struct{ ThreadID, At string }
 	}
 	raw := w.must("code.pr-merged", ask)
-	if err := json.Unmarshal(raw, &got); err != nil || len(got.Merged) != 2 || got.Merged[0].ThreadID != "done" || got.Merged[1].ThreadID != "linked" || got.Merged[1].At != "2026-12-12T11:00:00Z" {
+	if err := json.Unmarshal(raw, &got); err != nil || len(got.Merged) != 3 || got.Merged[0].ThreadID != "done" || got.Merged[1].ThreadID != "linked" || got.Merged[1].At != "2026-12-12T11:00:00Z" {
 		t.Fatalf("code.pr-merged: %s (%v)", raw, err)
+	}
+	// One with several is done since the first: a chat the person went on with after a merge is about more than that, and doesn't settle at the next.
+	if got.Merged[2].ThreadID != "lead" || got.Merged[2].At != "2026-12-12T09:00:00Z" {
+		t.Errorf("a chat with two merged pull requests: %s", raw)
 	}
 	if log, _ := os.ReadFile(w.calls); strings.Count(string(log), "gh|api|graphql") != 1 {
 		t.Errorf("GitHub is asked once for all:\n%s", log)

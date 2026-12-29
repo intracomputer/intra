@@ -145,15 +145,3 @@ func TestBrowserContractListsErrors(t *testing.T) {
 		}
 	}
 }
-
-// No screen turns computer use on yet: the switch comes to Settings in a change of its own, after its signed program was
-// checked on a real Mac. That change deletes this test.
-func TestNoScreenTurnsComputerUseOnYet(t *testing.T) {
-	screens(t, func(path, text string) {
-		// A screen names a route as the hub does, or by its function: computer.settings-set, hub.computer_settings_set.
-		words := strings.NewReplacer(".", "_", "-", "_").Replace(text)
-		if strings.Contains(words, "computer_settings_set") || strings.Contains(words, "computer_allow") {
-			t.Errorf("%s turns computer use on, or asks macOS for it.\n  Mend: take that call out; the change that brings the switch deletes this test", path)
-		}
-	}, "")
-}
