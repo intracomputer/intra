@@ -1,0 +1,473 @@
+/// One Undo for all a script changed of the person's own: the last one of each chat. The person takes it by
+/// browser.agent-control, under the caller's name. What the person deletes of their bookmarks goes the same way, under their own.
+namespace program
+
+const PERSON: str = "person"
+/// The person's deletions are kept one by one, as many as the browser itself keeps of its own.
+const OWN_UNDOS: u64 = 100
+
+/// One call that takes a change back. `made` is the id of what it makes again: the browser gives that a new one.
+struct Back { verb: str, input: std.json.Value, made: str }
+
+/// The changes in words, and what takes them back, oldest change first. `id` is what a deletion's answer calls it: the window
+/// that asked for it takes back that one, whatever another window deleted since. `window`: the browser's window it was made in, of
+/// one from the browser's own screens; the browser takes that back itself while nothing else was changed.
+struct Undo { says: str, backs: Vec<Back>, id: str = "", window: str = "" }
+
+fn note_back(mut steps: Steps, verb: str, input: std.json.Value) { steps.backs.push(Back { verb: verb.clone(), input: input.clone(), made: "" }) }
+
+/// A bookmark's place in the browser's own list, the locked ones counted.
+fn mark_place(all: Vec<Folder>, id: str) -> Option<(str, u64)> {
+    for folder in all { if folder.items.find_index({ item => item.id == id }) is .Some(i) { return .Some((folder_id(folder), i)) } }
+    .None
+}
+
+/// The way back of a bookmark that went to `to`, or was deleted when that is "". Keeps `all` as the browser has it.
+fn leave_place(mut all: Vec<Folder>, item: Bookmark, to: str, index: i64) -> Option<Back> {
+    let .Some(place) = mark_place(all, item.id) else { return .None }
+    for i in 0..all.len() { all[i].items = all[i].items.filter { one => one.id != item.id } }
+    if !to.is_empty() {
+        for i in 0..all.len() {
+            if folder_id(all[i]) != to { continue }
+            let at = std.num.min(index.to_u64(), all[i].items.len())
+            let next = all[i].items.slice(0, at)
+            next.push(item.clone())
+            for one in all[i].items.slice(at, all[i].items.len()) { next.push(one.clone()) }
+            all[i].items = next
+        }
+    }
+    .Some(Back { verb: "bookmark-move", input: object([("bookmarkId", js(item.id)), ("folderId", js(place.0)), ("index", jn(place.1.to_i64()))]), made: "" })
+}
+
+/// The changes as one sentence for the person. A folder made just before is "it".
+fn changes_said(all: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..all.len() {
+        if i > 0 && all[i] == all[i - 1] { continue }
+        let one = all[i].clone()
+        if i > 0 && all[i - 1].starts_with(MADE_FOLDER) {
+            let name = all[i - 1][MADE_FOLDER.len()..].clone()
+            for word in [" to ", " in "] { if one.ends_with("$word$name") { one = "${one[0..one.len() - name.len()]}it" } }
+        }
+        parts.push(if parts.is_empty() { one } else { "${one[0..1].lower()}${one[1..]}" })
+    }
+    if parts.len() < 2 { return std.text.join(parts, "") }
+    let last = parts[parts.len() - 1].clone()
+    parts.truncate(parts.len() - 1)
+    "${std.text.join(parts, ", ")} and $last"
+}
+
+fn keep_undo(kept: Kept, steps: Steps) {
+    let who = holder_of(steps.asked.call)
+    if steps.backs.is_empty() || who.is_empty() { return }
+    let undo = Undo { says: changes_said(steps.changed), backs: steps.backs.clone() }
+    kept.control.with_mutex { mut ctl => put_undo(mut ctl, who, undo) }
+}
+
+fn undos_of(ctl: Control, who: str) -> Vec<Undo> { ctl.undos.get_cloned(who) ?? [] }
+
+/// `under`: with what was changed since on top of it, that many being older.
+fn put_undo(mut ctl: Control, who: str, undo: Undo, under: Option<u64> = .None) {
+    let had: Vec<Undo> = if who == PERSON { undos_of(ctl, who) } else { [] }
+    let i = std.num.min(under ?? had.len(), had.len())
+    let all = had.slice(0, i)
+    all.push(undo.clone())
+    for one in had.slice(i, had.len()) { all.push(one.clone()) }
+    ctl.undos.insert(who.clone(), if all.len() > OWN_UNDOS { all.slice(all.len() - OWN_UNDOS, all.len()) } else { all })
+}
+
+/// The one called `id`, or with none the last. It is not kept any more. With how many are older.
+fn take_undo(mut ctl: Control, who: str, id: str) -> Option<(Undo, u64)> {
+    let all = undos_of(ctl, who)
+    if all.is_empty() { return .None }
+    let n = all.len() - 1
+    if !id.is_empty() {
+        let .Some(i) = all.find_index({ one => one.id == id }) else { return .None }
+        n = i
+    }
+    let one = all[n].clone()
+    let left = all.slice(0, n)
+    for newer in all.slice(n + 1, all.len()) { left.push(newer.clone()) }
+    if left.is_empty() { let _ = ctl.undos.remove(who) } else { ctl.undos.insert(who.clone(), left) }
+    .Some((one, n))
+}
+
+/// What was made again has a new id: what else can be undone names it by that.
+fn rename_undos(mut ctl: Control, now_called: std.SecureMap<str, str>) {
+    for who in ctl.undos.keys() {
+        let all = undos_of(ctl, who).map { one => Undo { backs: one.backs.map { back => Back { verb: back.verb.clone(), input: renamed_id(back.input, now_called), made: back.made.clone() } }, ..one.clone() } }
+        ctl.undos.insert(who.clone(), all)
+    }
+}
+
+/// The person deletes bookmarks or a folder. How it was is noted first, so that one Undo brings it back. What cannot be noted
+/// goes all the same, as they asked. The answer names what was noted.
+fn delete_marks(kept: Kept, asked: Asked, verb: str, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let was = (try listed_marks()).ok() ?? []
+    let looks = if verb == "folder-remove" { folder_looks() } else { [] }
+    let answer = if verb == "folder-remove" { try forward(kept, asked, verb, asked.input, mut out) } else { try bookmarked(verb, asked.input) }
+    let id = ""
+    // It may have deleted some of them before it failed.
+    if (try listed_marks()).ok() is .Some(now) {
+        let undo = if verb == "folder-remove" { folder_undo(was, now, text_at(asked.input, "folderId"), looks) } else { marks_undo(was, now, asked.input) }
+        if !undo.backs.is_empty() {
+            // No count: a window may hold one from before this program started again.
+            id = "${now_ms()}-${if verb == "folder-remove" { text_at(asked.input, "folderId") } else { text_at(asked.input, "bookmarkId") }}"
+            undo.id = id.clone()
+            kept.control.with_mutex { mut ctl => put_undo(mut ctl, PERSON, undo) }
+            kept.news.tell()
+        }
+    }
+    let done = answer?
+    if id.is_empty() { done } else { with(done, "undo", js(id)) }
+}
+
+/// What the browser tells of its bookmarks: what the person removed in its own screens, the bubble and the bookmarks page, is
+/// noted like a deletion of the sidebar, and what is there again by the browser's own undo needs none of ours.
+fn hear_marks(kept: Kept, data: std.json.Value) needs { intra.Hub, Place } {
+    let now = folders_of(data)
+    for one in items_at(data, "removed") {
+        let undo = removed_undo(folders_of(object([("folders", under(one, "before"))])), now, items_at(one, "ids").map { id => id.as_str() ?? "" })
+        if undo.backs.is_empty() { continue }
+        undo.id = text_at(one, "id")
+        undo.window = text_at(one, "window")
+        kept.control.with_mutex { mut ctl => put_undo(mut ctl, PERSON, undo) }
+        kept.news.tell()
+    }
+    drop_returned(kept)
+}
+
+/// Several at once are one deletion.
+fn removed_undo(was: Vec<Folder>, now: Vec<Folder>, ids: Vec<str>) -> Undo needs { intra.Hub } {
+    let folders = was.filter { one => ids.contains(one.id) }
+    let marks: Vec<str> = []
+    for folder in was { for item in folder.items { if ids.contains(item.id) { marks.push(item.id.clone()) } } }
+    let looks = if folders.is_empty() { [] } else { folder_looks() }
+    let backs: Vec<Back> = []
+    // The last step is taken first: folders in their order, then the bookmarks among them.
+    if !marks.is_empty() { backs = marks_undo(was, now, object([("bookmarkId", js(marks[0])), ("also", texts(marks))])).backs }
+    folders.sort_by { a, b => if (a.index ?? 0) > (b.index ?? 0) { .Less } else if (a.index ?? 0) < (b.index ?? 0) { .Greater } else { .Equal } }
+    for one in folders { for back in folder_undo(was, now, one.id, looks).backs { backs.push(back.clone()) } }
+    let parts: Vec<str> = []
+    if folders.len() == 1 { parts.push("the bookmarks folder ${quoted(folders[0].title)}") } else if !folders.is_empty() { parts.push(how_many(folders.len(), "folder")) }
+    if marks.len() == 1 && folders.is_empty() {
+        for folder in was { for item in folder.items { if item.id == marks[0] { parts.push(quoted(or_else(item.title, item.url))) } } }
+    } else if !marks.is_empty() { parts.push(how_many(marks.len(), "bookmark")) }
+    Undo { says: "Deleted ${std.text.join(parts, " and ")}", backs }
+}
+
+/// What an Undo makes again, by the id it had.
+fn made_ids(undo: Undo) -> Vec<str> {
+    let ids: Vec<str> = []
+    for back in undo.backs { if !back.made.is_empty() && !back.made.starts_with("own-") { ids.push(back.made.clone()) } }
+    ids
+}
+
+fn looks_back(undo: Undo) needs { intra.Hub } { for back in undo.backs { if back.verb == "folder-look" { let _ = try look_back(back.input) } } }
+
+/// The browser's own undo, which brings back the same ones. It refuses when that would undo something else.
+fn browser_took_back(undo: Undo) -> bool needs { intra.Hub } {
+    let ids = made_ids(undo)
+    if undo.window.is_empty() || ids.is_empty() { return false }
+    let answer = try shell("bookmark-remove", object([("bookmarkId", js(ids[0])), ("restore", js(undo.id))]))
+    if answer is .Ok(said) { bool_at(said, "restored") } else { false }
+}
+
+/// What the person deleted is there again, by the browser's own undo: it would be there twice.
+fn drop_returned(kept: Kept) needs { intra.Hub, Place } {
+    // These were deleted before the browser is asked, so what it lists of them came back.
+    let all = kept.control.with_mutex { mut ctl => undos_of(ctl, PERSON) }
+    if all.is_empty() { return }
+    let .Ok(now) = try listed_marks() else { return }
+    let there = keyed<bool>()
+    for folder in now {
+        there.insert(folder.id.clone(), true)
+        for item in folder.items { there.insert(item.id.clone(), true) }
+    }
+    for one in all {
+        let ids = made_ids(one)
+        if ids.is_empty() || !(ids.all { id => there.contains(id) }) { continue }
+        let taken = kept.control.with_mutex { mut ctl => take_undo(mut ctl, PERSON, one.id) }
+        if taken is .Some(_) {
+            looks_back(one)
+            kept.news.tell()
+        }
+    }
+}
+
+fn listed_marks() -> Vec<Folder> needs { intra.Hub } fails { intra.Refusal } { folders_of(shell("bookmarks", nothing())?) }
+
+fn marks_undo(was: Vec<Folder>, now: Vec<Folder>, input: std.json.Value) -> Undo {
+    let all = was.clone()
+    let ids: Vec<str> = [text_at(input, "bookmarkId")]
+    for one in items_at(input, "also") { ids.push(one.as_str() ?? "") }
+    let backs: Vec<Back> = []
+    let gone: u64 = 0
+    for id in ids {
+        if mark_place(now, id).is_some() || mark_place(all, id) is .None { continue }
+        for folder in all.clone() {
+            let .Some(i) = folder.items.find_index({ item => item.id == id }) else { continue }
+            note_again(mut backs, mark_back(mut all, folder.items[i]))
+            gone += 1
+            break
+        }
+    }
+    Undo { says: "Deleted ${how_many(gone, "bookmark")}", backs }
+}
+
+/// None of it when the browser does not say what is in a folder: half of one is not what was there.
+fn folder_undo(was: Vec<Folder>, now: Vec<Folder>, id: str, looks: Vec<(str, str, std.json.Value)>) -> Undo needs { intra.Hub } {
+    let none = Undo { says: "", backs: [] }
+    let .Some(top) = was.find_index({ one => one.id == id }) else { return none }
+    if was[top].index.is_none() || now.any({ one => one.id == id }) { return none }
+    let all = whole_folder(was, top)
+    let again: Vec<Back> = []
+    make_again(all, 0, mut again)
+    for folder in all {
+        let own = looks.filter { one => one.1 == folder.id }
+        if own.is_empty() { continue }
+        again.push(Back { verb: "folder-look", input: object([("folderId", js(folder.id)), ("looks", list_of(own.map { one => object([("of", js(one.0)), ("value", one.2.clone())]) }))]), made: "" })
+        // Its id never comes back, and neither would these.
+        for one in own { let _ = try hub("data.delete", object([("key", js("${one.0}${one.1}"))])) }
+    }
+    let backs: Vec<Back> = []
+    note_again(mut backs, again)
+    Undo { says: "Deleted the bookmarks folder ${quoted(was[top].title)}", backs }
+}
+
+/// The person gives a bookmark another name or address. The browser changes a name where it is, and has no call for an address:
+/// with a new one the bookmark is made again beside itself, and the old one goes.
+fn edit_mark(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    person_only(asked, "change their bookmarks")?
+    let id = text_at(asked.input, "bookmarkId")
+    let all = listed_marks()?
+    let was: Option<Bookmark> = .None
+    for folder in all { if folder.items.find_index({ item => item.id == id }) is .Some(i) { was = .Some(folder.items[i].clone()) } }
+    let .Some(old) = was else { fail refuse(STEP_FAILED, "It is not in your bookmarks any more.") }
+    let title = or_else(cap_text(flat_line(text_at(asked.input, "title")), MARK_WORDS), old.title)
+    let url = or_else(text_at(asked.input, "url").trim(), old.url)
+    if url == old.url {
+        if title != old.title && !bool_at(shell("bookmark-rename", object([("bookmarkId", js(id)), ("title", js(title))]))?, "renamed") { fail refuse(STEP_FAILED, "The browser did not rename it.") }
+        return object([("bookmarkId", js(id))])
+    }
+    if !url.contains(":") || url.contains(" ") { fail intra.bad_input("${asked.route}: ${std.json.encode(url)} is no address") }
+    let now_called = keyed<str>()
+    for one in mark_back(mut all, Bookmark { id: id.clone(), title, url }) {
+        let made = take_one_back(kept, one, now_called) catch { why => {
+            // Half of it stays nowhere: the old one is still there.
+            for own in now_called.keys() {
+                let new = now_called.get_cloned(own) ?? ""
+                let (verb, key) = if own == id { ("bookmark-remove", "bookmarkId") } else { ("folder-remove", "folderId") }
+                let _ = try shell(verb, object([(key, js(new))]))
+            }
+            fail why
+        } }
+        if !one.made.is_empty() { now_called.insert(one.made.clone(), made) }
+    }
+    let _ = shell("bookmark-remove", object([("bookmarkId", js(id))]))?
+    kept.control.with_mutex { mut ctl => rename_undos(mut ctl, now_called) }
+    move_names(now_called)
+    object([("bookmarkId", js(now_called.get_cloned(id) ?? ""))])
+}
+
+/// The colour, icon and fold the sidebar keeps of each folder and the project it is of, by its id: what it is of,
+/// whose it is, and how it is.
+fn folder_looks() -> Vec<(str, str, std.json.Value)> needs { intra.Hub } {
+    let out: Vec<(str, str, std.json.Value)> = []
+    for of in ["folder-marks/", "folders/", TIES.clone()] {
+        let .Ok(found) = try hub("data.list", object([("prefix", js(of))])) else { continue }
+        for entry in items_at(found, "entries") {
+            let key = text_at(entry, "key")
+            if key.starts_with(of) { out.push((of.clone(), key[of.len()..].clone(), under(entry, "value"))) }
+        }
+    }
+    out
+}
+
+/// A folder made again looks as it did. One that could not be kept is no reason to stop.
+fn look_back(input: std.json.Value) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    if !is_listed(input, "folderId")? { return false }
+    for one in items_at(input, "looks") { let _ = try hub("data.set", object([("key", js("${text_at(one, "of")}${text_at(input, "folderId")}")), ("value", under(one, "value"))])) }
+    true
+}
+
+/// What the person can take back now, by who changed it.
+fn undo_list(kept: Kept) -> Vec<std.json.Value> {
+    let all = kept.control.with_mutex { mut ctl => {
+        let out: Vec<(str, str)> = []
+        for who in ctl.undos.keys() {
+            let all = undos_of(ctl, who)
+            if !all.is_empty() { out.push((who.clone(), all[all.len() - 1].says.clone())) }
+        }
+        out
+    } }
+    all.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    all.map { one => object([("tab", js(one.0)), ("did", js(one.1))]) }
+}
+
+/// The person's own deletions that can still be brought back, the last one last. The window is told only to one that `sees` the private one.
+fn deleted_list(kept: Kept, sees: bool) -> Vec<std.json.Value> {
+    kept.control.with_mutex { mut ctl => undos_of(ctl, PERSON) }.map { one => object([("id", js(one.id)), ("window", js(if sees { one.window.clone() } else { "" })), ("did", js(one.says))]) }
+}
+
+/// The last one of `who`, or the one called `id`, its newest change first. Answers the folder it made again, or the bookmarks.
+/// What the person removed since is left out, and a folder that has something in it stays.
+/// All that is left when the browser does not answer is still there to undo after.
+fn take_back(kept: Kept, who: str, id: str) -> Vec<std.json.Value> needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let has = kept.control.with_mutex { mut ctl => if id.is_empty() { ctl.undos.contains(who) } else { undos_of(ctl, who).any { one => one.id == id } } }
+    if !has { fail intra.bad_input(if id.is_empty() { "browser.agent-control: there is nothing to undo" } else { NOT_KEPT }) }
+    // Taken first: a second press finds nothing to do again.
+    let taken = kept.control.with_mutex { mut ctl => take_undo(mut ctl, who, id) }
+    let .Some((undo, older)) = taken else { return [] }
+    let here = undo.backs.clone()
+    let now_called = keyed<str>()
+    let done: u64 = 0
+    let (folders, marks): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+    if browser_took_back(undo) {
+        looks_back(undo)
+        // They have the ids they had. The outermost folder was the last to be noted.
+        let tops = undo.backs.filter { back => back.verb == "folder-add" && !back.made.starts_with("own-") }
+        return if tops.is_empty() { made_ids(undo).map { one => js(one) } } else { [js(tops[tops.len() - 1].made)] }
+    }
+    let stop: Option<intra.Refusal> = .None
+    while !here.is_empty() {
+        let one = here[here.len() - 1].clone()
+        let went = try take_one_back(kept, one, now_called)
+        if went is .Err(why) && why.code != NOT_THERE {
+            stop = .Some(refuse(STEP_FAILED, "The browser did not answer, so not all of it was undone. Press Undo again."))
+            break
+        }
+        if went is .Ok(new) {
+            done += 1
+            if !one.made.is_empty() { now_called.insert(one.made.clone(), new.clone()) }
+            // One made for a moment is not what was asked for.
+            if one.verb == "folder-add" && !one.made.starts_with("own-") { folders.push(js(new)) }
+            if one.verb == "bookmark-add" { marks.push(js(new)) }
+        }
+        here.truncate(here.len() - 1)
+    }
+    kept.control.with_mutex { mut ctl => rename_undos(mut ctl, now_called) }
+    move_names(now_called)
+    let left: Vec<Back> = []
+    for one in here { left.push(Back { verb: one.verb.clone(), input: renamed_id(one.input, now_called), made: one.made.clone() }) }
+    if !left.is_empty() {
+        let rest = Undo { backs: left, ..undo.clone() }
+        // One the chat made meanwhile is the newer.
+        kept.control.with_mutex { mut ctl => if who == PERSON || !ctl.undos.contains(who) { put_undo(mut ctl, who, rest, .Some(older)) } }
+        if stop is .Some(why) { fail why.clone() }
+    }
+    if done == 0 { fail refuse(STEP_FAILED, "Nothing was undone: what changed is no longer there.") }
+    if folders.is_empty() { marks } else { folders.slice(0, 1) }
+}
+
+/// Another window took it back, or this program ended: either way it can't be told which.
+const NOT_KEPT: str = "It was brought back already, or Intra was started again since."
+/// Only this drops a step: what it was about is no longer there, or is the person's now.
+const NOT_THERE: i64 = -32099
+
+fn renamed_id(input: std.json.Value, now_called: std.SecureMap<str, str>) -> std.json.Value {
+    let out = input.clone()
+    for key in ["bookmarkId", "folderId", "parentId", "tab"] { if now_called.get_cloned(text_at(out, key)) is .Some(new) { out = with(out, key, js(new)) } }
+    if at(out, "changed").is_none() { return out }
+    // A group's tab that was closed and came back.
+    with(out, "changed", list_of(items_at(out, "changed").map { one =>
+        let after = items_at(one, "after")
+        for id in renamed_ids(after, now_called) { if !after.contains(id) { after.push(id.clone()) } }
+        let group = with(one, "after", list_of(after))
+        if at(one, "was") is .Some(doc) { with(group, "was", with(doc.to_owned(), "tabs", list_of(renamed_ids(items_at(doc, "tabs"), now_called)))) } else { group }
+    }))
+}
+
+fn renamed_ids(ids: Vec<std.json.Value>, now_called: std.SecureMap<str, str>) -> Vec<std.json.Value> {
+    ids.map { id => if now_called.get_cloned(id.as_str() ?? "") is .Some(new) { js(new) } else { id.clone() } }
+}
+
+/// The id of what it made again, when it did. A refusal that is not NOT_THERE says nothing of what is there.
+fn take_one_back(kept: Kept, one: Back, now_called: std.SecureMap<str, str>) -> str needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let input = renamed_id(one.input, now_called)
+    let gone = refuse(NOT_THERE, "it is no longer there")
+    match one.verb {
+        "groups" => { if groups_back(input)? { return "" } else { fail gone } },
+        "site" => { if site_back(input)? { return "" } else { fail gone } },
+        "settings" => { if settings_back(kept, input)? { return "" } else { fail gone } },
+        "name" => { if name_back(input)? { return "" } else { fail gone } },
+        "folder-look" => { if look_back(input)? { return "" } else { fail gone } },
+        "reopen-closed" => return reopen_page(text_at(input, "url"))?,
+        // The browser would make a folder of that very name for an id it does not have.
+        "bookmark-add" => if !is_listed(input, "folderId")? { input = with(input, "folderId", js("bookmarks")) },
+        // The bar, when the folder it was in is gone.
+        "folder-add" => if !text_at(input, "parentId").is_empty() && text_at(input, "parentId") != "other" && !is_listed(input, "parentId")? { input = without(without(input, "parentId"), "index") },
+        "close" => {
+            if with_id(items_at(shell("tabs", nothing())?, "tabs"), text_at(input, "tab")) is .Some(tab) && is_gone_on(tab, text_at(input, "cameAt")) { fail refuse(NOT_THERE, "the person went on in it") }
+        },
+        "folder-remove" => if !is_empty_folder(input)? { fail refuse(NOT_THERE, "the folder has something in it") },
+        _ => {},
+    }
+    let answer = shell(one.verb, of_tabs(one.verb, input)) catch { why => {
+        if !has_all(one.verb, input)? { fail gone }
+        fail why
+    } }
+    let new = text_at(under(answer, if one.verb == "folder-add" { "folder" } else { "bookmark" }), "id")
+    let did = match one.verb {
+        "bookmark-add" | "folder-add" => !new.is_empty(),
+        "bookmark-move" => bool_at(answer, "moved"),
+        "folder-rename" | "bookmark-rename" => bool_at(answer, "renamed"),
+        "close" => !items_at(answer, "closed").is_empty(),
+        "download-pause" | "download-resume" => bool_at(answer, "done"),
+        "pin" | "unpin" | "move" | "split" => true,
+        _ => bool_at(answer, "removed"),
+    }
+    if !did { fail gone }
+    new
+}
+
+/// The browser takes a list for these, and says nothing else of a tab.
+fn of_tabs(verb: str, input: std.json.Value) -> std.json.Value {
+    if !" pin unpin move close ".contains(" $verb ") { return input.clone() }
+    with(only(input, ["index"]), "tabs", texts([text_at(input, "tab")]))
+}
+
+/// The new id of a page that was closed.
+fn reopen_page(url: str) -> str needs { intra.Hub } fails { intra.Refusal } {
+    for entry in items_at(shell("closed-tabs", nothing())?, "entries") {
+        if text_at(entry, "url") != url { continue }
+        let answer = shell("reopen-closed", object([("id", js(text_at(entry, "id")))]))?
+        if bool_at(answer, "done") { return text_at(answer, "tab") }
+    }
+    fail refuse(NOT_THERE, "it is no longer there")
+}
+
+fn listed_folders() -> Vec<std.json.Value> needs { intra.Hub } fails { intra.Refusal } { items_at(shell("bookmarks", nothing())?, "folders") }
+
+/// Whether the browser lists the bookmark or the folder that `input` names under `key`. The bar is always there.
+fn is_listed(input: std.json.Value, key: str) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    let id = text_at(input, key)
+    if id == "bookmarks" { return true }
+    for folder in listed_folders()? {
+        if text_at(folder, "id") == id || with_id(items_at(folder, "items"), id).is_some() { return true }
+    }
+    false
+}
+
+/// Whether all that a step names is there.
+fn has_all(verb: str, input: std.json.Value) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    if verb == "split" || at(input, "tab").is_some() {
+        let tabs = items_at(shell("tabs", nothing())?, "tabs")
+        // A split view the browser cannot leave is one the person left.
+        return verb != "split" && with_id(tabs, text_at(input, "tab")).is_some()
+    }
+    if verb != "bookmark-add" && at(input, "bookmarkId").is_some() && !is_listed(input, "bookmarkId")? { return false }
+    at(input, "folderId").is_none() || is_listed(input, "folderId")?
+}
+
+/// Neither a bookmark nor another folder is in it. A browser that gives a folder no `index` does not say either
+/// what a folder is inside of: there every folder counts as holding something.
+fn is_empty_folder(input: std.json.Value) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    let id = text_at(input, "folderId")
+    let empty = false
+    for folder in listed_folders()? {
+        if text_at(folder, "parentId") == id { return false }
+        if text_at(folder, "id") == id { empty = at(folder, "index").is_some() && items_at(folder, "items").is_empty() }
+    }
+    empty
+}

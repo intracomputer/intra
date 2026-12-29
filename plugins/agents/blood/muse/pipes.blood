@@ -1,0 +1,88 @@
+/// What passes between us and a host: JSON-RPC, one frame a line, both ways.
+namespace muse
+
+fn converse(io: std.os.Fd, pid: i32, lines: std.sync.Channel<str>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str) needs { intra.Processes, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let writer = fork { write_lines(io, lines) }
+        read_frames(io, hub, session)
+        // A process that stopped talking may still hold its input open, and the writer with it.
+        let _ = intra.Processes.signal(pid, 9)
+        lines.close()
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+fn write_lines(io: std.os.Fd, lines: std.sync.Channel<str>) needs { std.sys.Net } {
+    loop {
+        let line = try { lines.recv()? } catch { _ => return }
+        // A process that is gone is noticed by the reader.
+        try { std.sys.Net.send(io, std.bytes.of_str(line).view_of())? } catch { _ => return }
+    }
+}
+
+fn read_frames(io: std.os.Fd, hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str) needs { std.sys.Net, std.sys.Clock } {
+    let held = std.bytes.Bytes.new()
+    // What of `held` has been searched, so a long line is searched once.
+    let seen: u64 = 0
+    loop {
+        let read = try { std.sys.Net.recv(io, mut held)? } catch { _ => 0 }
+        if read == 0 { return }
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(held.view_of(), seen, held.len(), '\n')
+            if end >= held.len() { break }
+            hear(hub, session, held.view_of()[from..end])
+            from = end + 1
+            seen = from
+        }
+        seen = held.len()
+        if from > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held.view_of()[from..held.len()])
+            held = rest
+            seen = held.len()
+        }
+    }
+}
+
+fn hear(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, line: [u8]) needs { std.sys.Clock } {
+    // A line that is not JSON is not of the protocol.
+    let frame = try { std.json.Value.parse_bytes(line)? } catch { _ => return }
+    let now_ms = wall_ms()
+    hub.with_mutex { mut h => h.heard(session, frame, now_ms) }
+}
+
+fn Hub.heard(mut h: Hub, session: str, frame: std.json.Value, now_ms: i64) {
+    let .Some(at) = h.at_now(session, now_ms) else { return }
+    let id = in_it(frame, "id")
+    if text_in(frame, "method") is .Some(method) {
+        let said = in_it(frame, "params")
+        if !id.is_null() {
+            // Its requests only announce what a notification asks: they are acknowledged.
+            let known = method == "approval/request" || method == "userInput/request"
+            h.sessions[at].answer_rpc(id.encode(), if known { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" })
+        } else if h.sessions[at].apart {
+            h.sessions[at].apart_said(method, said)
+        } else {
+            h.sessions[at].notified(method, said, frame)
+        }
+        h.settle(at)
+        return
+    }
+    let .Some(number) = count_in(frame, "id") else { return }
+    let reply: Reply = match frame.get_view("error") {
+        .Some(error) => .Refused { message: text_in(error.to_owned(), "message") ?? "" },
+        .None => .Result { value: in_it(frame, "result") },
+    }
+    if h.sessions[at].auto.find_index({ one => one.0 == number }) is .Some(found) {
+        let native = h.sessions[at].auto[found].1.clone()
+        let _ = h.sessions[at].auto.try_remove(found)
+        // Our answer was not taken: the person is asked.
+        if reply is .Refused { .. } && h.sessions[at].pending_at(native) is .Some(i) {
+            h.sessions[at].pending[i].request.decision = .None
+            h.sessions[at].show(i)
+        }
+    }
+    h.settle(at)
+    h.answer(session, "request:$number", reply)
+}

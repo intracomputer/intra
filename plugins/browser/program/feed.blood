@@ -1,0 +1,230 @@
+/// What the sidebar, the New Tab and the address bar show: the browser's tabs and bookmarks with the
+/// ones still waiting, and its history.
+namespace program
+
+struct ShellTab { id: str, title: str, url: str, favicon: str, pinned: bool, private: bool }
+
+/// The person's tabs, without the agents' and those the caller may not know of; none when the browser doesn't answer.
+fn shell_tabs(kept: Kept, asked: Asked) -> Vec<ShellTab> needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let answer = read_tabs(kept, TABS_MS) ?? .Null
+    let hosts = if asked.person { [] } else { all_locked(kept, asked.route)? }
+    items_at(answer, "tabs").filter { tab => (asked.person || is_known(hosts, tab)) && !held_by_agent(kept, text_at(tab, "id")) }.map { tab => ShellTab { id: text_at(tab, "id"), title: text_at(tab, "title"), url: text_at(tab, "url"), favicon: text_at(tab, "favicon"), pinned: bool_at(tab, "pinned"), private: is_private_tab(tab) } }
+}
+
+// --- bookmarks ---------------------------------------------------------------------------------
+
+/// Lowercase letters and digits with single dashes between.
+fn slug_id(text: str) -> str {
+    let out = ""
+    let low = text.lower()
+    for i in 0..low.len() {
+        let byte = low.byte(i)
+        if std.text.is_ascii_alnum(byte) {
+            std.text.push_byte(mut out, byte)
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    if out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    or_else(out, "bookmarks")
+}
+
+fn folder_id(folder: Folder) -> str { if folder.id.is_empty() { slug_id(folder.title) } else { folder.id.clone() } }
+
+/// A bookmark as a screen shows it, after the fields its row starts with.
+fn bookmark_row(item: Bookmark, kind: str, folder: str) -> std.json.Value {
+    let title = or_else(item.title, item.url)
+    let id = if item.id.is_empty() { "b${slug_id("$title${item.url}")}" } else { item.id.clone() }
+    let out = std.json.object()
+    if !kind.is_empty() { out.push("kind", js(kind)) }
+    out.push("id", js(id))
+    if !kind.is_empty() { out.push("folderId", js(folder)) }
+    out.push("title", js(title))
+    out.push("url", js(item.url))
+    out.finish()
+}
+
+/// A folder of the tree: its bookmarks are `rows` of them all, from `from`.
+struct Folded { id: str, title: str, project: str, count: i64, from: u64, rows: u64 }
+
+fn window(input: std.json.Value, key: str, usual: i64, most: i64) -> u64 fails { intra.Refusal } {
+    let asked = given_int(input, key)? ?? 0
+    std.num.min<i64>(if asked > 0 { asked } else { usual }, most).to_u64()
+}
+
+/// The tree a screen draws: the browser's folders and the ones still waiting, cut to its windows.
+fn shape_tree(kept: Kept, snapshot: std.json.Value, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let folders = merge_folders(folders_of(snapshot), pending_folders())
+    let most_folders = window(input, "folderLimit", 24, 2000)?
+    let most_items = window(input, "itemLimit", 24, 5000)?
+    let most_expanded = window(input, "expandedLimit", 200, 5000)?
+    let expanded = items_at(input, "expanded").map { id => id.as_str() ?? "" }
+    let shown: Vec<Folded> = []
+    let rows: Vec<std.json.Value> = []
+    let total_folders: i64 = 0
+    let total_items: i64 = 0
+    let ties = read_ties()?
+    let whose = projects_of(folders, ties)
+    let ours = if folders.any({ one => one.title == PROJECTS }) { our_projects()? } else { "" }
+    for i in 0..folders.len() {
+        let folder = folders[i]
+        if folder.title.trim().is_empty() || only_holds(folders, whose, i, ours) { continue }
+        let items = folder.items.filter { item => !item.url.is_empty() }
+        total_folders += 1
+        total_items += items.len().to_i64()
+        if shown.len() >= most_folders { continue }
+        let id = folder_id(folder)
+        let most = if expanded.contains(id) { most_expanded } else { most_items }
+        let count = items.len().to_i64()
+        items.truncate(most)
+        shown.push(Folded { id, title: folder.title.clone(), project: whose[i].clone(), count, from: rows.len(), rows: items.len() })
+        for item in items { rows.push(bookmark_row(item, "", "")) }
+    }
+    // One question for the icons of every folder.
+    let found = with_icons(kept, rows, WORK)
+    let drawn = with_homes_icons(kept, found)
+    let out = shown.map { one =>
+        let drawn_one = object([("id", js(one.id)), ("title", js(one.title)), ("items", list_of(drawn.slice(one.from, one.from + one.rows))), ("itemCount", jn(one.count))])
+        if one.project.is_empty() { drawn_one } else { with(drawn_one, "project", js(one.project)) }
+    }
+    let tree = object([("folders", list_of(out)), ("totalFolders", jn(total_folders)), ("totalItems", jn(total_items))])
+    if found.late { with(tree, "iconsLate", jb(true)) } else { tree }
+}
+
+fn bookmark_tree(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs, intra.Own, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let input = asked.input
+    drain(kept)
+    if !given_bool(input, "watch")? {
+        let snapshot = hub("browser-native.bookmarks", nothing()) catch { why => fail refuse(-32004, "browser.bookmark-tree: ${why.message}") }
+        return shape_tree(kept, snapshot, input)?
+    }
+    let first = true
+    // What was told last, to tell again when its icons come.
+    let last: std.json.Value = .Null
+    let sent = ""
+    let refused: Option<intra.Refusal> = .None
+    let ended = try follow("browser-native.bookmarks", object([("watch", jb(true))]), .Some(out.listener()), kept.icons_came, |told| {
+        let icons = told is .Icons
+        let data: std.json.Value = match told {
+            .Refused { why } => {
+                refused = .Some(named("browser.bookmarks", why))
+                return false
+            },
+            .Result { value } => {
+                if value.is_null() { return true }
+                if first {
+                    refused = .Some(refuse(-32004, "browser.bookmarks did not stream"))
+                    return false
+                }
+                value.clone()
+            },
+            .Event { data, .. } => data.clone(),
+            .Icons => {
+                if first { return true }
+                last.clone()
+            },
+        }
+        let was_first = first
+        first = false
+        last = data.clone()
+        tell_tree(kept, data, input, was_first, icons, mut sent, mut out) catch { why => { refused = .Some(why.clone()); false } }
+    })
+    if refused is .Some(why) { fail why.clone() }
+    if ended is .Err(why) { fail named("browser.bookmarks", why) }
+    if first { fail refuse(-32004, "browser.bookmarks did not stream") }
+    .Null
+}
+
+/// The tree as it is now. Icons the browser has not answered for are told when they come: `Told.Icons`.
+/// `if_other`: only when it is not what was `sent` last, as icons come that are not of this tree. What the store itself
+/// says is told as it is: a screen waits for it after a move.
+fn tell_tree(kept: Kept, data: std.json.Value, input: std.json.Value, first: bool, if_other: bool, mut sent: str, mut out: intra.Stream) -> bool needs { intra.Hub, Place, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    let tree = shape_tree(kept, data, input)?.encode()
+    if if_other && !first && tree == sent { return true }
+    sent = tree.clone()
+    out.tell(if first { "snapshot" } else { "bookmarks.changed" }, tree)
+}
+
+// --- the address bar ---------------------------------------------------------------------------
+
+struct Row { row: std.json.Value, url: str, title: str }
+
+struct Rows { all: Vec<Row>, seen: std.SecureMap<str, bool> }
+
+/// A page the browser draws itself: never a suggestion.
+fn own_page(url: str) -> bool {
+    let low = url.lower()
+    low.starts_with("about:") || low.starts_with("chrome://newtab") || low.starts_with("chrome://new-tab-page")
+}
+
+fn add_row(mut rows: Rows, row: std.json.Value) {
+    let url = text_at(row, "url")
+    if url.is_empty() || own_page(url) || rows.seen.contains(url) { return }
+    rows.seen.insert(url.clone(), true)
+    rows.all.push(Row { title: text_at(row, "title").lower(), url: url.lower(), row: row.clone() })
+}
+
+fn omnibox(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let input = asked.input
+    drain(kept)
+    let typed = (given_text(input, "query")? ?? "").trim().lower()
+    let most = window(input, "limit", 32, 64)?
+    let profile = given_text(input, "profile")? ?? ""
+    let private = profile == "private"
+    let rows = Rows { all: [], seen: keyed() }
+    let tabs = shell_tabs(kept, asked)?
+    for pinned in [true, false] {
+        for tab in tabs {
+            if tab.pinned == pinned && tab.private == private { add_row(mut rows, tab_row(tab)) }
+        }
+    }
+    let marks = try hub("browser-native.bookmarks", nothing())
+    if marks.ok() is .Some(snapshot) {
+        for folder in merge_folders(folders_of(snapshot), pending_folders()) {
+            let id = folder_id(folder)
+            for item in folder.items {
+                if !item.url.is_empty() { add_row(mut rows, bookmark_row(item, "bookmark", id)) }
+            }
+        }
+    }
+    let exact = false
+    let out: Vec<std.json.Value> = []
+    if !typed.starts_with("!") {
+        for page in past_pages(typed, most, profile, HISTORY_MS) ?? [] {
+            add_row(mut rows, object([("kind", js("history")), ("title", js(text_at(page, "title"))), ("url", js(text_at(page, "url"))), ("visits", jn(int_at(page, "visits")))]))
+        }
+        for row in rows.all {
+            if !typed.is_empty() && row.url == typed { exact = true }
+            // The browser matched its own pages, by its rules.
+            let past = text_at(row.row, "kind") == "history"
+            if out.len() < most && (typed.is_empty() || past || row.url.contains(typed) || row.title.contains(typed)) { out.push(row.row.clone()) }
+        }
+    }
+    iconed(kept, object([("rows", list_of(out)), ("exact", jb(exact && !typed.is_empty()))]), "rows", whose(asked))
+}
+
+fn tab_row(tab: ShellTab) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", js("tab"))
+    out.push("id", js(tab.id))
+    out.push("title", js(or_else(tab.title, tab.url)))
+    out.push("url", js(tab.url))
+    if !tab.favicon.is_empty() { out.push("favicon", js(tab.favicon)) }
+    out.finish()
+}
+
+// --- what the browser tells by itself ----------------------------------------------------------
+
+/// How long after a stream ended it is asked for again.
+const AGAIN_MS: i64 = 1_000
+
+/// Follows one of the browser's streams for as long as the program runs.
+fn follow_browser(kept: Kept, verb: str) needs { intra.Hub, Place, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while true {
+        let _ = try follow("browser-native.$verb", object([("watch", jb(true))]), .None, kept.icons_came) { told =>
+            if told is .Event { name, data } { if verb == "tabs" { hear_tabs(kept, name, data) } else { hear_marks(kept, data) } }
+            true
+        }
+        std.sys.Clock.sleep(std.time.millis(AGAIN_MS))
+    }
+}

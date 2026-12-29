@@ -1,0 +1,252 @@
+/// A thread with the kinds of record a caller asks for, narrowed to what it needs.
+namespace store
+
+/// A query being put together: its conditions and what they bind, in order.
+priv struct Query { sql: str, args: Vec<native.Sql> }
+
+priv fn of_thread(table: Table, thread_id: str, has_ids: bool) -> Query {
+    // With ids to look up, `+` keeps SQLite off the thread's index, which would read every row.
+    Query { sql: "SELECT payload_json FROM ${table.name} WHERE ${if has_ids { "+" } else { "" }}thread_id = ?", args: [text(thread_id)] }
+}
+
+/// Only rows whose `what` is one of the values, when there are values. An empty list matches none.
+priv fn among(mut query: Query, what: str, values: Option<Vec<str>>) {
+    let .Some(all) = values else { return }
+    query.sql.push(" AND $what IN (SELECT value FROM json_each(?))")
+    query.args.push(list(all))
+}
+
+/// Only rows for which it holds. Each `?` in it is the thread.
+priv fn only(mut query: Query, when: bool, condition: str, thread_id: str) {
+    if !when { return }
+    query.sql.push(" AND $condition")
+    for _ in 1..condition.split("?").len() { query.args.push(text(thread_id)) }
+}
+
+priv fn found<T: std.Json>(db: native.Db, query: Query, order: str) -> Vec<T> needs { native.Sqlite } fails { Broken } {
+    [decoded<T>(json)? for json in words(db, "${query.sql} $order", query.args)?]
+}
+
+/// The words a list of enums has in its column.
+priv fn wires<T: std.Json>(values: Option<Vec<T>>) -> Option<Vec<str>> fails { Broken } {
+    let .Some(all) = values else { return .None }
+    .Some([decoded<str>(std.json.encode(value))? for value in all])
+}
+
+priv fn records_of(db: native.Db, thread: contracts.AppThread, fields: Vec<contracts.RecordField>, filter: contracts.RecordFilter) -> contracts.ThreadProjection needs { native.Sqlite } fails { Broken } {
+    let id = thread.id
+    let recent: Option<Vec<str>> = match filter.recent_command_runs { .Some(keep) => .Some(recent_runs(db, id, keep.keep_run_ids, keep.keep_message_id, false)?), .None => .None }
+    let run_ids: Option<Vec<str>> = match filter.stop_run_ids { .Some(keep) => .Some(recent_runs(db, id, keep, .None, true)?), .None => filter.run_ids.clone() }
+    let items = if fields.contains(.TurnItems) { turn_items_of(db, id, fields, filter, recent.is_some())? } else { [] }
+    let messages = if fields.contains(.Messages) { messages_of(db, id, filter, recent)? } else { [] }
+    contracts.ThreadProjection {
+        thread: thread.clone(),
+        runs: if fields.contains(.Runs) { runs_of(db, id, filter, run_ids)? } else { [] },
+        attempts: if fields.contains(.Attempts) { attempts_of(db, id, filter, recent, run_ids)? } else { [] },
+        nodes: if fields.contains(.Nodes) { nodes_of(db, id, filter, recent)? } else { [] },
+        subagents: if fields.contains(.Subagents) { subagents_of(db, id, filter)? } else { [] },
+        provider_sessions: if fields.contains(.ProviderSessions) { found(db, Query { sql: r"SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
+            JOIN orchestration_v2_projection_provider_session_bindings AS bindings ON bindings.provider_session_id = sessions.provider_session_id
+            WHERE bindings.thread_id = ?", args: [text(id)] }, "ORDER BY sessions.updated_at, sessions.provider_session_id")? } else { [] },
+        provider_threads: if fields.contains(.ProviderThreads) { provider_threads_of(db, id, filter)? } else { [] },
+        provider_turns: if fields.contains(.ProviderTurns) { provider_turns_of(db, id, filter, recent)? } else { [] },
+        runtime_requests: if fields.contains(.RuntimeRequests) { runtime_requests_of(db, id, filter)? } else { [] },
+        messages: move messages,
+        plans: if fields.contains(.Plans) { found(db, of_thread(PLANS, id, false), "ORDER BY plan_id")? } else { [] },
+        turn_items: move items,
+        checkpoint_scopes: if fields.contains(.CheckpointScopes) { found(db, of_thread(SCOPES, id, false), "ORDER BY ordinal_within_parent, scope_id")? } else { [] },
+        checkpoints: if fields.contains(.Checkpoints) { checkpoints_of(db, id, filter)? } else { [] },
+        context_handoffs: if fields.contains(.ContextHandoffs) { found(db, of_thread(HANDOFFS, id, false), "ORDER BY rowid")? } else { [] },
+        context_transfers: if fields.contains(.ContextTransfers) { transfers_of(db, id, filter)? } else { [] },
+        visible_turn_items: [],
+        updated_at: thread.updated_at.clone(),
+    }
+}
+
+/// A run that began: a queued one cancelled before its start never did.
+priv const BEGAN: str = "status <> 'queued' AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)"
+
+/// The runs whose records a command or a queued start needs: live, queued, the latest, the last
+/// that ran, and those named. A stop leaves the queue out of "latest", and also takes runs whose
+/// children still owe an answer or that wait to go on after a restart.
+priv fn recent_runs(db: native.Db, thread_id: str, keep: Vec<str>, message_id: Option<str>, for_stop: bool) -> Vec<str> needs { native.Sqlite } fails { Broken } {
+    words(db, "SELECT run_id FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_recovery_idx
+          WHERE thread_id = ?1 AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        UNION SELECT run_id FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_last_executed_idx
+          WHERE thread_id = ?1 AND (completed_at IS NULL) = 1 AND $BEGAN
+        UNION SELECT run_id FROM (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND (?4 = 0 OR status <> 'queued') ORDER BY ordinal DESC LIMIT 1)
+        UNION SELECT run_id FROM (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND $BEGAN $RAN_LAST)
+        UNION SELECT run_id FROM orchestration_v2_projection_messages WHERE message_id = ?2 AND thread_id = ?1 AND run_id IS NOT NULL
+        UNION SELECT run_id FROM orchestration_v2_projection_runs WHERE ?4 = 1 AND thread_id = ?1 AND json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
+        UNION SELECT substr(effect_id, length('effect:restart-continuation:') + 1) FROM orchestration_v2_effect_outbox
+          WHERE ?4 = 1 AND thread_id = ?1 AND status IN ('pending', 'running') AND effect_type = 'provider-runtime.continue' AND effect_id GLOB 'effect:restart-continuation:*'
+        UNION SELECT value FROM json_each(?3)", [text(thread_id), maybe(message_id), list(keep), .Int(if for_stop { 1 } else { 0 })])?
+}
+
+/// Held queues can run out of their order, so the last that ran is the one that ended last.
+priv const RAN_LAST: str = "ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC LIMIT 1"
+
+priv fn runs_of(db: native.Db, id: str, filter: contracts.RecordFilter, run_ids: Option<Vec<str>>) -> Vec<contracts.Run> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(RUNS, id, run_ids.is_some() || filter.include_latest_run || filter.include_latest_executed_run)
+    among(mut query, "run_id", run_ids)
+    if wires(filter.run_statuses)? is .Some(statuses) {
+        let extra = ""
+        if filter.include_latest_executed_run {
+            extra = " UNION SELECT run_id FROM (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND $BEGAN $RAN_LAST)"
+        } else if filter.include_latest_run {
+            extra = " UNION SELECT run_id FROM (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND (status <> 'cancelled' OR json_extract(payload_json, '$.startedAt') IS NOT NULL) ORDER BY ordinal DESC LIMIT 1)"
+        }
+        query.sql.push(" AND run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN (SELECT value FROM json_each(?))$extra)")
+        query.args.push(text(id))
+        query.args.push(list(statuses))
+        if !extra.is_empty() { query.args.push(text(id)) }
+    }
+    found(db, query, "ORDER BY +ordinal")?
+}
+
+priv fn attempts_of(db: native.Db, id: str, filter: contracts.RecordFilter, recent: Option<Vec<str>>, run_ids: Option<Vec<str>>) -> Vec<contracts.RunAttempt> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(ATTEMPTS, id, filter.attempt_ids.is_some())
+    among(mut query, "attempt_id", filter.attempt_ids)
+    only(mut query, filter.archive_work_only, "run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'preparing') AND status IN ('pending', 'running')", id)
+    if filter.stop_run_ids.is_some() { among(mut query, "run_id", run_ids) }
+    among(mut query, "run_id", recent)
+    found(db, query, "ORDER BY run_id, attempt_ordinal")?
+}
+
+/// Tasks that ended and whose answer was taken, outside a live run.
+priv const SETTLED_TASK: str = r"(task.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+    AND COALESCE(task.completion_delivery_state, '') IN ('acknowledged', 'delivered', 'disposed')
+    AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run INDEXED BY orchestration_v2_projection_runs_run_status_idx
+      WHERE run.run_id = task.run_id AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')))"
+
+/// The index has every column this reads, so the settled tasks' rows, each with a whole prompt,
+/// are never opened.
+priv const OPEN_TASKS: str = "(SELECT task.rowid FROM orchestration_v2_projection_subagents AS task INDEXED BY orchestration_v2_projection_subagents_settled_idx WHERE task.thread_id = ? AND NOT $SETTLED_TASK)"
+
+priv const ENDED_LEAF: str = "(kind IN ('tool_call', 'assistant_message', 'reasoning') AND status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back') AND run_id IS NOT NULL)"
+
+priv fn nodes_of(db: native.Db, id: str, filter: contracts.RecordFilter, recent: Option<Vec<str>>) -> Vec<contracts.ExecutionNode> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(NODES, id, filter.node_ids.is_some())
+    among(mut query, "node_id", filter.node_ids)
+    if filter.node_run_id is .Some(run_id) {
+        query.sql.push(" AND run_id = ?")
+        query.args.push(text(run_id))
+    }
+    only(mut query, filter.archive_work_only, "status IN ('pending', 'starting', 'running', 'waiting')", id)
+    if filter.omit_settled_leaf_nodes {
+        // Every node of a live run, and of the others all but the ended leaves.
+        only(mut query, true, "((run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('preparing', 'queued', 'starting', 'running', 'waiting')) AND $ENDED_LEAF) OR (NOT $ENDED_LEAF", id)
+        among(mut query, "run_id", recent)
+        only(mut query, filter.omit_settled_subagent_records, "node_id NOT IN (SELECT settled.subagent_id FROM orchestration_v2_projection_subagents AS settled WHERE settled.thread_id = ? AND settled.rowid NOT IN $OPEN_TASKS)", id)
+        query.sql.push("))")
+    } else { among(mut query, "run_id", recent) }
+    found(db, query, "ORDER BY COALESCE(started_at, ''), node_id")?
+}
+
+priv fn subagents_of(db: native.Db, id: str, filter: contracts.RecordFilter) -> Vec<contracts.Subagent> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(SUBAGENTS, id, filter.subagent_ids.is_some())
+    among(mut query, "subagent_id", filter.subagent_ids)
+    among(mut query, "run_id", filter.subagent_run_ids)
+    if filter.omit_settled_subagents {
+        query.sql.push(" AND (rowid IN $OPEN_TASKS OR subagent_id IN (SELECT value FROM json_each(?)))")
+        query.args.push(text(id))
+        query.args.push(list(filter.keep_subagent_ids))
+    }
+    only(mut query, filter.archive_work_only, "origin = 'app_owned'", id)
+    found(db, query, "ORDER BY COALESCE(started_at, ''), subagent_id")?
+}
+
+/// The thread's own, those its nodes own and those its subagents run in. Each side of the union
+/// seeks an index; one OR over them reads every row.
+priv fn provider_threads_of(db: native.Db, id: str, filter: contracts.RecordFilter) -> Vec<contracts.ProviderThread> needs { native.Sqlite } fails { Broken } {
+    let tasks = if filter.omit_settled_subagent_records { "rowid IN $OPEN_TASKS" } else { "thread_id = ?" }
+    // A settled task's thread belongs to its child, but one on a session this thread also uses is
+    // looked at when that session is let go.
+    let shared = if filter.omit_settled_subagent_records { r" UNION SELECT rowid FROM orchestration_v2_projection_provider_threads AS shared INDEXED BY orchestration_v2_projection_provider_threads_session_idx
+          WHERE provider_session_id IN (SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings WHERE thread_id = ?)
+            AND EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS owner WHERE owner.provider_thread_id = shared.provider_thread_id AND owner.thread_id = ?)" } else { "" }
+    let query = Query { sql: "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE true", args: [] }
+    only(mut query, true, "rowid IN (
+          SELECT rowid FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?
+          UNION SELECT rowid FROM orchestration_v2_projection_provider_threads INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+            WHERE owner_node_id IN (SELECT owner.node_id FROM orchestration_v2_projection_provider_threads AS owned INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+              CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?)
+          UNION SELECT rowid FROM orchestration_v2_projection_provider_threads
+            WHERE provider_thread_id IN (SELECT provider_thread_id FROM orchestration_v2_projection_subagents WHERE $tasks AND provider_thread_id IS NOT NULL)$shared)", id)
+    among(mut query, "provider_thread_id", filter.provider_thread_ids)
+    found(db, query, "ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id")?
+}
+
+priv fn provider_turns_of(db: native.Db, id: str, filter: contracts.RecordFilter, recent: Option<Vec<str>>) -> Vec<contracts.ProviderTurn> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(PROVIDER_TURNS, id, filter.provider_turn_ids.is_some() || filter.provider_turn_attempt_ids.is_some() || recent.is_some())
+    among(mut query, "provider_turn_id", filter.provider_turn_ids)
+    among(mut query, "run_attempt_id", filter.provider_turn_attempt_ids)
+    among(mut query, "provider_thread_id", filter.provider_turn_thread_ids)
+    if recent.is_some() {
+        only(mut query, true, "run_attempt_id IN (SELECT attempt_id FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?", id)
+        among(mut query, "run_id", recent)
+        query.sql.push(")")
+    }
+    found(db, query, if filter.latest_provider_turn_only { "ORDER BY ordinal DESC LIMIT 1" } else { "ORDER BY provider_thread_id, ordinal" })?
+}
+
+priv fn runtime_requests_of(db: native.Db, id: str, filter: contracts.RecordFilter) -> Vec<contracts.RuntimeRequest> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(RUNTIME_REQUESTS, id, false)
+    among(mut query, "status", wires(filter.runtime_request_statuses)?)
+    found(db, query, "ORDER BY created_at, runtime_request_id")?
+}
+
+/// The messages in the order the chat shows them: by the place of their first item. One without an
+/// item comes last, by when it was made.
+priv fn messages_of(db: native.Db, id: str, filter: contracts.RecordFilter, recent: Option<Vec<str>>) -> Vec<contracts.ConversationMessage> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(MESSAGES, id, filter.message_ids.is_some())
+    among(mut query, "message_id", filter.message_ids)
+    among(mut query, "run_id", filter.message_run_ids)
+    among(mut query, "role", wires(filter.message_roles)?)
+    only(mut query, filter.delegated_task_messages_only, "role = 'user' AND json_valid(payload_json) AND (json_extract(payload_json, '$.notification.source.kind') = 'monitor' OR json_extract(payload_json, '$.delegatedCompletion') IS NOT NULL)", id)
+    among(mut query, "run_id", recent)
+    // The words of migration 94's index, by name, and `+` to compare as it does: else SQLite walks the thread's items for each message.
+    let place = r"(SELECT MIN(ordinal) FROM orchestration_v2_projection_turn_items AS item INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+        WHERE item.thread_id = orchestration_v2_projection_messages.thread_id AND item.type IN ('user_message', 'assistant_message')
+          AND json_valid(item.payload_json) AND json_extract(item.payload_json, '$.messageId') = +orchestration_v2_projection_messages.message_id)"
+    found(db, query, "ORDER BY COALESCE($place, 9007199254740991), created_at, message_id")?
+}
+
+priv fn checkpoints_of(db: native.Db, id: str, filter: contracts.RecordFilter) -> Vec<contracts.Checkpoint> needs { native.Sqlite } fails { Broken } {
+    let query = of_thread(CHECKPOINTS, id, filter.checkpoint_ids.is_some())
+    among(mut query, "checkpoint_id", filter.checkpoint_ids)
+    found(db, query, "ORDER BY scope_id, ordinal_within_scope")?
+}
+
+priv fn transfers_of(db: native.Db, id: str, filter: contracts.RecordFilter) -> Vec<contracts.ContextTransfer> needs { native.Sqlite } fails { Broken } {
+    let query = Query { sql: "SELECT payload_json FROM ${TRANSFERS.name} WHERE rowid IN (SELECT rowid FROM ${TRANSFERS.name} WHERE source_thread_id = ? UNION SELECT rowid FROM ${TRANSFERS.name} WHERE target_thread_id = ?)", args: [text(id), text(id)] }
+    among(mut query, "status", wires(filter.context_transfer_statuses)?)
+    found(db, query, "ORDER BY rowid")?
+}
+
+priv fn turn_items_of(db: native.Db, id: str, fields: Vec<contracts.RecordField>, filter: contracts.RecordFilter, for_command: bool) -> Vec<contracts.TurnItem> needs { native.Sqlite } fails { Broken } {
+    let is_narrowed = filter.run_ids.is_some() || filter.run_statuses.is_some() || filter.turn_item_run_id.is_some() || filter.turn_item_run_ids.is_some() || filter.turn_item_request_ids.is_some() || filter.turn_item_statuses.is_some()
+    if for_command && fields.contains(.Runs) && !is_narrowed {
+        // All a command reads of the items: every prompt, and the errors that ended a run.
+        return found(db, Query { sql: r"SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE rowid IN (
+              SELECT rowid FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND type = 'user_message'
+              UNION SELECT rowid FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_failed_error_idx WHERE thread_id = ?1 AND type = 'error' AND status = 'failed')", args: [text(id)] }, "ORDER BY ordinal, turn_item_id")?
+    }
+    let query = of_thread(TURN_ITEMS, id, false)
+    only(mut query, filter.archive_work_only, "(type <> 'command_execution' OR run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'preparing'))", id)
+    among(mut query, "json_extract(payload_json, '$.requestId')", filter.turn_item_request_ids)
+    among(mut query, "type", filter.turn_item_types)
+    among(mut query, "status", wires(filter.turn_item_statuses)?)
+    if filter.turn_item_run_id is .Some(run_id) { among(mut query, "run_id", .Some([run_id.clone()])) }
+    if filter.turn_item_run_ids is .Some(run_ids) {
+        // One look for the runs and one for the items of none; an OR would read the whole thread.
+        only(mut query, true, "rowid IN (SELECT rowid FROM orchestration_v2_projection_turn_items WHERE thread_id = ?", id)
+        among(mut query, "run_id", .Some([(run_id ?? "").clone() for run_id in run_ids if run_id.is_some()]))
+        if run_ids.contains(.None) {
+            query.sql.push(" UNION ALL SELECT rowid FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id IS NULL")
+            query.args.push(text(id))
+        }
+        query.sql.push(")")
+    }
+    found(db, query, "ORDER BY +ordinal, turn_item_id")?
+}

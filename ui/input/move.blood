@@ -1,0 +1,174 @@
+/// Where a step of the caret lands. Words stop where the browser's do: a run of letters and digits, a
+/// run of marks, and spaces stepped over.
+namespace input
+
+/// What a key moves to, or erases up to. The ones to the left and right are as drawn: in right-to-left
+/// text, left goes on.
+@derive(Copy, Eq, Show)
+enum To { Back, On, WordBack, WordOn, LineStart, LineEnd, Left, Right, WordLeft, WordRight, EdgeLeft, EdgeRight, ParaStart, ParaEnd, Up, Down, TextStart, TextEnd }
+
+/// The start of the hard line `at` is in.
+@budget(max_heap_allocs: 0)
+fn para_start(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && s[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+fn para_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len && s[i] != '\n' { i += 1 }
+    i
+}
+
+/// The word, the spaces or the marks at `at`; at the end of a line, the run before it.
+@budget(max_heap_allocs: 0)
+fn run_at(s: [u8], at: u64) -> (u64, u64) {
+    let from = para_start(s, at)
+    let (a, b) = ui.edit_run(s, from, para_end(s, at) - from, at - from)
+    (from + a, from + b)
+}
+
+@budget(max_heap_allocs: 0)
+fn blank(s: [u8], at: u64) -> bool {
+    let (c, _) = ui.utf8_scalar(s, at, s.len)
+    std.text.is_whitespace(std.text.Char(c))
+}
+
+@budget(max_heap_allocs: 0)
+fn word_back(s: [u8], at: u64) -> u64 {
+    let p = at
+    while p > 0 {
+        let from = para_start(s, p)
+        if p == from { p -= 1; continue }
+        let (a, _) = ui.edit_run(s, from, p - from, p - from)
+        p = from + a
+        // Indentation stops the caret; the line above is the next press.
+        if !blank(s, p) || (p == from && from > 0) { return p }
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+fn word_on(s: [u8], at: u64) -> u64 {
+    let p = at
+    while p < s.len {
+        if s[p] == '\n' { p += 1; continue }
+        let (_, b) = run_at(s, p)
+        let word = !blank(s, p)
+        p = b
+        if word { return p }
+    }
+    p
+}
+
+/// Where Backspace erases from: one code point, so an accent goes before its letter, but an emoji
+/// whole.
+fn erase_from(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let start = std.text.prev_grapheme(s, at)
+    let last = start
+    let p = start
+    let joined = false
+    let picture = false
+    while p < at {
+        let (c, step) = ui.utf8_scalar(s, p, at)
+        if c == 0xfe0fu32 || c == 0x20e3u32 || (c >= 0x1f1e6u32 && c <= 0x1f1ffu32) || (c >= 0x1f3fbu32 && c <= 0x1f3ffu32)
+            || (c >= 0xe0020u32 && c <= 0xe007fu32) { return start }
+        if c == 0x200du32 { joined = true }
+        if c >= 0x1f000u32 || (c >= 0x2600u32 && c <= 0x27bfu32) { picture = true }
+        last = p
+        p += step
+    }
+    if joined && picture { start } else { last }
+}
+
+/// Where the caret lands from `spot`, and the column it keeps.
+fn Input.land(i: Input, spot: text.Spot, to: To) -> (text.Spot, Option<f32>) {
+    let at = spot.at
+    let n = i.text.len
+    let place = match to {
+        .Back => if at > 0 { std.text.prev_grapheme(i.text, at) } else { 0 }
+        .On => if at < n { std.text.next_grapheme(i.text, at) } else { n }
+        .WordBack => word_back(i.text, at)
+        .WordOn => word_on(i.text, at)
+        .ParaStart => para_start(i.text, at)
+        .ParaEnd => para_end(i.text, at)
+        .TextStart => 0
+        .TextEnd => n
+        .LineStart => i.inside(text.Spot { at: i.lines.line(i.lines.line_of(spot)).start }).at
+        .LineEnd => {
+            let l = i.lines.line(i.lines.line_of(spot))
+            return (i.inside(text.Spot { at: l.end, after: l.next != l.end }), .None)
+        }
+        .Left | .Right => return (i.across(spot, to == .Right), .None)
+        .WordLeft | .WordRight => return i.land(spot, if i.goes_on(at, to == .WordRight) { .WordOn } else { .WordBack })
+        .EdgeLeft | .EdgeRight => return i.land(spot, if i.goes_on(at, to == .EdgeRight) { .LineEnd } else { .LineStart })
+        .Up => return i.beside(spot, false)
+        .Down => return i.beside(spot, true)
+    }
+    let words = to == .WordBack || to == .WordOn
+    (text.Spot { at: if words || to == .Back || to == .On { i.past(at, place, words) } else { place } }, .None)
+}
+
+/// The line above or below, at the column a run of Up and Down started in. Past the first or last
+/// line, the text's end.
+priv fn Input.beside(i: Input, spot: text.Spot, down: bool) -> (text.Spot, Option<f32>) {
+    let ix = i.lines.line_of(spot)
+    let x = i.column ?? i.lines.caret(spot).x
+    if !down && ix == 0 { return (text.Spot { at: 0 }, .Some(x)) }
+    if down && ix + 1 >= i.lines.len() { return (text.Spot { at: i.text.len }, .Some(x)) }
+    let l = i.lines.line(if down { ix + 1 } else { ix - 1 })
+    (i.inside(i.lines.hit(x, l.y + l.h / 2.0)), .Some(x))
+}
+
+/// A place the lines gave, kept in the text: they are one edit old when two keys come in one frame.
+fn Input.inside(i: Input, spot: text.Spot) -> text.Spot {
+    if i.changed is .None { return spot }
+    text.Spot { at: ui.doc.boundary(i.text, if spot.at < i.text.len { spot.at } else { i.text.len }, .Before), after: spot.after }
+}
+
+/// Whether the line `at` is in holds right-to-left text, and whether it reads that way as a whole.
+priv fn Input.direction(i: Input, at: u64) -> (bool, bool) {
+    let from = para_start(i.text, at)
+    let to = para_end(i.text, at)
+    // Hebrew is the first of them, at 0xd6 0x90.
+    let some = false
+    for k in from..to { if i.text.byte(k) >= 0xd6u8 { some = true; break } }
+    if !some { return (false, false) }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(i.text[from..to])
+    let (mixed, base) = ui.bidi_base(bytes, to - from)
+    (mixed, base == 1u8)
+}
+
+/// Whether going that way goes on in the text.
+fn Input.goes_on(i: Input, at: u64, right: bool) -> bool { i.direction(at).1 != right }
+
+/// The longest line whose letters are looked through as drawn.
+const DRAWN: u64 = 4096
+
+/// One letter to the left or right as drawn; past the line's end, on in the text or back.
+priv fn Input.across(i: Input, spot: text.Spot, right: bool) -> text.Spot {
+    let (mixed, rtl) = i.direction(spot.at)
+    let l = i.lines.line(i.lines.line_of(spot))
+    // Lines one edit old no longer say where its letters are.
+    if mixed && i.changed is .None && l.end - l.start <= DRAWN {
+        let x = i.lines.caret(spot).x
+        let best: Option<(f32, text.Spot)> = .None
+        let p = l.start
+        loop {
+            let (lo, _) = i.cover(p, p)
+            if lo == p {
+                let s = text.Spot { at: p, after: p != l.end || l.next != l.end }
+                let far = if right { i.lines.caret(s).x - x } else { x - i.lines.caret(s).x }
+                if far > 0.01 && (best is .None || far < (best ?? (0.0, s)).0) { best = .Some((far, s)) }
+            }
+            if p >= l.end { break }
+            p = std.text.next_grapheme(i.text, p)
+        }
+        if best is .Some(b) { return b.1 }
+    }
+    i.land(spot, if rtl != right { .On } else { .Back }).0
+}

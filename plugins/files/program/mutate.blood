@@ -1,0 +1,192 @@
+/// files.create, files.move and files.delete: applied, or rejected with a reason and nothing
+/// changed. A move or delete names the revision it was decided on.
+namespace program
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Mutation {
+    path: str = "",
+    source_path: str = "",
+    destination_path: str = "",
+    kind: str = "",
+    expected_kind: str = "",
+    expected_source_revision: str = "",
+    expected_checkout_id: str = "",
+    recursive: bool = false,
+}
+
+/// What watchers are told of.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Change {
+    @std.Json(omit_empty: true)
+    pub operation_id: Option<str> = .None,
+    pub kind: str,
+    pub path: str,
+    @std.Json(omit_empty: true)
+    pub old_path: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Applied {
+    status: str = "applied",
+    operation_id: str,
+    checkout_id: str,
+    change: Change,
+    @std.Json(omit_empty: true)
+    entry: Option<Entry> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Rejection {
+    status: str = "rejected",
+    operation_id: str,
+    reason: str,
+    message: str,
+}
+
+pub struct Rejected { pub reason: str, pub message: str }
+
+/// A mutation's answer, and what to tell the folder's watchers: the change, or to look again.
+pub struct Outcome {
+    pub answer: str,
+    pub change: Option<Change> = .None,
+    pub look_again: bool = false,
+}
+
+pub fn rejected(reason: str, message: str) -> Rejected {
+    Rejected { reason: reason.clone(), message: message.clone() }
+}
+
+pub fn from_disk(e: std.sys.IoError) -> Rejected {
+    let reason = match e.kind {
+        .Exists => "destinationExists",
+        .NotFound => "sourceMissing",
+        .Denied => "permissionDenied",
+        .Other { code } => if code == std.os.EXDEV || code == std.os.ENOTSUP { "unsupported" } else { "invalidDestination" },
+        _ => "invalidDestination",
+    }
+    rejected(reason, why(e))
+}
+
+priv fn check_named(path: str) fails { Rejected } {
+    try { check_entry(path)? } catch { refusal => fail rejected("invalidPath", refusal.message) }
+}
+
+priv fn check_parent(root: str, path: str, missing: str) needs { std.sys.Fs } fails { Rejected } {
+    try { reach_folder(root, parent_of(path))? } catch {
+        blocked => match blocked {
+            .Missing => fail rejected(missing, "the folder does not exist"),
+            .Link => fail rejected("unsupported", "path goes through a symlink"),
+            other => fail rejected("invalidDestination", other.refusal().message),
+        },
+    }
+}
+
+/// The entry a move or delete names, still as the caller saw it.
+priv fn source(root: str, path: str, input: Mutation) -> std.sys.Stat needs { std.sys.Fs } fails { Rejected } {
+    check_parent(root, path, "sourceMissing")?
+    let stat = try { std.sys.Fs.lstat(under(root, path))? } catch { e => fail from_disk(e) }
+    if !(stat.kind is .File | .Dir) { fail rejected("unsupported", "links and special files cannot be changed") }
+    if input.expected_kind != kind_name(stat) || input.expected_source_revision != revision(stat) {
+        fail rejected("sourceChanged", "it changed; refresh before trying again")
+    }
+    stat
+}
+
+priv fn create(root: str, input: Mutation) -> (Change, Option<Entry>) needs { std.sys.Fs } fails { Rejected } {
+    let path = input.path
+    check_named(path)?
+    check_parent(root, path, "invalidDestination")?
+    let target = under(root, path)
+    let stat = try {
+        if input.kind == "directory" {
+            std.sys.Fs.create_dir(target)?
+        } else {
+            std.sys.Fs.close(std.sys.Fs.open(target, .CreateNew)?)?
+        }
+        std.sys.Fs.lstat(target)?
+    } catch { e => fail from_disk(e) }
+    (Change { kind: "created", path: path.clone() }, .Some(entry_of(path, stat, false)))
+}
+
+priv fn move_entry(root: str, input: Mutation) -> (Change, Option<Entry>) needs { std.sys.Fs, std.sys.Random, intra.Disk } fails { Rejected } {
+    let from = input.source_path
+    let to = input.destination_path
+    check_named(from)?
+    check_named(to)?
+    let before = source(root, from, input)?
+    if from == to || to.starts_with("$from/") { fail rejected("invalidDestination", "an entry cannot move into itself") }
+    check_parent(root, to, "invalidDestination")?
+    rename_new(under(root, from), under(root, to))?
+    let after = try { std.sys.Fs.lstat(under(root, to))? } catch { _ => before }
+    (Change { kind: "renamed", path: to.clone(), old_path: .Some(from.clone()) }, .Some(entry_of(to, after, false)))
+}
+
+priv fn delete(root: str, input: Mutation) -> (Change, Option<Entry>) needs { std.sys.Fs } fails { Rejected } {
+    let path = input.path
+    check_named(path)?
+    let stat = source(root, path, input)?
+    let target = under(root, path)
+    if stat.kind is .Dir {
+        if !input.recursive { fail rejected("invalidDestination", "deleting a folder needs recursive: true") }
+        try { std.sys.Fs.remove_tree(target)? } catch {
+            e => fail rejected("partialFailure", "the folder was only partly deleted: ${why(e)}"),
+        }
+    } else {
+        try { std.sys.Fs.remove(target)? } catch { e => fail from_disk(e) }
+    }
+    (Change { kind: "removed", path: path.clone() }, .None)
+}
+
+/// Two spellings of one entry, as on a volume that ignores case.
+priv fn only_case_differs(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if parent_of(from) != parent_of(to) || std.text.lower(name_of(from)) != std.text.lower(name_of(to)) { return false }
+    try {
+        let a = std.sys.Fs.lstat(from)?
+        let b = std.sys.Fs.lstat(to)?
+        a.dev == b.dev && a.inode == b.inode
+    } catch { _ => false }
+}
+
+/// A rename that never replaces what is at the destination.
+priv fn rename_new(from: str, to: str) needs { std.sys.Fs, std.sys.Random, intra.Disk } fails { Rejected } {
+    let failed = try { intra.Disk.rename_new(from, to)?; return } catch { e => e }
+    if !(failed.kind is .Exists) || !only_case_differs(from, to) { fail from_disk(failed) }
+    let spare = "${parent_of(from)}/${temp_name()}"
+    try { intra.Disk.rename_new(from, spare)? } catch { e => fail from_disk(e) }
+    try { intra.Disk.rename_new(spare, to)? } catch {
+        e => {
+            try { intra.Disk.rename_new(spare, from)? } catch {
+                _ => fail rejected("partialFailure", "the rename stopped half way; the entry is at $spare"),
+            }
+            fail from_disk(e)
+        },
+    }
+}
+
+/// Runs one of the three.
+pub fn mutate(workspace: Workspace, call: intra.Call) -> Outcome needs { std.sys.Fs, std.sys.Random, intra.Disk } fails { intra.Refusal } {
+    let input = intra.input<Mutation>(call)?
+    let operation = "files-${short_id()}"
+    try {
+        if input.expected_checkout_id != workspace.checkout {
+            fail rejected("workspaceChanged", "the thread's folder changed; refresh and try again")
+        }
+        let (change, entry) = match call.method {
+            "files.create" => create(workspace.root, input)?,
+            "files.move" => move_entry(workspace.root, input)?,
+            _ => delete(workspace.root, input)?,
+        }
+        change.operation_id = .Some(operation.clone())
+        let applied = Applied { operation_id: operation.clone(), checkout_id: workspace.checkout.clone(), change: change.clone(), entry }
+        Outcome { answer: std.json.encode(applied), change: .Some(change) }
+    } catch {
+        Rejected { reason, message } => {
+            let look_again = reason == "partialFailure"
+            Outcome { answer: std.json.encode(Rejection { operation_id: operation, reason, message }), look_again }
+        },
+    }
+}

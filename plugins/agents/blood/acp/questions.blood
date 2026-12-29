@@ -1,0 +1,171 @@
+/// What an agent asks a person: leave to do something, or a choice.
+namespace acp
+
+pub enum QuestionKind {
+    Leave { request: std.json.Value },
+    /// A choice asked as leave: the options are the answers.
+    Options { request: std.json.Value },
+    Form { form: Form },
+}
+
+/// `turn`: the native id of the turn it is asked in.
+struct Question { request_id: str, rpc: str, turn: str, item: str, kind: QuestionKind, lasting: bool = false }
+
+/// How leave is asked for: the words of what would be done, and the answers offered.
+pub struct Card { pub prompt: Option<str>, pub options: Option<Vec<contracts.ProviderApprovalOption>> }
+
+const NO_LEAVE: str = "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+const NO_ANSWER: str = "{\"action\":\"cancel\"}"
+
+fn chosen(option: Option<str>) -> str {
+    match option { .Some(id) => "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(id)}}}", .None => NO_LEAVE }
+}
+
+/// The first option of a kind.
+pub fn option_of(request: std.json.Value, kind: str) -> Option<std.json.Value> {
+    for option in items_in(request, "options") { if text_in(option, "kind") == .Some(kind.clone()) && contracts.unless_blank(text_in(option, "optionId")) is .Some(_) { return .Some(option.clone()) } }
+    .None
+}
+
+fn option_id(request: std.json.Value, kind: str) -> Option<str> { match option_of(request, kind) { .Some(option) => text_in(option, "optionId"), .None => .None } }
+
+/// The files a request names, in the order a person reads them.
+pub fn files_of(call: std.json.Value) -> Vec<str> {
+    match changed_by(call) { .Files { paths } => paths.clone(), .Unknown => [text_in(place, "path") ?? "" for place in items_in(call, "locations") if contracts.unless_blank(text_in(place, "path")) is .Some(_)] }
+}
+
+/// What a request asks leave for, in the agent's own words and never cut: a person allows what they read.
+pub fn prompt_of_request(request: std.json.Value) -> Option<str> {
+    if asks_for_command(request) && contracts.unless_blank(text_in(in_it(request, "subject"), "command")) is .Some(command) { return .Some(command) }
+    let call = in_it(request, "toolCall")
+    if words_in_order(in_it(in_it(call, "rawInput"), "command")) is .Some(command) { return .Some(command) }
+    let files = files_of(call)
+    let kind = text_in(call, "kind") ?? ""
+    if is_change(kind) && !files.is_empty() { return .Some(std.text.join(files, "\n")) }
+    if kind == "read" && !files.is_empty() { return .Some(std.text.join(["Read $path" for path in files], "\n")) }
+    contracts.unless_blank(text_in(call, "title"))
+}
+
+/// A question can only be asked in a turn that goes on.
+fn Session.can_ask(s: Session) -> bool { !s.closing && !s.turns.is_empty() && !s.turns[0].interrupting }
+
+fn Session.ask_leave(mut s: Session, rpc: str, request: std.json.Value, card: Card) {
+    if !s.can_ask() { s.answer(rpc, NO_LEAVE); return }
+    let call = in_it(request, "toolCall")
+    let native = text_in(call, "toolCallId") ?? ""
+    let kind = if asks_for_command(request) { "execute" } else { text_in(call, "kind") ?? "" }
+    let shown: contracts.ProviderRequestKind = match kind { "edit" | "delete" | "move" => .FileChange, "read" | "search" | "fetch" => .FileRead, _ => .Command }
+    let lasting = match card.options { .Some(options) => options.any({ one => one.decision == .AcceptForSession }), .None => option_of(request, "allow_always") is .Some(_) }
+    let request_id = s.request_id(native, rpc)
+    let item = "${s.turns[0].native}:approval:$native:$rpc"
+    s.questions.push(Question { request_id: request_id.clone(), rpc: rpc.clone(), turn: s.turns[0].native.clone(), item: item.clone(), kind: .Leave { request: request.clone() }, lasting })
+    let runtime_kind: contracts.RuntimeRequestKind = match shown { .FileChange => .FileChange, .FileRead => .FileRead, _ => .Command }
+    s.tell_question(item, native, request_id, contracts.approval_node_id(request_id), contracts.approval_turn_item_id(request_id), .ApprovalRequest, runtime_kind, .ApprovalRequest(contracts.ApprovalRequestItem {
+        request_id: request_id.clone(), request_kind: shown, prompt: card.prompt.clone(), reason: .None, full_access_override: .None, app_name: .None, push_hooks: .None, options: card.options.clone(),
+    }))
+}
+
+fn Session.ask_choice(mut s: Session, rpc: str, native: str, questions: Vec<contracts.UserInputQuestion>, kind: QuestionKind) {
+    if !s.can_ask() { s.answer(rpc, if kind is .Form { .. } { NO_ANSWER } else { NO_LEAVE }); return }
+    let request_id = s.request_id(native, rpc)
+    let item = "${s.turns[0].native}:question:$native:$rpc"
+    s.questions.push(Question { request_id: request_id.clone(), rpc: rpc.clone(), turn: s.turns[0].native.clone(), item: item.clone(), kind: kind.clone() })
+    let node_id = contracts.provider_item_id("node", s.driver, item)
+    let item_id = contracts.provider_item_id("turn-item", s.driver, item)
+    s.tell_question(item, native, request_id, node_id, item_id, .UserInputRequest, .UserInput, .UserInputRequest(contracts.UserInputRequestItem { request_id: request_id.clone(), questions: questions.clone(), question_answer: .None, response_mode: .None }))
+}
+
+/// Named after the turn and the agent's own request, so no two are ever the same.
+fn Session.request_id(s: Session, native: str, rpc: str) -> str {
+    contracts.join_id("runtime-request", ["provider", s.driver.clone(), "provider-turn", s.turns[0].id.clone(), "native-request", native.clone(), rpc.clone()])
+}
+
+fn Session.tell_question(mut s: Session, item: str, native: str, request_id: str, node_id: str, item_id: str, node_kind: contracts.ExecutionNodeKind, kind: contracts.RuntimeRequestKind, move shown: contracts.TurnItemKind) {
+    // What is said after it is another text.
+    s.close_text(0, .Completed)
+    let place = s.place(0, item)
+    let now = s.now.clone()
+    let thread_id = s.turns[0].input.thread_id.clone()
+    let run_id = s.turns[0].input.run_id.clone()
+    let root = s.turns[0].input.root_node_id.clone()
+    let provider_thread_id = s.turns[0].provider_thread_id.clone()
+    let turn_id = s.turns[0].id.clone()
+    let ref_of = native_ref(s.driver, native, .Weak)
+    let driver = s.driver.clone()
+    s.tell(.NodeUpdated { driver: driver.clone(), node: contracts.ExecutionNode {
+        id: node_id.clone(), thread_id: thread_id.clone(), run_id: .Some(run_id.clone()), parent_node_id: .Some(root.clone()), root_node_id: root, kind: node_kind, status: .Waiting,
+        counts_for_run: false, provider_thread_id: .Some(provider_thread_id.clone()), provider_turn_id: .Some(turn_id.clone()), native_item_ref: .Some(ref_of.clone()),
+        runtime_request_id: .Some(request_id.clone()), checkpoint_scope_id: .None, started_at: .Some(now.clone()), completed_at: .None,
+    } })
+    s.tell(.RuntimeRequestUpdated { driver: driver.clone(), thread_id: .Some(thread_id.clone()), runtime_request: contracts.RuntimeRequest {
+        id: request_id.clone(), node_id: node_id.clone(), provider_turn_id: .Some(turn_id.clone()), native_request_ref: .Some(ref_of.clone()), kind, status: .Pending,
+        response_capability: .Live { provider_session_id: s.id.clone(), supports_feedback: .None }, created_at: now.clone(), resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    } })
+    let base = contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: item_id.clone(), thread_id, run_id: .Some(run_id), node_id: .Some(node_id.clone()), provider_thread_id: .Some(provider_thread_id), provider_turn_id: .Some(turn_id),
+        native_item_ref: .Some(ref_of), parent_item_id: .None, ordinal: place.ordinal, status: .Waiting, title: .None, started_at: .Some(now.clone()), completed_at: .None, updated_at: now,
+    }
+    s.tell(.TurnItemUpdated { driver, turn_item: contracts.TurnItem { base, kind: shown }, rate_limited: .None, retry_model: .None, session_scoped: .None })
+}
+
+/// The person's answer. Some: why it can't be taken.
+fn Session.respond(mut s: Session, input: contracts.AdapterRuntimeRequestResponseInput) -> Option<str> {
+    for i in 0..s.questions.len() {
+        if s.questions[i].request_id != input.request_id { continue }
+        let question = s.questions[i].clone()
+        match question.kind {
+            .Leave { request } => {
+                let .Some(decision) = input.decision else { return .Some("Request ${input.request_id} requires a decision.") }
+                s.answer(question.rpc, left(request, decision, question.lasting))
+            },
+            .Options { request } => {
+                let option = picked(request, input.answers)
+                // It stays open for an answer that is one of its own.
+                if input.answers is .Some(_) && option is .None { return .Some("Request ${input.request_id} takes one of its own options.") }
+                s.answer(question.rpc, chosen(option))
+            },
+            .Form { form } => s.answer(question.rpc, match input.answers { .Some(answers) => form.answer(answers), .None => NO_ANSWER }),
+        }
+        let _ = s.questions.try_remove(i)
+        return .None
+    }
+    .Some("No pending request ${input.request_id}.")
+}
+
+/// `cancelled` would stop the turn, so leave for the whole chat falls back on leave for now.
+fn left(request: std.json.Value, decision: contracts.ProviderApprovalDecision, lasting: bool) -> str {
+    match decision {
+        .Cancel => NO_LEAVE,
+        .Decline => chosen(option_id(request, "reject_once")),
+        .Accept => chosen(option_id(request, "allow_once")),
+        .AcceptForSession | .AcceptAlways => {
+            let always = if lasting { option_id(request, "allow_always") } else { Option<str>.None }
+            chosen(if always is .Some(_) { always } else { option_id(request, "allow_once") })
+        },
+    }
+}
+
+/// The option an answer names, by its id or by a label only it has.
+fn picked(request: std.json.Value, answers: Option<Map<str, contracts.Any>>) -> Option<str> {
+    let .Some(all) = answers else { return .None }
+    let .Some(given) = all.lookup(text_in(in_it(request, "toolCall"), "toolCallId") ?? "") else { return .None }
+    let value = std.json.Value.parse(given.text) catch { _ => return .None }
+    let texts: Vec<str> = if value.is_array() { texts_of(value) } else { [value.as_str() ?? ""] }
+    if texts.len() != 1 { return .None }
+    let options = items_in(request, "options")
+    for option in options { if text_in(option, "optionId") == .Some(texts[0].clone()) { return .Some(texts[0].clone()) } }
+    let named = [text_in(option, "optionId") ?? "" for option in options if label_of(option) == texts[0]]
+    if named.len() == 1 { .Some(named[0].clone()) } else { .None }
+}
+
+const MOST_LABEL: u64 = 512
+
+pub fn label_of(option: std.json.Value) -> str { cut_short(said_in(option, "name") ?? text_in(option, "optionId") ?? "", MOST_LABEL) }
+
+pub fn cut_short(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most - 3)]}..." } }
+
+/// Nobody answers these any more, and an agent waits for an answer to each.
+fn Session.drop_questions(mut s: Session) {
+    for question in std.mem.replace(mut s.questions, []) { s.answer(question.rpc, if question.kind is .Form { .. } { NO_ANSWER } else { NO_LEAVE }) }
+}

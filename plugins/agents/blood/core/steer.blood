@@ -1,0 +1,171 @@
+/// A message that joins the turn going on. That is what a message sent during a run does, files too.
+namespace core
+
+fn check_steering_message(text: str, attachments: Vec<contracts.Attachment>) fails { contracts.CommandError } {
+    if !is_maintenance(text, attachments) { return }
+    let what = if std.text.lower(text.trim()) == "/compact" { "Context compaction" } else { "Signing out" }
+    fail refused("$what must run as a separate turn. Queue it or wait for the active turn to finish.")
+}
+
+/// The run's turn as it runs now. None: it hasn't begun, or is over.
+fn running_turn(seen: contracts.ThreadProjection, run: contracts.Run) -> Option<contracts.ProviderTurn> {
+    seen.provider_turns.find({ t => t.status is .Running && t.run_attempt_id is .Some(a) && run.active_attempt_id is .Some(b) && a == b })
+}
+
+/// Puts a message into the running turn of `target`: its rows, and the effect that hands it over.
+fn plan_steer(c: contracts.MessageDispatchCommand, seen: contracts.ThreadProjection, target: contracts.Run, selection: contracts.ModelSelection, intent: contracts.UserMessageInputIntent, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno } {
+    check_steering_message(c.text, c.attachments)?
+    if is_slash_command(c.text) { fail refused("Commands must run as a separate turn. Queue it or wait for the active turn to finish.") }
+    if seen.messages.find({ m => m.id == target.user_message_id }) is .Some(m) && is_maintenance(m.text, m.attachments) {
+        fail refused(if std.text.lower(m.text.trim()) == "/compact" { "Wait for context compaction to finish before steering the thread." } else { "Wait for sign-out to finish before steering the thread." })
+    }
+    if !(target.status is .Running) { fail refused("Target run ${target.id} is not running and cannot be steered.") }
+    // It reads as running until its provider stops, but a steer taken after a Stop reaches nobody.
+    if contracts.Threads.has_run_interrupt_request(c.thread_id, target.id)? { fail refused("Target run ${target.id} is stopping and cannot be steered.") }
+    let .Some(root) = target.root_node_id else { fail refused("Target run ${target.id} has no root node.") }
+    let .Some(owner) = seen.provider_threads.find({ t => target.provider_thread_id is .Some(id) && id == t.id }) else { fail refused("Target run ${target.id} has no provider thread.") }
+    let .Some(session_id) = owner.provider_session_id else { fail refused("Provider thread ${owner.id} has no active provider session for steering.") }
+    let .Some(turn) = running_turn(seen, target) else { fail refused("No running provider turn found for active run ${target.id}.") }
+    let .Some(session) = LiveRuns.session(session_id) else { fail refused("Provider session $session_id is not active.") }
+    let can = session.provider_session.capabilities.turns
+    if !same_selection(target.model_selection, selection) {
+        if target.provider_instance_id != selection.instance_id { fail refused("Another account can't join a turn. Queue the message or wait for the active turn to finish.") }
+        match contracts.Adapters.transition(target.provider_instance_id, target.model_selection, selection)? {
+            .ApplyOnNextTurn => {},
+            .Reject { reason } => fail refused(reason),
+            // The turn would have to start again for it.
+            _ => fail refused(contracts.NOT_YET),
+        }
+    }
+    let takes_files = c.attachments.is_empty() || (can.active_steering_accepts_attachments ?? true)
+    if !can.supports_active_steering || !takes_files { fail refused("providerInstanceId cannot steer active turns directly or by interrupt-and-restart") }
+    // The words go into a turn that keeps the modes it started with.
+    if limit is .Some(most) {
+        let modes = started_modes(seen, .Some(target.id.clone()))
+        if is_above(most, modes.runtime_mode, modes.interaction_mode) { fail contracts.CommandError.AboveLimit }
+    }
+    let asked = seen.runtime_requests.any({ r => r.status is .Pending && r.kind is .UserInput && r.response_capability is .Live { .. } && r.provider_turn_id is .Some(t) && t == turn.id })
+    if c.creation_source is .Mcp && asked { fail refused("The thread is waiting for the user to answer a question, so it can't be steered now.") }
+
+    let now = contracts.now()
+    let is_plain = c.notification is .None && c.delegated_completion is .None
+    if is_plain && !same_selection(seen.thread.model_selection, selection) {
+        plan.add(c.thread_id, about_instance(selection.instance_id), now, .ThreadModelSelectionUpdated(contracts.AppThread { model_selection: selection.clone(), provider_instance_id: selection.instance_id.clone(), updated_at: now.clone(), ..seen.thread.clone() }))?
+    }
+    let about = About { run_id: .Some(target.id.clone()), node_id: .Some(root.clone()), instance_id: .Some(target.provider_instance_id.clone()) }
+    let ordinal = contracts.Threads.next_turn_item_ordinal(c.thread_id)?
+    let item = run_item(target, contracts.user_turn_item_id(c.message_id), ordinal, .Completed, .None, now, prompt_kind(c, intent, .None)?)
+    item.base.provider_thread_id = .Some(owner.id.clone())
+    item.base.provider_turn_id = .Some(turn.id.clone())
+    plan.add(c.thread_id, about, now, .MessageUpdated(prompt_message(c, about, now)))?
+    plan.add(c.thread_id, about, now, .TurnItemUpdated(item))?
+    let last: u64 = 0
+    for r in seen.runs { last = std.num.max(last, r.ordinal) }
+    plan.leave(c.command_id, c.thread_id, ":${turn.id}", .ProviderTurnSteer {
+        provider_session_id: session_id.clone(), provider_thread_id: owner.id.clone(), provider_turn_id: turn.id.clone(), message_id: c.message_id.clone(),
+        model_selection: if is_plain { .Some(selection.clone()) } else { .None }, steer_follow_up_after_run_ordinal: .Some(last),
+    })
+}
+
+/// A stored message as the command that would send it, for one that takes another way.
+fn message_again(m: contracts.ConversationMessage, command_id: str, mode: contracts.DispatchMode) -> contracts.MessageDispatchCommand {
+    contracts.MessageDispatchCommand {
+        notification: m.notification.clone(), guest_message_id: .None, created_by: m.created_by, creation_source: m.creation_source, scheduled_task_id: m.scheduled_task_id.clone(),
+        sender_thread_id: m.sender_thread_id.clone(), linked_sender: m.linked_sender.clone(), from_app: m.from_app.clone(), idle_compaction: m.idle_compaction, fresh_context: .None, output_schema: .None,
+        command_id: command_id.clone(), thread_id: m.thread_id.clone(), message_id: m.id.clone(), text: m.text.clone(), context: m.context.clone(), attachments: m.attachments.clone(),
+        title_seed: .None, model_selection: .None, source_plan_ref: .None, restart_continuation_of_run_id: .None, usage_limit_continuation_of_run_id: .None,
+        manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None, usage_limit_recovery_request_id: .None,
+        delivery_intent: .None, explicit_queue: .None, delegated_completion: m.delegated_completion.clone(), dispatch_mode: mode.clone(),
+    }
+}
+
+/// `queued-message.promote-to-steer`: a waiting message joins the turn; the run it would have been is
+/// taken back. A command can't join a turn, so it only goes first among what waits, as in T3 Code.
+fn plan_promote(c: contracts.QueuedMessagePromoteToSteerCommand, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .Attempts, .Nodes, .Messages, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .TurnItems], contracts.RecordFilter { turn_item_types: .Some(["user_message"]) })?
+    if seen.thread.archived_at is .Some(_) || seen.thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is not active.") }
+    let queued = seen.runs.find({ r => r.id == c.queued_run_id && r.status is .Queued })
+    let .Some(queued) = queued else { fail refused("Queued run ${c.queued_run_id} is not queued.") }
+    let .Some(message) = seen.messages.find({ m => m.id == queued.user_message_id }) else { fail refused("Queued run ${queued.id} is missing message or execution state.") }
+    if message.is_automatic() { fail refused("Automatic completion deliveries cannot be promoted to Steer.") }
+    if is_slash_command(message.text) {
+        let first = queued_in_order(seen.runs).find({ r => !waits_by_itself(seen, r) })
+        let .Some(first) = first else { fail refused("Queued run ${queued.id} is not queued.") }
+        if first.id == queued.id { fail refused("Commands can't be sent into a running turn; it will run next.") }
+        return plan_reorder(contracts.QueuedRunReorderCommand { command_id: c.command_id.clone(), thread_id: c.thread_id.clone(), run_id: queued.id.clone(), before_run_id: .Some(first.id.clone()) }, mut plan)?
+    }
+    let .Some(target) = seen.runs.find({ r => r.id == c.target_run_id }) else { fail refused("Target run ${c.target_run_id} was not found.") }
+    let now = contracts.now()
+    plan_drop_queued(seen, queued, now, mut plan)?
+    plan_steer(message_again(message, c.command_id, .SteerActive { target_run_id: target.id.clone() }), seen, target, queued.model_selection, .PromotedQueuedToSteer, limit, mut plan)?
+}
+
+/// `provider-turn.steer`: hands the message to the turn. One the turn ended without, or declined,
+/// becomes the next turn instead, in the place it had.
+fn steer_turn(effect: contracts.Effect, session_id: str, provider_thread_id: str, turn_id: str, message_id: str, selection: Option<contracts.ModelSelection>, after: Option<u64>) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, StartFailed, std.os.Errno } {
+    let seen = contracts.Threads.records(effect.thread_id, [.Runs, .Messages, .ProviderThreads, .ProviderTurns], contracts.RecordFilter { message_ids: .Some([message_id.clone()]), provider_turn_ids: .Some([turn_id.clone()]), provider_thread_ids: .Some([provider_thread_id.clone()]) })?
+    let gone = StartFailed { words: "The recorded provider execution target is no longer valid." }
+    let .Some(message) = seen.messages.find({ m => m.id == message_id }) else { fail gone }
+    let .Some(run) = seen.runs.find({ r => message.run_id is .Some(id) && id == r.id }) else { fail gone }
+    let .Some(turn) = seen.provider_turns.find({ t => t.id == turn_id }) else { fail gone }
+    let .Some(owner) = seen.provider_threads.find({ t => t.id == provider_thread_id }) else { fail gone }
+    let goes_on = turn.status is .Running || (run.status is .Running && turn.run_attempt_id is .Some(a) && run.active_attempt_id is .Some(b) && a == b)
+    let words = "The provider turn ended before the steering message was delivered."
+    let missed = turn.status is .Completed
+    let declined = false
+    if goes_on {
+        let call: contracts.AdapterCall = .SteerTurn { input: contracts.AdapterSteerInput {
+            thread_id: effect.thread_id.clone(), run_id: run.id.clone(), provider_thread: owner.clone(), provider_turn_id: turn_id.clone(), model_selection: selection.clone(), app_context: contracts.app_notes(contracts.Threads.apps_said(effect.thread_id)?),
+            message: turn_message(message),
+        } }
+        let fault: Option<contracts.AdapterError> = try { let _ = contracts.Adapters.call(session_id, call)?; .None } catch {
+            contracts.AdapterError { driver, fault, cause } => .Some(contracts.AdapterError { driver, fault, cause }),
+        }
+        let .Some(error) = fault else {
+            if message.delegated_completion is .Some(_) { return wake_was_steered(effect.thread_id, message_id)? }
+            return
+        }
+        // A wake that comes twice does no harm; one that is lost leaves its chat waiting.
+        if error.fault is .SteerUnanswered { .. } && message.delegated_completion is .None { return tell_unconfirmed(effect.thread_id, run.id, message_id)? }
+        declined = error.fault is .SteerDeclined
+        words = error.message()
+        // It may have ended while the message was on its way.
+        missed = contracts.Threads.records(effect.thread_id, [.ProviderTurns], contracts.RecordFilter { provider_turn_ids: .Some([turn_id.clone()]) })?.provider_turns.any({ t => t.id == turn_id && t.status is .Completed })
+    }
+    if !missed && !declined { fail StartFailed { words } }
+    let again = message_again(message, "command:steer-follow-up:${effect.id}", .QueueAfterActive)
+    again.steer_follow_up_of_run_id = .Some(run.id.clone())
+    again.steer_follow_up_after_run_ordinal = after
+    if declined { again.model_selection = selection.clone() }
+    let _ = dispatch(.MessageDispatch(again), .None)?
+}
+
+/// The turn took the wake; what ended meanwhile is told next.
+fn wake_was_steered(thread_id: str, message_id: str) needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, contracts.CommandError, std.os.Errno } {
+    {
+        ThreadLocks.enter(thread_id)
+        defer { ThreadLocks.leave(thread_id) }
+        close_wake(thread_id, message_id, true)?
+    }
+    send_wakes(thread_id)?
+}
+
+/// Nobody knows whether the provider has the message: it is not sent again, and the person is told.
+fn tell_unconfirmed(thread_id: str, run_id: str, message_id: str) needs { contracts.Threads, contracts.Events, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    ThreadLocks.enter(thread_id)
+    defer { ThreadLocks.leave(thread_id) }
+    let .Some(run) = contracts.Threads.run(thread_id, run_id)? else { return }
+    let .Some(item) = contracts.Threads.turn_item(thread_id, contracts.user_turn_item_id(message_id))? else { return }
+    let now = contracts.now()
+    let plan = Plan.new()
+    drop_unconfirmed(run, item, "The agent did not confirm getting your steer.", now, mut plan)?
+    let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+}
+
+fn drop_unconfirmed(run: contracts.Run, item: contracts.TurnItem, why: str, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let .UserMessage(m) = item.kind else { return }
+    plan.add(run.thread_id, about_item(item, run.provider_instance_id), now, .TurnItemUpdated(ended_item(item, .Cancelled, now)))?
+    let notice = run_item(run, contracts.run_signal_turn_item_id(run.id, "unread-steer:${m.message_id}"), item.base.ordinal, .Completed, .Some("Steer delivery not confirmed"), now, .SystemNotice(contracts.SystemNoticeItem { message: "$why It may not have been delivered. Resend it if needed: \"${m.text}\"", level: .None, mcp_sign_in: .None }))
+    notice.base.provider_turn_id = item.base.provider_turn_id.clone()
+    plan.add(run.thread_id, about_run(run), now, .TurnItemUpdated(notice))?
+}

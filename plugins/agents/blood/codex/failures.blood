@@ -1,0 +1,164 @@
+/// What went wrong in a turn, and the row of a provider that tries again.
+namespace codex
+
+/// What Codex last said went wrong, in its words and ours.
+struct Failure { native_message: str, code: Option<str>, info: std.json.Value, failure: contracts.ProviderFailure }
+
+struct Retry {
+    failure: Failure,
+    /// Codex's own words on it, which the end of the turn may repeat.
+    details: str,
+    attempt: u64,
+    most: Option<u64>,
+    started_at: str,
+    started_ms: i64,
+    ordinal: u64,
+    /// The row's key among the turn's items.
+    row: str,
+    /// We begin the turn again, after this long.
+    delay_ms: Option<u64> = .None,
+}
+
+/// The name of an error: a word, or the one key of an object.
+fn error_code(info: std.json.Value) -> Option<str> {
+    if info.as_str() is .Some(word) { return .Some(word) }
+    for name in ["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts", "activeTurnNotSteerable"] {
+        if info.get_view(name) is .Some(_) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+fn http_status(info: std.json.Value) -> Option<i64> {
+    match error_code(info) { .Some(name) => whole_in(in_it(info, name), "httpStatusCode"), .None => .None }
+}
+
+fn is_limit(info: std.json.Value, code: Option<str>) -> bool {
+    let code = code ?? ""
+    // Codex gave up after answers of 429.
+    code == "usageLimitExceeded" || code == "rateLimitExceeded" || (code == "responseTooManyFailedAttempts" && http_status(info) == .Some(429))
+}
+
+fn ending_class(info: std.json.Value, code: Option<str>) -> contracts.ProviderFailureClass {
+    if is_limit(info, code) { return .UsageLimit }
+    match code ?? "" {
+        "responseStreamDisconnected" | "responseStreamConnectionFailed" | "httpConnectionFailed" => if info.is_object() && http_status(info) is .None { .TransportError } else { .ProviderError },
+        _ => .ProviderError,
+    }
+}
+
+/// Whether the end of a turn says too little to stand without what was told before.
+fn says_little(info: std.json.Value, code: Option<str>) -> bool {
+    code == .Some("other") || (code == .Some("responseTooManyFailedAttempts") && http_status(info) is .None)
+}
+
+/// `error`: Codex tries again, or gives up and says why the turn will end.
+fn Session.error_told(mut s: Session, said: std.json.Value) {
+    let .Some(t) = s.live_turn(said) else { return }
+    let error = in_it(said, "error")
+    let info = in_it(error, "codexErrorInfo")
+    let message = text_in(error, "message") ?? ""
+    let code = error_code(info)
+    let details = said_in(error, "additionalDetails")
+    let words = details ?? message.clone()
+    if !is_true(said, "willRetry") {
+        let failure = contracts.provider_failure(.Some(words), code.clone(), ending_class(info, code), .None, .None)
+        s.turns[t].failure = .Some(Failure { native_message: message, code, info, failure })
+        return
+    }
+    // An answer cut off may be said again under another id.
+    for id in s.turns[t].finals.clone() {
+        let known = false
+        for one in s.turns[t].retried { if one.0 == id { known = true } }
+        if !known { s.turns[t].retried.push((id.clone(), false)) }
+    }
+    let named = code ?? ""
+    let class: contracts.ProviderFailureClass = if is_limit(info, code) { .UsageLimit } else if named.starts_with("http") || named.starts_with("responseStream") { .TransportError } else { .ProviderError }
+    let failure = contracts.provider_failure(.Some(words.clone()), code.clone(), class, .Some(true), .None)
+    let progress = retry_progress(message)
+    let row = s.failure_row(t)
+    let ordinal = s.place(t, row, .None).ordinal
+    let before = s.turns[t].retry.clone()
+    s.turns[t].retry = .Some(Retry {
+        failure: Failure { native_message: message, code, info: info.clone(), failure },
+        details: words,
+        attempt: match progress { .Some(p) => p.0, .None => match before { .Some(old) => old.attempt + 1, .None => 1 } },
+        // Codex stops counting once it waits for the network, which has no limit.
+        most: match progress { .Some(p) => .Some(p.1), .None => .None },
+        started_at: match before { .Some(old) => old.started_at.clone(), .None => s.now.clone() },
+        started_ms: match before { .Some(old) => old.started_ms, .None => s.now_ms },
+        ordinal: match before { .Some(old) => old.ordinal, .None => ordinal },
+        row,
+    })
+    let now = s.now.clone()
+    s.tell_retry(t, .Running, now, http_status(info) == .Some(429))
+}
+
+/// Each time of trouble after a recovery has a row of its own.
+fn Session.failure_row(s: Session, t: u64) -> str {
+    let key = "terminal-failure:${s.turns[t].id}"
+    if s.turns[t].recovered == 0 { key } else { "$key:${s.turns[t].recovered}" }
+}
+
+fn Session.tell_retry(mut s: Session, t: u64, status: contracts.TurnItemStatus, at: str, limited: bool) {
+    let .Some(retry) = s.turns[t].retry.clone() else { return }
+    let base = s.turn_row(t, retry.row, status, at)
+    base.native_item_ref = .None
+    base.ordinal = retry.ordinal
+    base.started_at = .Some(retry.started_at.clone())
+    base.title = .Some(contracts.retry_title(status, retry.failure.failure.class))
+    s.tell(.TurnItemUpdated {
+        driver: DRIVER,
+        turn_item: contracts.TurnItem { base, kind: .Error(contracts.ErrorItem {
+            failure: retry.failure.failure.clone(),
+            retry: .Some(contracts.ProviderRetry { attempt: retry.attempt, max_attempts: retry.most, retry_delay_ms: retry.delay_ms }),
+        }) },
+        rate_limited: if limited { .Some(true) } else { .None }, retry_model: .None, session_scoped: .None,
+    })
+}
+
+/// The model says something again: the trouble is over.
+fn Session.recover(mut s: Session, t: u64) {
+    s.turns[t].said_since = true
+    if s.turns[t].retry is .None { return }
+    let now = s.now.clone()
+    s.tell_retry(t, .Completed, now, false)
+    s.turns[t].retry = .None
+    s.turns[t].recovered += 1
+}
+
+/// Codex tried for as long as it may: the turn ends as failed, and Codex is told to stop.
+fn Session.give_up(mut s: Session, t: u64) {
+    let .Some(retry) = s.turns[t].retry.clone() else { return }
+    if s.turns[t].failure is .None {
+        let failure = retry.failure.clone()
+        failure.failure.retryable = .Some(false)
+        if http_status(failure.info) == .Some(429) && speaks_of_limit(failure.failure.message) { failure.failure.class = .UsageLimit }
+        s.turns[t].failure = .Some(failure)
+    }
+    if s.turns[t].again_at is .None {
+        s.ask_interrupt(t)
+        let thread = s.thread_at(s.turns[t].thread.clone())
+        s.threads[thread].stuck = .Some(s.turns[t].native.clone())
+    }
+    let now = s.now.clone()
+    s.end_turn(t, .Failed, now, .Null, false, [])
+}
+
+fn speaks_of_limit(message: str) -> bool {
+    let said = std.text.lower(message)
+    said.contains("usage limit") || said.contains("quota") || said.contains("insufficient_quota") || said.contains("billing")
+}
+
+/// `2/5` in "Reconnecting... 2/5".
+fn retry_progress(message: str) -> Option<(u64, u64)> {
+    for word in message.replace("(", " ").replace(")", " ").replace(" /", "/").replace("/ ", "/").split(" ") {
+        let cut = word.find("/") catch { _ => continue }
+        let n = std.num.parse_u64(word[0..cut].clone()) ?? 0
+        let rest = word[cut + 1..word.len()].clone()
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+        let most = std.num.parse_u64(rest[0..end].clone()) ?? 0
+        if n > 0 && most > 0 { return .Some((n, most)) }
+    }
+    .None
+}

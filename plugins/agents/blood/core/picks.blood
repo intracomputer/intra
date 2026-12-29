@@ -1,0 +1,146 @@
+/// How the person sets a chat. What it says is the chat's own and reaches no other. A reply that runs is never ended for
+/// it, and a message that waits goes out as it was sent, or stricter.
+namespace core
+
+fn set_modes(thread: contracts.AppThread) -> contracts.RunAttemptStartedModes { contracts.RunAttemptStartedModes { runtime_mode: thread.runtime_mode, interaction_mode: thread.interaction_mode } }
+
+/// What both allow.
+fn stricter(a: contracts.RunAttemptStartedModes, b: contracts.RunAttemptStartedModes) -> contracts.RunAttemptStartedModes {
+    let least = lower(contracts.DispatchLimit { runtime_mode: a.runtime_mode, interaction_mode: a.interaction_mode }, contracts.DispatchLimit { runtime_mode: b.runtime_mode, interaction_mode: b.interaction_mode })
+    contracts.RunAttemptStartedModes { runtime_mode: least.runtime_mode, interaction_mode: least.interaction_mode }
+}
+
+/// What the thread may do now, nothing wider than what the person has set since.
+fn least_modes(thread: contracts.AppThread) -> contracts.RunAttemptStartedModes {
+    let own = set_modes(thread)
+    if thread.next_modes is .Some(next) { stricter(own, next) } else { own }
+}
+
+/// What a message may do once it starts. The person's has what it says, else what they set last. Anyone else's has no
+/// more than the chat may do now, whatever it says.
+fn message_modes(c: contracts.MessageDispatchCommand, thread: contracts.AppThread) -> contracts.RunAttemptStartedModes {
+    if c.by_person { return c.modes ?? (thread.next_modes ?? set_modes(thread)) }
+    let least = least_modes(thread)
+    if c.modes is .Some(own) { stricter(own, least) } else { least }
+}
+
+/// `thread.pick`: the person's alone.
+fn plan_pick(c: contracts.ThreadPickCommand, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    if limit is .Some(_) { fail contracts.CommandError.AboveLimit }
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .ProviderSessions, .ProviderThreads], contracts.RecordFilter {})?
+    if seen.thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is deleted.") }
+    let now = contracts.now()
+    let was = least_modes(seen.thread)
+    if c.modes is .Some(wanted) {
+        for run in queued_in_order(seen.runs) {
+            let own = run.modes ?? was
+            let least = stricter(own, wanted)
+            if run.modes is .Some(had) && had == least { continue }
+            plan.add(c.thread_id, about_run(run), now, .RunUpdated(contracts.Run { modes: .Some(least), ..run.clone() }))?
+        }
+        seen.thread.next_modes = .Some(wanted)
+    }
+    if c.selection is .Some(wanted) { seen.thread.next_selection = .Some(wanted.clone()) }
+    plan_settle_pick(c.command_id, seen, now, mut plan)?
+}
+
+/// Gives the thread what the person set, as far as it can have it now: all of it when nothing runs and nothing waits, only
+/// what is stricter while messages wait, and none of it while a reply runs. The rest stays set for later.
+fn plan_settle_pick(command_id: str, seen: contracts.ThreadProjection, now: str, mut plan: Plan) needs { contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let thread = seen.thread.clone()
+    let was = set_modes(thread)
+    let runs = seen.runs.any({ r => is_active(r.status) })
+    let waits = seen.runs.any({ r => r.status is .Queued })
+    let fixed = seen.provider_sessions.filter({ s => !(s.status is .Stopped | .Error) && !s.capabilities.sessions.supports_runtime_mode_switch_in_session })
+    if !runs && thread.next_modes is .Some(next) {
+        let least = if waits { stricter(was, next) } else { next }
+        // Work that goes on in a session which can't change its permission would end with it.
+        if least.runtime_mode == was.runtime_mode || !fixed.any({ s => has_background_work(s, seen.provider_threads) }) {
+            thread.runtime_mode = least.runtime_mode
+            thread.interaction_mode = least.interaction_mode
+            if !waits { thread.next_modes = .None }
+        }
+    }
+    let switches = false
+    let moves = false
+    if !runs && !waits && thread.next_selection is .Some(next) {
+        moves = !same_selection(next, thread.model_selection)
+        switches = next.instance_id != thread.provider_instance_id
+        thread.model_selection = next.clone()
+        thread.provider_instance_id = next.instance_id.clone()
+        thread.next_selection = .None
+    }
+    if thread == seen.thread { return plan.add(thread.id, about_instance(thread.provider_instance_id), now, .ThreadMetadataUpdated(thread.clone()))? }
+    thread.updated_at = now.clone()
+    let about = about_instance(thread.provider_instance_id)
+    let set = set_modes(thread)
+    if set != was { plan.add(thread.id, about, now, .ThreadRuntimeModeUpdated(thread.clone()))? }
+    if moves { plan.add(thread.id, about, now, if switches { .ThreadProviderSwitched(thread.clone()) } else { .ThreadModelSelectionUpdated(thread.clone()) })? }
+    if set == was && !moves { plan.add(thread.id, about, now, .ThreadMetadataUpdated(thread.clone()))? }
+    if set.runtime_mode != was.runtime_mode { detach_all(command_id, thread.id, fixed, "Runtime mode changed.", false, now, mut plan)? }
+}
+
+/// Whether the thread has something set that it could not take yet.
+fn has_pick(thread_id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.thread(thread_id)? is .Some(t) && t.deleted_at is .None && (t.next_modes is .Some(_) || t.next_selection is .Some(_))
+}
+
+/// Before a message goes to a thread: the thread gets what was set and, with nothing running, what the message may do.
+/// The caller holds the thread's lock. One that can't have that now is refused, or waits when nobody sent it.
+fn make_ready(c: contracts.MessageDispatchCommand, limit: Option<contracts.DispatchLimit>) needs { contracts.Threads, contracts.Events, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError } {
+    let fits = try {
+        settle_pick(c.thread_id)?
+        // What was set may be more than the caller has.
+        check_limit(limit, c.thread_id)?
+        take_message_modes(c)?
+    } catch { std.os.Errno { .. } => fail contracts.CommandError.Failed { cause: "No id could be made." }, _ => ? }
+    if !fits && !comes_by_itself(c) { fail refused(STILL_WORKING) }
+}
+
+/// False: the thread can't have them now.
+fn take_message_modes(c: contracts.MessageDispatchCommand) -> bool needs { contracts.Threads, contracts.Events, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs], contracts.RecordFilter {})?
+    // One sent anew after its turn waits first, with its modes on its run.
+    if seen.thread.archived_at is .Some(_) || seen.thread.deleted_at is .Some(_) || c.steer_follow_up_of_run_id is .Some(_) { return true }
+    let wanted = message_modes(c, seen.thread)
+    // The person's last word is the message's, not what they set before it.
+    let is_newer = c.by_person && c.modes is .Some(_) && seen.thread.next_modes is .Some(older) && older != wanted
+    if is_newer { seen.thread.next_modes = .Some(wanted) }
+    if seen.runs.any({ r => is_active(r.status) }) {
+        if is_newer {
+            let plan = Plan.new()
+            plan.add(c.thread_id, about_instance(seen.thread.provider_instance_id), contracts.now(), .ThreadMetadataUpdated(seen.thread.clone()))?
+            let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+        }
+        return true
+    }
+    if wanted == set_modes(seen.thread) && !is_newer { return true }
+    take_modes(seen, wanted)?
+}
+
+/// After a run's end. The caller holds the thread's lock.
+fn settle_pick(thread_id: str) needs { contracts.Threads, contracts.Events, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    if !has_pick(thread_id)? { return }
+    let seen = contracts.Threads.records(thread_id, [.Runs, .ProviderSessions, .ProviderThreads], contracts.RecordFilter {})?
+    if seen.runs.any({ r => is_active(r.status) }) { return }
+    let plan = Plan.new()
+    plan_settle_pick("command:system:settle-pick:${contracts.new_event_id()?}", seen, contracts.now(), mut plan)?
+    let _ = contracts.Events.write(contracts.Write { events: plan.events, effects: plan.effects })?
+}
+
+/// Before a message starts: the thread gets what that message may do. False: it can't now, because work goes
+/// on in a session that would end with it.
+fn take_modes(seen: contracts.ThreadProjection, wanted: contracts.RunAttemptStartedModes) -> bool needs { contracts.Threads, contracts.Events, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let open = contracts.Threads.records(seen.thread.id, [.ProviderSessions, .ProviderThreads], contracts.RecordFilter {})?
+    let now = contracts.now()
+    let plan = Plan.new()
+    if wanted.runtime_mode != seen.thread.runtime_mode {
+        let fixed = open.provider_sessions.filter({ s => !(s.status is .Stopped | .Error) && !s.capabilities.sessions.supports_runtime_mode_switch_in_session })
+        if fixed.any({ s => has_background_work(s, open.provider_threads) }) { return false }
+        detach_all("command:system:take-modes:${contracts.new_event_id()?}", seen.thread.id, fixed, "Runtime mode changed.", false, now, mut plan)?
+    }
+    let thread = contracts.AppThread { runtime_mode: wanted.runtime_mode, interaction_mode: wanted.interaction_mode, updated_at: now.clone(), ..seen.thread.clone() }
+    plan.add(seen.thread.id, about_instance(thread.provider_instance_id), now, .ThreadRuntimeModeUpdated(thread))?
+    let _ = contracts.Events.write(contracts.Write { events: plan.events, effects: plan.effects })?
+    true
+}

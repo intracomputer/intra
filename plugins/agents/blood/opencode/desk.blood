@@ -1,0 +1,323 @@
+/// The sessions open now, and what is known of each. Whoever works on a session has it alone, only to look
+/// and to change: never while OpenCode is asked something, and never while the core is told something.
+namespace opencode
+
+/// A chat at OpenCode: one of its sessions.
+struct Chat {
+    session: str,
+    thread: contracts.ProviderThread,
+    directory: str,
+    agent: str,
+    title: Option<str>,
+    /// What OpenCode was last given.
+    rules: Vec<Rule>,
+    policy: contracts.AdapterRuntimePolicy,
+    /// What the person allowed for the session.
+    grants: Vec<Rule>,
+    model: Option<ModelRef>,
+    /// A turn is being made ready.
+    starting: bool,
+    /// What OpenCode runs belongs to a turn that is over; `unsettled_started` once it was seen to start.
+    unsettled: bool,
+    unsettled_started: bool,
+    instructions: Option<str>,
+    /// The MCP servers it was given, and those OpenCode has at the folder, its own among them.
+    given: Vec<GivenServer>,
+    servers: Vec<str>,
+    /// What the person wrote to OpenCode elsewhere, not read yet.
+    outside: Vec<OutsidePrompt>,
+    /// Steers whose turn ended before OpenCode read them.
+    stranded: Vec<str>,
+    /// Set for an agent's own chat.
+    kid: Option<Kid>,
+    /// The turns OpenCode began by itself, which wait for a run; `run_asked` once the core heard of the first.
+    wakes: Vec<Wake>,
+    run_asked: bool,
+    /// The ends of work in the background, told to OpenCode and not read by it yet.
+    reports: Vec<Report>,
+    /// The work in the background that was stopped: its reports start nothing.
+    stopped: Vec<str>,
+    /// Whether the core was last told that something goes on in the background.
+    told_background: bool,
+}
+
+fn Chat.new(session: str, thread: contracts.ProviderThread, policy: contracts.AdapterRuntimePolicy) -> Chat {
+    Chat {
+        session: session.clone(), thread: thread.clone(), directory: "", agent: "build", title: .None, rules: [], policy: policy.clone(), grants: [], model: .None,
+        starting: false, unsettled: false, unsettled_started: false, instructions: .None, given: [], servers: [], outside: [], stranded: [],
+        kid: .None, wakes: [], run_asked: false, reports: [], stopped: [], told_background: false,
+    }
+}
+
+@derive(std.Eq)
+struct GivenServer { name: str, directory: str }
+struct OutsidePrompt { inbox_id: str, text: str }
+
+/// What OpenCode asks, by its own id.
+enum Ask {
+    /// `tool` is the call it is for; `save` are the patterns that allow it for good.
+    Permission { id: str, action: str, resources: Vec<str>, save: Vec<str>, tool: str, for_app: bool },
+    Form { id: str, form: std.json.Value },
+}
+
+fn Ask.id(ask: Ask) -> str { match ask { .Permission { id, .. } => id.clone(), .Form { id, .. } => id.clone() } }
+
+struct Pending {
+    /// The OpenCode session that asks: the chat's own, or a subagent's.
+    session: str,
+    ask: Ask,
+    request: contracts.RuntimeRequest,
+    item: contracts.TurnItem,
+    node: contracts.ExecutionNode,
+    /// The person answered, and OpenCode is being told.
+    answering: bool,
+}
+
+struct KnownModels { directory: str, offers: Vec<Offer> }
+struct KnownAgents { directory: str, agents: Vec<Agent> }
+
+struct Open {
+    id: str,
+    row: contracts.ProviderSession,
+    policy: contracts.AdapterRuntimePolicy,
+    at: Connection,
+    chats: Vec<Chat>,
+    turns: Vec<Turn>,
+    /// Turns that are over, and whose agents still work in the background.
+    past: Vec<Turn>,
+    /// The agents' sessions, and whose they are.
+    children: Vec<Child>,
+    calls: Vec<Call>,
+    /// The commands that go on in the background.
+    left: Vec<LeftCommand> = [],
+    /// The number of the last call.
+    last_call: u64,
+    pending: Vec<Pending>,
+    /// The sessions an app waits for an answer in, once for each call.
+    app_calls: Vec<str>,
+    /// The sessions OpenCode runs something in.
+    busy: Vec<str>,
+    models: Vec<KnownModels>,
+    agents: Vec<KnownAgents>,
+    /// The folders whose models are being asked for.
+    asking: Vec<str>,
+    /// Why it can take no turn: the stream of events is gone.
+    broken: Option<str>,
+    /// The stream was opened, or failed to, for the first time.
+    listening: bool,
+    /// A task follows the stream.
+    followed: bool,
+    closing: bool,
+    out: Out,
+    telling: bool,
+}
+
+/// An open session in the list. It lies in `open`, which holds one, unless someone works on it. `follow`
+/// ends the task that follows its stream.
+linear struct Entry { id: str, open: std.sync.Shared<std.sync.Channel<Open>>, back: std.sync.Sink<Open>, follow: std.tasks.CancelSource }
+
+fn Entry.drop(move entry: Entry) {
+    let Entry { open, back, follow, .. } = move entry
+    std.sync.Sink.release(move back)
+    drop_open(move open)
+    std.tasks.CancelSource.close(move follow)
+}
+
+fn drop_open(move open: std.sync.Shared<std.sync.Channel<Open>>) {
+    std.sync.Shared.release_with(move open) { move last => std.sync.Channel.release(move last) }
+}
+
+/// The bell rings when a session's stream or its closing got further.
+linear struct Table { entries: Vec<Entry>, native_goals: Option<bool>, stopping: bool, bell: Bell }
+
+/// The table, for the length of one call.
+linear struct Desk { table: std.sync.Shared<std.sync.Mutex<Table>> }
+
+fn Desk.at_table(table: std.sync.Shared<std.sync.Mutex<Table>>) -> Desk { Desk { table: table.share() } }
+
+fn Desk.leave(move desk: Desk) {
+    let Desk { table } = move desk
+    drop_table(move table)
+}
+
+fn new_table() -> std.sync.Shared<std.sync.Mutex<Table>> {
+    std.sync.Shared.new_mutex(Table { entries: Vec.new_linear<Entry>(), native_goals: .None, stopping: false, bell: Bell.new() })
+}
+
+fn drop_table(move table: std.sync.Shared<std.sync.Mutex<Table>>) {
+    std.sync.Shared.release_mutex_with(move table) { move last =>
+        let Table { bell, entries, .. } = move last
+        for one in move entries { Entry.drop(move one) }
+        Bell.drop(move bell)
+    }
+}
+
+fn Table.place(table: Table, id: str) -> Option<u64> {
+    let all = table.entries.view_linear()
+    for i in 0..all.len { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Table.open(table: Table, id: str) -> Option<std.sync.Shared<std.sync.Channel<Open>>> {
+    let .Some(at) = table.place(id) else { return .None }
+    .Some(table.entries.view_linear()[at].open.share())
+}
+
+fn Table.back(table: Table, id: str) -> Option<std.sync.Sink<Open>> {
+    let .Some(at) = table.place(id) else { return .None }
+    .Some(table.entries.view_linear()[at].back.share())
+}
+
+/// Waits for the session and takes it. Each `take` ends with one `put`, soon.
+fn Desk.take(desk: Desk, id: str) -> Option<Open> {
+    let .Some(open) = desk.table.with_mutex({ mut table => table.open(id) }) else { return .None }
+    defer drop_open(move open)
+    open.with { line => try { Option<Open>.Some(line.recv()?) } catch { _ => .None } }
+}
+
+fn Desk.put(desk: Desk, move open: Open) {
+    let .Some(back) = desk.table.with_mutex({ mut table => table.back(open.id) }) else { return }
+    defer std.sync.Sink.release(move back)
+    let _ = back.try_send(move open)
+}
+
+/// Works on an open session. None: it isn't open.
+@inline
+fn Desk.with<R>(desk: Desk, id: str, work: |mut Open| -> R) -> Option<R> {
+    let .Some(open) = desk.take(id) else { return .None }
+    let came = work(mut open)
+    desk.put(move open)
+    .Some(came)
+}
+
+/// The same, and then tells the core what came of it.
+@inline
+fn Desk.on<R>(desk: Desk, id: str, work: |mut Open| -> R) -> Option<R> needs { contracts.AdapterEvents } {
+    let .Some(open) = desk.take(id) else { return .None }
+    let came = work(mut open)
+    desk.put(move open)
+    desk.tell(id)
+    .Some(came)
+}
+
+/// One task tells at a time, so that the order holds; it also tells what others add meanwhile.
+fn Desk.tell(desk: Desk, id: str) needs { contracts.AdapterEvents } {
+    loop {
+        let waiting = desk.with(id) { mut open =>
+            let said: Vec<contracts.SessionSaid> = []
+            if !open.telling && open.out.said.len() > 0 {
+                open.telling = true
+                said = std.mem.take(mut open.out.said)
+            }
+            said
+        } ?? []
+        if waiting.len() == 0 { return }
+        for one in move waiting { contracts.AdapterEvents.tell(id, move one) }
+        let _ = desk.with(id) { mut open => open.telling = false }
+    }
+}
+
+fn Desk.ring(desk: Desk) { desk.table.with_mutex { mut table => table.bell.wake() } }
+
+fn Desk.bell(desk: Desk) -> std.sync.Shared<std.sync.WaitFlag> { desk.table.with_mutex { mut table => table.bell.now.share() } }
+
+/// Where the session's server is.
+fn Desk.at(desk: Desk, id: str) -> Option<Connection> { desk.with(id) { mut open => open.at.clone() } }
+
+fn Open.chat(open: Open, session: str) -> Option<u64> { open.chats.find_index({ one => one.session == session }) }
+fn Open.turn(open: Open, session: str) -> Option<u64> { open.turns.find_index({ one => one.session == session }) }
+
+/// The chat a session's questions belong to: itself, or the one its subagent works for.
+fn Open.owner(open: Open, session: str) -> str {
+    let owner = session.clone()
+    for _ in 0..32 {
+        let .Some(at) = open.children.find_index({ one => one.session == owner }) else { return owner }
+        owner = open.children[at].parent.clone()
+    }
+    owner
+}
+
+/// The turn that ended may still run at OpenCode.
+fn Open.unsettle(mut open: Open, session: str) {
+    if open.chat(session) is .Some(at) {
+        open.chats[at].unsettled = true
+        open.chats[at].unsettled_started = open.busy.contains(session)
+    }
+}
+
+fn Open.status(open: Open) -> contracts.ProviderSessionStatus {
+    if open.pending.len() > 0 { .Waiting } else if open.turns.any({ turn => turn.scope.is_empty() }) { .Running } else { .Ready }
+}
+
+fn Open.set_status(mut open: Open, status: contracts.ProviderSessionStatus, error: Option<str>) needs { std.sys.Clock } {
+    if open.row.status == status && open.row.last_error == error { return }
+    open.row.status = status
+    open.row.last_error = error.clone()
+    open.tell_row()
+}
+
+fn Open.set_phase(mut open: Open, phase: Option<str>) needs { std.sys.Clock } {
+    if open.row.startup_phase == phase { return }
+    open.row.startup_phase = phase.clone()
+    open.tell_row()
+}
+
+fn Open.tell_row(mut open: Open) needs { std.sys.Clock } {
+    open.row.updated_at = contracts.now()
+    open.out.tell(contracts.AdapterEvent.ProviderSessionUpdated { driver: ID.clone(), provider_session: open.row.clone() })
+}
+
+fn folder_key(directory: str) -> str {
+    let end = directory.len()
+    while end > 1 && directory.byte(end - 1) == '/' { end -= 1 }
+    directory[..end].clone()
+}
+
+fn Open.offers(open: Open, directory: str) -> Vec<Offer> {
+    let key = folder_key(directory)
+    match open.models.find_index({ one => one.directory == key }) { .Some(at) => open.models[at].offers.clone(), .None => [] }
+}
+
+/// How much a model reads, once OpenCode said it.
+fn Open.window(open: Open, directory: str, model: str) -> Option<u64> {
+    for one in open.offers(directory) { if "${one.provider_id}/${one.id}" == model { return one.window } }
+    .None
+}
+
+fn Open.model_of(open: Open, selection: contracts.ModelSelection, directory: str) -> Option<ModelRef> {
+    let variants: Option<Vec<str>> = .None
+    for one in open.offers(directory) { if "${one.provider_id}/${one.id}" == selection.model { variants = .Some(one.variants.clone()) } }
+    ref_of_selection(selection, variants)
+}
+
+/// Keeps on the chat's row the model OpenCode says it runs. True when that is news.
+fn report_model(mut thread: contracts.ProviderThread, instance_id: str, model: Option<ModelRef>) -> bool {
+    let .Some(running) = model else { return false }
+    let selection = contracts.ModelSelection {
+        instance_id: instance_id.clone(),
+        model: running.slug(),
+        options: match running.variant {
+            .Some(name) => .Some([contracts.OptionSelection { id: "variant", value: .Text(name.clone()) }]),
+            .None => .None,
+        },
+    }
+    let known = thread.native_metadata.clone() ?? contracts.ProviderThreadNativeMetadata {
+        cursor_store_cwd: .None, model_selection: .None, title: .None, updated_at: .None, item_identity_version: .None,
+        fork_head_message_id: .None, claude_attachment_budget: .None, claude_delivered_app_context: .None,
+    }
+    if known.model_selection == .Some(selection.clone()) { return false }
+    known.model_selection = .Some(selection)
+    thread.native_metadata = .Some(known)
+    true
+}
+
+fn protocol(detail: str) -> contracts.AdapterError {
+    contracts.AdapterError { driver: ID.clone(), fault: .Protocol { detail: detail.clone(), reason: .None } }
+}
+
+fn not_open() -> contracts.AdapterError { contracts.AdapterError { driver: ID.clone(), fault: .SessionStopped } }
+
+fn session_of(thread: contracts.ProviderThread) -> str fails { contracts.AdapterError } {
+    if thread.native_thread_ref is .Some(native) && native.native_id is .Some(id) { return id.clone() }
+    fail protocol("OpenCode provider thread has no native session id")
+}

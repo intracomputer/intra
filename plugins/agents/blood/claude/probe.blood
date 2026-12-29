@@ -1,0 +1,95 @@
+/// Short runs of the CLI for an answer: one that is asked over its protocol and sent no prompt, so no
+/// model hears of it, and one that names a chat.
+namespace claude
+
+priv const NOT_HERE: str = "Claude isn't installed."
+priv const NO_ANSWER: str = "Claude did not answer in time."
+
+/// What one run said, and how it ended.
+struct Ran { lines: Vec<str>, code: i32 }
+
+fn no(reason: str) -> contracts.ProviderError { contracts.ProviderError { reason: reason.clone() } }
+
+/// One fixed folder: Claude Code keeps an entry for every folder it runs in.
+fn quiet_folder() -> str needs { contracts.Folders, std.sys.Fs } {
+    let folder = "${contracts.Folders.data()}/claude-title"
+    // Without it the CLI doesn't start, and says so.
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    folder
+}
+
+fn cli_run(home: Home, args: Vec<str>, cwd: str, more: Vec<str>) -> intra.Start needs { contracts.Environment } {
+    let env: Vec<str> = more.clone()
+    for pair in environment(home.dir, false, "") { if more.find_index({ one => pair.starts_with("${one.split("=")[0]}=") }).is_none() { env.push(pair.clone()) } }
+    intra.Start { program: cli_name(), args: args.clone(), cwd: cwd.clone(), env }
+}
+
+/// Gives it a text to read to its end, and hears all it says.
+fn written(start: intra.Start, text: str, limit_ns: u64) -> Ran needs { intra.Processes, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { contracts.ProviderError } { talked(start, text, [], limit_ns)? }
+
+/// Starts it, talks to it, and ends it with all it started.
+fn talked(start: intra.Start, text: str, asks: Vec<str>, limit_ns: u64) -> Ran needs { intra.Processes, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { contracts.ProviderError } {
+    let child = try { intra.Processes.start(start)? } catch { _ => fail no("Claude could not be started.") }
+    let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+    let heard = hear(child.pid, child.io, mail, text, asks, std.sys.Clock.now() + limit_ns)
+    let code = intra.Processes.reap(move child)
+    std.sync.Channel.close_drain(move mail) { move left => drop_mail(move left) }
+    let .Some(lines) = heard else { fail no(NO_ANSWER) }
+    Ran { lines, code }
+}
+
+fn hear(pid: i32, io: std.os.Fd, mail: std.sync.Channel<Mail>, text: str, asks: Vec<str>, until: u64) -> Option<Vec<str>> needs { intra.Processes, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let heard: Option<Vec<str>> = .None
+    scope {
+        let reader = fork { read_lines(io, 1, mail) }
+        heard = answers(io, mail, text, asks, until)
+        let _ = intra.Processes.signal(pid, SIGKILL)
+        std.tasks.Task.join_ok(move reader)
+    }
+    heard
+}
+
+/// Its answers to these requests, one after another; with none, all it says to its end. None: it
+/// took too long.
+fn answers(io: std.os.Fd, mail: std.sync.Channel<Mail>, text: str, asks: Vec<str>, until: u64) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Net } {
+    let lines: Vec<str> = []
+    // A CLI that is gone reads nothing: its end says so.
+    if asks.is_empty() {
+        let _ = try std.sys.Net.send(io, std.bytes.of_str(text))
+        let _ = try std.sys.Net.shutdown_write(io)
+    } else { let _ = try std.sys.Net.send(io, std.bytes.of_str(ask_line(0, asks[0]))) }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        match move mail.recv_timeout(until - now) {
+            .Ok(one) => match move one {
+                .Line { text: said_line, .. } => {
+                    if asks.is_empty() { lines.push(said_line); continue }
+                    let v = std.json.Value.parse(said_line) catch { _ => continue }
+                    if text_or(v, "type") != "control_response" { continue }
+                    if v.get_view("response") is .Some(said) { lines.push(json_at(said, "response") ?? "null") }
+                    if lines.len() == asks.len() { return .Some(lines) }
+                    let _ = try std.sys.Net.send(io, std.bytes.of_str(ask_line(lines.len(), asks[lines.len()])))
+                },
+                .Gone { .. } => return if asks.is_empty() { .Some(lines) } else { .None },
+                other => drop_mail(move other),
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+fn ask_line(number: u64, request: str) -> str { "{\"request_id\":\"ask-$number\",\"type\":\"control_request\",\"request\":$request}\n" }
+
+/// Asks a CLI that works in `cwd`. Settings are read for the commands they add; no hook runs, no
+/// server starts and no chat is kept.
+fn asked_in(home: Home, cwd: str, asks: Vec<str>, limit_ns: u64) -> Vec<std.json.Value> needs { contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { contracts.ProviderError } {
+    let args: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--settings={\"disableAllHooks\":true}", "--setting-sources=user,project,local", "--no-session-persistence", "--strict-mcp-config"]
+    let more: Vec<str> = ["ENABLE_CLAUDEAI_MCP_SERVERS=false", "CLAUDE_CODE_AUTO_CONNECT_IDE=0", "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1", "MISE_OFFLINE=1"]
+    let whole: Vec<str> = ["{\"subtype\":\"initialize\"}"]
+    for ask in asks { whole.push(ask.clone()) }
+    let ran = talked(cli_run(home, args, cwd, more), "", whole, limit_ns)?
+    let out: Vec<std.json.Value> = []
+    for line in ran.lines { out.push(std.json.Value.parse(line) catch { _ => std.json.Value.Null }) }
+    out
+}

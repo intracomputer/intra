@@ -1,0 +1,240 @@
+/// How a turn ends: everything left open in it first, then the word that it is over.
+namespace codex
+
+fn Session.turn_completed(mut s: Session, said: std.json.Value) {
+    let turn = in_it(said, "turn")
+    let id = text_in(turn, "id") ?? ""
+    let thread = s.thread_at(text_in(said, "threadId") ?? "")
+    if s.threads[thread].stuck == .Some(id.clone()) {
+        s.threads[thread].stuck = .None
+        s.over.push("stuck:${s.threads[thread].native}")
+    }
+    let .Some(t) = s.turn_at(id) else { return }
+    if s.turns[t].settled || s.turns[t].again_at is .Some(_) { return }
+    let native: contracts.ProviderTurnStatus = match text_in(turn, "status") ?? "" { "completed" => .Completed, "interrupted" => .Interrupted, "failed" => .Failed, _ => .Running }
+    let status = if native == .Completed && s.turns[t].interrupting { contracts.ProviderTurnStatus.Interrupted } else { native }
+    let reported: Vec<str> = []
+    let recorded = false
+    for item in items_in(turn, "items") {
+        if text_in(item, "type") == .Some("userMessage") { recorded = true }
+        if text_in(item, "type") == .Some("agentMessage") { reported.push(text_in(item, "id") ?? "") }
+    }
+    // Codex can answer `turn/start` before it records the message.
+    let dropped = native == .Interrupted && s.turns[t].prompt_pending == .Some(true) && !recorded
+    let at = s.moment_in(turn, "completedAt", 1000)
+    s.restore_notes(s.turns[t].thread.clone())
+    if status == .Failed && s.tries_again(t, in_it(turn, "error")) { return }
+    // Only a Stop of ours leaves a message unread.
+    if !s.turns[t].interrupting { s.steers_over(t, false) }
+    s.end_turn(t, status, at, in_it(turn, "error"), dropped, reported)
+}
+
+fn item_end(status: contracts.ProviderTurnStatus) -> contracts.TurnItemStatus {
+    match status { .Completed => .Completed, .Interrupted => .Interrupted, .Cancelled => .Cancelled, _ => .Failed }
+}
+
+fn Session.end_turn(mut s: Session, t: u64, status: contracts.ProviderTurnStatus, at: str, error: std.json.Value, dropped: bool, reported: Vec<str>) {
+    // The row of a turn that failed is told by the failure itself.
+    if status != .Failed || s.turns[t].agent is .Some(_) { s.tell_retry(t, item_end(status), at, false) }
+    if status != .Completed { for id in s.turns[t].all_names() { s.broken.push(id.clone()) } }
+    s.steers_over(t, status == .Interrupted)
+    s.close_rows(t, status, at, dropped, reported)
+    if s.turns[t].agent is .None { if status == .Failed { s.tell_failed(t, error) } else { s.tell_over(t, status, dropped) } }
+    s.drop_questions(t)
+    s.turns[t].retry = .None
+    s.turns[t].again_at = .None
+    s.turns[t].settled = true
+    s.over.push("turn:${s.turns[t].native}")
+    s.tell_held()
+    if status == .Completed && !s.turns[t].commands.is_empty() { s.ask_terminals(t) }
+    s.release(t)
+}
+
+/// Ends what is open in a turn, and the turn itself as Codex knows it. Its run may go on.
+fn Session.close_rows(mut s: Session, t: u64, status: contracts.ProviderTurnStatus, at: str, dropped: bool, reported: Vec<str>) {
+    s.turns[t].changes = []
+    let completed = status == .Completed
+    let over = item_end(status)
+    s.turns[t].broken = !completed
+    if completed { s.drop_replaced(t, reported) }
+    s.complete_texts(t)
+    s.show_made(t)
+    if !completed { s.stop_drawing(t, at) }
+    for item in s.turns[t].compactions.clone() { s.tell_compaction(t, item, over, at) }
+    let model = s.turn_model(t)
+    let row = s.provider_turn(t, status, .Some(at.clone()))
+    row.turn_token_usage = .Some(s.turns[t].spent(completed, model))
+    row.model = model
+    if dropped { row.prompt_dropped = .Some(true) }
+    s.tell_turn(t, move row)
+    s.agent_turn_over(t, status, at)
+    if status == .Interrupted || status == .Failed {
+        for command in s.turns[t].commands.clone() { s.end_command(t, command, over, at) }
+        s.turns[t].commands = []
+    }
+    // A completed turn doesn't say whether a search it left open found anything.
+    let left = if completed { contracts.TurnItemStatus.Cancelled } else { over }
+    for search in s.turns[t].searches.clone() { s.tell_search(t, search, left, at) }
+    s.turns[t].searches = []
+    let kept: Vec<std.json.Value> = []
+    for tool in s.turns[t].tools.clone() {
+        if completed && is_persistent(tool) { kept.push(tool.clone()) } else { s.tell_tool(t, tool, .Some(left), at) }
+    }
+    s.turns[t].tools = kept
+}
+
+/// An answer Codex began, left, and gave again under another id is not shown twice.
+fn Session.drop_replaced(mut s: Session, t: u64, reported: Vec<str>) {
+    for one in s.turns[t].retried.clone() {
+        if one.1 && !reported.contains(one.0) && s.turns[t].text_at(one.0) is .Some(at) {
+            let _ = s.turns[t].texts.try_remove(at)
+            let now = s.now.clone()
+            let node = s.node(t, one.0, .AssistantMessage, .Cancelled, now)
+            s.tell_node(move node)
+        }
+    }
+}
+
+fn Session.turn_model(mut s: Session, t: u64) -> Option<str> {
+    if s.turns[t].rerouted is .Some(model) { return .Some(model.clone()) }
+    let thread = s.thread_at(s.turns[t].thread.clone())
+    s.threads[thread].model.clone()
+}
+
+fn Session.tell_over(mut s: Session, t: u64, status: contracts.ProviderTurnStatus, dropped: bool) {
+    let provider_thread_id = s.turns[t].provider_thread_id.clone()
+    let provider_turn_id = s.turns[t].id.clone()
+    let run_ordinal = s.turns[t].input.run_ordinal
+    let reason = s.turns[t].stopped_by.clone()
+    let names = s.turns[t].all_names()
+    s.tell_end(names, .TurnTerminalCompleted {
+        driver: DRIVER, provider_thread_id, provider_turn_id, run_ordinal,
+        status: match status { .Completed => .Completed, .Cancelled => .Cancelled, _ => .Interrupted },
+        failure: .None, reason, thread_disposition: .Reusable,
+        permission_denied: .None, prompt_dropped: if dropped { .Some(true) } else { .None }, retained_runtime_request_ids: s.agents_ask(t),
+    }, status != .Completed)
+}
+
+/// The failure of a turn: what its end says, or what was told before it when that says more.
+fn Session.tell_failed(mut s: Session, t: u64, error: std.json.Value) {
+    let message = text_in(error, "message")
+    let info = in_it(error, "codexErrorInfo")
+    let code = error_code(info)
+    let class = ending_class(info, code)
+    let retry = s.turns[t].retry.clone()
+    let told = s.turns[t].failure.clone()
+    let before: Option<Failure> = match told { .Some(failure) => .Some(failure.clone()), .None => match retry { .Some(r) => .Some(r.failure.clone()), .None => .None } }
+    let has_class = code is .Some(_) && !says_little(info, code)
+    let same = match before {
+        .Some(old) => (message is .None || message == .Some(old.native_message.clone())) && (code is .None || code == old.code) && (!has_class || old.failure.class == class),
+        .None => false,
+    }
+    let failure = contracts.provider_failure(message.clone(), code.clone(), class, .None, .None)
+    if same && before is .Some(old) { failure = old.failure.clone() }
+    let carried = same
+    // Codex may call an exhausted stream "other", with the words it had before.
+    let lost = match retry { .Some(r) => message == .Some(r.details.clone()) && ending_class(r.failure.info, r.failure.code) == .TransportError, .None => false }
+    let lost_told = match told { .Some(f) => f.failure.class == .TransportError && message == .Some(f.native_message.clone()), .None => false }
+    let open = match told { .Some(f) => f.failure.class == .TransportError || says_little(f.info, f.code), .None => true }
+    if says_little(info, failure.code) && failure.class == .ProviderError && open && (lost || lost_told) {
+        failure.class = .TransportError
+        carried = false
+    }
+    let status = http_status(info)
+    if status is .None && before is .Some(old) {
+        let named = !has_class && (message == .Some(old.native_message.clone()) || message == .Some(old.failure.message.clone()))
+        if carried || named { status = http_status(old.info) }
+    }
+    // The failure takes the place of the row that said it was tried again.
+    let own = s.failure_row(t)
+    let row = match retry { .Some(r) => r.row.clone(), .None => own.clone() }
+    let ordinal = match retry { .Some(r) => r.ordinal, .None => s.place(t, row, .None).ordinal }
+    let provider_thread_id = s.turns[t].provider_thread_id.clone()
+    let provider_turn_id = s.turns[t].id.clone()
+    let run_ordinal = s.turns[t].input.run_ordinal
+    // Its agents go on without it.
+    let go_on = s.has_agents_at_work(s.turns[t].all_names())
+    s.tell(.TurnTerminalFailed {
+        driver: DRIVER, provider_thread_id, provider_turn_id, run_ordinal,
+        failure_item_ordinal: ordinal,
+        failure_item_id: if s.turns[t].recovered == 0 && row == own { .None } else { .Some(contracts.provider_item_id("turn-item", DRIVER, row)) },
+        failure,
+        rate_limited: if status == .Some(429) { .Some(true) } else { .None },
+        model_cooldown: .None,
+        retry: match retry { .Some(r) => .Some(contracts.ProviderRetry { attempt: r.attempt, max_attempts: r.most, retry_delay_ms: r.delay_ms }), .None => .None },
+        retry_started_at: match retry { .Some(r) => .Some(r.started_at.clone()), .None => .None },
+        thread_disposition: .Reusable, prompt_dropped: .None, child_turns_continue: if go_on { .Some(true) } else { .None }, retained_runtime_request_ids: s.agents_ask(t),
+    })
+}
+
+/// An older Codex forgets the notes when it compacts, and sends one again only when it changed.
+/// Not before the turn's end: what is put in during a turn makes the model answer again.
+fn Session.restore_notes(mut s: Session, native: str) {
+    let thread = s.thread_at(native)
+    if !s.threads[thread].compacted { return }
+    s.threads[thread].compacted = false
+    if s.keeps_context || s.threads[thread].notes.is_empty() { return }
+    let items: Vec<str> = []
+    for note in s.threads[thread].notes { items.push(history_item(if note.ours { "developer" } else { "user" }, "input_text", note.quoted())) }
+    let params = Obj {}
+    params.put("threadId", native)
+    params.raw("items", json_list(items))
+    let _ = s.ask("thread/inject_items", params.done())
+}
+
+fn Note.quoted(note: Note) -> str {
+    let tag = if note.ours { note.key.clone() } else { "external_${note.key}" }
+    "<$tag>${note.text}</$tag>"
+}
+
+/// Asks which terminals still run, to end the commands that ended without a word.
+fn Session.ask_terminals(mut s: Session, t: u64) {
+    let turn = s.turns[t].native.clone()
+    let thread = s.turns[t].thread.clone()
+    s.ask_terminal_page(turn, thread, [], .None)
+}
+
+fn Session.ask_terminal_page(mut s: Session, turn: str, thread: str, live: Vec<str>, cursor: Option<str>) {
+    let params = Obj {}
+    params.put("threadId", thread)
+    params.put_some("cursor", cursor)
+    let request = s.ask("thread/backgroundTerminals/list", params.done())
+    s.lists.push(TerminalList { request, turn: turn.clone(), live: live.clone() })
+}
+
+fn Session.terminals_listed(mut s: Session, request: u64, reply: Reply) {
+    for i in 0..s.lists.len() {
+        if s.lists[i].request != request { continue }
+        let list = s.lists[i].clone()
+        let _ = s.lists.try_remove(i)
+        let .Result { value } = reply else { return }
+        let .Some(t) = s.turn_at(list.turn) else { return }
+        for terminal in items_in(value, "data") { if text_in(terminal, "processId") is .Some(id) { list.live.push(id) } }
+        if text_in(value, "nextCursor") is .Some(cursor) {
+            let thread = s.turns[t].thread.clone()
+            s.ask_terminal_page(list.turn, thread, list.live, .Some(cursor))
+            return
+        }
+        // Without its list, what it says is not known, so nothing is ended by it.
+        if in_it(value, "data").is_array() && !s.turns[t].interrupting { s.end_exited(t, list.live) }
+        return
+    }
+}
+
+fn Session.end_exited(mut s: Session, t: u64, live: Vec<str>) {
+    // A command whose process Codex never named may own any terminal that no other command claims.
+    let claimed: Vec<str> = []
+    for turn in s.turns { for command in turn.commands { if command.process_id is .Some(id) { claimed.push(id.clone()) } } }
+    let unclaimed = false
+    for id in live { if !claimed.contains(id) { unclaimed = true } }
+    let now = s.now.clone()
+    let kept: Vec<RunningCommand> = []
+    for command in s.turns[t].commands.clone() {
+        let runs = match command.process_id { .Some(id) => live.contains(id), .None => unclaimed }
+        if runs { kept.push(command.clone()); continue }
+        s.end_command(t, command, .Cancelled, now)
+        // Its own end may still come, with its result.
+        s.turns[t].unknown.push(command.id.clone())
+    }
+    s.turns[t].commands = kept
+}

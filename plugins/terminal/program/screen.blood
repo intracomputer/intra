@@ -1,0 +1,127 @@
+/// A shell's screen: pkg/vt's emulator, what it shows while a program redraws, and its replies.
+namespace program
+
+/// A program brackets a redraw with these (mode 2026); until it ends, or for this long, the person
+/// keeps seeing the last whole screen. Alacritty waits as long.
+const REDRAW_BEGINS: str = "\x1b[?2026h"
+const REDRAW_LIMIT_NS: u64 = 150_000_000
+
+/// Clears the screen. What it held stays in the scrollback, as in Alacritty; the emulator drops it.
+const CLEARS: str = "\x1b[2J"
+
+struct Whole { frame: str, until: u64 }
+
+struct Screen {
+    term: vt.Terminal,
+    whole: Option<Whole>,
+    /// The start of one of the marks above whose rest has not come.
+    cut: std.bytes.Bytes,
+}
+
+fn Screen.new() -> Screen {
+    let term = vt.Terminal.new(24, 80)
+    // A blinking block, and a cell for each character: the kit's Terminal counts them so.
+    term.feed_str("\x1b[1 q\x1b[?2027l")
+    Screen { term, whole: .None, cut: std.bytes.Bytes.new() }
+}
+
+/// How many of the last bytes could be the start of one of the marks.
+priv fn begun(seen: [u8]) -> u64 { std.num.max(begun_of(seen, REDRAW_BEGINS), begun_of(seen, CLEARS)) }
+
+priv fn begun_of(seen: [u8], mark: [u8]) -> u64 {
+    let size = std.num.min(mark.len - 1, seen.len)
+    while size > 0 {
+        if std.bytes.eq(seen[seen.len - size..seen.len], mark[0..size]) { return size }
+        size -= 1
+    }
+    0
+}
+
+fn Screen.feed(mut screen: Screen, seen: [u8], now: u64) {
+    if screen.cut.is_empty() {
+        take(mut screen, seen, now)
+        return
+    }
+    let all = std.mem.replace(mut screen.cut, std.bytes.Bytes.new())
+    all.push_bytes(seen)
+    take(mut screen, all.view_of(), now)
+}
+
+priv fn take(mut screen: Screen, seen: [u8], now: u64) {
+    let end = seen.len - begun(seen)
+    screen.cut.push_bytes(seen[end..seen.len])
+    // Only the last redraw can still be open at the end.
+    let start = std.bytes.rfind(seen[0..end], REDRAW_BEGINS) ?? 0
+    if start > 0 { give(mut screen.term, seen[0..start]) }
+    if start < end {
+        if !screen.term.modes().sync_output && std.bytes.starts_with(seen[start..end], REDRAW_BEGINS) {
+            screen.whole = .Some(Whole { frame: frame_of(screen.term), until: now + REDRAW_LIMIT_NS })
+        }
+        give(mut screen.term, seen[start..end])
+    }
+    if !screen.term.modes().sync_output { screen.whole = .None }
+}
+
+/// Feeds the emulator, and keeps what a clear would lose.
+priv fn give(mut term: vt.Terminal, seen: [u8]) {
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(seen, from, seen.len, CLEARS)
+        if at == seen.len { break }
+        term.feed(seen[from..at])
+        if !term.is_alt_screen() { keep_rows(mut term) }
+        term.feed(seen[at..at + CLEARS.len()])
+        from = at + CLEARS.len()
+    }
+    term.feed(seen[from..seen.len])
+}
+
+/// Moves the rows down to the last one with text into the scrollback.
+priv fn keep_rows(mut term: vt.Terminal) {
+    let back = term.viewport_offset()
+    if back > 0 { term.scroll(.Bottom) }
+    let rows = term.rows()
+    while rows > 0 && term.row_text(rows - 1).is_empty() { rows -= 1 }
+    if back > 0 { term.scroll(.Delta(back.to_i64())) }
+    if rows > 0 { term.feed_str("\x1b[${rows}S") }
+}
+
+/// The screen as JSON (contract/routes/terminal/set.json, `TerminalScreen`).
+fn Screen.frame(screen: Screen, now: u64) -> str {
+    if screen.whole is .Some(whole) && now < whole.until { return whole.frame.clone() }
+    frame_of(screen.term)
+}
+
+fn Screen.resize(mut screen: Screen, cols: u64, rows: u64) {
+    screen.whole = .None
+    screen.term.resize(rows, cols)
+}
+
+fn Screen.scroll(mut screen: Screen, delta: i64) {
+    screen.whole = .None
+    screen.term.scroll(.Delta(delta))
+}
+
+/// What the terminal answers the program that asked. The emulator would also offer its own colours,
+/// Kitty's keys and pictures; the Shell tab has none of them, so those questions stay unanswered.
+fn Screen.replies(mut screen: Screen) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let events: Vec<vt.Event> = []
+    screen.term.drain_events(mut events)
+    for event in events {
+        if event is .Reply(reply) && is_ours(reply.view_of()) { out.push_bytes(reply.view_of()) }
+    }
+    out
+}
+
+priv fn is_ours(reply: [u8]) -> bool {
+    std.bytes.starts_with(reply, "\x1b[") && reply[reply.len - 1] != 'u' && !std.bytes.starts_with(reply, "\x1b[?997")
+}
+
+/// What the person pastes, as the program on the screen takes a paste: marked as one when it asked for that, so that a
+/// line end in it runs nothing. Never with a control character that could end the mark early.
+fn Screen.pasted(screen: Screen, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    vt.encode_paste_into(text, screen.term.modes().bracketed_paste, mut out)
+    out
+}

@@ -1,0 +1,90 @@
+/// The small app an MCP server's tool brings (`contracts.McpApp`). T3 has none with OpenCode; its server hands them over since 2.6
+/// when it is told to (`APPS`), and runs what an app calls for the chat's own session. Which tools only read it does not tell, so
+/// each call needs the person's yes.
+namespace opencode
+
+/// Given to our own server alone: what the person's other OpenCode does is theirs to choose.
+const APPS: str = "mcp_apps"
+const APP_READ_MS: u64 = 20_000
+const APP_CALL_MS: u64 = 110_000
+const READS_RESOURCE: str = "opencode_read_mcp_resource"
+
+/// The app a finished call has. OpenCode says it of the call, or of the one call in a script.
+fn app_said(metadata: std.json.Value) -> std.json.Value {
+    let own = piece(metadata, "mcpApp")
+    if own.is_object() { return own }
+    let calls = [one.clone() for one in list_at(metadata, "toolCalls") if text(one, "tool").contains(".")]
+    if calls.len() == 1 { piece(calls[0], "metadata.mcpApp") } else { .Null }
+}
+
+/// The chat's name for a server: those we gave have a mark of the chat before their own. None: it could be taken for one of them.
+fn app_server(given: str, thread_id: str, servers: Vec<str>) -> Option<str> {
+    let prefix = server_prefix(thread_id)
+    if given.starts_with(prefix) { return .Some(given[prefix.len()..].clone()) }
+    if given.is_empty() || servers.contains("$prefix$given") { .None } else { .Some(given.clone()) }
+}
+
+fn app_of(turn: Turn, tool: str, metadata: std.json.Value) -> Option<contracts.McpApp> {
+    // As in T3: an agent's own tools show none.
+    if !turn.scope.is_empty() { return .None }
+    let said = app_said(metadata)
+    let .Some(uri) = contracts.app_uri_of(text(said, "resourceUri")) else { return .None }
+    let given = text(said, "server")
+    let .Some(server) = app_server(given, turn.input.thread_id, turn.servers) else { return .None }
+    if server == "intra" { return .None }
+    let head = "${safe_name(given)}_"
+    .Some(contracts.McpApp { server, tool: if tool.starts_with(head) { tool[head.len()..].clone() } else { tool.clone() }, uri })
+}
+
+/// All the tool gave, as MCP writes it, and the pictures that OpenCode keeps apart.
+fn app_output(metadata: std.json.Value, files: Vec<GivenFile>) -> contracts.Any {
+    let said = app_said(metadata)
+    let parts: Vec<str> = []
+    for one in list_at(said, "content") { parts.push(one.encode()) }
+    for one in shown_pictures(files) { parts.push(one.clone()) }
+    let out = "{\"content\":[${std.text.join(parts, ",")}]"
+    if find(said, "structuredContent") is .Some(data) { out.push(",\"structuredContent\":${data.encode()}") }
+    if find(said, "meta") is .Some(meta) { out.push(",\"_meta\":${meta.encode()}") }
+    out.push("}")
+    contracts.Any { text: out }
+}
+
+/// Whether OpenCode asks this for an app, and not for the model.
+fn is_apps(data: std.json.Value) -> bool { is_on(data, "metadata.app") || (text(data, "action") == READS_RESOURCE && text(data, "source.id").is_empty()) }
+
+fn ask_for_app(desk: Desk, id: str, input: contracts.AdapterAppInput) -> contracts.AdapterAnswer needs { Wire, contracts.AdapterEvents } fails { contracts.AdapterError } {
+    let session = session_of(input.provider_thread)?
+    let found = desk.on(id) { mut open =>
+        match open.chat(session) {
+            .Some(at) => Option<Chat>.Some(open.chats[at].clone()),
+            .None => Option<Chat>.None,
+        }
+    } ?? Option<Chat>.None
+    let .Some(chat) = found else { fail contracts.AdapterError { driver: ID.clone(), fault: .SessionStopped, cause: .None } }
+    let .Some(at) = desk.at(id) else { fail contracts.AdapterError { driver: ID.clone(), fault: .SessionStopped, cause: .None } }
+    let name = "${server_prefix(chat.thread.app_thread_id ?? "")}${input.server}"
+    let directory = chat.directory.clone()
+    match chat.given.find({ one => one.name == name }) { .Some(one) => directory = one.directory.clone(), .None => name = input.server.clone() }
+    let (route, body, limit_ms) = match input.ask {
+        .Tools => return .AppNeedsYes,
+        .Call { allowed: false, .. } => return .AppNeedsYes,
+        .Call { tool, arguments, .. } => ("call", "{\"sessionID\":${quote(session)},\"name\":${quote(tool)},\"arguments\":${arguments.text}}", APP_CALL_MS),
+        .Read { uri } => ("resource", "{\"sessionID\":${quote(session)},\"uri\":${quote(uri)}}", APP_READ_MS),
+    }
+    // While it runs, what OpenCode asks of the person for it has its answer already.
+    let _ = desk.on(id) { mut open => open.app_calls.push(session.clone()) }
+    let answer = try Wire.ask(at, .Post, in_folder("/api/experimental/mcp/${encoded(name)}/app/$route", directory), body, limit_ms)
+    let _ = desk.on(id) { mut open => if open.app_calls.find_index({ one => one == session }) is .Some(n) { let _ = open.app_calls.try_remove(n) } }
+    match answer {
+        .Ok(value) => .App { json: value.encode() },
+        .Err(refused) => fail protocol(app_words(refused, input.server).replace(name, input.server)),
+    }
+}
+
+/// OpenCode's own words, without the route.
+fn app_words(refused: Refused, server: str) -> str {
+    if refused.timed_out { return "$server did not answer in time." }
+    let at = refused.detail.find("{") catch { _ => return refused.detail.clone() }
+    let said = try { std.json.Value.parse(refused.detail[at..])? } catch { _ => return refused.detail.clone() }
+    words_at(said, "message") ?? refused.detail.clone()
+}

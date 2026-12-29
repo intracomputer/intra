@@ -1,0 +1,113 @@
+/// Sites no agent works on: a starting list of banks and payment sites, and the person's own.
+namespace program
+
+/// An address or a host as one is matched to another: lowercase, no scheme, path, port or last dot,
+/// no leading "www.". "" when nothing like a host is left.
+fn host_key(raw: str) -> str {
+    let host = raw.trim()
+    if (try host.find("://")).ok() is .Some(i) { host = host[i + 3..].clone() }
+    host = host[0..std.text.skip_bytes(host, 0, |byte| byte != '/' && byte != '\\' && byte != '?' && byte != '#')].clone()
+    if (try std.text.rfind(host, "@")).ok() is .Some(i) { host = host[i + 1..].clone() }
+    if !host.contains("]") && (try std.text.rfind(host, ":")).ok() is .Some(i) { host = host[0..i].clone() }
+    host = host.lower()
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    if host.starts_with("www.") { host[4..].clone() } else { host }
+}
+
+const LOCKS_FILE: str = "agentlocks.json"
+const BUILTIN: str = "chase.com bankofamerica.com wellsfargo.com citi.com citibank.com capitalone.com discover.com americanexpress.com usbank.com truist.com hsbc.com barclays.com lloydsbank.com revolut.com wise.com paypal.com venmo.com cash.app squareup.com stripe.com visa.com mastercard.com sofi.com marcus.com"
+
+/// What the person changed: sites they locked, and those of the starting list they unlocked.
+struct Locks { custom: Vec<str>, removed: Vec<str> }
+
+fn read_locks(path: str, route: str) -> Locks needs { std.sys.Fs } fails { intra.Refusal } {
+    let doc = read_doc(path, route)? ?? nothing()
+    Locks { custom: hosts_at(doc, "custom"), removed: hosts_at(doc, "removed") }
+}
+
+fn hosts_at(doc: std.json.Value, key: str) -> Vec<str> {
+    items_at(doc, key).filter { host => host.is_str() }.map { host => host_key(host.as_str() ?? "") }
+}
+
+/// Every locked host, in order.
+fn locked_hosts(locks: Locks) -> Vec<str> {
+    let out: Vec<str> = []
+    for host in BUILTIN.split(" ") { out.push(host.clone()) }
+    out.append_cloned(locks.custom)
+    out = out.filter { host => !host.is_empty() && !locks.removed.contains(host) }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out.dedup()
+    out
+}
+
+fn agent_locks(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { Place, intra.Own, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    if !given_bool(asked.input, "watch")? { return locks_now(kept)? }
+    keep_telling(kept, asked, "locks.changed", mut out, || locks_now(kept)?)?
+}
+
+fn locks_now(kept: Kept) -> std.json.Value needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let dir = data_dir()?
+    let locks = kept.files.with_mutex { mut _held => read_locks(settled(dir, LOCKS_FILE), "browser.agent-locks")? }
+    object([("hosts", texts(locked_hosts(locks)))])
+}
+
+fn agent_lock_set(kept: Kept, route: str, input: std.json.Value, locked: bool) -> std.json.Value needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let host = host_key(text_at(input, "host"))
+    if host.is_empty() { fail intra.bad_input("host is empty") }
+    let dir = data_dir()?
+    let hosts = kept.files.with_mutex { mut _held => change_locks(settled(dir, LOCKS_FILE), route, host, locked)? }
+    // The browser has the list a recording began with, so none goes on with an older one.
+    if locked { let _ = kept.jobs.send(.EndRecordings { tab: "", why: "The person locked a site." }) }
+    object([("host", js(host)), ("locked", jb(locked)), ("hosts", texts(hosts))])
+}
+
+fn change_locks(path: str, route: str, host: str, locked: bool) -> Vec<str> needs { std.sys.Fs } fails { intra.Refusal } {
+    let locks = read_locks(path, route)?
+    if locked {
+        locks.removed = locks.removed.filter { one => one != host }
+        if !locks.custom.contains(host) { locks.custom.push(host.clone()) }
+    } else {
+        locks.custom = locks.custom.filter { one => one != host }
+        if " $BUILTIN ".contains(" $host ") && !locks.removed.contains(host) { locks.removed.push(host.clone()) }
+    }
+    write_doc(path, object([("custom", texts(locks.custom)), ("removed", texts(locks.removed))]), temp_beside(path), route)?
+    locked_hosts(locks)
+}
+
+/// The one judge of a page for whoever is not the person: of an address they would go to and, when `shown`, of the one
+/// a tab is at. It lists what is open to them and refuses all else: the web and an empty tab, and in a tab also what
+/// a page of the web made itself. Then a locked site is refused. Why, or None for a page that is open; where a tab is
+/// is not said, as the caller may not know it.
+fn why_closed(hosts: Vec<str>, url: str, shown: bool) -> Option<str> {
+    if url.is_empty() || url == "about:blank" { return .None }
+    if site_host(url).is_empty() && !(shown && is_made_by_page(url)) {
+        return .Some("only pages of the web are open to agents (an address that starts with http:// or https://)")
+    }
+    let .Some(one) = locked_by(hosts, url) else { return .None }
+    .Some("${if shown { "the site this tab is at" } else { one }} is locked — no agents (the person marked this site no-agents)")
+}
+
+/// While the list of locked sites can't be read all is refused.
+fn refuse_page(kept: Kept, route: str, url: str, shown: bool) needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    if why_closed(all_locked(kept, route)?, url, shown) is .Some(why) { fail refuse(-32003, "$route: $why") }
+}
+
+/// The one filter of tabs for whoever is not the person: they know of a tab in the everyday profile whose page they may read.
+fn is_known(hosts: Vec<str>, tab: std.json.Value) -> bool { profile_of(tab) == "work" && why_closed(hosts, text_at(tab, "url"), true).is_none() }
+
+fn is_made_by_page(url: str) -> bool { url.starts_with("data:") || (url.starts_with("blob:") && !site_host(url["blob:".len()..].clone()).is_empty()) }
+
+/// A tab nothing was opened in yet: there is nothing to read or press, only somewhere else to go.
+fn is_new_tab(url: str) -> bool { url == "chrome://newtab/" || url == "chrome://new-tab-page/" }
+
+fn all_locked(kept: Kept, route: str) -> Vec<str> needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let dir = data_dir()?
+    locked_hosts(kept.files.with_mutex { mut _held => read_locks(settled(dir, LOCKS_FILE), route)? })
+}
+
+/// The locked site an address is on.
+fn locked_by(hosts: Vec<str>, url: str) -> Option<str> {
+    let host = host_key(url)
+    for one in hosts { if host == one || host.ends_with(".$one") { return .Some(one.clone()) } }
+    .None
+}

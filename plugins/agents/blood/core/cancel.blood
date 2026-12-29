@@ -1,0 +1,72 @@
+/// Cancelling a task: its thread, what waits there and every task under it. T3's `cancelTask` and
+/// `stopDelegatedTasks`.
+namespace core
+
+/// None: the thread gave no such task.
+fn cancel_task(parent_thread_id: str, task_id: str, request_id: str, reason: Option<str>, by: contracts.TaskAsker, limit: Option<contracts.DispatchLimit>) -> Option<contracts.TaskCancelled> needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let .Some(task) = read_task(parent_thread_id, task_id)? else { return .None }
+    // Nothing is stopped unless all of it may be.
+    let tree = task_tree(task.child_thread_id)?
+    for id in tree { check_limit(limit, id)? }
+    let works = false
+    for id in tree { if contracts.Threads.records(id, [.Runs], contracts.RecordFilter {})?.runs.any({ r => is_active(r.status) || r.status is .Queued }) { works = true } }
+    if !works { return .Some(if is_final_task(task.status) { .Ended { status: task.status } } else { .NotCancellable }) }
+    // An agent knows that it cancelled; the person's stop is news to the chat.
+    if by is .Agent { no_longer_owed(parent_thread_id, task_id, .Disposed)? }
+    let key = contracts.join_id("command", ["cancel-task", parent_thread_id.clone(), request_id.clone()])
+    stop_tree(task.child_thread_id, key, (reason ?? "Stopped by user").clone())?
+    .Some(if is_final_task(task.status) { .Ended { status: task.status } } else { .Requested })
+}
+
+/// A task's thread and the threads of every task under it, each before what it gave.
+fn task_tree(thread_id: str) -> Vec<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    let tree: Vec<str> = [thread_id.clone()]
+    let at: u64 = 0
+    while at < tree.len() {
+        for child in given_to(tree[at])? { if !tree.contains(child) { tree.push(child.clone()) } }
+        at += 1
+    }
+    tree
+}
+
+fn given_to(thread_id: str) -> Vec<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    let ids: Vec<str> = []
+    for t in contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter {})?.subagents { if t.origin is .AppOwned && t.child_thread_id is .Some(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// Stops a thread and then what it gave: one that is stopping gives nothing more, so none is missed.
+fn stop_tree(thread_id: str, key: str, reason: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    // First what it is owed: a wake that waits there would start it again.
+    let gave = contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter {})?.subagents.filter({ t => t.origin is .AppOwned })
+    for t in gave { no_longer_owed(thread_id, t.id, .Disposed)? }
+    drop_waiting(thread_id)?
+    for run in contracts.Threads.records(thread_id, [.Runs], contracts.RecordFilter {})?.runs {
+        if !is_active(run.status) || contracts.Threads.has_run_interrupt_request(thread_id, run.id)? { continue }
+        try { let _ = dispatch(.RunInterrupt(contracts.RunInterruptCommand { command_id: "$key:${run.id}", thread_id: thread_id.clone(), run_id: run.id.clone(), reason: .Some(reason.clone()), hold_queue: .None }), .None)? } catch {
+            // It ended by itself meanwhile; what it gave is stopped all the same.
+            contracts.CommandError.Refused { .. } => {},
+            _ => ?,
+        }
+    }
+    for t in contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter {})?.subagents {
+        let .Some(child) = t.child_thread_id else { continue }
+        if !(t.origin is .AppOwned) { continue }
+        // Nobody is left there to be told.
+        no_longer_owed(thread_id, t.id, .Disposed)?
+        stop_tree(child, key, reason)?
+    }
+}
+
+/// Takes back every message that waits in the thread.
+fn drop_waiting(thread_id: str) needs { contracts.Threads, contracts.Events, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    ThreadLocks.enter(thread_id)
+    defer { ThreadLocks.leave(thread_id) }
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes], contracts.RecordFilter {})?
+    let now = contracts.now()
+    let plan = Plan.new()
+    for run in seen.runs { if run.status is .Queued { plan_drop_queued(seen, run, now, mut plan)? } }
+    if plan.events.is_empty() { return }
+    let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+    for run in seen.runs { if run.status is .Queued && contracts.Threads.run(thread_id, run.id)? is .Some(now_over) { drop_unstarted_wake(now_over)? } }
+}

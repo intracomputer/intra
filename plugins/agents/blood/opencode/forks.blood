@@ -1,0 +1,91 @@
+/// A session that begins as a copy of another one's, up to a turn. OpenCode makes the copy.
+namespace opencode
+
+fn fork_thread(desk: Desk, id: str, input: contracts.AdapterForkThreadInput) -> contracts.ProviderThread needs { Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { contracts.AdapterError } {
+    try { copy_session(desk, id, input)? } catch {
+        Refused { detail, .. } => fail contracts.AdapterError { driver: ID.clone(), fault: .ForkThread { provider_thread_id: input.source_provider_thread.id.clone() }, cause: .Some(detail.clone()) },
+        _ => ?,
+    }
+}
+
+fn copy_session(desk: Desk, id: str, input: contracts.AdapterForkThreadInput) -> contracts.ProviderThread needs { Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { Refused, contracts.AdapterError } {
+    let source = input.source_provider_thread
+    let session = session_of(source)?
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    // OpenCode would copy a run it is still writing.
+    be_quiet(desk, id, at, session)?
+    let before = next_prompt(at, session, input)?
+    let made = Wire.ask(at, .Post, "/api/session/$session/fork", match before { .Some(prompt) => "{\"before\":${quote(prompt)}}", .None => "{}" }, LOAD_MS)?
+    let native = text(made, "id")
+    let now = contracts.now()
+    let thread = contracts.ProviderThread {
+        id: contracts.provider_thread_id(ID, native, .None), driver: ID.clone(), provider_instance_id: ID.clone(), provider_session_id: .Some(id.clone()),
+        app_thread_id: .Some(input.target_thread_id.clone()), owner_node_id: input.owner_node_id.clone(), native_thread_ref: .Some(ref_to(native, .Strong)),
+        native_conversation_head_ref: .None, status: .Idle, first_run_ordinal: .None, last_run_ordinal: .None, handoff_ids: [],
+        forked_from: .Some(contracts.ProviderThreadForkedFrom { provider_thread_id: source.id.clone(), provider_turn_id: input.provider_turn_id.clone(), checkpoint_id: .None }),
+        pending_background_tasks: [], context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now,
+    }
+    let was_at = text(made, "location.directory")
+    let (row, policy, directory) = desk.on(id) { mut open =>
+        let policy = input.runtime_policy.clone() ?? open.policy.clone()
+        let directory = policy.cwd.clone() ?? was_at.clone()
+        (open.register(thread, made, directory, policy), policy, directory)
+    } ?? { fail not_open() }
+    write_rules(desk, id, native, policy, [])?
+    // The copy is where its source works.
+    if was_at != directory { let _ = Wire.ask(at, .Post, "/api/session/$native/move", "{\"directory\":${quote(directory)}}", REPLY_MS)? }
+    row
+}
+
+/// Fails while the session works. A stopped turn whose end never came is over once OpenCode says so.
+fn be_quiet(desk: Desk, id: str, at: Connection, session: str) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { Refused, contracts.AdapterError } {
+    let (works, stopped, unsure) = desk.on(id) { mut open =>
+        let unsure = match open.chat(session) { .Some(chat) => open.chats[chat].unsettled, .None => true }
+        let starting = match open.chat(session) { .Some(chat) => open.chats[chat].starting, .None => false }
+        match open.turn(session) {
+            .Some(turn) if open.turns[turn].interrupted => (starting, Option<str>.Some(open.turns[turn].row.id.clone()), true),
+            .Some(_) => (true, Option<str>.None, unsure),
+            .None => (starting || open.has_background(session) || (!unsure && open.busy.contains(session)), Option<str>.None, unsure),
+        }
+    } ?? { fail not_open() }
+    if works || (unsure && is_active(at, session)?) { fail protocol("Cannot fork OpenCode session $session while it is still working") }
+    let .Some(turn_id) = stopped else { return }
+    let _ = desk.on(id) { mut open => if open.has_turn(session, turn_id) { open.unsettle(session) } }
+    end_turn(desk, id, Ending { session: session.clone(), turn_id, terminal: .Interrupted })
+}
+
+/// Begins the reference of a turn that ran a command of OpenCode's own. After it, the cursor to the
+/// message that came next; nothing when the command was the conversation's first.
+const COMMAND_CURSOR: str = "command-cursor:"
+
+/// The first message after the turn the copy ends with. None: it takes everything.
+fn next_prompt(at: Connection, session: str, input: contracts.AdapterForkThreadInput) -> Option<str> needs { Wire } fails { Refused, contracts.AdapterError } {
+    let .Some(kept_id) = input.provider_turn_id else { return .None }
+    let turns = input.source_provider_turns ?? []
+    let .Some(kept) = turns.find({ t => t.id == kept_id }) else { fail protocol("OpenCode fork boundary turn $kept_id was not found") }
+    let next: Option<contracts.ProviderTurn> = .None
+    for t in turns {
+        if t.provider_thread_id != input.source_provider_thread.id || t.ordinal <= kept.ordinal || (t.prompt_dropped ?? false) || prompt_of(t).contains(":wake:") { continue }
+        if next is .Some(n) && n.ordinal < t.ordinal { continue }
+        next = .Some(t.clone())
+    }
+    let .Some(turn) = next else { return .None }
+    let prompt = prompt_of(turn)
+    if prompt.starts_with(COMMAND_CURSOR) {
+        let cursor = prompt[COMMAND_CURSOR.len()..].clone()
+        let page = Wire.message_page(at, session, if cursor.is_empty() { "order=asc" } else { "cursor=${encoded(cursor)}" })?
+        let first = list_at(page, "data")
+        return if first.is_empty() { .None } else { text_at(first[0], "id") }
+    }
+    if prompt.starts_with("msg_") && is_prompt(at, session, prompt)? { return .Some(prompt) }
+    fail protocol("The exact turn boundary could not be located in this OpenCode conversation.")
+}
+
+fn prompt_of(turn: contracts.ProviderTurn) -> str { match turn.native_turn_ref { .Some(native) => (native.native_id ?? "").clone(), .None => "" } }
+
+fn is_prompt(at: Connection, session: str, message: str) -> bool needs { Wire } fails { Refused } {
+    let kind = try { text(Wire.ask(at, .Get, "/api/session/$session/message/${encoded(message)}", "", REPLY_MS)?, "type") } catch {
+        refused => if refused.is_gone() { return false } else { fail refused.clone() },
+    }
+    kind == "user" || kind == "synthetic"
+}

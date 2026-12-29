@@ -1,0 +1,108 @@
+/// What the hub holds of the connected servers while it runs: one change of mcpservers.json at a time, and the sign-ins
+/// under way. Nothing here is told to the log.
+namespace trust
+
+/// A sign-in under way: the browser left with `state`, and only the hub has `verifier`.
+pub struct Flow {
+    pub id: str,
+    pub server: str,
+    pub account: str,
+    pub state: str,
+    pub verifier: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub token_url: str,
+    pub redirect: str,
+    pub code: str = "",
+    pub failed: str = "",
+    /// Its code is being spent, which works once.
+    pub busy: bool = false,
+}
+
+pub shareable service McpBook {
+    /// The file, and the number of the change it is after.
+    fn read() -> (McpFile, u64) fails { contracts.Refusal };
+    /// False: another change came first, so `file` is of what was.
+    fn save(file: McpFile, after: u64) -> bool fails { contracts.Refusal };
+    /// Names a text that must not be guessed or known from outside: another in each run of the hub.
+    fn digest(text: str) -> str;
+
+    fn begin(flow: Flow);
+    fn flow(id: str) -> Option<Flow>;
+    /// The browser is back with `state`. False: nobody waits for that.
+    fn returned(state: str, code: str, failed: str) -> bool;
+    /// The flow, for whoever is first to spend its code.
+    fn claim(id: str) -> Option<Flow>;
+    fn failed(id: str, why: str);
+    /// Whether it was there.
+    fn end(id: str) -> bool;
+}
+
+priv struct FlowBook { flows: std.SecureMap<str, Flow> }
+
+priv fn new_flows() -> std.sync.Shared<std.sync.Mutex<FlowBook>> needs { std.sys.Random } fails { std.sys.IoError } { std.sync.Shared.new_mutex(FlowBook { flows: std.SecureMap.new()? }) }
+priv fn new_salt() -> str needs { Mac } fails { MacError } { hex(Mac.random(32)?) }
+priv fn mcp_path() -> str needs { contracts.Here } { "${contracts.Here.setup().root}/mcpservers.json" }
+
+pub layer McpBook.Live: McpBook needs { Mac, contracts.Kept, contracts.Here, std.sys.Random } fails { MacError, std.sys.IoError } {
+    let salt: str = new_salt()?
+    let path: str = mcp_path()
+    let flows: std.sync.Shared<std.sync.Mutex<FlowBook>> = new_flows()?
+    let disk: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn read() -> (McpFile, u64) fails { contracts.Refusal } { disk.with_mutex { mut n => (read_servers(path)?, n) } }
+    fn save(file: McpFile, after: u64) -> bool fails { contracts.Refusal } {
+        disk.with_mutex { mut n =>
+            if n != after { return false }
+            contracts.Kept.replace(path, std.bytes.of_str(mcp_file_text(file))) catch { error => fail contracts.unavailable("the servers can't be saved: ${error.cause}") }
+            n += 1
+            true
+        }
+    }
+    fn digest(text: str) -> str { hex(std.crypto.sha256(std.bytes.of_str("$salt $text"))) }
+
+    fn begin(flow: Flow) { flows.with_mutex { mut it => it.flows.insert(flow.id.clone(), flow.clone()) } }
+    fn flow(id: str) -> Option<Flow> { flows.with_mutex { mut it => it.flows.get_cloned(id) } }
+    fn returned(state: str, code: str, failed: str) -> bool {
+        flows.with_mutex { mut it =>
+            let found = false
+            for flow in it.flows.values() {
+                if !Mac.same(std.bytes.of_str(flow.state), std.bytes.of_str(state)) { continue }
+                found = true
+                if flow.code.is_empty() && flow.failed.is_empty() { it.flows.insert(flow.id.clone(), Flow { code: code.clone(), failed: failed.clone(), ..flow.clone() }) }
+            }
+            found
+        }
+    }
+    fn claim(id: str) -> Option<Flow> {
+        flows.with_mutex { mut it =>
+            let .Some(flow) = it.flows.get_cloned(id) else { return .None }
+            if flow.busy { return .None }
+            it.flows.insert(id.clone(), Flow { busy: true, ..flow.clone() })
+            .Some(flow)
+        }
+    }
+    fn failed(id: str, why: str) { flows.with_mutex { mut it => { if it.flows.get_cloned(id) is .Some(flow) { it.flows.insert(id.clone(), Flow { failed: why.clone(), ..flow }) } } } }
+    fn end(id: str) -> bool { flows.with_mutex { mut it => it.flows.remove(id).is_some() } }
+}
+
+/// A file that can't be read stays as it is, and nothing is saved over it.
+priv fn read_servers(path: str) -> McpFile needs { contracts.Kept } fails { contracts.Refusal } {
+    let bytes = contracts.Kept.read(path) catch { error => fail contracts.unavailable("the servers can't be read: ${error.cause}") }
+    let .Some(bytes) = bytes else { return McpFile {} }
+    let .Some(file) = read_mcp_file(bytes) else { fail contracts.unavailable("the servers can't be read: mcpservers.json is not what Intra writes") }
+    file
+}
+
+/// One change of the file, saved before it is answered. `change` may run again when another came first.
+fn change_servers<T>(change: |mut McpFile| -> T fails E) -> T needs { McpBook } fails { E, contracts.Refusal } {
+    for _ in 0..100 {
+        let (file, after) = McpBook.read()?
+        let out = change(mut file)?
+        if McpBook.save(file, after)? { return out }
+    }
+    fail contracts.unavailable("the servers change too fast")
+}
+
+/// An id no other has.
+fn new_id(kind: str) -> str needs { Mac } fails { contracts.Refusal } { "${kind}_${hex(Mac.random(8) catch { MacError { what } => fail contracts.unavailable(what) })}" }

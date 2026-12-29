@@ -1,0 +1,205 @@
+/// Messages that wait for the turn before them. The app shows no queue: what waits here is a steer
+/// sent before its turn could take it, one a turn ended without reading, or a message of the core's.
+namespace core
+
+/// "/word …": a command, which can't join a turn.
+fn is_slash_command(text: str) -> bool {
+    let word = text.trim()
+    if !word.starts_with("/") { return false }
+    let end: u64 = 1
+    while end < word.len() && !(word.byte(end) == 32 || (word.byte(end) >= 9 && word.byte(end) <= 13)) {
+        if word.byte(end) == '/' { return false }
+        end += 1
+    }
+    end > 1
+}
+
+fn queue_place(run: contracts.Run) -> u64 { (run.queue_position ?? .None) ?? run.ordinal }
+
+/// The queued runs in the order they are to start.
+fn queued_in_order(runs: Vec<contracts.Run>) -> Vec<contracts.Run> {
+    let queued = runs.filter({ r => r.status is .Queued })
+    queued.sort_by({ a, b => {
+        let (x, y) = if queue_place(a) == queue_place(b) { (a.ordinal, b.ordinal) } else { (queue_place(a), queue_place(b)) }
+        if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+    } })
+    queued
+}
+
+/// A message that waits behind a run. `steer_when_ready`: it joins that run's turn once it has one.
+fn plan_queued(c: contracts.MessageDispatchCommand, seen: contracts.ThreadProjection, behind: contracts.Run, selection: contracts.ModelSelection, steer_when_ready: Option<str>, released: bool, mut plan: Plan) needs { contracts.Threads, contracts.Projects, contracts.Adapters, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno } {
+    if !merges_of(c.thread_id)?.is_empty() { fail refused("Thread ${c.thread_id} has a fork's work merged back that its next message must bring, so no message can wait ahead of it.") }
+    let instance_id = selection.instance_id
+    // Another instance's thread is made, and told what it missed, only when the run starts.
+    let owner: Option<contracts.ProviderThread> = match continued_thread(seen, instance_id) { .Some(t) => .Some(t), .None => thread_named(seen, behind.provider_thread_id) }
+    let .Some(owner) = owner else { fail refused("Active run ${behind.id} has no provider thread for queued dispatch.") }
+    if !contracts.Adapters.capabilities(instance_id)?.turns.supports_queued_messages { fail refused("providerInstanceId does not support app-owned queued turns") }
+    let queued = queued_in_order(seen.runs)
+    let last: u64 = 0
+    for r in queued { last = std.num.max(last, queue_place(r)) }
+    let place = last + 1
+    let shown = seen.turn_items.find({ i => i.kind is .UserMessage(m) && m.message_id == c.message_id })
+    if c.steer_follow_up_after_run_ordinal is .Some(after) {
+        // It keeps the place it had: behind what was queued before it, and behind the steers before it.
+        let mine: Option<u64> = match shown { .Some(i) => .Some(i.base.ordinal), .None => .None }
+        let earlier: Set<str> = Set.new()
+        for i in seen.turn_items { if mine is .Some(own) && i.base.ordinal < own && i.kind is .UserMessage(m) { earlier.insert(m.message_id.clone()) } }
+        let ahead: u64 = 0
+        for r in queued { if r.ordinal <= after || earlier.contains(r.user_message_id) { ahead = std.num.max(ahead, queue_place(r)) } }
+        place = ahead + 1
+    }
+    let rows = run_rows(c, seen, selection, owner, contracts.now())?
+    rows.run.status = .Queued
+    rows.run.queue_position = .Some(.Some(place))
+    rows.run.steer_when_ready_run_id = steer_when_ready.clone()
+    rows.run.modes = .Some(message_modes(c, seen.thread))
+    // After a restart nobody knows whether the provider read it, so the person decides.
+    let was_cut = c.steer_follow_up_of_run_id is .Some(_) && behind.status is .Cancelled
+    // It could start, but not with what it may do.
+    let is_too_wide = c.steer_follow_up_of_run_id is .None && !is_active(behind.status)
+    if was_cut || is_too_wide || (!released && queued.any({ r => r.queue_held ?? false })) { rows.run.queue_held = .Some(true) }
+    let about = about_run(rows.run)
+    let now = rows.now.clone()
+    plan.add(c.thread_id, about, now, .RunCreated(rows.run.clone()))?
+    if c.steer_follow_up_after_run_ordinal is .Some(_) {
+        for r in queued {
+            if queue_place(r) < place { continue }
+            plan.add(c.thread_id, about_run(r), now, .RunUpdated(contracts.Run { queue_position: .Some(.Some(queue_place(r) + 1)), queue_held: if released { .Some(false) } else { r.queue_held }, ..r.clone() }))?
+        }
+    }
+    plan.add(c.thread_id, about, now, .RunAttemptCreated(rows.attempt))?
+    plan.add(c.thread_id, about, now, .NodeUpdated(rows.node))?
+    plan.add(c.thread_id, about, now, .CheckpointScopeCreated(rows.scope))?
+    plan.add(c.thread_id, about, now, .MessageUpdated(prompt_message(c, about, now)))?
+    if shown is .Some(i) && i.kind is .UserMessage(m) {
+        let base = contracts.TurnItemBase { run_id: about.run_id.clone(), node_id: about.node_id.clone(), provider_thread_id: .Some(owner.id.clone()), provider_turn_id: .None, status: .Pending, started_at: .None, completed_at: .None, updated_at: now.clone(), ..i.base.clone() }
+        plan.add(c.thread_id, about, now, .TurnItemUpdated(contracts.TurnItem { base, kind: .UserMessage(contracts.UserMessageItem { input_intent: .QueuedTurn, ..m.clone() }) }))?
+    }
+}
+
+/// Starts the next waiting run of a thread with nothing running. The caller holds the thread's lock.
+/// `ended`: the run whose end asks; one that failed by its provider holds what waits, or it would eat
+/// every message. .None: a person asks.
+fn start_next(thread_id: str, ended: Option<str>) needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, contracts.CommandError, contracts.AdapterError, std.os.Errno } {
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes, .ProviderThreads, .Messages, .CheckpointScopes, .TurnItems], contracts.RecordFilter { turn_item_types: .Some(["user_message", "error"]) })?
+    let gone = seen.thread.archived_at is .Some(_) || seen.thread.deleted_at is .Some(_)
+    if gone || seen.runs.any({ r => is_active(r.status) }) { return }
+    let .Some(run) = queued_in_order(seen.runs).find({ r => !(r.queue_held ?? false) }) else { return }
+    let now = contracts.now()
+    // It waits with no hold: once a turn there goes well, it follows by itself.
+    if limit_holds(seen, run.provider_instance_id, if ended is .Some(_) { .Some(now.clone()) } else { .None }) { return }
+    let plan = Plan.new()
+    if ended is .Some(id) && failed_by_provider(seen, id, run.provider_instance_id) {
+        for r in queued_in_order(seen.runs) { plan.add(thread_id, about_run(r), now, .RunUpdated(contracts.Run { queue_held: .Some(true), ..r.clone() }))? }
+        let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+        return
+    }
+    // The person is writing it again: it goes once they are done, as it says then.
+    if LiveRuns.being_edited(run.id) { return }
+    let wanted = run.modes ?? least_modes(seen.thread)
+    if wanted != set_modes(seen.thread) {
+        if !take_modes(seen, wanted)? {
+            // It waits for the person, and is not sent as something wider.
+            plan.add(thread_id, about_run(run), now, .RunUpdated(contracts.Run { queue_held: .Some(true), ..run.clone() }))?
+            let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+            return
+        }
+        return start_next(thread_id, ended)?
+    }
+    let .Some(message) = seen.messages.find({ m => m.id == run.user_message_id }) else { return }
+    let own: Option<contracts.ProviderThread> = match thread_named(seen, run.provider_thread_id) { .Some(t) if t.provider_instance_id == run.provider_instance_id => .Some(t), _ => .None }
+    let owner = match continued_thread(seen, run.provider_instance_id) {
+        .Some(t) => t,
+        .None => match own {
+            .Some(t) => t,
+            .None => {
+                let .Some(driver) = contracts.Adapters.driver(run.provider_instance_id) else { return }
+                new_provider_thread(contracts.pending_provider_thread_id(driver, (run.active_attempt_id ?? run.id).clone()), driver, run.provider_instance_id, thread_id, now)
+            },
+        },
+    }
+    let left = left_thread(seen, run.provider_instance_id)
+    let handoff: Option<contracts.ContextHandoff> = match left { .Some(from) => missed_context(seen, from, owner, run.id, now)?, .None => .None }
+    if handoff is .Some(h) { owner = with_handoff(owner, h) }
+
+    // Runs that started while it waited come before it, in the chat and in the checkpoints.
+    let ordinal = run.ordinal
+    let started = seen.runs.any({ r => !(r.status is .Queued) && r.ordinal > run.ordinal && seen.turn_items.any({ i => i.kind is .UserMessage(_) && i.base.run_id is .Some(id) && id == r.id }) })
+    if started { for r in seen.runs { ordinal = std.num.max(ordinal, r.ordinal + 1) } }
+    if owner.provider_session_id is .None { owner.provider_session_id = .Some(session_id_for(run.provider_instance_id, thread_id)?) }
+    if owner.first_run_ordinal is .None { owner.first_run_ordinal = .Some(ordinal) }
+    owner.last_run_ordinal = .Some(ordinal)
+    owner.updated_at = now.clone()
+    if !(owner.status is .Error) { owner.status = .NotLoaded }
+
+    if !same_selection(run.model_selection, seen.thread.model_selection) {
+        let thread = contracts.AppThread { model_selection: run.model_selection.clone(), provider_instance_id: run.provider_instance_id.clone(), updated_at: now.clone(), ..seen.thread.clone() }
+        let switches = run.provider_instance_id != seen.thread.provider_instance_id
+        plan.add(thread_id, about_instance(run.provider_instance_id), now, if switches { .ThreadProviderSwitched(thread) } else { .ThreadModelSelectionUpdated(thread) })?
+    }
+    let about = about_run(run)
+    // The thread may have moved between its worktree and the checkout meanwhile.
+    let cwd = (runtime_policy(seen.thread)?.cwd ?? "").clone()
+    let moved = !(run.provider_thread_id is .Some(id) && id == owner.id)
+    for s in seen.checkpoint_scopes { if s.run_id is .Some(id) && id == run.id && (moved || s.cwd != cwd) { plan.add(thread_id, about, now, .CheckpointScopeCreated(contracts.CheckpointScope { cwd: cwd.clone(), provider_thread_id: .Some(owner.id.clone()), ..s.clone() }))? } }
+    if moved {
+        for a in seen.attempts { if a.run_id == run.id { plan.add(thread_id, about, now, .RunAttemptUpdated(contracts.RunAttempt { provider_thread_id: owner.id.clone(), ..a.clone() }))? } }
+        for n in seen.nodes { if run.root_node_id is .Some(id) && id == n.id { plan.add(thread_id, about, now, .NodeUpdated(contracts.ExecutionNode { provider_thread_id: .Some(owner.id.clone()), ..n.clone() }))? } }
+    }
+    plan.add(thread_id, about_instance(run.provider_instance_id), now, .ProviderThreadUpdated(owner.clone()))?
+    let starting = contracts.Run { provider_thread_id: .Some(owner.id.clone()), ordinal, status: .Starting, queue_position: .Some(.None), modes: .None, started_at: .None, context_handoff_id: match handoff { .Some(h) => .Some(h.id.clone()), .None => .None }, ..run.clone() }
+    let shown = seen.turn_items.find({ i => i.kind is .UserMessage(m) && m.message_id == message.id })
+    let item = match shown {
+        .Some(i) => i,
+        .None => run_item(starting, contracts.user_turn_item_id(message.id), ordinal * 100, .Completed, .None, now, prompt_kind(message_again(message, "", .QueueAfterActive), .QueuedTurn, if handoff is .Some(_) { .None } else { model_switch(seen, run.model_selection) })?),
+    }
+    let base = contracts.TurnItemBase { provider_thread_id: .Some(owner.id.clone()), status: .Completed, started_at: .Some(now.clone()), completed_at: .Some(now.clone()), updated_at: now.clone(), ..item.base.clone() }
+    let command_id = "command:system:start-queued:${run.id}"
+    if left is .Some(from) {
+        if handoff is .Some(h) { plan_handoff(seen, from, starting, h, "Provider handoff", item.base.ordinal, now, mut plan)? }
+        plan_leave(command_id, from, thread_id, now, mut plan)?
+    }
+    plan.add(thread_id, about, now, .TurnItemUpdated(contracts.TurnItem { base, kind: item.kind.clone() }))?
+    plan.add(thread_id, about, now, .RunUpdated(starting))?
+    // A restart may put the run back in the queue, so each start is an effect of its own.
+    plan.leave(command_id, thread_id, ":${run.id}:${contracts.new_event_id()?}", .ProviderTurnStart(run.id.clone()))
+    let _ = contracts.Events.write(contracts.Write { events: plan.events, effects: plan.effects })?
+}
+
+/// Whether the run failed at that provider, for a reason another message would meet too.
+fn failed_by_provider(seen: contracts.ThreadProjection, run_id: str, instance_id: str) -> bool {
+    let failed = seen.runs.any({ r => r.id == run_id && r.status is .Failed && r.provider_instance_id == instance_id })
+    failed && seen.turn_items.any({ i => i.kind is .Error(e) && i.base.run_id is .Some(id) && id == run_id && !(e.failure.class is .ValidationError) })
+}
+
+/// The run that ran last. One not over yet counts as last; one taken back before it began never ran.
+fn last_executed(runs: Vec<contracts.Run>) -> Option<contracts.Run> {
+    let last: Option<contracts.Run> = .None
+    for r in runs {
+        if r.status is .Queued || (r.status is .Cancelled && r.started_at is .None) { continue }
+        let is_later = match last { .None => true, .Some(l) => ran_after(r, l) }
+        if is_later { last = .Some(r.clone()) }
+    }
+    last
+}
+
+/// Whether an account's usage limit keeps messages from it: its last run here ended on the limit, and
+/// nothing ran since. With `now` (a start nobody asked for), a run elsewhere lifts it only once the
+/// reset it named has passed.
+fn limit_holds(seen: contracts.ThreadProjection, instance_id: str, now: Option<str>) -> bool {
+    let .Some(run) = last_executed(seen.runs.filter({ r => r.provider_instance_id == instance_id })) else { return false }
+    if !(run.status is .Failed) { return false }
+    let last: Option<contracts.TurnItem> = .None
+    for i in seen.turn_items {
+        let is_its_end = i.kind is .Error(_) && i.base.status is .Failed && i.base.run_id is .Some(id) && id == run.id && i.base.node_id == run.root_node_id
+        let is_later = match last { .None => true, .Some(l) => i.base.updated_at > l.base.updated_at || (i.base.updated_at == l.base.updated_at && i.base.ordinal > l.base.ordinal) }
+        if is_its_end && is_later { last = .Some(i.clone()) }
+    }
+    let .Some(item) = last else { return false }
+    let .Error(e) = item.kind else { return false }
+    if !(e.failure.class is .UsageLimit) { return false }
+    if last_executed(seen.runs) is .Some(latest) && latest.id == run.id { return true }
+    let .Some(now) = now else { return false }
+    let resets_at = (e.failure.reset_at ?? .None) ?? ""
+    resets_at > now
+}

@@ -1,0 +1,89 @@
+/// That something changed, for as many as wait for it: each knows by the count what it has seen. Nobody looks again
+/// and again, so a program nothing happens in sleeps.
+namespace intra
+
+priv linear struct Told { count: u64, over: bool, next: std.sync.Shared<std.sync.WaitFlag>, sleepers: Vec<std.sys.Waker> }
+
+pub struct News { priv told: std.sync.Shared<std.sync.Mutex<Told>> }
+
+pub fn News.new() -> News { News { told: std.sync.Shared.new_mutex(Told { count: 0, over: false, next: std.sync.Shared.new(std.sync.WaitFlag.new()), sleepers: Vec.new_linear() }) } }
+
+/// Another hold of the same.
+pub fn News.share(news: News) -> News { News { told: news.told.share() } }
+
+pub fn News.release(move news: News) {
+    let News { told } = move news
+    std.sync.Shared.release_mutex_with(move told) { move last =>
+        let Told { next, sleepers, .. } = move last
+        drop_flag(move next)
+        Vec.drain_with(move sleepers) { move one => std.sys.Waker.release(move one) }
+    }
+}
+
+/// Something changed.
+pub fn News.tell(news: News) {
+    news.told.with_mutex { mut now =>
+        now.count += 1
+        now.wake()
+    }
+}
+
+/// Nobody waits any longer.
+pub fn News.close(news: News) {
+    news.told.with_mutex { mut now =>
+        now.over = true
+        now.wake()
+    }
+}
+
+pub fn News.count(news: News) -> u64 { news.told.with_mutex { mut now => now.count } }
+pub fn News.is_over(news: News) -> bool { news.told.with_mutex { mut now => now.over } }
+
+/// Waits until more than `seen` was told, `limit_ns` at most. False: nothing was, or it is over.
+pub fn News.wait(news: News, seen: u64, limit_ns: u64) -> bool {
+    let (past, over, next) = news.told.with_mutex { mut now => (now.count > seen, now.over, now.next.share()) }
+    defer drop_flag(move next)
+    if past || over { return past }
+    let _ = next.with { flag => flag.wait_timeout(limit_ns) }
+    news.count() > seen
+}
+
+/// Wakes `waker` once, when more than `seen` was told. False: it was already, or it is over, and nothing will.
+pub fn News.wakes(news: News, seen: u64, waker: std.sys.Waker) -> bool {
+    news.told.with_mutex { mut now =>
+        let waits = now.count <= seen && !now.over
+        if waits { now.sleepers.push_linear(waker.share()) }
+        waits
+    }
+}
+
+/// Waits until more than `seen` was told, for as long as `reader` listens. False: it left, or it is over.
+pub fn News.wait_for(news: News, seen: u64, reader: Listener) -> bool needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { _ => return false }
+    let _ = try {
+        let waker = poller.waker(std.sys.Token { raw: TOLD })?
+        defer std.sys.Waker.release(move waker)
+        reader.hear_end(mut poller, READER)?
+        let events: Vec<std.sys.PollEvent> = []
+        if news.wakes(seen, waker) { let _ = std.sys.Poll.wait(mut poller, mut events, .None)? }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    news.count() > seen && !news.is_over()
+}
+priv const TOLD: u64 = 1
+priv const READER: u64 = 2
+
+/// Wakes everyone who waits, and has the next ones wait on a new flag.
+priv fn Told.wake(mut now: Told) {
+    let old = std.mem.replace(mut now.next, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    old.with { flag => flag.notify_all() }
+    drop_flag(move old)
+    Vec.drain_with(std.mem.replace(mut now.sleepers, Vec.new_linear())) { move one =>
+        one.wake()
+        std.sys.Waker.release(move one)
+    }
+}
+
+priv fn drop_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move last => std.sync.WaitFlag.close(move last) }
+}

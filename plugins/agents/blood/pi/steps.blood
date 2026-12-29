@@ -1,0 +1,139 @@
+/// What the driver changes of a session, each one a step under the lock.
+namespace pi
+
+enum Step {
+    Opened { row: contracts.ProviderSession },
+    View,
+    /// The thread this process has open, as the core last got it.
+    Thread { thread: contracts.ProviderThread },
+    /// What a process just started, or a session just switched to, says of itself.
+    Registered { state: std.json.Value, models: std.json.Value, entries: std.json.Value },
+    /// What Pi runs on now, which an extension may have moved.
+    Confirm { state: std.json.Value },
+    Chose { model: Option<str>, thinking: Option<str>, window: Option<u64> },
+    Named { name: str },
+    StartTurn { input: contracts.AdapterTurnInput, payload: Payload },
+    Steer { turn: str, message_id: str, payload: Payload },
+    /// Stop was pressed. `ends`: the process goes too.
+    Stopping { turn: str, ends: bool },
+    Stopped { state: Reply, entries: Reply },
+    Respond { input: contracts.AdapterRuntimeRequestResponseInput },
+}
+
+enum Stepped {
+    Done,
+    Flag { on: bool },
+    View { view: View },
+}
+
+/// What is known of a session, for the driver to decide what to ask next.
+struct View {
+    instance_id: str,
+    cwd: str,
+    running: bool,
+    thread: Option<contracts.ProviderThread>,
+    turn: Option<str>,
+    settle_when_idle: bool,
+    models: Vec<Listed>,
+    baseline_model: Option<(str, str)>,
+    applied_model: Option<str>,
+    applied_thinking: Option<str>,
+    applied_name: Option<str>,
+    context_window: Option<u64>,
+    /// The last entry we know of.
+    since: Option<str>,
+}
+
+fn Session.view(s: Session, running: bool) -> View {
+    let view = View {
+        instance_id: s.instance_id.clone(), cwd: s.cwd.clone(), running, thread: s.thread.clone(), turn: .None,
+        settle_when_idle: false, models: s.models.clone(), baseline_model: s.baseline_model.clone(),
+        applied_model: s.applied_model.clone(), applied_thinking: s.applied_thinking.clone(), applied_name: s.applied_name.clone(), context_window: s.context_window,
+        since: if s.leaf_stale { .None } else { s.last_leaf.clone() },
+    }
+    if s.turn is .Some(turn) {
+        view.turn = .Some(turn.id.clone())
+        view.settle_when_idle = turn.settle_when_idle
+    }
+    view
+}
+
+fn Session.step(mut s: Session, step: Step, running: bool) -> Stepped {
+    match step {
+        .Opened { row } => { s.row = .Some(row.clone()); .Done },
+        .View => .View { view: s.view(running) },
+        .Thread { thread } => { s.thread = .Some(thread.clone()); .Done },
+        .Registered { state, models, entries } => { s.registered(state, models, entries); .Done },
+        .Confirm { state } => { s.confirm(state); .Done },
+        .Chose { model, thinking, window } => {
+            s.applied_model = model.clone()
+            s.applied_thinking = thinking.clone()
+            s.context_window = window
+            .Done
+        },
+        .Named { name } => { s.applied_name = .Some(name.clone()); .Done },
+        .StartTurn { input, payload } => .Flag { on: s.start_turn(input, payload) },
+        .Steer { turn, message_id, payload } => {
+            let open = match s.turn { .Some(current) => current.id == turn && !current.ending && !current.stopping, .None => false }
+            if open { s.send(payload, .Steer, move Option<str>.Some(message_id.clone())) }
+            .Flag { on: open }
+        },
+        .Stopping { turn, ends } => {
+            let .Some(current) = s.turn.clone() else { return .Flag { on: false } }
+            if current.id != turn { return .Flag { on: false } }
+            current.interrupted = true
+            current.stopping = ends
+            s.turn = .Some(current)
+            .Flag { on: true }
+        },
+        .Stopped { state, entries } => {
+            if state is .Result { data } { s.adopt(data) }
+            let leaf = s.walk(entries)
+            // Said while the turn's run is still on: the core keeps nothing of a session after it.
+            if s.row is .Some(row) {
+                let stopped = row.clone()
+                stopped.status = .Stopped
+                stopped.updated_at = s.now.clone()
+                s.tell(.ProviderSessionUpdated { driver: DRIVER, provider_session: stopped })
+            }
+            s.end_turn(.Interrupted, .None, .None, leaf)
+            .Done
+        },
+        .Respond { input } => .Flag { on: s.respond(input) },
+    }
+}
+
+fn Session.is_over(s: Session, key: str) -> bool {
+    if key == "settled" { return s.quiet }
+    match s.turn { .Some(turn) => key != "turn:${turn.id}", .None => true }
+}
+
+fn Session.registered(mut s: Session, state: std.json.Value, models: std.json.Value, entries: std.json.Value) {
+    let current = in_it(state, "model")
+    let provider = text_in(current, "provider")
+    let id = text_in(current, "id")
+    s.baseline_model = if provider is .Some(p) && id is .Some(m) { .Some((p.clone(), m.clone())) } else { .None }
+    s.baseline_thinking = text_in(state, "thinkingLevel")
+    s.context_window = count_in(current, "contextWindow")
+    s.applied_model = .None
+    s.applied_thinking = .None
+    s.applied_name = .None
+    s.last_leaf = text_in(entries, "leafId")
+    s.leaf_stale = !in_it(entries, "entries").is_array()
+    s.models = []
+    for one in items_in(models, "models") {
+        if text_in(one, "provider") is .Some(p) && text_in(one, "id") is .Some(m) { s.models.push(Listed { provider: p.clone(), id: m.clone(), window: count_in(one, "contextWindow") }) }
+    }
+}
+
+/// A choice Pi no longer runs on is made again.
+fn Session.confirm(mut s: Session, state: std.json.Value) {
+    let current = in_it(state, "model")
+    let running: Option<str> = if text_in(current, "provider") is .Some(p) && text_in(current, "id") is .Some(m) { .Some("$p/$m") } else { .None }
+    let wanted = match s.applied_model {
+        .Some(slug) => if slug == "default" { match s.baseline_model { .Some(one) => Option<str>.Some("${one.0}/${one.1}"), .None => Option<str>.None } } else { Option<str>.Some(slug.clone()) },
+        .None => Option<str>.None,
+    }
+    if wanted is .Some(slug) && running != .Some(slug.clone()) { s.applied_model = .None }
+    if s.applied_thinking is .Some(level) && text_in(state, "thinkingLevel") != .Some(level.clone()) { s.applied_thinking = .None }
+}

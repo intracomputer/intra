@@ -1,0 +1,193 @@
+/// Task folders: work on a project of several repositories happens in a folder laid out like it. The
+/// picked repositories are worktrees there; everything else links to the original. Removal takes
+/// worktrees and links only, and never follows a link.
+namespace program
+
+/// Task folders are changed one at a time.
+const TASKS: str = "task folders"
+
+/// Makes the task folder, or gives one already made a worktree of each repository it lacks.
+fn add_task(project: str, root: str, branch: str, picked: Vec<str>) needs { Tools } fails { intra.Refusal } {
+    take_turn(TASKS)?
+    defer Turns.leave(TASKS)
+    // A removed one keeps its record.
+    let made: Option<Task> = if is_there(root) { Task.at(root)? } else { .None }
+    let new = made.is_none()
+    let task = made ?? Task { root: root.clone(), project_root: project.clone(), branch: branch.clone(), repositories: [] }
+    if task.project_root != project || task.branch != branch { fail intra.bad_input("$root holds other work") }
+    if new && is_there(root) { fail intra.bad_input("$root already exists") }
+    if new && under(root, project).is_some() { fail intra.bad_input("$root is inside the project") }
+    let more: Vec<str> = []
+    for name in picked {
+        let one = repository_at(project, name)?
+        if task.repositories.contains(one) || more.contains(one) { continue }
+        if is_nested(one, task.repositories) || is_nested(one, more) { fail intra.bad_input("$one is inside or around another picked repository") }
+        more.push(one)
+    }
+    if new {
+        try { link_folder(project, root, "", more)? } catch {
+            error => {
+                let _ = drop_links(root)?
+                fail unreadable(error)
+            },
+        }
+        // Recorded before the worktrees are made, so an interrupted start can still be removed.
+        task.save()?
+    }
+    for one in more {
+        try { include(mut task, one, new)? } catch {
+            refusal => {
+                if new { discard_task(task)? }
+                fail refusal
+            },
+        }
+    }
+}
+
+fn is_nested(one: str, others: Vec<str>) -> bool {
+    for other in others { if under(one, other).is_some() || under(other, one).is_some() { return true } }
+    false
+}
+
+/// One more repository's worktree. A new folder was laid out with room for it already.
+fn include(mut task: Task, one: str, new: bool) needs { Tools } fails { intra.Refusal } {
+    let replaced: Option<str> = if new { .None } else { open_path(task, one)? }
+    task.repositories.push(one.clone())
+    try {
+        task.save()?
+        let source = std.path.join(task.project_root, one)
+        let _ = make(open_repo(source)?, Wanted { source, dest: std.path.join(task.root, one), branch: task.branch.clone() })?
+    } catch {
+        refusal => {
+            if !new {
+                task.repositories.retain { other => other != one }
+                if replaced is .Some(link) {
+                    let _ = drop_links(link)?
+                    std.sys.Fs.symlink(std.path.join(task.project_root, under(link, task.root) ?? ""), link) catch { error => fail unreadable(error) }
+                }
+                task.save()?
+            }
+            fail refusal
+        },
+    }
+}
+
+/// Takes back a folder that never reached anyone: nothing in it is anybody's work yet.
+fn discard_task(task: Task) needs { Tools } fails { intra.Refusal } {
+    for one in task.repositories { if Worktree.at(std.path.join(task.root, one))? is .Some(made) { discard(made)? } }
+    clear_task(task)?
+    task.forget()?
+}
+
+/// Removes its worktrees, then its links: all or none, or who comes back to it finds a repository missing.
+/// The record stays, so that it can be made once more.
+fn remove_task(task: Task) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    take_turn(TASKS)?
+    defer Turns.leave(TASKS)
+    for one in task.repositories {
+        if Worktree.at(std.path.join(task.root, one))? is .Some(made) {
+            if would_keep(made)? is .Some(reason) { return .Some(reason.clone()) }
+        }
+    }
+    let kept: Option<str> = .None
+    for one in task.repositories {
+        if Worktree.at(std.path.join(task.root, one))? is .Some(made) {
+            if take_away(made)? is .Some(reason) { kept = .Some(reason.clone()) }
+        }
+    }
+    if kept.is_none() { clear_task(task)? }
+    kept
+}
+
+fn clear_task(task: Task) needs { Tools } fails { intra.Refusal } {
+    take_file(std.path.join(task.root, MARKER))?
+    let _ = drop_links(task.root)?
+}
+
+/// Lays a removed task folder out once more, with each worktree it had.
+fn add_task_again(task: Task) needs { Tools } fails { intra.Refusal } {
+    take_turn(TASKS)?
+    defer Turns.leave(TASKS)
+    if !is_there(std.path.join(task.root, MARKER)) {
+        link_folder(task.project_root, task.root, "", task.repositories) catch { error => fail unreadable(error) }
+        task.save()?
+    }
+    for one in task.repositories {
+        let dest = std.path.join(task.root, one)
+        let unknown = Worktree { dest: dest.clone(), source: std.path.join(task.project_root, one), branch: task.branch.clone(), base: "", pending: false }
+        let _ = make_again(Worktree.at(dest)? ?? unknown)?
+    }
+}
+
+/// A picked repository as a path inside the project: a repository of its own, really there.
+fn repository_at(project: str, name: str) -> str needs { Tools } fails { intra.Refusal } {
+    let parts = parts_of(name) ?? []
+    if parts.is_empty() { fail intra.bad_input("\"$name\" is not a path inside $project") }
+    let one = std.text.join(parts, "/")
+    let source = std.path.join(project, one)
+    if (try std.sys.Fs.resolve(source)).ok() != Option<str>.Some(source.clone()) { fail intra.bad_input("$name is not a folder of the project's own") }
+    if find_repo(source)? is .Some(repo) && repo.root == source && is_folder(std.path.join(source, ".git")) { return one }
+    fail intra.bad_input("$name is not a repository of its own")
+}
+
+fn leads_to(at: str, picked: Vec<str>) -> bool {
+    for one in picked { if under(one, at).is_some() { return true } }
+    false
+}
+
+/// Every entry links to the original, except the picked repositories, and the folders that lead to
+/// one, which are real so a worktree can sit in them.
+fn link_folder(source: str, target: str, at: str, picked: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(target)?
+    for entry in std.sys.Fs.list(if at.is_empty() { source } else { std.path.join(source, at) })? {
+        let here = if at.is_empty() { entry.name.clone() } else { "$at/${entry.name}" }
+        if entry.name == ".git" || entry.name == MARKER || picked.contains(here) { continue }
+        let link = std.path.join(target, entry.name)
+        if leads_to(here, picked) { link_folder(source, link, here, picked)? } else if !is_there(link) { std.sys.Fs.symlink(std.path.join(source, here), link)? }
+    }
+}
+
+/// Makes room for a worktree at `one` in a folder already laid out: a link on the way becomes a real
+/// folder linking its other entries. Answers the link replaced, to put it back.
+fn open_path(task: Task, one: str) -> Option<str> needs { std.sys.Fs } fails { intra.Refusal } {
+    let parts = one.split("/")
+    let walked = ""
+    for i in 0..parts.len() {
+        walked = if i == 0 { parts[0].clone() } else { "$walked/${parts[i]}" }
+        let last = i + 1 == parts.len()
+        let target = std.path.join(task.root, walked)
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(target)?.kind) } catch { error => if error.kind is .NotFound { .None } else { fail unreadable(error) } }
+        if kind is .Some(.Symlink) {
+            try {
+                if std.sys.Fs.read_link(target)? != std.path.join(task.project_root, walked) { fail intra.bad_input("$target holds something else") }
+                std.sys.Fs.remove(target)?
+                if !last { link_folder(task.project_root, target, walked, [one.clone()])? }
+            } catch {
+                std.sys.IoError { kind, path } => fail unreadable(std.sys.IoError { kind, path }),
+                intra.Refusal { code, message } => fail intra.Refusal { code, message },
+            }
+            return .Some(target)
+        }
+        if kind.is_some() && last { fail intra.bad_input("$target already holds files") }
+        if kind.is_none() && !last { std.sys.Fs.create_dir(target) catch { error => fail unreadable(error) } }
+    }
+    .None
+}
+
+fn drop_links(target: str) -> bool needs { intra.Disk, std.sys.Fs } fails { intra.Refusal } {
+    remove_links(target) catch { error => fail unreadable(error) }
+}
+
+/// Unlinks links and removes the folders that leaves empty; files and checkouts stay. True: gone.
+fn remove_links(target: str) -> bool needs { intra.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.lstat(target) catch { _ => return true }
+    if found.kind is .Symlink {
+        std.sys.Fs.remove(target)?
+        return true
+    }
+    if !(found.kind is .Dir) || is_there(std.path.join(target, ".git")) { return false }
+    let empty = true
+    for entry in std.sys.Fs.list(target)? { if !remove_links(std.path.join(target, entry.name))? { empty = false } }
+    // Asked of the disk, not of the look above: a file that came since stays.
+    empty && drop_empty(target)?
+}

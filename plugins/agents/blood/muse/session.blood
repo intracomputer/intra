@@ -1,0 +1,189 @@
+/// What is known of one host and the session it serves. Every function here is one step: it changes
+/// the session and leaves the lines to write and the events to tell in it.
+namespace muse
+
+const DRIVER: str = "muse"
+
+/// An item as far as it is known: its latest revision, with what the deltas added to it.
+struct Item {
+    id: str,
+    kind: str,
+    revision: i64,
+    status: str,
+    said: std.json.Value,
+    text: str,
+    summary: Vec<str>,
+    output: str,
+    /// Changed by a delta, and not told yet.
+    dirty: bool = false,
+    /// A command whose viewers hold the output so far.
+    streamed: bool = false,
+}
+
+/// Where a row stands in its turn.
+struct Place { key: str, ordinal: u64, started_at: str }
+
+struct Retry { method: str, native: str, attempt: u64, most: u64, delay_ms: u64, cause: str, code: str, running: bool }
+
+/// The run's turn, or one that ended and whose background work goes on.
+struct Turn {
+    native: str,
+    input: contracts.AdapterTurnInput,
+    row: contracts.ProviderTurn,
+    joined: Vec<str> = [],
+    items: Vec<Item> = [],
+    places: Vec<Place> = [],
+    next_ordinal: u64,
+    retries: Vec<Retry> = [],
+    /// Requests Muse settled, so that a late word of one is not asked again.
+    settled: Vec<str> = [],
+    todo_plan: Option<str> = .None,
+    compact: bool = false,
+    interrupting: bool = false,
+    over: bool = false,
+}
+
+/// A subagent's chat: its prompt and its result are all Muse lets us read of it.
+struct Child { item: str, app: contracts.AppThread, root: str, status: contracts.TurnItemStatus, result: str = "" }
+
+/// Muse began a turn by itself: what it says is kept until the run for it starts.
+struct Wake { native: str, events: Vec<std.json.Value> }
+
+struct Session {
+    id: str,
+    instance_id: str,
+    /// The thread of the app and Muse's session id, once there are.
+    thread_id: str = "",
+    native: str = "",
+    thread: Option<contracts.ProviderThread> = .None,
+    row: contracts.ProviderSession,
+    mode: contracts.RuntimeMode,
+    /// Its host was started, and whether that takes MCP servers.
+    host: Option<bool> = .None,
+    /// The moment of the step under way, as it is stored and in ms.
+    now: str = "",
+    now_ms: i64 = 0,
+    /// Requests are numbered from 1.
+    asked: u64 = 0,
+    lines: Vec<str> = [],
+    told: Vec<contracts.SessionSaid> = [],
+    over: Vec<str> = [],
+    /// The run's turn, by Muse's id of it; and every turn still looked after.
+    active: str = "",
+    turns: Vec<Turn> = [],
+    /// The run and root node of the latest turn.
+    last_run: Option<(str, str)> = .None,
+    last: Option<contracts.ProviderTurn> = .None,
+    pending: Vec<Pending> = [],
+    /// Items that run past their turn, and the turn of each.
+    watched: Vec<(str, str)> = [],
+    children: Vec<Child> = [],
+    /// When each agent ended and what it is called: Muse says the workflow's children again and again.
+    ends: Vec<(str, str)> = [],
+    titles: Vec<(str, str)> = [],
+    wake: Option<Wake> = .None,
+    finished: Vec<contracts.BackgroundWorkReport> = [],
+    /// Approvals we answered for the person, by our request's number.
+    auto: Vec<(u64, str)> = [],
+    /// When the streamed text is told next.
+    flush_at: i64 = NEVER,
+    closing: bool = false,
+    /// It only answers a question of ours: the core never hears of it, and it may do nothing.
+    apart: bool = false,
+    /// What an apart turn answered.
+    answer: str = "",
+    /// When its process is killed if it hasn't ended by then.
+    kill_at: Option<i64> = .None,
+}
+
+const FLUSH_MS: i64 = 50
+
+fn Session.tell(mut s: Session, move said: contracts.AdapterEvent) { s.told.push(.Event { event: said }) }
+
+/// A request without a command id. Its number.
+fn Session.ask(mut s: Session, method: str, params: Obj) -> u64 {
+    s.asked += 1
+    s.lines.push("{\"jsonrpc\":\"2.0\",\"id\":${s.asked},\"method\":${std.json.encode(method)},\"params\":${params.done()}}\n")
+    s.asked
+}
+
+fn Session.answer_rpc(mut s: Session, id: str, result: str) { s.lines.push("{\"jsonrpc\":\"2.0\",\"id\":$id,$result}\n") }
+
+/// The session's own id first, when it has one.
+fn Session.params(s: Session) -> Obj {
+    let params = Obj {}
+    if !s.native.is_empty() { params.put("sessionId", s.native) }
+    params
+}
+
+fn Session.turn_at(s: Session, native: str) -> Option<u64> { s.turns.find_index { turn => turn.native == native } }
+
+fn Session.live(s: Session) -> Option<u64> { if s.active.is_empty() { .None } else { s.turn_at(s.active) } }
+
+fn Session.due(s: Session) -> i64 {
+    let due = s.kill_at ?? NEVER
+    if s.flush_at < due { s.flush_at } else { due }
+}
+
+fn Session.wake_up(mut s: Session) {
+    if s.flush_at > s.now_ms { return }
+    s.flush_at = NEVER
+    let .Some(t) = s.live() else { return }
+    s.flush(t)
+}
+
+fn Session.flush(mut s: Session, t: u64) {
+    for i in 0..s.turns[t].items.len() {
+        if !s.turns[t].items[i].dirty { continue }
+        s.turns[t].items[i].dirty = false
+        s.publish(t, i, .None)
+    }
+}
+
+fn Session.set_status(mut s: Session, status: contracts.ProviderSessionStatus, error: Option<str>) {
+    s.row.status = status
+    s.row.last_error = match error { .Some(words) => .Some(contracts.provider_failure(.Some(words.clone()), .None, .Unknown, .None, .None).message), .None => .None }
+    s.row.updated_at = s.now.clone()
+    let provider_session = s.row.clone()
+    s.tell(.ProviderSessionUpdated { driver: DRIVER, provider_session })
+}
+
+fn Session.tell_thread(mut s: Session) {
+    let .Some(thread) = s.thread.clone() else { return }
+    let provider_thread = thread.clone()
+    provider_thread.updated_at = s.now.clone()
+    s.thread = .Some(provider_thread.clone())
+    s.tell(.ProviderThreadUpdated { driver: DRIVER, provider_thread, pending_background_work: .None, session_scoped: .None, retained_native_turn_ids: .None })
+}
+
+/// The host broke: its turn fails, and so does all it still ran.
+fn Session.fail(mut s: Session, words: str) {
+    if s.closing { return }
+    s.closing = true
+    s.wake = .None
+    if s.live() is .Some(t) {
+        s.finish(t, .Failed, .Some(words.clone()), true, .None)
+    } else {
+        if s.thread is .Some(thread) { let next = thread.clone(); next.status = .Error; s.thread = .Some(next) }
+        s.tell_thread()
+        s.set_status(.Error, .Some(words.clone()))
+    }
+    s.settle_watched(.Failed)
+    s.told.push(.Failed { error: contracts.AdapterError { driver: DRIVER, fault: .EventStream { provider_session_id: s.id.clone(), detached_thread_id: .None, raised_by_us: false }, cause: .Some(words.clone()) } })
+    s.answer_waiters()
+}
+
+fn Session.answer_waiters(mut s: Session) {
+    for turn in s.turns { s.over.push("turn:${turn.native}") }
+}
+
+/// We end it.
+fn Session.close(mut s: Session) {
+    if !s.closing {
+        s.closing = true
+        if s.live() is .Some(t) { s.finish(t, .Cancelled, .Some("Muse session closed"), true, .None) }
+        s.settle_watched(.Cancelled)
+        s.answer_waiters()
+    }
+    s.kill_at = .Some(s.now_ms + 5_000)
+}

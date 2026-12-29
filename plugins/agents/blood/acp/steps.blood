@@ -1,0 +1,144 @@
+/// What the driver does to a session, one step at a time.
+namespace acp
+
+pub enum Step {
+    /// What it said when greeted.
+    Greeted { hello: std.json.Value },
+    /// It has the chat, with these settings.
+    Loaded { native: str, said: std.json.Value },
+    /// A setting was changed.
+    Set { options: Vec<std.json.Value>, since: u64 },
+    /// `before`: the mode it was in, when it was only put in this one to plan.
+    ModeSet { mode: str, before: Option<str> },
+    /// Its model, for one that tells its models the older way.
+    ModelSet { model: str },
+    /// The model this process was told, for one that is always told it.
+    ModelSent { model: str },
+    Settings,
+    /// Finds what of these the model hasn't been told, and marks it as told.
+    /// No guide: only the notes are looked at.
+    Guide { guide: Option<str>, notes: Vec<(str, str)> },
+    Steer { input: contracts.AdapterSteerInput, prompt: str },
+    Interrupt { input: contracts.AdapterInterruptInput },
+    /// Ends a turn the agent did not end.
+    Cut { turn: str },
+    /// Which instance it is of, its greeting and its chat.
+    Look,
+    Busy,
+    /// Whether anything of it goes on, in a turn or not.
+    Working,
+    /// Begins a turn for what it said by itself, or lets go of that.
+    Woken { input: contracts.AdapterTurnInput },
+    DropWake,
+    /// What its own files said.
+    Beside { chat: str, news: u64, beside: Beside },
+    /// What one apart answered.
+    Words,
+    /// The answers to what it asked, by the request's id.
+    Reply { rpc: str, result: str },
+    Decide { rpc: str, request: std.json.Value, allowed: bool },
+    Leave { rpc: str, request: std.json.Value, card: Card },
+    Choose { rpc: str, item: str, questions: Vec<contracts.UserInputQuestion>, kind: QuestionKind },
+    Served { rpc: str, path: str, content: Option<str>, trouble: Option<Trouble> },
+    /// The person's answer.
+    Respond { input: contracts.AdapterRuntimeRequestResponseInput },
+}
+
+pub enum Stepped {
+    Done,
+    Refused { reason: str },
+    /// It waits for the person.
+    Declined,
+    /// The turn being stopped.
+    Turn { native: str },
+    Settings { settings: Settings },
+    Untold { guide: str, notes: Vec<(str, str)> },
+    Seen { instance_id: str, native: str, hello: std.json.Value },
+    Flag { on: bool },
+    /// `strayed`: it did more than answer.
+    Words { text: str, strayed: bool },
+}
+
+fn Session.step(mut s: Session, step: Step) -> Stepped {
+    match step {
+        .Greeted { hello } => { s.hello = hello.clone(); .Done },
+        .Loaded { native, said } => {
+            // Of another chat than before, the model knows nothing.
+            if s.native != native { s.guide = ""; s.notes = [] }
+            s.native = native.clone()
+            s.mode_told = false
+            s.model_sent = ""
+            s.mode_before = .None
+            s.settings_given(said)
+            .Done
+        },
+        .Set { options, since } => { if s.options_told == since && !options.is_empty() { s.options_given(options) }; .Done },
+        .ModeSet { mode, before } => { s.mode = mode.clone(); s.mode_told = true; s.mode_before = before.clone(); .Done },
+        .ModelSent { model } => { s.model_sent = model.clone(); .Done },
+        .ModelSet { model } => {
+            if s.options.find_index({ one => text_in(one, "id") == .Some(MODELS) }) is .Some(i) { s.options[i] = with(s.options[i], "currentValue", std.json.encode(model)) }
+            .Done
+        },
+        .Settings => .Settings { settings: Settings { native: s.native.clone(), options: s.options.clone(), told: s.options_told, modes: s.modes.clone(), mode: s.mode.clone(), mode_told: s.mode_told, mode_before: s.mode_before.clone(), model_sent: s.model_sent.clone() } },
+        .Guide { guide, notes } => {
+            let wanted = match guide { .Some(words) => words.clone(), .None => s.guide.clone() }
+            let untold = if s.guide == wanted { "" } else { wanted.clone() }
+            let fresh: Vec<(str, str)> = []
+            for note in notes { if !s.notes.contains(note) { fresh.push(note.clone()) } }
+            s.guide = wanted
+            for note in fresh {
+                s.notes = [old.clone() for old in s.notes if old.0 != note.0]
+                s.notes.push(note.clone())
+            }
+            .Untold { guide: untold, notes: fresh }
+        },
+        .Steer { input, prompt } => s.steer(input, prompt),
+        .Reply { rpc, result } => { s.answer(rpc, result); .Done },
+        // Leave found while the turn was stopped is no leave.
+        .Decide { rpc, request, allowed } => { s.answer(rpc, if s.can_ask() { chosen(if allowed { allowing(request) } else { option_id(request, "reject_once") }) } else { NO_LEAVE }); .Done },
+        .Leave { rpc, request, card } => { s.ask_leave(rpc, request, card); .Done },
+        .Choose { rpc, item, questions, kind } => { s.ask_choice(rpc, item, questions, kind); .Done },
+        .Served { rpc, path, content, trouble } => { s.served(rpc, path, content, trouble); .Done },
+        .Respond { input } => match s.respond(input) { .Some(reason) => .Refused { reason: reason.clone() }, .None => { s.still_here(); .Done } },
+        .Interrupt { input } => s.interrupt(input),
+        .Cut { turn } => {
+            if s.turns.len() > 0 && s.turns[0].native == turn { s.end_turn(0, .Interrupted, .None, .Null) }
+            .Done
+        },
+        // One whose chat is being closed takes nothing more.
+        .Look => if s.closing { .Refused { reason: "The session is closed." } } else { .Seen { instance_id: s.instance_id.clone(), native: s.native.clone(), hello: s.hello.clone() } },
+        .Busy => .Flag { on: s.turns.len() > 0 },
+        .Working => .Flag { on: s.turns.len() > 0 || !s.wake.frames.is_empty() || s.helpers_work() },
+        .Woken { input } => .Flag { on: s.begin_woken(input) },
+        .DropWake => { s.drop_wake(); .Done },
+        .Beside { chat, news, beside } => { s.beside_seen(chat, news, beside); .Done },
+        .Words => .Words { text: s.words.clone(), strayed: s.strayed },
+    }
+}
+
+fn Session.interrupt(mut s: Session, input: contracts.AdapterInterruptInput) -> Stepped {
+    if s.turns.is_empty() || s.turns[0].id != input.provider_turn_id {
+        if input.request_runtime_restart == .Some(true) { return .Done }
+        return .Refused { reason: "Provider turn ${input.provider_turn_id} is not active and cannot be interrupted." }
+    }
+    if s.turns[0].held {
+        // It answered already, so no word comes that it stopped.
+        s.say("session/cancel", "{\"sessionId\":${std.json.encode(s.native)}}")
+        let usage = s.turns[0].usage.clone()
+        s.end_turn(0, .Interrupted, .None, usage)
+        return .Done
+    }
+    if s.about.closes_on_stop && input.request_runtime_restart == .Some(true) { s.turns[0].closes = true }
+    if !s.turns[0].interrupting {
+        s.turns[0].interrupting = true
+        if s.about.stops_once_begun && !s.turns[0].worked { s.turns[0].stop_at = .Some(s.now_ms + BEGINS_MS) } else { s.stop_now() }
+        s.drop_questions()
+    }
+    .Turn { native: s.turns[0].native.clone() }
+}
+
+/// Leave for once before leave for good, which may outlast the chat.
+fn allowing(request: std.json.Value) -> Option<str> {
+    let once = option_id(request, "allow_once")
+    if once is .Some(_) { once } else { option_id(request, "allow_always") }
+}

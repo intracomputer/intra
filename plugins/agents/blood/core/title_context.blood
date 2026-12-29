@@ -1,0 +1,101 @@
+/// What was said in a chat, cut to what a small model needs to name it. T3's `formatThreadTitleContext`.
+namespace core
+
+priv const MOST_CONTEXT: i64 = 8_000
+priv const MOST_OF_ONE: i64 = 2_000
+priv const LEAST_OF_A_REQUEST: i64 = 160
+/// `contracts.title_prompt` looks for these words at the start.
+priv const EARLIER_CUT: str = "[Earlier content truncated]\n\n"
+priv const MIDDLE_CUT: str = "\n[Content truncated]\n"
+
+struct TitleContext { message: str, attachments: Vec<contracts.Attachment> }
+
+/// One message of the chat; `kept` is what is told of it, none when it had no room.
+struct Said { is_user: bool, prefix: str, contents: str, attachments: Vec<contracts.Attachment>, kept: Option<str> }
+
+fn units(text: str) -> i64 { contracts.utf16_len(text).to_i64() }
+
+/// The whole text, or its start and its end.
+fn cut_to(text: str, budget: i64) -> str {
+    if units(text) <= budget { return text.clone() }
+    let room = budget - units(MIDDLE_CUT)
+    if room <= 0 { return "" }
+    let head = (room + 1) / 2
+    "${contracts.first_units(text, head.to_u64())}$MIDDLE_CUT${contracts.last_units(text, (room - head).to_u64())}"
+}
+
+fn title_context(messages: Vec<contracts.ConversationMessage>) -> TitleContext {
+    let all: Vec<Said> = []
+    for m in messages {
+        if m.streaming || !(m.role is .User | .Assistant) { continue }
+        let is_user = m.role is .User
+        let text = m.text.trim()
+        // What the app itself wrote says nothing of the subject.
+        let is_notice = is_user && ((m.created_by is .Agent && m.creation_source is .Server) || (m.attachments.is_empty() && std.text.lower(text) == "/compact"))
+        if is_notice || (text.is_empty() && m.attachments.is_empty()) { continue }
+        let contents = text.clone()
+        if !m.attachments.is_empty() {
+            if !contents.is_empty() { contents.push("\n") }
+            contents.push("[Attachments: ${std.text.join([a.name.clone() for a in m.attachments], ", ")}]")
+        }
+        all.push(Said { is_user, prefix: if is_user { "USER:\n" } else { "ASSISTANT:\n" }, contents, attachments: m.attachments.clone(), kept: .None })
+    }
+
+    // The first request, then the later ones from the last, each its share, so a long run of detailed
+    // requests keeps its oldest; the answers get what is left.
+    let left = MOST_CONTEXT - units(EARLIER_CUT)
+    let first = all.find_index({ s => s.is_user })
+    if first is .Some(at) { keep(mut all[at], MOST_OF_ONE, mut left) }
+    let later = all.filter({ s => s.is_user && s.kept is .None }).len().to_i64()
+    let share = std.num.max(LEAST_OF_A_REQUEST, (left - 2_000) / std.num.max(1, later))
+    for back in 0..all.len() {
+        let at = all.len() - 1 - back
+        if all[at].is_user && !(first is .Some(f) && f == at) { keep(mut all[at], std.num.min(std.num.min(MOST_OF_ONE, share), left - 2_000), mut left) }
+    }
+    for back in 0..all.len() {
+        let at = all.len() - 1 - back
+        if !all[at].is_user { keep(mut all[at], MOST_OF_ONE, mut left) }
+    }
+    for users in [true, false] {
+        for back in 0..all.len() {
+            let at = all.len() - 1 - back
+            if all[at].is_user == users { keep_more(mut all[at], mut left) }
+        }
+    }
+
+    let parts: Vec<str> = []
+    let files: Vec<contracts.Attachment> = []
+    let is_cut = false
+    for s in all {
+        let .Some(kept) = s.kept else {
+            is_cut = true
+            continue
+        }
+        if kept != s.contents { is_cut = true }
+        parts.push("${s.prefix}$kept")
+        for a in s.attachments { files.push(a.clone()) }
+    }
+    let shown: Vec<contracts.Attachment> = []
+    if first is .Some(at) && !all[at].attachments.is_empty() { shown.push(all[at].attachments[0].clone()) }
+    let others = if shown.is_empty() { files } else { files.filter({ a => a.id != shown[0].id }) }
+    let most: u64 = if shown.is_empty() { 4 } else { 3 }
+    for i in (others.len() - std.num.min(most, others.len()))..others.len() { shown.push(others[i].clone()) }
+    TitleContext { message: "${if is_cut { EARLIER_CUT } else { "" }}${std.text.join(parts, "\n\n")}", attachments: shown }
+}
+
+fn keep(mut said: Said, budget: i64, mut left: i64) {
+    let most = std.num.min(budget, left) - units(said.prefix) - 2
+    if most <= units(MIDDLE_CUT) { return }
+    let kept = cut_to(said.contents, most)
+    left -= units(said.prefix) + units(kept) + 2
+    said.kept = .Some(kept)
+}
+
+/// Gives one that was cut the room nobody else took.
+fn keep_more(mut said: Said, mut left: i64) {
+    let .Some(was) = said.kept else { return }
+    if was == said.contents { return }
+    let kept = cut_to(said.contents, units(was) + left)
+    left -= units(kept) - units(was)
+    said.kept = .Some(kept)
+}

@@ -1,0 +1,250 @@
+/// The end of a text still arriving, read as what it is about to become, so no mark flashes as text
+/// and no block changes kind under the reader: an open `**bold` or `` `code `` is closed, a link still
+/// arriving is a link, a mark at the very end is held back until the next letter says what it is, and
+/// so is a line that may yet be a table's.
+namespace text
+
+/// Marks that opened something not closed yet: where, which, and how many.
+@derive(Copy)
+priv struct Mouth { at: u64, ch: u8, n: u64 }
+
+/// `src`, a stream's last block, as it should be read now.
+fn tail(move src: str) -> str {
+    let (from, end) = sentence_start(src, table_held(src))
+    if from == end { return src[0..end].clone() }
+    close(src, from, end)
+}
+
+/// Where the last line stops counting: before a `|` line that is not a table yet.
+priv fn table_held(src: [u8]) -> u64 {
+    let ended = src.len > 0 && src[src.len - 1] == '\n'
+    let stop = if ended { src.len - 1 } else { src.len }
+    let line = line_start(src, stop)
+    if !piped(src, line, stop) { return src.len }
+    if line == 0 { return 0 }
+    let above = line_start(src, line - 1)
+    if !piped(src, above, line - 1) { return line }
+    // Under one other `|` line: the row of dashes, which is held back with the head until it is done.
+    let head = above == 0 || !piped(src, line_start(src, above - 1), above - 1)
+    if head && !ended { return above }
+    src.len
+}
+
+@budget(max_heap_allocs: 0)
+priv fn line_start(s: [u8], end: u64) -> u64 {
+    let i = end
+    while i > 0 && s[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn piped(s: [u8], from: u64, end: u64) -> bool {
+    let i = from
+    while i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '>') { i += 1 }
+    i < end && s[i] == '|'
+}
+
+/// Where the words that go on at the end start: after the last blank line, and in a heading or a
+/// table on the last line. Both are the end when the words are code, or complete; marks at the end
+/// of code that may yet close it are left out.
+priv fn sentence_start(s: [u8], end: u64) -> (u64, u64) {
+    let from: u64 = 0
+    let fence: u8 = 0
+    let fence_n: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        let stop = line_end(s[0..end], at)
+        let i = at
+        while i < stop && (s[i] == ' ' || s[i] == '\t' || s[i] == '>') { i += 1 }
+        let n = if i < stop && (s[i] == '`' || s[i] == '~') { run_len(s[0..stop], i) } else { 0 }
+        if fence != 0 {
+            if n >= fence_n && s[i] == fence { fence = 0; from = stop }
+            else if stop == end && n > 0 && i + n == end && s[i] == fence { return (at, at) }
+        } else if n >= 3 {
+            fence = s[i]
+            fence_n = n
+        } else if i == stop {
+            from = if stop < end { stop + 1 } else { stop }
+        } else if s[i] == '#' || s[i] == '|' || starts_item(s, i, stop) {
+            from = at
+        }
+        at = stop + 1
+    }
+    if fence != 0 { (end, end) } else { (from, end) }
+}
+
+/// `- `, `* `, `+ ` or `1. `.
+@budget(max_heap_allocs: 0)
+priv fn starts_item(s: [u8], at: u64, end: u64) -> bool {
+    let i = at
+    while i < end && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    let mark = if i < end { s[i] } else { 0 }
+    let ok = if i > at { mark == '.' || mark == ')' } else { mark == '-' || mark == '*' || mark == '+' }
+    ok && i + 1 < end && s[i + 1] == ' '
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_len(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len && s[i] == s[at] { i += 1 }
+    i - at
+}
+
+@budget(max_heap_allocs: 0)
+priv fn space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == 0 }
+
+/// ASCII punctuation; a letter of another script never is.
+@budget(max_heap_allocs: 0)
+priv fn mark(b: u8) -> bool { b > 32 && b < 127 && !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') }
+
+/// `src[0..end]` with what is open in `src[from..end]` closed, and an undecided mark at the end left out.
+priv fn close(src: str, from: u64, end: u64) -> str {
+    let s = src[0..end]
+    let open: Vec<Mouth> = []
+    let cut = end
+    let code: Option<Mouth> = .None
+    let i = from
+    // A list's own mark, or a heading's, is not one of these.
+    while i < end && past_lead(s, from, i) { i += 1 }
+    while i < end {
+        let c = byte(s, i)
+        let before = if i > from { byte(s, i - 1) } else { 0 }
+        let starts = space(before) || mark(before)
+        if c == '\\' { i += 2; continue }
+        if c == '|' { if piped(s, from, end) { open.clear() }; i += 1; continue }
+        if c == '`' {
+            let n = run_len(s, i)
+            let shut = ticks(s, i + n, n)
+            if shut == end { code = .Some(Mouth { at: i, ch: c, n }); break }
+            i = shut + n
+            continue
+        }
+        if c == '!' && i + 1 == end && starts { cut = i; break }
+        if c == '[' && starts {
+            let at = if before == '!' { i - 1 } else { i }
+            open.push(Mouth { at, ch: c, n: i + 1 - at })
+            i += 1
+            continue
+        }
+        if c == ']' {
+            let at = last(open, '[')
+            if at == open.len() { i += 1; continue }
+            if i + 1 == end { cut = i; break }
+            if byte(s, i + 1) != '(' { open.truncate(at); i += 1; continue }
+            let shut = std.bytes.find_byte(s, i + 2, end, ')')
+            if shut < end { open.truncate(at); i = shut + 1; continue }
+            let was = open[at]
+            open.truncate(at)
+            open.push(Mouth { ch: if quoted(s, i + 2) { '"' } else { '(' }, ..was })
+            break
+        }
+        if (c == 'h' || c == 'w') && starts && address(s, i) { while i < end && !space(byte(s, i)) { i += 1 }; continue }
+        if c == '*' || c == '_' || c == '~' {
+            let n = run_len(s, i)
+            if i + n == end {
+                if starts || (!space(before) && last(open, c) < open.len()) { cut = i }
+                break
+            }
+            if c == '~' && n != 2 { i += n; continue }
+            let after = byte(s, i + n)
+            let opens = !space(after) && (!mark(after) || starts) && starts
+            let closes = !space(before) && (!mark(before) || space(after) || mark(after)) && !(c == '_' && !space(after) && !mark(after))
+            let left = n
+            while closes && left > 0 {
+                let at = last(open, c)
+                if at == open.len() { break }
+                let used = if open[at].n < left { open[at].n } else { left }
+                left -= used
+                let rest = open[at].n - used
+                if rest == 0 { open.truncate(at) } else { open.truncate(at + 1); open[at].n = rest }
+            }
+            if left > 0 && opens { open.push(Mouth { at: i + n - left, ch: c, n: left }) }
+            i += n
+            continue
+        }
+        i += 1
+    }
+    let shuts: str = ""
+    if code is .Some(m) {
+        let stop = cut
+        while stop > m.at + m.n && (byte(s, stop - 1) == '`' || space(byte(s, stop - 1))) { stop -= 1 }
+        if stop <= m.at + m.n { cut = m.at } else {
+            cut = stop
+            if byte(s, m.at + m.n) == ' ' { shuts.push(" ") }
+            for _ in 0..m.n { shuts.push("`") }
+        }
+    }
+    if shuts.len() == 0 {
+        // An opener with nothing after it yet goes too, and so does a `[x` that may be a task's box.
+        while open.len() > 0 {
+            let m = open[open.len() - 1]
+            let a = m.at + m.n
+            while a < cut && space(byte(s, a)) { a += 1 }
+            let boxed = m.ch == '[' && m.n == 1 && a + 1 == cut && (byte(s, a) == 'x' || byte(s, a) == 'X')
+            if a < cut && !boxed { break }
+            cut = m.at
+            open.truncate(open.len() - 1)
+        }
+    }
+    let k = open.len()
+    while k > 0 {
+        k -= 1
+        let m = open[k]
+        match m.ch {
+            '[' => shuts.push("]()")
+            '(' => shuts.push(")")
+            '"' => shuts.push("\")")
+            _ => { for _ in 0..m.n { shuts.push(if m.ch == '*' { "*" } else if m.ch == '_' { "_" } else { "~" }) } }
+        }
+    }
+    if shuts.len() == 0 { return s[0..cut].clone() }
+    while cut > from && space(byte(s, cut - 1)) { cut -= 1 }
+    "${s[0..cut]}$shuts"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn byte(s: [u8], i: u64) -> u8 { s[i] }
+
+/// Whether `i` is still in the marks a line starts with.
+@budget(max_heap_allocs: 0)
+priv fn past_lead(s: [u8], from: u64, i: u64) -> bool {
+    let c = s[i]
+    if c == ' ' || c == '>' || c == '#' || c == '\t' { return true }
+    (c == '-' || c == '+' || c == '*') && i + 1 < s.len && s[i + 1] == ' ' && !(i > from && mark(s[i - 1]) && s[i - 1] != '>')
+}
+
+/// The start of the next run of exactly `n` backticks, or the end.
+@budget(max_heap_allocs: 0)
+priv fn ticks(s: [u8], from: u64, n: u64) -> u64 {
+    let i = from
+    while i < s.len {
+        if s[i] != '`' { i += 1; continue }
+        let k = run_len(s, i)
+        if k == n { return i }
+        i += k
+    }
+    s.len
+}
+
+/// The last opener of this kind, or their count.
+@budget(max_heap_allocs: 0)
+priv fn last(open: Vec<Mouth>, ch: u8) -> u64 {
+    let i = open.len()
+    while i > 0 { i -= 1; if open[i].ch == ch { return i } }
+    open.len()
+}
+
+/// A link's title has opened its quote after its address.
+@budget(max_heap_allocs: 0)
+priv fn quoted(s: [u8], from: u64) -> bool {
+    let i = from
+    while i < s.len && !space(s[i]) { i += 1 }
+    while i < s.len && space(s[i]) { i += 1 }
+    i < s.len && s[i] == '"' && !(s.len > i + 1 && s[s.len - 1] == '"')
+}
+
+@budget(max_heap_allocs: 0)
+priv fn address(s: [u8], at: u64) -> bool {
+    let rest = s[at..s.len]
+    std.bytes.starts_with(rest, b"https://") || std.bytes.starts_with(rest, b"http://") || std.bytes.starts_with(rest, b"www.")
+}

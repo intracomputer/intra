@@ -1,0 +1,247 @@
+/// Names against what was typed: each path scored whole, plus twice its own name, best first.
+namespace program
+
+pub struct Hit { pub path: str, pub folder: bool, pub score: i64 }
+
+/// Searches of one list, the newest first: a letter typed stops the search for what was typed
+/// before it, which runs again once the newest is answered.
+pub struct Turns { newest: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64> }
+
+pub fn Turns.new() -> Turns { Turns { newest: std.sync.Atomic.new<u64>(0), answered: std.sync.Atomic.new<u64>(0) } }
+
+pub fn Turns.take(turns: Turns) -> u64 { turns.newest.fetch_add(1, .AcqRel) + 1 }
+
+pub fn Turns.over(turns: Turns, turn: u64) {
+    if turns.newest.load(.Acquire) == turn { turns.answered.store(turn, .Release) }
+}
+
+pub fn Turns.must_wait(turns: Turns, turn: u64) -> bool {
+    let newest = turns.newest.load(.Acquire)
+    newest > turn && turns.answered.load(.Acquire) < newest
+}
+
+@derive(Copy)
+priv struct Scored { at: u64, score: i64 }
+
+priv struct Word { term: fuzzy.Term, slot: fuzzy.AnchorSlot, fold: fuzzy.CaseFold, bytes: Vec<u8> }
+
+priv fn words_of(query: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for term in move fuzzy.parse_terms(query, fuzzy.QueryMode.Fuzzy) {
+        let bytes: Vec<u8> = std.bytes.of_str(term.text)
+        let fold = fuzzy.fold_of(fuzzy.CaseMode.Smart, bytes.view_of())
+        let slot = fuzzy.AnchorSlot.new(bytes.view_of(), fold)
+        out.push(Word { term: move term, slot, fold, bytes })
+    }
+    out
+}
+
+priv fn anchor_of(kind: fuzzy.TermKind) -> fuzzy.Anchor {
+    match kind {
+        .Prefix => .Prefix,
+        .Suffix => .Suffix,
+        .Whole => .Whole,
+        .Boundary => .Boundary,
+        _ => .Exact,
+    }
+}
+
+priv fn score(mut m: fuzzy.Matcher, words: Vec<Word>, line: [u8]) -> Option<i64> {
+    let sum: i64 = 0
+    for word in words {
+        let found = if word.term.kind is .Fuzzy {
+            m.score_only_folded(word.bytes.view_of(), line, word.fold)
+        } else {
+            m.anchored_score(word.slot, line, anchor_of(word.term.kind))
+        }
+        match found {
+            .Some(points) => {
+                if word.term.negate { return .None }
+                sum += points
+            },
+            .None => if !word.term.negate { return .None },
+        }
+    }
+    .Some(sum)
+}
+
+priv fn name_at(path: [u8]) -> u64 {
+    let at: u64 = path.len
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    at
+}
+
+/// What a search goes by.
+pub enum By {
+    Typed(str),
+    /// Nothing typed: files the branch's commits touched, then the newest written, then folders.
+    Recent { root: str, commits: Map<str, i64> },
+}
+
+priv fn score_typed(all: [Found], from: u64, to: u64, query: str, pictures: bool, mut scored: Vec<Scored>) {
+    let folded = std.text.lower(query) == query
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let words = words_of(query)
+    let plain = std.bytes.Bytes.new()
+    for i in from..to {
+        if pictures && !all[i].is_picture() { continue }
+        let line: [u8] = all[i].path
+        let .Some(whole) = score(mut m, words, line) else { continue }
+        let at = name_at(line)
+        let own = score(mut m, words, line[at..line.len]) ?? 0
+        if folded && std.text.lower(all[i].path) != all[i].path {
+            // fzf takes points off a letter whose case differs; a query in small letters asks for none.
+            plain.clear()
+            for b in line { plain.push_byte(std.text.ascii_lower(b)) }
+            let small: [u8] = plain.view_of()
+            whole = std.num.max<i64>(whole, score(mut m, words, small) ?? 0)
+            own = std.num.max<i64>(own, score(mut m, words, small[at..small.len]) ?? 0)
+        }
+        scored.push(Scored { at: i, score: whole + 2 * own })
+    }
+}
+
+priv fn score_recent(all: [Found], from: u64, to: u64, root: str, commits: Map<str, i64>, pictures: bool, mut scored: Vec<Scored>) needs { std.sys.Fs } {
+    for i in from..to {
+        if pictures && !all[i].is_picture() { continue }
+        let points: i64 = if all[i].id != 0 { -1 } else {
+            let written = try { std.sys.Fs.lstat("$root/${all[i].path}")?.modified.ns / 1_000_000_000 } catch { _ => 0 }
+            ((commits.get_cloned(all[i].path) ?? 0) << 48) + written
+        }
+        scored.push(Scored { at: i, score: points })
+    }
+}
+
+priv fn Found.is_picture(one: Found) -> bool { one.id == 0 && is_picture(one.path) }
+
+/// How many paths a worker scores before it looks whether a newer search came.
+priv const STEP: u64 = 256
+
+priv fn score_share(all: [Found], from: u64, to: u64, by: By, pictures: bool, turns: Turns, turn: u64) -> Vec<Scored> needs { std.sys.Fs } {
+    let scored: Vec<Scored> = []
+    let at = from
+    while at < to && !turns.must_wait(turn) {
+        let next = std.num.min<u64>(at + STEP, to)
+        match by {
+            .Typed(query) => score_typed(all, at, next, query, pictures, mut scored),
+            .Recent { root, commits } => score_recent(all, at, next, root, commits, pictures, mut scored),
+        }
+        at = next
+    }
+    scored
+}
+
+/// The best paths first, a shorter one before a longer one; `pictures`: of picture files alone. None: a newer search came.
+pub fn best(all: [Found], by: By, pictures: bool, limit: u64, turns: Turns, turn: u64) -> Option<Vec<Hit>> needs { std.tasks.Tasks, std.sys.Fs, std.os.Libc } {
+    let many = workers()
+    let share = all.len / many + 1
+    let parts: Vec<Vec<Scored>> = std.tasks.run_workers<Vec<Scored>>(many) { n =>
+        let from = std.num.min<u64>(n * share, all.len)
+        score_share(all, from, std.num.min<u64>(from + share, all.len), by, pictures, turns, turn)
+    }
+    if turns.must_wait(turn) { return .None }
+    let scored: Vec<Scored> = []
+    for part in move parts { scored.append_move(move part) }
+    scored.sort_unstable_by { a, b =>
+        if a.score != b.score { return b.score.cmp(a.score) }
+        let left: view str = all[a.at].path
+        let right: view str = all[b.at].path
+        if left.len() != right.len() { return left.len().cmp(right.len()) }
+        left.cmp(right)
+    }
+    scored.truncate(limit)
+    .Some([Hit { path: all[one.at].path.clone(), folder: all[one.at].id != 0, score: one.score } for one in scored])
+}
+
+/// How many of the branch's last 10 commits touched each file; a commit of over 50 files says nothing.
+pub fn commits_of(root: str) -> Map<str, i64> needs { git.Command } {
+    let counts: Map<str, i64> = Map.new()
+    let args: Vec<str> = ["log", "--no-merges", "-n", "50", "--name-only", "--relative", "--format=%x01", "HEAD"]
+    if fork_of(root) is .Some(fork) { args.push("^$fork") }
+    args.push("--")
+    args.push(".")
+    let log = git.asked(root, args) ?? ""
+    let taken: u64 = 0
+    for commit in log.split("\u{1}") {
+        let files = [line.clone() for line in commit.lines() if !line.is_empty()]
+        if files.is_empty() || files.len() > 50 || taken == 10 { continue }
+        taken += 1
+        for file in files { counts.insert(file.clone(), (counts.get_cloned(file) ?? 0) + 1) }
+    }
+    counts
+}
+
+/// Where the checked out branch left the main one; none on the main one itself.
+priv fn fork_of(root: str) -> Option<str> needs { git.Command } {
+    let names: Vec<str> = ["main", "master"]
+    if git.asked(root, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]) is .Some(remote) {
+        if remote.starts_with("origin/") { names = [remote[7..remote.len()].clone(), "main", "master"] }
+    }
+    for name in names {
+        let base = git.asked(root, ["rev-parse", "--verify", "-q", "origin/$name"]) ?? git.asked(root, ["rev-parse", "--verify", "-q", name.clone()]) ?? ""
+        if base.is_empty() { continue }
+        if git.asked(root, ["symbolic-ref", "--short", "-q", "HEAD"]) == Option<str>.Some(name.clone()) { return .None }
+        let fork = git.asked(root, ["merge-base", "HEAD", base])?
+        if git.asked(root, ["rev-parse", "HEAD"]) == Option<str>.Some(fork.clone()) { return .None }
+        return .Some(fork)
+    }
+    .None
+}
+
+/// `includeIgnored`: everything on disk with the query in it, as written.
+pub fn containing(all: Vec<Found>, query: str, limit: u64) -> Vec<Hit> {
+    let query = std.text.lower(query.trim())
+    let hits: Vec<Hit> = []
+    for one in all {
+        let path = std.text.lower(one.path)
+        let name = name_of(path)
+        let score: i64 = if name.starts_with(query) { 2 } else if name.contains(query) { 1 } else if path.contains(query) { 0 } else { continue }
+        hits.push(Hit { path: one.path.clone(), folder: one.id != 0, score })
+    }
+    hits.sort_unstable_by { a, b =>
+        if a.score != b.score { return b.score.cmp(a.score) }
+        if a.path.len() != b.path.len() { return a.path.len().cmp(b.path.len()) }
+        a.path.cmp(b.path)
+    }
+    hits.truncate(limit)
+    hits
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Match {
+    pub path: str,
+    pub name: str,
+    pub kind: str,
+    pub score: i64,
+    @std.Json(omit_empty: true)
+    pub target_kind: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Matches { pub matches: Vec<Match>, pub indexing: bool }
+
+/// What a path leads to when that is inside the folder; a read refuses any other.
+pub fn inside(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(under(root, path))?
+        if real != root && !real.starts_with("$root/") { return .None }
+        .Some(std.sys.Fs.stat(real)?)
+    } catch { _ => .None }
+}
+
+/// The hits as the contract shows them; what is gone, or a link out of the folder, is left out.
+pub fn matches_of(root: str, hits: Vec<Hit>) -> Vec<Match> needs { std.sys.Fs } {
+    let matches: Vec<Match> = []
+    for hit in hits {
+        let stat = try { std.sys.Fs.lstat(under(root, hit.path))? } catch { _ => continue }
+        let one = Match { path: hit.path.clone(), name: name_of(hit.path), kind: if hit.folder { "directory" } else { "file" }, score: hit.score }
+        if stat.kind is .Symlink {
+            let .Some(target) = inside(root, hit.path) else { continue }
+            one.kind = "symlink"
+            one.target_kind = .Some(if target.kind is .Dir { "directory" } else { "file" })
+        }
+        matches.push(one)
+    }
+    matches
+}

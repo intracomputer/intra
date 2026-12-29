@@ -1,0 +1,421 @@
+/// Edit a project: its name, its mark, and what new chats in it start with.
+/// Ported from plugins/code/house/h-project-edit.ts, ui/project-edit.tsx and ui/project-edit-defaults.tsx.
+namespace house
+
+const EDIT: str = "project-edit"
+const EDIT_NAME: str = "project-edit-name-input"
+const MODEL_LIST: str = "project-edit-default-list"
+const LEVEL_LIST: str = "project-edit-level-list"
+const PERMISSION_LIST: str = "project-edit-permission-list"
+const PICTURES: str = "project-image"
+/// The hub answers a search before it has walked the whole folder; asked again after this long.
+const WALKING_MS: u64 = 500
+const MOST_PICTURES: u64 = 100
+const IMAGE_MARK: f32 = 96.0
+const MARKS_WIDE: f32 = 344.0
+const KINDS: [(str, str); 3] = [("default", "Auto"), ("image", "Image"), ("icon", "Icon")]
+const PERMISSIONS: [(str, str); 6] = [("", "No default"), ("ask", "Ask first"), ("edits", "Auto-accept edits"), ("auto", "Auto"), ("full", "Full access"), ("plan", "Plan only")]
+const PROJECT_ICONS: [str; 24] = [
+    "code", "terminal", "fileCode", "gitBranch", "stack", "squares", "treeStructure", "puzzle", "globe", "home", "folder", "laptop"
+    "robot", "brain", "lightning", "sparkle", "star", "bookmark", "tag", "palette", "canvas", "pen", "chat", "shield"
+]
+
+@derive(kit.Takes)
+pub enum EditMsg {
+    /// The project of this folder.
+    Open(str)
+    Typed(ui.InputEvent)
+    Pasted(kit.Answer)
+    Kind(str)
+    Hue(str)
+    Glyph(str)
+    /// The pictures of the project, to pick one by typing.
+    Pictures
+    Find(kit.CommandDo)
+    FindPasted(kit.Answer)
+    /// What was found, for the number of the ask.
+    Found(str, kit.Answer)
+    FindAgain(u64)
+    /// Any picture on this Mac, and the one that was chosen.
+    Finder
+    Chosen(kit.Answer)
+    Menu(str)
+    /// A provider and its model; both "" for none.
+    DefaultModel(str, str)
+    DefaultLevel(str)
+    DefaultPermission(str)
+    Reveal
+    Revealed(kit.Answer)
+    /// The project goes out of the sidebar: `Side` does it.
+    Remove
+    Cancel
+    Save
+    Opened(kit.Answer)
+    Renamed(kit.Answer)
+    /// The look of the project in this folder is saved.
+    Stored(str, kit.Answer)
+}
+
+/// A look as it is written.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+struct SavedProject {
+    pub id: str
+    pub path: str
+    pub name: str
+    pub kind: str
+    pub hue: Option<u8>
+    pub icon: Option<str>
+    pub image: Option<str>
+    pub use_initial: bool
+    pub default_provider: Option<str>
+    pub default_model: Option<str>
+    pub default_level: Option<str>
+    pub default_permission: Option<str>
+    pub created_at: str
+    @std.Json(omit_empty: true)
+    pub worktree_repos: Option<Vec<str>>
+    pub opened: bool
+}
+
+/// The project as it is being edited.
+struct Draft {
+    path: str
+    kind: str
+    hue: Option<u8>
+    icon: str
+    image: str
+    use_initial: bool
+    provider: str
+    model: str
+    level: str
+    permission: str
+    unnamed: bool = false
+    saving: bool = false
+}
+
+@derive(std.Json)
+struct ChosenPicture { url: str = "" }
+
+struct ProjectEdit {
+    name: input.Input
+    find: kit.Command
+    /// The pictures found, by their paths in the project, and the number of the last ask: an older answer is dropped.
+    found: Vec<str> = []
+    seq: u64 = 0
+    looking: bool = false
+    wrong: str = ""
+    draft: Option<Draft> = .None
+    /// What is being written.
+    saved: Option<SavedProject> = .None
+}
+
+fn ProjectEdit.new() -> ProjectEdit { ProjectEdit { name: kit.line(""), find: kit.Command.new(PICTURES) } }
+
+impl kit.Pane<code.Shared, EditMsg> for ProjectEdit {
+    fn draw(c: ProjectEdit, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>) { () }
+
+    fn over(c: ProjectEdit, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>) {
+        if cx.open(EDIT) is .None { return }
+        let .Some(d) = c.draft else { return }
+        kit.dialog_told(mut v, cx, EDIT, "Edit project", .{ holds: true }, EditMsg.Cancel, { mut v =>
+            c.draw_head(s, cx, mut v, d)
+            kit.toggle_group(mut v, cx, "project-edit-kind", "", .Fill) { mut v =>
+                for k in KINDS { kit.segment(mut v, cx, "project-edit-kind-${k.0}", k.1, .{ on: d.kind == k.0, share: true }, .Kind(k.0.clone())) }
+            }
+            kit.labelled(mut v, cx, "project-edit-hue-row", "Color", .{}) { mut v =>
+                let hues: Vec<(str, ui.Color)> = []
+                for i in 0..6 { hues.push(("prism.$i", cx.theme.color(.Prism(i.to_u8())))) }
+                kit.swatch_picker(mut v, cx, "project-edit-hues", hues, "prism.${d.hue ?? code.hue_of(d.path)}", { h => EditMsg.Hue(h.clone()) })
+            }
+            kit.col(mut v, cx, "project-edit-panel", .{ gap: .S1_5 }) { mut v => c.draw_mark_panel(s, cx, mut v, d) }
+            draw_folder(cx, mut v, d)
+            draw_defaults(s, cx, mut v, d)
+        }) { mut v =>
+            kit.answer(mut v, cx, "project-edit-cancel", "Cancel", .{ variant: .Outline }, .Cancel)
+            kit.button(mut v, cx, "project-edit-save", if d.saving { "Saving…" } else { "Save" }, .{ disabled: d.saving }, .Save)
+        }
+        draw_lists(s, cx, mut v, d)
+        if cx.open(PICTURES) is .Some(_) {
+            let empty = if !c.wrong.is_empty() { c.wrong.clone() } else if c.find.field.text.trim().is_empty() { "No images in this project." } else { "No matching images." }
+            kit.palette(mut v, cx, "Choose project icon", c.find, c.pictures(d.path), .{ placeholder: "Search images…", empty, busy: if c.looking && c.found.is_empty() { "Looking for images…" } else { "" } }, EditMsg.Find)
+        }
+    }
+
+    fn on(mut c: ProjectEdit, mut s: code.Shared, msg: EditMsg, mut out: kit.Out<EditMsg>) {
+        match msg {
+            .Open(path) => c.open(s, path, mut out)
+            .Typed(e) => {
+                let was = c.name.text.clone()
+                if kit.typed(mut c.name, e, mut out, EditMsg.Pasted) { out.send(.Save) }
+                if c.name.text != was { c.change({ mut d => d.unnamed = false }) }
+            }
+            .Pasted(a) => kit.paste(mut c.name, a)
+            .Kind(kind) => c.change({ mut d => d.kind = kind.clone(); if kind == "icon" && d.icon.is_empty() { d.icon = "code" } })
+            .Hue(value) => {
+                let picked: Option<u8> = .None
+                for i in 0..6 { if value == "prism.$i" { picked = .Some(i.to_u8()) } }
+                // The hue it would have anyway is kept as none.
+                c.change({ mut d => if picked is .Some(h) { d.hue = if h == (d.hue ?? code.hue_of(d.path)) { .None } else { .Some(h) } } })
+            }
+            .Glyph(icon) => c.change({ mut d => d.icon = icon.clone() })
+            .Pictures => { c.found = []; c.find.open(mut out); c.look_for(mut out) }
+            .Find(e) => {
+                let path = if c.draft is .Some(d) { d.path.clone() } else { return }
+                match c.find.on(e, c.pictures(path), mut out, EditMsg.FindPasted) {
+                    .Typed => c.look_for(mut out)
+                    .Pick(id) | .PickOther(id) => { c.find.close(mut out); c.wear(code.in_folder(path, id)) }
+                    .Escape => c.find.close(mut out)
+                    .Tab(_) | .Back | .Left | .Nothing => ()
+                }
+            }
+            .FindPasted(a) => { kit.paste(mut c.find.field, a); c.look_for(mut out) }
+            .Found(seq, a) => {
+                if seq != "${c.seq}" { return }
+                c.looking = false
+                let got = a.read<hub.ProjectsFilesOutput>() catch { kit.Refused { message, .. } => { c.found = []; c.wrong = message; return } }
+                c.found = [(e.path ?? e.name).clone() for e in got.entries]
+                if got.indexing ?? false { c.looking = true; out.after(WALKING_MS, .FindAgain(c.seq)) }
+            }
+            .FindAgain(seq) => if seq == c.seq && c.draft is .Some(_) { c.look_for(mut out) }
+            .Finder => out.outside(kit.route("file.show", "{}"), EditMsg.Chosen)
+            .Chosen(a) => {
+                let file = a.read<ChosenPicture>() catch { _ => return }
+                if !file.url.is_empty() { c.wear(file.url) }
+            }
+            .Menu(list) => out.open(list, "")
+            .DefaultModel(provider, model) => { out.close(MODEL_LIST); c.change({ mut d => d.provider = provider.clone(); d.model = model.clone() }) }
+            .DefaultLevel(level) => { out.close(LEVEL_LIST); c.change({ mut d => d.level = level.clone() }) }
+            .DefaultPermission(p) => { out.close(PERMISSION_LIST); c.change({ mut d => d.permission = p.clone() }) }
+            .Reveal => if c.draft is .Some(d) { out.ask(hub.code_reveal(hub.CodeRevealInput { path: d.path.clone() }), EditMsg.Revealed) }
+            .Revealed(_) => ()
+            .Remove | .Cancel => { c.draft = .None; out.close(EDIT) }
+            .Save => c.save(mut s, mut out)
+            .Opened(a) => {
+                let .Some(saved) = c.saved.take() else { return }
+                let got = a.read<hub.ProjectsOpenOutput>() catch { kit.Refused { message, .. } => { c.fail(mut s, message); return } }
+                saved.id = got.project.id.clone()
+                if got.project.title == saved.name { c.write(saved, mut out); return }
+                let command_id = "code:rename:${saved.id}:${s.now}"
+                out.ask(hub.projects_update(hub.ProjectsUpdateInput { command_id, project_id: saved.id.clone(), title: .Some(saved.name.clone()) }), EditMsg.Renamed)
+                c.saved = .Some(move saved)
+            }
+            .Renamed(a) => {
+                let .Some(saved) = c.saved.take() else { return }
+                let got = a.read<hub.ProjectsUpdateOutput>() catch { kit.Refused { message, .. } => { c.fail(mut s, message); return } }
+                s.keep_project(got.project)
+                c.write(saved, mut out)
+            }
+            .Stored(path, a) => {
+                if a is .Failed { message, .. } { c.fail(mut s, message.clone()); return }
+                c.saved = .None
+                if c.draft is .Some(d) && d.path == path { c.draft = .None; out.close(EDIT) }
+            }
+        }
+    }
+
+    fn children(mut c: ProjectEdit, mut s: code.Shared, mut all: kit.Children<EditMsg>) {
+        all.line(mut c.name, EDIT_NAME)
+        all.command(mut c.find)
+    }
+}
+
+fn ProjectEdit.change(mut c: ProjectEdit, f: |mut Draft| -> ()) {
+    let .Some(d) = c.draft.take() else { return }
+    f(mut d)
+    c.draft = .Some(move d)
+}
+
+fn ProjectEdit.wear(mut c: ProjectEdit, image: str) { c.change({ mut d => d.kind = "image"; d.image = image.clone() }) }
+
+/// Asks for the project's pictures that fit what is typed.
+fn ProjectEdit.look_for(mut c: ProjectEdit, mut out: kit.Out<EditMsg>) {
+    let .Some(d) = c.draft else { return }
+    c.seq += 1
+    c.looking = true
+    c.wrong = ""
+    out.ask_for("${c.seq}", hub.projects_files(.{ cwd: d.path.clone(), query: .Some(c.find.field.text.clone()), pictures: .Some(true), limit: .Some(MOST_PICTURES) }), EditMsg.Found)
+}
+
+/// The rows of what was found. The hub has matched them, so what is typed is among the words of each.
+fn ProjectEdit.pictures(c: ProjectEdit, folder: str) -> Vec<kit.CommandRow> {
+    let typed = c.find.field.text.clone()
+    [kit.CommandRow { id: p.clone(), label: code.folder_name(p), lead: .Project(kit.Project { name: code.folder_name(p), logo: code.in_folder(folder, p) }), hint: p.clone(), words: typed.clone() } for p in c.found]
+}
+
+fn ProjectEdit.open(mut c: ProjectEdit, s: code.Shared, path: str, mut out: kit.Out<EditMsg>) {
+    let .Some(p) = s.project(path) else { return }
+    let look = p.look
+    c.name.set(s.project_title(path), [], 0)
+    c.name.select_all()
+    let hue: Option<u8> = if look.hue is .Some(h) && h >= 0.0 && h < 6.0 { .Some(h.to_u8()) } else { .None }
+    c.draft = .Some(Draft {
+        path: path.clone(), kind: if look.kind == "icon" || look.kind == "image" { look.kind.clone() } else { "default" }, hue
+        icon: look.icon.clone() ?? "", image: look.image.clone() ?? ""
+        use_initial: look.mark == .Some("initial") || look.use_initial == .Some(true)
+        provider: look.default_provider.clone() ?? "", model: look.default_model.clone() ?? ""
+        level: look.default_level.clone() ?? "", permission: look.default_permission.clone() ?? ""
+    })
+    out.open(EDIT, "")
+    out.focus(EDIT_NAME)
+}
+
+fn said(x: str) -> Option<str> { if x.is_empty() { .None } else { .Some(x.clone()) } }
+
+/// Shows the project as it will be, and starts writing it: the hub's record, its name, then its look.
+fn ProjectEdit.save(mut c: ProjectEdit, mut s: code.Shared, mut out: kit.Out<EditMsg>) {
+    let .Some(d) = c.draft.take() else { return }
+    if d.saving { c.draft = .Some(move d); return }
+    let name = c.name.text.trim().clone()
+    if name.is_empty() {
+        d.unnamed = true
+        c.draft = .Some(move d)
+        return
+    }
+    let had = if s.project(d.path) is .Some(p) { p.look.clone() } else { code.Look {} }
+    let created = if s.project(d.path) is .Some(p) { p.created_at.clone() } else { code.iso_of(s.now) }
+    let id = if s.project(d.path) is .Some(p) { p.id.clone() } else { "" }
+    let saved = SavedProject {
+        id, path: d.path.clone(), name: name.clone(), kind: d.kind.clone(), hue: d.hue
+        icon: if d.kind == "icon" { said(d.icon) } else if had.kind == "icon" { had.icon.clone() } else { .None }
+        image: if d.kind == "image" { said(d.image) } else if had.kind == "image" { had.image.clone() } else { .None }
+        use_initial: d.use_initial, default_provider: said(d.provider), default_model: said(d.model)
+        default_level: said(d.level), default_permission: said(d.permission)
+        created_at: created, worktree_repos: had.worktree_repos.clone(), opened: true
+    }
+    s.keep_look(d.path, name, looked(saved))
+    d.unnamed = false
+    d.saving = true
+    out.ask(hub.projects_open(hub.ProjectsOpenInput { workspace_root: d.path.clone(), title: .Some(name) }), EditMsg.Opened)
+    c.saved = .Some(move saved)
+    c.draft = .Some(move d)
+}
+
+/// What the rest of Code reads of a written look.
+fn looked(p: SavedProject) -> code.Look {
+    std.json.decode<code.Look>(std.json.encode(p)) catch { std.json.Bad { .. } => code.Look {} }
+}
+
+fn ProjectEdit.write(c: ProjectEdit, p: SavedProject, mut out: kit.Out<EditMsg>) {
+    out.ask_for(p.path, hub.data_set(.{ plugin: .Some("code"), key: code.project_key(p.path), value: std.json.encode(p) }), EditMsg.Stored)
+}
+
+fn ProjectEdit.fail(mut c: ProjectEdit, mut s: code.Shared, why: str) {
+    c.saved = .None
+    c.change({ mut d => d.saving = false })
+    s.note = .Some(kit.Toast { id: "project-save", note: .Danger, title: "Couldn't save project", text: why.clone() })
+}
+
+fn ProjectEdit.draw_head(c: ProjectEdit, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>, d: Draft) {
+    let shown = c.name.text.trim().clone()
+    let name = if shown.is_empty() { "Project" } else { shown }
+    let hue = d.hue ?? code.hue_of(d.path)
+    let mark = kit.Project {
+        name, hue: .Some(hue)
+        icon: if d.kind == "icon" && !d.icon.is_empty() { kit.Icon.named(d.icon) } else { .None }
+        logo: if d.kind == "image" && !d.image.is_empty() { d.image.clone() } else if (d.kind == "icon" && !d.icon.is_empty()) || d.use_initial { "" } else if s.logos.get_view(d.path) is .Some(l) { l.to_owned() } else { "" }
+    }
+    kit.row(mut v, cx, "project-edit-head", .{ gap: .S3, align: .Center }) { mut v =>
+        kit.project_mark(mut v, cx, "project-edit-mark", mark, cx.theme.sizes.s_tile)
+        kit.col(mut v, cx, "project-edit-name-col", .{ justify: .Center }) { mut v =>
+            kit.field(mut v, cx, EDIT_NAME, "Project name", c.name, .{ placeholder: "Project name", error: if d.unnamed { " " } else { "" } }, EditMsg.Typed)
+        }
+    }
+}
+
+fn ProjectEdit.draw_mark_panel(c: ProjectEdit, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>, d: Draft) {
+    if d.kind == "icon" {
+        kit.icon_picker(mut v, cx, "project-edit-icons", PROJECT_ICONS, d.icon, MARKS_WIDE, { i => EditMsg.Glyph(i.clone()) })
+    } else if d.kind == "image" {
+        if !d.image.is_empty() {
+            kit.row(mut v, cx, "project-edit-image-stage", .{ py: .Some(.S4), radius: .Xl, depth: .Inset, justify: .Center }) { mut v =>
+                let name = c.name.text.trim().clone()
+                kit.project_mark(mut v, cx, "project-edit-image-mark", kit.Project { name: if name.is_empty() { "Project" } else { name }, hue: .Some(d.hue ?? code.hue_of(d.path)), logo: d.image.clone() }, IMAGE_MARK)
+            }
+        }
+        kit.row(mut v, cx, "project-edit-image-row", .{ gap: .S1_5, align: .Center }) { mut v =>
+            kit.button(mut v, cx, "project-edit-image-project", "Choose from project", .{ variant: .Outline, size: .Sm }, .Pictures)
+            kit.button(mut v, cx, "project-edit-image-finder", "Choose in Finder", .{ variant: .Ghost, size: .Sm }, .Finder)
+        }
+    } else {
+        let logo = if s.logos.get_view(d.path) is .Some(l) { !l.is_empty() } else { false }
+        let words = if logo && !d.use_initial { "The project's own icon, found in its folder." } else { "Its initial, on the color you choose." }
+        kit.text(mut v, cx, "project-edit-default-text", words, .{ type: .Small, ink: .MutedForeground, w: .Fill, wrap: true })
+    }
+}
+
+fn draw_folder(cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>, d: Draft) {
+    kit.labelled(mut v, cx, "project-edit-folder-row", "Folder", .{}) { mut v =>
+        kit.row(mut v, cx, "project-edit-folder", .{ gap: .S1_5, align: .Center }) { mut v =>
+            kit.icon(mut v, cx, "project-edit-folder-icon", .Folder, .{ size: cx.theme.sizes.s_icon_sm, ink: .MutedForeground })
+            kit.path_line(mut v, cx, "project-edit-folder-path", code.home_short(d.path), .Small, .MutedForeground)
+            kit.button(mut v, cx, "project-edit-folder-reveal", "Show in Finder", .{ variant: .Outline, size: .Sm }, .Reveal)
+        }
+    }
+}
+
+fn model_words(s: code.Shared, provider: str, model: str) -> str {
+    if provider.is_empty() || model.is_empty() { return "No default" }
+    for p in s.providers() {
+        if p.id != provider { continue }
+        for m in p.models { if m.id == model { return "${p.name} · ${m.name}" } }
+        return "${p.name} · $model"
+    }
+    model.clone()
+}
+
+/// The levels of the default model, or the usual five, and the saved one if it is none of them.
+fn level_choices(s: code.Shared, d: Draft) -> Vec<str> {
+    let served: Vec<str> = []
+    for p in s.providers() {
+        if p.id != d.provider { continue }
+        for m in p.models { if m.id == d.model { for l in m.levels { served.push(l.clone()) } } }
+    }
+    let out = [l.name.clone() for l in models.levels_of(served)]
+    if !d.level.is_empty() && !out.contains(d.level) { out.push(d.level.clone()) }
+    out
+}
+
+fn permission_words(value: str) -> str {
+    for p in PERMISSIONS { if p.0 == value { return p.1.clone() } }
+    value.clone()
+}
+
+fn draw_select(cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>, row: str, label: str, key: str, list: str, words: str) {
+    kit.labelled(mut v, cx, row, label, .{}) { mut v =>
+        kit.select(mut v, cx, key, words, .{ label: label.clone(), w: .Fill, open: cx.open(list) is .Some(_) }, .Menu(list.clone()))
+    }
+}
+
+fn draw_defaults(s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>, d: Draft) {
+    draw_select(cx, mut v, "project-edit-model-row", "Default model", "project-edit-default", MODEL_LIST, model_words(s, d.provider, d.model))
+    draw_select(cx, mut v, "project-edit-level-row", "Default effort", "project-edit-level", LEVEL_LIST, if d.level.is_empty() { "No default" } else { d.level.clone() })
+    draw_select(cx, mut v, "project-edit-permission-row", "Default mode", "project-edit-permission", PERMISSION_LIST, permission_words(d.permission))
+    kit.labelled(mut v, cx, "project-edit-remove-row", "Remove project", .{}) { mut v =>
+        kit.row(mut v, cx, "project-edit-remove-slot", .{ justify: .End, align: .Center }) { mut v =>
+            kit.button(mut v, cx, "project-edit-remove", "Remove project", .{ variant: .Destructive, size: .Sm }, .Remove)
+        }
+    }
+}
+
+fn draw_lists(s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<EditMsg>>, d: Draft) {
+    if cx.open(MODEL_LIST) is .Some(_) {
+        kit.select_list(mut v, cx, MODEL_LIST, "Default model", "project-edit-default", true) { mut v =>
+            kit.select_item(mut v, cx, "project-edit-default-none", "No default", .{ on: d.provider.is_empty() }, .DefaultModel("", ""))
+            for p in s.providers() {
+                for m in p.models { kit.select_item(mut v, cx, "project-edit-default-${p.id}|${m.id}", "${p.name} · ${m.name}", .{ on: d.provider == p.id && d.model == m.id }, .DefaultModel(p.id.clone(), m.id.clone())) }
+            }
+        }
+    }
+    if cx.open(LEVEL_LIST) is .Some(_) {
+        kit.select_list(mut v, cx, LEVEL_LIST, "Default effort", "project-edit-level", true) { mut v =>
+            kit.select_item(mut v, cx, "project-edit-level-none", "No default", .{ on: d.level.is_empty() }, .DefaultLevel(""))
+            for l in level_choices(s, d) { kit.select_item(mut v, cx, "project-edit-level-$l", l, .{ on: d.level == l }, .DefaultLevel(l.clone())) }
+        }
+    }
+    if cx.open(PERMISSION_LIST) is .Some(_) {
+        kit.select_list(mut v, cx, PERMISSION_LIST, "Default mode", "project-edit-permission", true) { mut v =>
+            for p in PERMISSIONS { kit.select_item(mut v, cx, "project-edit-permission-${p.0}", p.1, .{ on: d.permission == p.0 }, .DefaultPermission(p.0.clone())) }
+        }
+    }
+}

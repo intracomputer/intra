@@ -1,0 +1,393 @@
+/// A turn from its prompt to its end.
+namespace claude
+
+priv const CONTINUE: str = "Continue from where you left off."
+priv const STOP_NS: u64 = 10000000000
+
+/// What must be the same for a turn to go on in the process that runs.
+fn policy_key(policy: contracts.AdapterRuntimePolicy, skills_off: Vec<str>, servers: str) -> str {
+    // The servers' own words hold secrets: the key keeps their digest.
+    let digest = ""
+    for byte in std.crypto.sha256(std.bytes.of_str(servers)) { digest.push(hex_byte(byte)) }
+    "${permission_mode(policy)}\n${policy.cwd ?? ""}\n${sandbox_kind(policy)}\n${reads_anywhere(policy)}\n${approval_word(policy) ?? "-"}\n$digest\n${std.text.join(skills_off, "\n")}"
+}
+
+/// Whether something the CLI started goes on without a turn, and would end with its process.
+fn works_on(s: Session) -> bool { has_work(s) || s.agents.find_index({ agent => agent.row.status is .Running }).is_some() }
+
+/// The folders the CLI may read: the one it works in, the workspace's others, and the files of the chats.
+fn open_folders(policy: contracts.AdapterRuntimePolicy) -> Vec<str> needs { contracts.Folders } {
+    let out: Vec<str> = []
+    if policy.cwd is .Some(cwd) { out.push(cwd.clone()) }
+    if policy.workspace is .Some(workspace) { for root in workspace.extra_roots { out.push(root.clone()) } }
+    out.push("${contracts.Folders.data()}/attachments")
+    out
+}
+
+fn native_thread_of(thread: contracts.ProviderThread) -> Option<str> { if thread.native_thread_ref is .Some(native) { native.native_id.clone() } else { .None } }
+
+fn new_turn(input: contracts.AdapterTurnInput, native_thread: str, process: u64, prompt: str) -> Turn needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let native = "turn:${input.attempt_id}"
+    Turn {
+        input: input.clone(),
+        native_id: native.clone(),
+        id: contracts.provider_turn_id(DRIVER, native),
+        native_thread: native_thread.clone(),
+        started_at: contracts.now(),
+        prompts: [prompt.clone()],
+        process,
+        ordinals: std.SecureMap.new()?,
+        blocks: Map.new(),
+        counts: std.SecureMap.new()?,
+        seen: std.SecureMap.new()?,
+        limits: std.SecureMap.new()?,
+        plans: std.SecureMap.new()?,
+        window: Window {},
+        announced: std.SecureMap.new()?,
+        asked: std.SecureMap.new()?,
+        used: Tokens {},
+    }
+}
+
+fn start_turn(mut s: Session, ask: u64, input: contracts.AdapterTurnInput, text: str) needs { Models, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Random } {
+    let fault = contracts.AdapterFault.TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: true }
+    if s.active && s.turn is .Some(running) {
+        s.answer(ask, .Refused { error: refused(fault, .Some("Claude provider turn ${running.id} is still active.")) })
+        return
+    }
+    let .Some(native) = native_thread_of(input.provider_thread) else {
+        s.answer(ask, .Refused { error: refused(fault, .Some("Claude provider thread ${input.provider_thread.id} has no native thread id.")) })
+        return
+    }
+    // The CLI woke on its own to go on with something: there is no prompt to send it.
+    if input.message.created_by is .Agent && input.message.creation_source is .Provider {
+        start_wake(mut s, ask, input, native)
+        return
+    }
+    let policy = input.runtime_policy
+    let back_to: Option<str> = if input.provider_thread.native_conversation_head_ref is .Some(head) { head.native_id.clone() } else { .None }
+    let from = Start {
+        thread_id: input.thread_id.clone(), title: input.app_thread.title.clone(), native: native.clone(), back_to: back_to.clone(),
+        fork_of: if s.known.contains(native) { .None } else { fork_source(input.provider_thread) },
+        resumes: s.known.contains(native) || back_to.is_some() || (input.native_thread_has_turns ?? (input.provider_turn_ordinal > 1)),
+    }
+    let next = next_process(mut s, from, policy, input.model_selection)
+    let choice = next.live.choice.clone()
+    let uuid = new_uuid()
+    let words = if text.is_empty() && input.resume { CONTINUE } else { text.clone() }
+    if choice.ultrathink && !words.starts_with("/") { words = "Ultrathink:\n$words" }
+    // The names in history handed over with the message are not the person's words to us.
+    let named_from = if input.inline_context_length is .Some(length) { length + words.len() - text.len() } else { 0 }
+    let line = try { prompt_line(mut s, words, input.message.attachments, input.app_context ?? [], uuid, skills_for(s.home_folder(), policy.cwd), named_from, false)? } catch {
+        error => { s.answer(ask, .Refused { error: error.clone() }); return },
+    }
+    let reuse = false
+    if s.live is .Some(live) { reuse = !s.ending && back_to.is_none() && live.native_thread == native && live.key == next.live.key && (live.folders == next.live.folders || works_on(s)) && (live.choice == choice || applies_live(live.choice, choice)) }
+    let turn = try { new_turn(input, native, if reuse { s.process } else { s.process + 1 }, uuid)? } catch {
+        _ => { s.answer(ask, .Refused { error: refused(fault, .Some("The Mac gave no random number.")) }); return },
+    }
+    if reuse { choose(mut s, choice) } else {
+        s.ending = true
+        s.launch = .Some(next)
+    }
+    s.active = true
+    count_turn(mut s)
+    tell(s, .ProviderTurnUpdated { driver: DRIVER, thread_id: .None, provider_turn: turn_row(turn, .Running, .None), retained_runtime_request_ids: .None })
+    s.turn = .Some(turn)
+    if reuse { s.say(line) } else { say_at_launch(mut s, line) }
+    s.answer(ask, .Done { answer: .Done })
+}
+
+/// The conversation a process is for.
+struct Start { thread_id: str, title: str, native: str, resumes: bool = false, fork_of: Option<str> = .None, back_to: Option<str> = .None }
+
+fn next_process(mut s: Session, of: Start, policy: contracts.AdapterRuntimePolicy, selection: contracts.ModelSelection) -> Launch needs { Models, contracts.AgentTools, contracts.Folders, contracts.Environment, std.sys.Random } {
+    s.catalog = Models.now()
+    let choice = s.catalog.choice(selection)
+    let mode = permission_mode(policy)
+    let skills_off = contracts.AgentTools.skills_off(of.thread_id)
+    let server = contracts.AgentTools.server(of.thread_id)
+    // Asked at each turn: a server connected, removed or signed in to again since is a new process's.
+    let servers = servers_json(server, contracts.AgentTools.connected(of.thread_id))
+    let folders = open_folders(policy)
+    let begin = Obj {}
+    begin.text("subtype", "initialize")
+    begin.text("appendSystemPrompt", "${contracts.runtime_instructions("Claude Code", "", policy)}\n\n${contracts.WAITS_LINE}")
+    if !of.title.is_empty() { begin.text("title", of.title) }
+    begin.flag("promptSuggestions", false)
+    let id = new_uuid()
+    Launch {
+        start: intra.Start {
+            program: cli_name(),
+            args: arguments(policy, choice, mode, of.native, of.resumes, of.fork_of, of.back_to, folders, server.is_some(), skills_off),
+            cwd: home_or(policy.cwd),
+            env: environment(s.folder, of.resumes, of.thread_id),
+        },
+        live: Running { thread_id: of.thread_id.clone(), native_thread: of.native.clone(), key: policy_key(policy, skills_off, servers), folders, mode, choice, resumed: of.resumes, servers },
+        begin: id.clone(),
+        lines: ["{\"request_id\":${quoted(id)},\"type\":\"control_request\",\"request\":${begin.done()}}"],
+    }
+}
+
+fn say_at_launch(mut s: Session, line: str) {
+    match std.mem.replace(mut s.launch, .None) {
+        .Some(launch) => { launch.live.held.push(line.clone()); s.launch = .Some(launch) },
+        .None => {},
+    }
+}
+
+/// Tells the process that runs of another model or level.
+fn choose(mut s: Session, choice: Choice) needs { std.sys.Random } {
+    let .Some(live) = s.live else { return }
+    let before = live.choice.clone()
+    if before == choice { return }
+    if before.model != choice.model { let _ = s.ask("set_model", "\"model\":${quoted(choice.model)}", .Other) }
+    let settings = Obj {}
+    if choice.effort is .Some(effort) { settings.text("effortLevel", effort) }
+    if choice.fast is .Some(on) { settings.flag("fastMode", on) }
+    if choice.ultracode is .Some(on) { settings.flag("ultracode", on) }
+    let _ = s.ask("apply_flag_settings", "\"settings\":${settings.done()}", .Other)
+    match std.mem.replace(mut s.live, .None) {
+        .Some(running) => { running.choice = choice.clone(); s.live = .Some(running) },
+        .None => {},
+    }
+}
+
+/// Every server the thread has, as the CLI takes them. None: no server at all.
+fn servers_json(own: Option<contracts.ToolServer>, connected: Vec<contracts.ConnectedServer>) -> str {
+    let all = Obj {}
+    for server in connected {
+        let o = Obj {}
+        match server.transport {
+            .Local { command, args, env } => {
+                o.text("type", "stdio")
+                o.text("command", command)
+                o.raw("args", texts_json(args))
+                o.raw("env", secrets_json(env))
+            },
+            .Remote { url, headers } => {
+                o.text("type", "http")
+                o.text("url", url)
+                o.raw("headers", secrets_json(headers))
+            },
+        }
+        all.raw(server.name, o.done())
+    }
+    if own is .Some(server) {
+        let env = Obj {}
+        server.env.for_each { name, value => env.text(name, value) }
+        let o = Obj {}
+        o.text("type", "stdio")
+        o.text("command", server.command)
+        o.raw("args", texts_json(server.args))
+        o.raw("env", env.done())
+        all.raw(server.name, o.done())
+    }
+    if own.is_none() && connected.is_empty() { "" } else { all.done() }
+}
+
+fn texts_json(texts: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for text in texts { all.push(quoted(text)) }
+    list_json(all)
+}
+
+fn secrets_json(secrets: Vec<contracts.ServerSecret>) -> str {
+    let o = Obj {}
+    for secret in secrets { o.text(secret.name, secret.value) }
+    o.done()
+}
+
+/// One message to the CLI: the app's notes it hasn't had, the text, and the pictures.
+fn prompt_line(mut s: Session, text: str, attachments: Vec<contracts.Attachment>, notes: Vec<contracts.AdapterAppContextNote>, uuid: str, skills: Vec<Skill>, named_from: u64, steer: bool) -> str needs { contracts.Attachments, std.sys.Fs } fails { contracts.AdapterError } {
+    let words = contracts.message_with_attachments(text, attachments)
+    // A path to start with is not a command: the first word has a second slash.
+    let path_first = steer && words.starts_with("/") && first_word(words)[1..first_word(words).len()].contains("/")
+    let blocks: Vec<str> = []
+    if !words.starts_with("/") || path_first {
+        for note in notes {
+            if s.notes.lookup(note.key) == .Some(note.text.clone()) { continue }
+            s.notes.insert(note.key.clone(), note.text.clone())
+            let when = if note.updated_at is .Some(at) { " updated_at=\"$at\"" } else { "" }
+            blocks.push(text_block("<external_${note.key}$when>${note.text}</external_${note.key}>"))
+        }
+    }
+    let named = dispatch_of(words, skills, named_from)
+    if named is .Some(it) { if it.leading is .Some(leading) { blocks.push(text_block(leading)) } } else { blocks.push(text_block(words)) }
+    for one in attachments { if one.r#type == "image" { blocks.push(image_block(one)?) } }
+    if named is .Some(it) { blocks.push(text_block(it.command)) }
+    let priority = if steer { ",\"priority\":\"next\"" } else { "" }
+    let composed = if path_first { ",\"client_composed\":true" } else { "" }
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${list_json(blocks)}},\"parent_tool_use_id\":null$priority,\"uuid\":${quoted(uuid)}$composed}"
+}
+
+fn first_word(text: str) -> str {
+    for at in 0..text.len() { let b = text.byte(at); if b == ' ' || b == '\n' || b == '\t' { return text[0..at].clone() } }
+    text.clone()
+}
+
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+
+fn image_block(one: contracts.Attachment) -> str needs { contracts.Attachments, std.sys.Fs } fails { contracts.AdapterError } {
+    match one.mime_type {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {},
+        other => fail protocol("Unsupported Claude image attachment type '$other'"),
+    }
+    let .Some(path) = contracts.Attachments.path(one) else { fail protocol("Invalid attachment id '${one.id}'") }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => fail refused(.Protocol { detail: "Failed to read attachment '${one.id}'", reason: .Some(.AttachmentUnreadable) }, .None),
+    }
+    "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${quoted(one.mime_type)},\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}}"
+}
+
+/// More words while the turn runs: the CLI reads them at its next step.
+fn steer(mut s: Session, ask: u64, input: contracts.AdapterSteerInput) needs { contracts.AdapterEvents, contracts.Attachments, contracts.Environment, std.sys.Fs, std.sys.Random } {
+    let fault = contracts.AdapterFault.Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: input.provider_turn_id.clone() }
+    let running = if s.active && s.turn is .Some(t) { t.id == input.provider_turn_id && !t.interrupted } else { false }
+    if !running {
+        s.answer(ask, .Refused { error: refused(fault, .Some(if s.live.is_none() && s.launch.is_none() { "Claude provider thread ${input.provider_thread.id} has no live query." } else { "Claude provider turn ${input.provider_turn_id} is not the active turn." })) })
+        return
+    }
+    // Held for a turn of its own, a skill named here would wait unread until this one ends: it runs next.
+    let cwd = if s.turn is .Some(t) { t.input.runtime_policy.cwd.clone() } else { Option<str>.None }
+    if dispatch_of(input.message.text, skills_for(s.home_folder(), cwd), 0).is_some() { s.answer(ask, .Refused { error: refused(.SteerDeclined, .None) }); return }
+    let uuid = new_uuid()
+    let line = try { prompt_line(mut s, input.message.text, input.message.attachments, input.app_context ?? [], uuid, [], 0, true)? } catch {
+        error => { s.answer(ask, .Refused { error: refused(fault, .Some(error.message())) }); return },
+    }
+    if input.model_selection is .Some(selection) && s.live is .Some(live) && applies_live(live.choice, s.catalog.choice(selection)) { choose(mut s, s.catalog.choice(selection)) }
+    match std.mem.replace(mut s.turn, .None) {
+        .Some(t) => {
+            t.prompts.push(uuid.clone())
+            // The person spoke since those were blocked.
+            for one in mut t.blocked { one.stands = false }
+            t.steers.push(Steer { uuid, message_id: input.message.message_id.clone() })
+            tell_steer(s, t, input.message.message_id, .Pending, false)
+            s.turn = .Some(t)
+        },
+        .None => {},
+    }
+    s.say(line)
+    s.answer(ask, .Done { answer: .Done })
+}
+
+fn tell_steer(s: Session, t: Turn, message: str, status: contracts.AdapterSteerStatus, at_start: bool) needs { contracts.AdapterEvents } {
+    tell(s, .SteerUpdated { driver: DRIVER, thread_id: t.input.thread_id.clone(), run_id: t.input.run_id.clone(), message_id: message.clone(), status, at_prompt_start: if at_start { .Some(true) } else { .None } })
+}
+
+/// The CLI took these prompts, or threw one away.
+fn steers_heard(s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents } {
+    let heard = echoes(v)
+    let dropped = ""
+    if text_or(v, "type") == "command_lifecycle" {
+        match text_or(v, "state") {
+            "started" => heard.push(text_or(v, "command_uuid")),
+            "cancelled" | "discarded" | "refused" => dropped = text_or(v, "command_uuid"),
+            _ => {},
+        }
+    }
+    if t.steers.is_empty() { return }
+    let kept: Vec<Steer> = []
+    for one in std.mem.replace(mut t.steers, []) {
+        if heard.contains(one.uuid) { tell_steer(s, t, one.message_id, .Completed, text_or(v, "type") != "result") }
+        else if one.uuid == dropped { tell_steer(s, t, one.message_id, .Cancelled, false) }
+        else { kept.push(one.clone()) }
+    }
+    t.steers = kept
+}
+
+/// Stops the turn. The process ends with it, so nothing it started goes on; the next turn resumes.
+fn interrupt(mut s: Session, ask: u64, input: contracts.AdapterInterruptInput) needs { std.sys.Clock, std.sys.Random } {
+    let fault = contracts.AdapterFault.Interrupt { provider_turn_id: input.provider_turn_id.clone() }
+    if !s.active && input.request_runtime_restart == .Some(true) {
+        if s.live.is_none() { s.answer(ask, .Done { answer: .Done }); return }
+        s.ending = true
+        s.stops.push(Stop { ask, turn: input.provider_turn_id.clone(), until: std.sys.Clock.now() + STOP_NS, closing: true })
+        return
+    }
+    if s.live.is_none() && s.launch.is_none() {
+        s.answer(ask, .Refused { error: refused(fault, .Some("Claude provider thread ${input.provider_thread.id} has no live query.")) })
+        return
+    }
+    let mine = if s.active && s.turn is .Some(t) { t.id == input.provider_turn_id } else { false }
+    if !mine {
+        s.answer(ask, .Refused { error: refused(fault, .Some("Claude provider turn ${input.provider_turn_id} is not the active turn.")) })
+        return
+    }
+    match std.mem.replace(mut s.turn, .None) { .Some(t) => { t.interrupted = true; s.turn = .Some(t) }, .None => {} }
+    s.stops.push(Stop { ask, turn: input.provider_turn_id.clone(), until: std.sys.Clock.now() + STOP_NS })
+    let _ = s.ask("interrupt", "", .Interrupt)
+}
+
+/// The turn is over: everything it left open ends, then the turn, its thread and the word that it ended.
+fn finalize(mut s: Session, mut t: Turn, ending: Ending) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let status = ending.status
+    let completed = status is .Completed
+    let now = contracts.now()
+    finish_texts(mut s, mut t, if completed { .Completed } else { .Interrupted })
+    for one in std.mem.replace(mut t.steers, []) { tell_steer(s, t, one.message_id, if completed { .Completed } else { .Cancelled }, false) }
+    close_compaction(s, mut t, if status is .Failed { .Failed } else { .Interrupted }, "")
+    let failed_tools: contracts.TurnItemStatus = if completed { .Failed } else { item_status(status) }
+    end_tools(s, mut t, .Some(t.input.thread_id.clone()), failed_tools)
+    if !t.spoke && !t.fallback.is_empty() {
+        let at = open_text(mut t, "assistant:${t.input.run_id}", false)
+        t.texts[at].started_at = t.started_at.clone()
+        finish_text(s, mut t, at, t.fallback.clone(), .Completed)
+    }
+    let blocked = completed && ends_blocked(s, mut t)
+    if t.retry.is_some() && !(status is .Failed) { tell_retry(s, t, item_status(status)) }
+    let row = turn_row(t, status, .Some(now.clone()))
+    let local = if ending.result is .Some(result) { !text_or(result, "local_command").is_empty() } else { false }
+    row.turn_token_usage = .Some(turn_tokens(t, status, local))
+    if ending.dropped && !completed { row.prompt_dropped = .Some(true) }
+    tell(s, .ProviderTurnUpdated { driver: DRIVER, thread_id: .None, provider_turn: row, retained_runtime_request_ids: .None })
+    let thread = t.input.provider_thread.clone()
+    thread.provider_session_id = .Some(s.id.clone())
+    if completed || t.cursor.is_some() { thread.native_conversation_head_ref = .None }
+    if s.known.contains(t.native_thread) { forget_source(mut thread) }
+    if thread.first_run_ordinal.is_none() { thread.first_run_ordinal = .Some(t.input.run_ordinal) }
+    thread.last_run_ordinal = .Some(t.input.run_ordinal)
+    thread.pending_background_tasks = pending_work(s)
+    thread.status = if completed { .Active } else { .Idle }
+    thread.updated_at = now
+    s.thread = .Some(thread.clone())
+    tell(s, .ProviderThreadUpdated { driver: DRIVER, provider_thread: thread, pending_background_work: .Some(has_work(s)), session_scoped: .None, retained_native_turn_ids: .None })
+    let dropped: Option<bool> = if ending.dropped && !completed { .Some(true) } else { .None }
+    if status is .Failed {
+        tell(s, .TurnTerminalFailed {
+            driver: DRIVER,
+            provider_thread_id: t.input.provider_thread.id.clone(),
+            provider_turn_id: t.id.clone(),
+            run_ordinal: t.input.run_ordinal,
+            failure_item_ordinal: t.ordinal("terminal-failure:${t.id}"),
+            failure_item_id: .None,
+            failure: ending.failure.clone() ?? failure(.ProviderError, "", ""),
+            rate_limited: .None,
+            model_cooldown: ending.cooldown.clone(),
+            retry: if t.retry is .Some(retry) { .Some(retry.retry.clone()) } else { .None },
+            retry_started_at: if t.retry is .Some(retry) { .Some(retry.started_at.clone()) } else { .None },
+            thread_disposition: .Reusable,
+            prompt_dropped: dropped,
+            child_turns_continue: .None,
+            retained_runtime_request_ids: .None,
+        })
+    } else {
+        tell(s, .TurnTerminalCompleted {
+            driver: DRIVER,
+            provider_thread_id: t.input.provider_thread.id.clone(),
+            provider_turn_id: t.id.clone(),
+            run_ordinal: t.input.run_ordinal,
+            status: match status { .Interrupted => .Interrupted, .Cancelled => .Cancelled, _ => .Completed },
+            failure: .None,
+            reason: .None,
+            thread_disposition: .Reusable,
+            permission_denied: if blocked { .Some(true) } else { .None },
+            prompt_dropped: dropped,
+            retained_runtime_request_ids: .None,
+        })
+    }
+    s.active = false
+}
+
+/// Where the CLI of this session keeps its settings and its skills.
+fn Session.home_folder(s: Session) -> str needs { contracts.Environment } { s.folder.clone() ?? "${home_or(.None)}/.claude" }

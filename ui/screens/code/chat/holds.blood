@@ -1,0 +1,152 @@
+/// What a step holds when it is more than words: the lines it changed, the lines it read, and what a search found.
+/// Today's `tool-diff-view.tsx` and `tool-results.tsx`.
+namespace chat
+
+/// A changed file with more lines than this starts shut, and shows no more than the most.
+const EDIT_OPEN: u64 = 24
+const EDIT_MOST: u64 = 80
+/// More files than this all start shut.
+const EDIT_CROWD: u64 = 8
+/// How many results show before the rest is asked for.
+const FOUND_FIRST: u64 = 4
+
+@derive(Eq, Hash)
+struct EditOf { key: str, path: str, note: str, doc: kit.CodeDoc, more: u64, add: u64, del: u64, open: bool }
+
+/// `turned`: the files a person opened, or shut.
+fn edits_of(id: str, diffs: Vec<hub.ToolDiff>, turned: Set<str>, cwd: str) -> Vec<EditOf> {
+    let out: Vec<EditOf> = []
+    for i in 0..diffs.len() {
+        let all = text.loose_of(diffs[i].patch)
+        let (add, del): (u64, u64) = (0, 0)
+        for l in all { if l.change == .Added { add += 1 } else if l.change == .Removed { del += 1 } }
+        let key = "$id-hr$i"
+        let open = diffs.len() == 1 || (all.len() <= EDIT_OPEN && diffs.len() <= EDIT_CROWD) != turned.contains(key)
+        let more = all.len() - std.num.min(all.len(), EDIT_MOST)
+        let note = if diffs[i].old_path is .Some(was) { "Renamed from ${timeline.short_path(was, cwd)}" } else if all.is_empty() { "No lines changed" } else { "" }
+        out.push(EditOf { key, path: timeline.short_path(diffs[i].path, cwd), note, doc: kit.CodeDoc.lines(diffs[i].path, if open { all.slice(0, all.len() - more) } else { [] }), more, add, del, open })
+    }
+    out
+}
+
+fn edits(key: str, all: Vec<EditOf>, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.step_nest(mut v, cx, "$key-nest") { mut v =>
+        kit.edit_tray(mut v, cx, "$key-diff") { mut v =>
+            for e in all {
+                if all.len() > 1 {
+                    kit.edit_head(mut v, cx, "${e.key}-head", e.path, .{ name: "${if e.open { "Collapse" } else { "Expand" }} ${e.path}", open: e.open, add: e.add, del: e.del }, .Open(.Row(e.key.clone())))
+                }
+                if e.open { kit.edit_panel(mut v, cx, "${e.key}-well", e.note, e.doc, e.more) }
+            }
+        }
+    }
+}
+
+fn read_of(r: hub.ToolRead) -> kit.CodeDoc {
+    let out: Vec<text.Loose> = []
+    for i in 0..r.lines.len() { out.push(text.Loose { new: (r.start + i).to_u32(), words: r.lines[i].clone(), flag: r.flags.contains(r.start + i) }) }
+    kit.CodeDoc.lines(r.path, out)
+}
+
+/// Whether a call says more than its raw words.
+fn has_own(t: hub.Tool) -> bool { !t.diff.is_empty() || t.read is .Some(_) || t.results.any({ r => says_something(r) }) }
+
+/// What a call says it did, over its raw words. `turned`: the rows a person opened or shut.
+fn holds(id: str, t: hub.Tool, turned: Set<str>, cwd: str) -> Option<Body> {
+    if !t.diff.is_empty() { return .Some(.Edits(edits_of(id, t.diff, turned, cwd))) }
+    if t.read is .Some(r) { return .Some(.Read(r.summary.clone() ?? "", read_of(r))) }
+    let all = results_of(id, t.results, turned.contains("$id:results"))
+    if all.all.is_empty() { .None } else { .Some(.Found(all)) }
+}
+
+@derive(Copy, Eq, Hash)
+enum FoundIs { File, Match, Lines, Web, Says }
+
+/// One piece of what a search found: a file and how often, what is said of it, its lines, a page, and what a page says.
+@derive(Eq, Hash)
+struct Found { is: FoundIs, words: str = "", meta: str = "", doc: kit.CodeDoc = kit.CodeDoc {} }
+
+@derive(Eq, Hash)
+struct Results { all: Vec<Found>, more: u64, id: str, whole: bool, foot: bool }
+
+fn said(words: Option<str>) -> str { timeline.one_line(words.clone() ?? "") }
+
+fn says_something(r: hub.ToolResult) -> bool {
+    (said(r.file_name).len() > 0 && (r.line is .Some(_) || said(r.preview).len() > 0)) || said(r.title).len() > 0 || said(r.url).len() > 0 || said(r.snippet).len() > 0
+}
+
+/// The files first, each with its places together, then the pages.
+fn results_of(id: str, results: Vec<hub.ToolResult>, whole: bool) -> Results {
+    let files = std.OrderedMap.new<str, Vec<(Option<u64>, str)>>()
+    let pages: Vec<(Found, str)> = []
+    let total: u64 = 0
+    for r in results {
+        if !says_something(r) { continue }
+        total += 1
+        if r.file_name is .Some(name) && !name.is_empty() {
+            let held = files.get_cloned(name) ?? []
+            held.push((r.line, said(r.preview)))
+            files.insert(name.clone(), held)
+        } else {
+            let (title, url, snippet) = (said(r.title), said(r.url), said(r.snippet))
+            let words = if title.len() > 0 { title.clone() } else if url.len() > 0 { url.clone() } else { snippet.clone() }
+            pages.push((Found { is: .Web, words, meta: if title.is_empty() { "" } else { url } }, if title.is_empty() { "" } else { snippet }))
+        }
+    }
+    let most = if whole { total } else { FOUND_FIRST }
+    let out: Vec<Found> = []
+    let shown: u64 = 0
+    files.for_each { name, held =>
+        if shown < most {
+            out.push(Found { is: .File, words: timeline.one_line(name), meta: if held.len() == 1 { "1 match" } else { "${held.len()} matches" } })
+            let lines: Vec<text.Loose> = []
+            for (line, words) in held {
+                if shown >= most { break }
+                shown += 1
+                match line {
+                    // Two matches of one line are one line.
+                    .Some(n) => if !lines.any(|l: text.Loose| -> bool { l.new == n.to_u32() }) { lines.push(text.Loose { new: n.to_u32(), words: words.clone() }) }
+                    .None => out.push(Found { is: .Match, words: words.clone() })
+                }
+            }
+            if lines.len() > 0 { out.push(Found { is: .Lines, doc: kit.CodeDoc.lines(name, lines, true) }) }
+        }
+    }
+    for (page, says) in pages {
+        if shown >= most { break }
+        out.push(page.clone())
+        if says.len() > 0 { out.push(Found { is: .Says, words: says.clone() }) }
+        shown += 1
+    }
+    Results { all: out, more: total - shown, id: "$id:results", whole, foot: total > FOUND_FIRST }
+}
+
+fn found(key: str, r: Results, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.step_nest(mut v, cx, "$key-nest") { mut v =>
+        kit.col(mut v, cx, "$key-results", .{ py: .Some(.S0_5), gap: .S0_5 }) { mut v =>
+            for i in 0..r.all.len() { found_line("$key-found-$i", r.all[i], cx, mut v) }
+            if r.foot { kit.more_row(mut v, cx, "$key-more", .{ hidden: r.more, unit: "results", open: r.whole }, .Open(.Row(r.id.clone()))) }
+        }
+    }
+}
+
+fn found_line(key: str, f: Found, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if f.is == .Lines { return kit.loose_lines(mut v, cx, key, f.doc) }
+    if f.is == .Says {
+        kit.row(mut v, cx, key, .{ pl: .Some(.S8) }) { mut v => kit.text(mut v, cx, "$key-text", f.words, .{ type: .Small, ink: .MutedForeground, w: .Fill }) }
+        return
+    }
+    let stacked = f.is == .Match || f.meta.is_empty()
+    kit.row(mut v, cx, key, .{ min_h: if stacked { .Pt(28.0) } else { .Md }, px: .Some(.S2), gap: .S1_5, align: .Center }) { mut v =>
+        if f.is != .Match { kit.icon(mut v, cx, "$key-icon", if f.is == .File { .File } else { .Globe }, .{ ink: .MutedForeground }) }
+        if stacked {
+            kit.col(mut v, cx, "$key-texts", .{ py: .Some(.S1) }) { mut v =>
+                kit.text(mut v, cx, "$key-label", f.words, .{})
+                if f.meta.len() > 0 { kit.text(mut v, cx, "$key-meta", f.meta, .{ type: .Small, ink: .MutedForeground }) }
+            }
+        } else {
+            kit.text(mut v, cx, "$key-label", f.words, .{ type: .Small })
+            kit.text(mut v, cx, "$key-meta", f.meta, .{ type: .Small, ink: .MutedForeground, w: .Fill })
+        }
+    }
+}

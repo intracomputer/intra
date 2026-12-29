@@ -1,0 +1,329 @@
+/// Commits, on a database the program before this one, in Rust, made (`fixtures/rust.sql`): finished chats, one with
+/// subagents, a fork, a deleted and an archived one, and a run that was cut off by a kill.
+namespace store
+
+/// A folder with that database in it.
+priv fn rust_made() -> std.test.TempDir needs { std.sys.Env, std.sys.Fs, native.Sqlite } fails { std.sys.IoError, std.Malformed, native.SqlError } {
+    let folder = std.test.TempDir.with_prefix("store")?
+    errdefer std.test.TempDir.close_quiet(move folder)
+    let db = native.Db.open(std.path.join(folder.path(), "threads.sqlite"))?
+    defer native.Db.close(move db)
+    db.script(std.sys.Fs.read_text("store/fixtures/rust.sql")?)?
+    folder
+}
+
+/// Every row of every table but the ones named, each as one text.
+priv fn everything(except: Vec<str>) -> Vec<str> needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    reading("read everything") { db => try rows_of_all(db, except) }?.clone()
+}
+
+priv fn rows_of_all(db: native.Db, except: Vec<str>) -> Vec<str> needs { native.Sqlite } fails { Broken } {
+    let out: Vec<str> = []
+    for table in words(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '%fts%' ORDER BY name", [])? {
+        if except.contains(table) { continue }
+        for row in ask(db, "SELECT * FROM \"$table\" ORDER BY 1, 2", [])? {
+            let line = table.clone()
+            for value in row { line.push(" | ${text_of(value) ?? "NULL"}") }
+            out.push(move line)
+        }
+    }
+    out
+}
+
+priv fn hung() -> contracts.Run needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    let id = reading("find the run") { db => try word(db, "SELECT run_id FROM orchestration_v2_projection_runs WHERE status = 'running'", []) }? ?? ""
+    reading("read the run") { db => try decoded_run(db, id) }?.clone()
+}
+
+priv fn decoded_run(db: native.Db, id: str) -> contracts.Run needs { native.Sqlite } fails { Broken } {
+    decoded<contracts.Run>(word(db, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ?", [text(id)])? ?? "")?
+}
+
+priv fn event(id: str, thread_id: str, kind: contracts.DomainEventKind) -> contracts.DomainEvent {
+    contracts.DomainEvent {
+        base: contracts.DomainEventBase { id: id.clone(), thread_id: thread_id.clone(), run_id: .None, node_id: .None, driver: .None, provider_instance_id: .None, raw_event_id: .None, cleanup: .None, occurred_at: "2027-01-02T03:04:05.678Z" },
+        event: kind.clone(),
+    }
+}
+
+test "a database of the Rust program opens and reads whole" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events } {
+            let fields: Vec<contracts.RecordField> = [.Runs, .Attempts, .Nodes, .Subagents, .ProviderSessions, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Messages, .Plans, .TurnItems, .CheckpointScopes, .Checkpoints, .ContextHandoffs, .ContextTransfers]
+            let runs: u64 = 0
+            let messages: u64 = 0
+            let items: u64 = 0
+            let nodes: u64 = 0
+            let ids = reading("ids") { db => try words(db, "SELECT thread_id FROM orchestration_v2_projection_threads", []) }?
+            for one in ids {
+                let id = one.clone()
+                let whole = contracts.Threads.records(id, fields, contracts.RecordFilter {})?
+                runs += whole.runs.len()
+                messages += whole.messages.len()
+                items += whole.turn_items.len()
+                nodes += whole.nodes.len()
+                assert whole.messages.len() == contracts.Threads.message_count(id)?
+            }
+            let tables = "orchestration_v2_projection_"
+            assert runs == reading("count") { db => try number(db, "SELECT COUNT(*) FROM ${tables}runs", []) }?.to_u64()
+            assert messages == reading("count") { db => try number(db, "SELECT COUNT(*) FROM ${tables}messages", []) }?.to_u64()
+            assert items == reading("count") { db => try number(db, "SELECT COUNT(*) FROM ${tables}turn_items", []) }?.to_u64()
+            assert nodes == reading("count") { db => try number(db, "SELECT COUNT(*) FROM ${tables}nodes", []) }?.to_u64()
+            let events: u64 = 0
+            let streams = reading("list") { db => try words(db, "SELECT DISTINCT stream_id FROM orchestration_events WHERE aggregate_kind = 'thread'", []) }?
+            for id in streams { events += contracts.Events.after(.Some(id.clone()), 0, std.u64.MAX)?.len() }
+            assert events == reading("count") { db => try number(db, "SELECT COUNT(*) FROM orchestration_events WHERE aggregate_kind = 'thread'", []) }?.to_u64()
+        }
+    }
+}
+
+test "a commit adds to it, keeps every other row, and is answered again by its receipt" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events, Outbox } {
+            let changing: Vec<str> = ["orchestration_events", "orchestration_command_receipts", "orchestration_v2_projection_threads", "orchestration_v2_projection_runs", "orchestration_v2_effect_outbox", "sqlite_sequence"]
+            let before = everything(changing)?
+            let run = hung()?
+            let last = contracts.Events.latest(.None)?
+            let log = contracts.Events.after(.Some(run.thread_id.clone()), 0, std.u64.MAX)?
+            let long = "👩‍👩‍👧‍👦 'it' \"is\" \\ long\n".clone()
+            for _ in 0..14 { long = "$long$long" }
+            let renamed = contracts.Threads.thread(run.thread_id)? ?? { assert false; return }
+            renamed.title = long.clone()
+            let ended = run.clone()
+            ended.status = .Interrupted
+            ended.completed_at = .Some("2027-01-02T03:04:05.678Z")
+            let write = contracts.Write {
+                command_id: .Some("command:test"),
+                events: [event("event:1", run.thread_id, .ThreadMetadataUpdated(renamed.clone())), event("event:2", run.thread_id, .RunUpdated(ended.clone()))],
+                effects: [contracts.PendingEffect { id: "effect:test", command_id: "command:test", thread_id: run.thread_id.clone(), request: .TerminalCleanup }],
+            }
+            let done = contracts.Events.commit(run.thread_id, "thread.update", "2027-01-02T03:04:05.000Z", write)?
+            assert done.committed && done.receipt.status == .Accepted && done.events.len() == 2
+            assert done.events[1].sequence == done.receipt.result_sequence && done.receipt.result_sequence > last
+            assert contracts.Events.after(.Some(run.thread_id.clone()), last, 10)? == done.events
+            let thread = contracts.Threads.thread(run.thread_id)? ?? { assert false; return }
+            assert thread.title == long && thread.updated_at == "2027-01-02T03:04:05.678Z"
+            let stored = contracts.Threads.run(run.thread_id, run.id)? ?? { assert false; return }
+            assert stored == ended
+            assert contracts.Outbox.effect("effect:test")?.is_some()
+            let again = contracts.Events.commit(run.thread_id, "thread.update", "2027-01-02T03:04:09.000Z", write)?
+            assert !again.committed && again.receipt == done.receipt && again.events == done.events
+            assert everything(changing)? == before
+            assert contracts.Events.after(.Some(run.thread_id.clone()), 0, log.len())? == log
+        }
+    }
+}
+
+test "a commit that fails half way leaves nothing" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events } {
+            let before = everything([])?
+            let run = hung()?
+            let taken = contracts.Events.after(.None, 0, 1)?[0].event.base.id.clone()
+            run.status = .Failed
+            // The second event's id is another event's, which the log refuses.
+            let failed = try contracts.Events.commit(run.thread_id, "run.fail", "2027-01-02T03:04:05.000Z", contracts.Write {
+                command_id: .Some("command:test"),
+                events: [event("event:1", run.thread_id, .RunUpdated(run.clone())), event(taken, run.thread_id, .RunUpdated(run.clone()))],
+            })
+            assert failed.is_err()
+            assert everything([])? == before
+            assert contracts.Events.receipt("command:test")?.is_none()
+        }
+    }
+}
+
+test "a record with a blank text that must say something is refused, and nothing beside it is stored" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events } {
+            let run = hung()?
+            let items = contracts.Threads.records(run.thread_id, [.TurnItems], contracts.RecordFilter {})?.turn_items
+            let tool = contracts.DynamicToolItem { tool_name: .Some("view_image"), viewed_image_path: .Some("/a.png"), input: contracts.Any { text: "{}" }, output: .None, output_omitted: .None }
+            let good = contracts.TurnItem { base: items[0].base.clone(), kind: .DynamicTool(tool.clone()) }
+            let before = everything([])?
+            let bad: Vec<contracts.TurnItemKind> = [
+                .DynamicTool(contracts.DynamicToolItem { viewed_image_path: .Some(" "), ..tool.clone() }),
+                .WebSearch(contracts.WebSearchItem { patterns: .None, results: .Some([contracts.WebSearchResult { title: .None, url: .Some(""), snippet: .None }]) }),
+                .Checkpoint(contracts.CheckpointItem { checkpoint_id: "c", scope_id: "s", files: [contracts.CheckpointFileSummary { path: "", kind: "modified", additions: 0, deletions: 0 }], files_total: .None, files_omitted: .None }),
+            ]
+            for kind in bad {
+                let refused = try contracts.Events.write(contracts.Write { events: [
+                    event("event:good", run.thread_id, .TurnItemUpdated(good.clone())),
+                    event("event:bad", run.thread_id, .TurnItemUpdated(contracts.TurnItem { base: good.base.clone(), kind: kind.clone() })),
+                ] })
+                assert refused.is_err()
+                assert everything([])? == before
+            }
+            assert contracts.Events.write(contracts.Write { events: [event("event:good", run.thread_id, .TurnItemUpdated(good.clone()))] })?.committed
+        }
+    }
+}
+
+test "a thread is listed as it stands, and a fork has what came before it" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads } {
+            let shells = contracts.Threads.shells()?
+            assert shells.len() == 8
+            // The one archived is last; the one deleted is gone.
+            for i in 0..shells.len() { assert shells[i].archived_at.is_some() == (i == 7) }
+            let run = hung()?
+            let cut_off = contracts.Threads.shell(run.thread_id)? ?? { assert false; return }
+            assert cut_off.active_run_id == .Some(run.id.clone()) && cut_off.status == .Queued && cut_off.latest_run_stop_requested == .Some(false)
+            assert contracts.Threads.to_recover(.Runtime)? == [run.thread_id.clone()]
+            for shell in shells {
+                let came = contracts.Threads.inherited(shell.id)?
+                let .Some(.Run { thread_id, .. }) = shell.forked_from else { assert came.is_empty(); continue }
+                assert came == contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter {})?.turn_items && came.len() == 6
+            }
+        }
+    }
+}
+
+test "who shows the list of threads sleeps while a reply is written" {
+    provide { std.sys.Host, native.Sqlite, std.tasks.PoolTasks } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events, Outbox } {
+            let run = hung()?
+            let of_a_reply = contracts.Threads.records(run.thread_id, [.Nodes], contracts.RecordFilter {})?.nodes[0].clone()
+            let last = contracts.Events.latest(.None)?
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:1", run.thread_id, .NodeUpdated(of_a_reply))] })?
+            assert contracts.Events.after(.Some(run.thread_id.clone()), last, 10)?.len() == 1
+            assert contracts.Events.after(.None, last, 10)?.is_empty() && !contracts.Events.wait(.None, last, 5)
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:2", run.thread_id, .RunUpdated(run.clone()))] })?
+            assert contracts.Events.after(.None, last, 10)?.len() == 1 && contracts.Events.wait(.None, last, 5)
+        }
+    }
+}
+
+test "a follower hears of a commit, and an effect is run once by who claimed it" {
+    provide { std.sys.Host, native.Sqlite, std.tasks.PoolTasks } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events, Outbox } {
+            let run = hung()?
+            let thread_id = run.thread_id.clone()
+            let last = contracts.Events.latest(.Some(thread_id.clone()))?
+            assert !contracts.Events.wait(.Some(thread_id.clone()), last, 5)
+            run.completed_at = .None
+            scope {
+                let follower = fork { contracts.Events.wait(.Some(thread_id.clone()), last, 60000) }
+                let worker = fork { contracts.Outbox.wait(.Housekeeping, 60000) }
+                let _ = try contracts.Events.write(contracts.Write {
+                    events: [event("event:1", run.thread_id, .RunUpdated(run.clone()))],
+                    effects: [contracts.PendingEffect { id: "effect:test", command_id: "command:test", thread_id: run.thread_id.clone(), request: .TerminalCleanup }],
+                })
+                assert std.tasks.Task.join_ok(move follower)
+                std.tasks.Task.join_ok(move worker)
+            }
+            let claimed = contracts.Outbox.claim(.Housekeeping, "worker:1")? ?? { assert false; return }
+            assert claimed.id == "effect:test" && claimed.attempt_count == 1 && claimed.status == .Running
+            assert contracts.Outbox.claim(.Housekeeping, "worker:2")?.is_none()
+            // Not the one that holds it.
+            contracts.Outbox.succeed("effect:test", "worker:2")?
+            assert contracts.Outbox.reconcile()? == contracts.Reconciled { requeued: 1, cancelled: 0 }
+            assert contracts.Outbox.claim(.Housekeeping, "worker:3")?.is_some()
+            contracts.Outbox.succeed("effect:test", "worker:3")?
+            contracts.Outbox.await_settled("effect:test")?
+            contracts.Events.close()
+            assert !contracts.Events.wait(.Some(run.thread_id.clone()), std.u64.MAX, 60000)
+        }
+    }
+}
+
+test "a lane sleeps while its due effect stands behind a running one of the same thread" {
+    provide { std.sys.Host, native.Sqlite, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Bells.Kept, CommandOutput, Events, Outbox } {
+            // The first is another lane's: any lane's work holds the thread's later effects back.
+            let _ = contracts.Events.write(contracts.Write { events: [], effects: [
+                contracts.PendingEffect { id: "effect:1", command_id: "command:1", thread_id: "thread-1", request: .ProviderSessionDetach { provider_session_id: "session-1", detail: .None, revoke_mcp_credential: .None, handoff_provider_thread: .None, handoff_run_id: .None } },
+                contracts.PendingEffect { id: "effect:2", command_id: "command:1", thread_id: "thread-1", request: .TerminalCleanup },
+            ] })?
+            assert contracts.Outbox.claim(.Control, "worker:1")?.is_some()
+            let start = std.sys.Clock.now()
+            contracts.Outbox.wait(.Housekeeping, 200)
+            assert std.sys.Clock.now() - start >= 200_000_000
+            assert contracts.Outbox.claim(.Housekeeping, "worker:2")?.is_none()
+            scope {
+                let worker = fork { contracts.Outbox.wait(.Housekeeping, 60000) }
+                let _ = try contracts.Outbox.succeed("effect:1", "worker:1")
+                std.tasks.Task.join_ok(move worker)
+            }
+            assert std.sys.Clock.now() - start < 60_000_000_000
+            assert contracts.Outbox.claim(.Housekeeping, "worker:2")?.is_some()
+        }
+    }
+}
+
+test "a turn that begins and ends is told in that order, and a message taken back before its turn is not" {
+    provide { std.sys.Host, native.Sqlite, std.tasks.PoolTasks } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events } {
+            let run = hung()?
+            let at: Option<str> = .Some("2027-01-02T03:04:05.678Z")
+            let taken_back = contracts.Run { status: .Cancelled, started_at: .None, completed_at: at.clone(), ..run.clone() }
+            let over = contracts.Run { status: .Interrupted, started_at: at.clone(), completed_at: at.clone(), ..run.clone() }
+            let _ = contracts.Events.write(contracts.Write { events: [event("e1", run.thread_id, .RunUpdated(taken_back.clone()))] })?
+            assert Bells.take_turn() is .None
+            let runs = contracts.Run { status: .Running, started_at: at.clone(), completed_at: .None, ..run.clone() }
+            let _ = contracts.Events.write(contracts.Write { events: [event("e0", run.thread_id, .RunUpdated(runs.clone()))] })?
+            assert contracts.Events.turn_changed() == .Some(contracts.TurnChange { thread_id: run.thread_id.clone(), running: true })
+            scope {
+                let heard = fork { contracts.Events.turn_changed() }
+                let wrote = try contracts.Events.write(contracts.Write { events: [event("e2", run.thread_id, .RunUpdated(over.clone()))] })
+                assert std.tasks.Task.join_ok(move heard) == .Some(contracts.TurnChange { thread_id: run.thread_id.clone(), running: false }) && wrote is .Ok(_)
+            }
+            // What is said of it later ends nothing.
+            let _ = contracts.Events.write(contracts.Write { events: [event("e3", run.thread_id, .RunUpdated(contracts.Run { completed_at: .Some("2027-01-02T03:04:00.000Z"), ..over.clone() }))] })?
+            assert Bells.take_turn() is .None
+            contracts.Events.close()
+            assert contracts.Events.turn_changed() is .None
+        }
+    }
+}
+
+/// An open row of that run, as its provider tells it.
+priv fn open_item(run: contracts.Run, id: str, kind: str) -> contracts.DomainEvent fails { Broken } {
+    let json = "{\"id\":\"$id\",\"threadId\":\"${run.thread_id}\",\"runId\":\"${run.id}\",\"nodeId\":null,\"providerThreadId\":null,\"providerTurnId\":null,\"nativeItemRef\":null,\"parentItemId\":null,\"ordinal\":900,\"status\":\"running\",\"title\":null,\"startedAt\":null,\"completedAt\":null,\"updatedAt\":\"2027-01-02T03:04:05.000Z\",$kind}"
+    event("event:$id", run.thread_id, .TurnItemUpdated(decoded<contracts.TurnItem>(json)?))
+}
+
+priv fn is_blocked(id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    if contracts.Threads.shell(id)? is .Some(shell) { shell.blocked_on_thread_wait ?? false } else { false }
+}
+
+test "a reply only waits while all it has open is a wait for another chat" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events } {
+            let run = hung()?
+            for item in contracts.Threads.records(run.thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(run.id.clone()), turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?.turn_items {
+                let ended = item.clone()
+                ended.base.status = .Completed
+                let _ = contracts.Events.write(contracts.Write { events: [event("event:end:${item.base.id}", run.thread_id, .TurnItemUpdated(ended.clone()))] })?
+            }
+            assert !is_blocked(run.thread_id)?
+            let _ = contracts.Events.write(contracts.Write { events: [open_item(run, "w1", "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__intra__threads_wait\",\"input\":{\"threadId\":\"x\"}")?] })?
+            assert is_blocked(run.thread_id)?
+            let _ = contracts.Events.write(contracts.Write { events: [open_item(run, "w2", "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__intra__delegate_task\",\"input\":{\"mode\":\"wait\"}")?] })?
+            assert is_blocked(run.thread_id)?
+            // Another tool at work beside it is work.
+            let _ = contracts.Events.write(contracts.Write { events: [open_item(run, "w3", "\"type\":\"dynamic_tool\",\"toolName\":\"Read\",\"input\":{}")?] })?
+            assert !is_blocked(run.thread_id)?
+        }
+    }
+}

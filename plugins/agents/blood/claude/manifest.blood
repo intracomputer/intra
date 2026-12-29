@@ -1,0 +1,229 @@
+/// The models Claude Code runs and what each takes, read from T3's model manifest.
+namespace claude
+
+/// A size of a model's window that can be chosen, and what the CLI calls it: a word after the model.
+struct WindowSize { id: str, tokens: Option<u64>, suffix: str, is_default: bool }
+
+/// What the CLI is given for a level: none when the level is a word in the prompt.
+struct EffortWord { level: str, word: Option<str> }
+
+struct ModelRule {
+    slug: str,
+    name: str,
+    aliases: Vec<str>,
+    legacy: bool,
+    /// The CLI's first version that has it, and the first that has it no more.
+    since: Option<str>,
+    before: Option<str>,
+    /// Empty when it takes none.
+    levels: Vec<str>,
+    level: str,
+    words: Vec<EffortWord>,
+    thinks: bool,
+    fast: bool,
+    windows: Vec<WindowSize>,
+    window: Option<u64>,
+}
+
+struct Catalog {
+    /// When it was written, in nanoseconds; an older one never replaces a newer one.
+    updated: i64 = 0,
+    /// The default first, the older ones last.
+    models: Vec<ModelRule> = [],
+}
+
+/// The catalog in a manifest; none when any of it is not what we know how to read, or could be more
+/// than a name in the CLI's arguments.
+fn read_catalog(v: std.json.Value) -> Option<Catalog> {
+    if number_at(v, "version") != Option<u64>.Some(1) { return .None }
+    let .Some(providers) = v.get_view("providers") else { return .None }
+    let .Some(claude) = providers.get_view(DRIVER) else { return .None }
+    let .Some(profiles) = claude.get_view("profiles") else { return .None }
+    let .Some(listed) = claude.get_view("models") else { return .None }
+    if !listed.is_array() || listed.len() == 0 { return .None }
+    let models: Vec<ModelRule> = []
+    for i in 0..listed.len() {
+        let .Some(one) = listed.at_view(i) else { return .None }
+        let .Some(rule) = read_model(one, profiles) else { return .None }
+        if models.find_index({ other => other.slug == rule.slug }).is_some() { return .None }
+        models.push(rule)
+    }
+    let first = text_under(claude, "defaults", "chat") ?? ""
+    if !first.is_empty() && models.find_index({ one => one.slug == first }).is_none() { return .None }
+    let ordered: Vec<ModelRule> = []
+    for one in models { if one.slug == first { ordered.push(one.clone()) } }
+    for one in models { if one.slug != first && !one.legacy { ordered.push(one.clone()) } }
+    for one in models { if one.slug != first && one.legacy { ordered.push(one.clone()) } }
+    .Some(Catalog { updated: written_at(v), models: ordered })
+}
+
+fn written_at(v: std.json.Value) -> i64 {
+    let at = text_at(v, "updatedAt") ?? ""
+    try { std.time.parse_rfc3339(at)?.ns } catch { _ => 0 }
+}
+
+/// A word that reaches the CLI's arguments may be nothing but a name.
+fn is_name(word: str) -> bool {
+    if word.is_empty() || word.len() > 128 || word.starts_with("-") { return false }
+    for at in 0..word.len() {
+        let b = word.byte(at)
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !plain && !(b == '.' || b == '_' || b == ':' || b == '/' || b == '[' || b == ']' || b == '@' || b == '-') { return false }
+    }
+    true
+}
+
+fn is_shown(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for at in 0..name.len() { if name.byte(at) < 32 || name.byte(at) == 127 { return false } }
+    true
+}
+
+fn read_model(v: std.json.Value, profiles: std.json.Value) -> Option<ModelRule> {
+    let rule = ModelRule { slug: text_or(v, "slug"), name: text_or(v, "name"), aliases: [], legacy: text_or(v, "status") == "legacy", since: .None, before: .None, levels: [], level: "", words: [], thinks: false, fast: false, windows: [], window: .None }
+    if !is_name(rule.slug) || !is_shown(rule.name) { return .None }
+    if v.get_view("aliases") is .Some(aliases) {
+        for i in 0..aliases.len() {
+            let .Some(alias) = aliases.at_view(i) else { return .None }
+            let word = alias.as_str() ?? ""
+            if !is_name(word) { return .None }
+            rule.aliases.push(word)
+        }
+    }
+    if v.get_view("adapter") is .Some(adapter) && adapter.get_view("claudeCode") is .Some(range) {
+        rule.since = text_at(range, "minVersion")
+        rule.before = text_at(range, "maxVersionExclusive")
+        if rule.since is .Some(since) && numbers_of(since).is_none() { return .None }
+        if rule.before is .Some(before) && numbers_of(before).is_none() { return .None }
+    }
+    let .Some(named) = text_at(v, "profile") else { return .Some(rule) }
+    let .Some(profile) = profiles.get_view(named) else { return .None }
+    if read_options(mut rule, profile) && read_words(mut rule, profile) { .Some(rule) } else { .None }
+}
+
+/// What a person can choose for it. False when it can't be read.
+fn read_options(mut rule: ModelRule, profile: std.json.Value) -> bool {
+    let .Some(capabilities) = profile.get_view("capabilities") else { return true }
+    let .Some(all) = capabilities.get_view("optionDescriptors") else { return true }
+    for i in 0..all.len() {
+        let .Some(option) = all.at_view(i) else { return false }
+        match text_or(option, "id") {
+            "fastMode" => rule.fast = true,
+            "thinking" => rule.thinks = true,
+            "effort" => {
+                let .Some(choices) = option.get_view("options") else { return false }
+                for n in 0..choices.len() {
+                    let .Some(choice) = choices.at_view(n) else { return false }
+                    let level = text_or(choice, "id")
+                    if !is_name(level) { return false }
+                    rule.levels.push(level.clone())
+                    if flag_at(choice, "isDefault") { rule.level = level }
+                }
+            },
+            "contextWindow" => {
+                let .Some(choices) = option.get_view("options") else { return false }
+                for n in 0..choices.len() {
+                    let .Some(choice) = choices.at_view(n) else { return false }
+                    rule.windows.push(WindowSize { id: text_or(choice, "id"), tokens: .None, suffix: "", is_default: flag_at(choice, "isDefault") })
+                }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+/// What the CLI calls each choice. False when it can't be read.
+fn read_words(mut rule: ModelRule, profile: std.json.Value) -> bool {
+    let .Some(adapter) = profile.get_view("adapter") else { return true }
+    let .Some(claude) = adapter.get_view("claudeCode") else { return true }
+    rule.window = number_at(claude, "fixedContextWindowTokens")
+    if claude.get_view("effortMap") is .Some(map) && map is .Object { keys, .. } {
+        for level in keys.view_of() {
+            let word = text_at(map, level)
+            if word is .Some(name) && !is_name(name) { return false }
+            rule.words.push(EffortWord { level: level.clone(), word })
+        }
+    }
+    let sized: Vec<WindowSize> = []
+    for size in rule.windows {
+        let now = size.clone()
+        if claude.get_view("contextWindowTokens") is .Some(tokens) { now.tokens = number_at(tokens, size.id) }
+        if claude.get_view("modelSuffixes") is .Some(options) && text_under(options, "contextWindow", size.id) is .Some(suffix) {
+            if !is_name(suffix) { return false }
+            now.suffix = suffix
+        }
+        sized.push(now)
+    }
+    rule.windows = sized
+    true
+}
+
+/// The manifest this program was built with.
+fn bundled() -> Catalog {
+    let v = std.json.Value.parse(BUNDLED) catch { _ => return Catalog {} }
+    read_catalog(v) ?? Catalog {}
+}
+
+fn Catalog.find(c: Catalog, name: str) -> Option<ModelRule> {
+    for one in c.models { if one.slug == name { return .Some(one.clone()) } }
+    let word = std.text.ascii_lower_str(name)
+    for one in c.models { for alias in one.aliases { if std.text.ascii_lower_str(alias) == word { return .Some(one.clone()) } } }
+    .None
+}
+
+/// What a model takes, by its name, an alias or a dated id.
+fn Catalog.rule(c: Catalog, model: str) -> Option<ModelRule> {
+    let plain = model.replace("[1m]", "")
+    if c.find(plain) is .Some(rule) { return .Some(rule) }
+    let parts = plain.split("-")
+    let date = parts[parts.len() - 1]
+    let number: Option<u64> = try std.num.parse_u64(date)
+    if parts.len() < 2 || date.len() != 8 || number.is_none() { return .None }
+    c.find(plain[0..plain.len() - 9])
+}
+
+/// The name an alias or a dated id stands for.
+fn Catalog.slug(c: Catalog, model: str) -> str { if c.rule(model) is .Some(rule) { rule.slug.clone() } else { model.replace("[1m]", "") } }
+
+/// The ones this version of the CLI runs; all of them until it has said its version.
+fn Catalog.shown(c: Catalog, version: Option<str>) -> Vec<contracts.Model> {
+    let models: Vec<contracts.Model> = []
+    for one in c.models {
+        if version is .Some(number) {
+            if one.since is .Some(since) && !is_at_least(number, since) { continue }
+            if one.before is .Some(before) && is_at_least(number, before) { continue }
+        }
+        models.push(contracts.Model { id: one.slug.clone(), name: one.name.clone(), levels: one.levels.clone(), fast: one.fast, legacy: one.legacy })
+    }
+    models
+}
+
+/// Which model a CLI this old hasn't: the one that asks for the smallest step.
+fn Catalog.too_old(c: Catalog, version: str) -> Option<str> {
+    let nearest: Option<ModelRule> = .None
+    for one in c.models {
+        let .Some(since) = one.since else { continue }
+        if is_at_least(version, since) { continue }
+        if nearest is .Some(other) && is_at_least(since, other.since ?? "") { continue }
+        nearest = .Some(one.clone())
+    }
+    let .Some(model) = nearest else { return .None }
+    .Some("Claude Code v$version is too old for ${model.name}. Upgrade to v${model.since ?? ""} or newer to access it.")
+}
+
+/// "2.1.354" as numbers; none when it is not a version.
+fn numbers_of(version: str) -> Option<(u64, u64, u64)> {
+    let parts = version.split("-")[0].split(".")
+    if parts.len() != 3 { return .None }
+    try { .Some((std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?, std.num.parse_u64(parts[2])?)) } catch { _ => .None }
+}
+
+/// A version we can't read is taken for a new one.
+fn is_at_least(version: str, wanted: str) -> bool {
+    let .Some(have) = numbers_of(version) else { return true }
+    let .Some(want) = numbers_of(wanted) else { return true }
+    if have.0 != want.0 { return have.0 > want.0 }
+    if have.1 != want.1 { return have.1 > want.1 }
+    have.2 >= want.2
+}

@@ -1,0 +1,98 @@
+/// When a schedule sends next: T3's `Schedule.ts`. Times of day are the Mac's own, daylight saving
+/// included.
+namespace core
+
+priv const SECOND_NS: i64 = 1_000_000_000
+
+/// No schedule sends more often.
+priv const LEAST_INTERVAL_MS: i64 = 60_000
+priv const MOST_INTERVAL_MS: i64 = 1_000_000_000_000
+
+/// How late a time of day may still be sent. Past it, the program wasn't running then, and the time is
+/// left out.
+priv const GRACE_NS: i64 = 600_000_000_000
+
+struct TimeOfDay { hour: i64, minute: i64 }
+
+fn time_of_day(words: str) -> Option<TimeOfDay> {
+    let parts = words.trim().split(":")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 2 || parts[1].len() != 2 { return .None }
+    let hour = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let minute = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    if hour > 23 || minute > 59 { return .None }
+    .Some(TimeOfDay { hour: hour.to_i64(), minute: minute.to_i64() })
+}
+
+/// The schedule as it is kept, or why it can't be.
+fn kept_schedule(given: contracts.TaskSchedule) -> contracts.TaskSchedule fails { contracts.CommandError } {
+    match given {
+        .Once { run_at } => {
+            let at = std.time.parse_rfc3339(run_at.trim()) catch { _ => fail refused("runAt must be an ISO date and time with an offset, such as 2026-01-31T09:30:00-03:00.") }
+            .Once { run_at: contracts.stored_time(at) }
+        },
+        .Interval { every_ms } => {
+            if every_ms <= 0 || every_ms > MOST_INTERVAL_MS { fail refused("everyMs must be a number of milliseconds, 60000 at least.") }
+            .Interval { every_ms: std.num.max(every_ms, LEAST_INTERVAL_MS) }
+        },
+        .FixedTime { time_of_day: words, weekdays } => {
+            if time_of_day(words) is .None { fail refused("timeOfDay must be a time such as 09:30.") }
+            for day in weekdays ?? [] { if day > 6 { fail refused("weekdays are numbers from 0, Sunday, to 6, Saturday.") } }
+            .FixedTime { time_of_day: words.trim(), weekdays: weekdays.clone() }
+        },
+    }
+}
+
+/// The instant the Mac's clock shows that time on that day. One it shows twice is the first; one it
+/// skips is as much later as the clock jumps.
+fn instant_of(day: std.time.Date, time: TimeOfDay) -> std.time.Timestamp needs { std.sys.Clock } fails { std.sys.IoError } {
+    let shown = (std.time.days_from_civil(day) * 86_400 + time.hour * 3600 + time.minute * 60) * SECOND_NS
+    let day_ns = 86_400 * SECOND_NS
+    let before = std.sys.Clock.zone_offset(std.time.Timestamp { ns: shown - day_ns })? * SECOND_NS
+    let after = std.sys.Clock.zone_offset(std.time.Timestamp { ns: shown + day_ns })? * SECOND_NS
+    for offset in [before, after] {
+        let at = std.time.Timestamp { ns: shown - offset }
+        if std.sys.Clock.zone_offset(at)? * SECOND_NS == offset { return at }
+    }
+    std.time.Timestamp { ns: shown - before }
+}
+
+/// The next time after `from`. `due`: the time that has just come, which an interval counts from, so a
+/// late one doesn't push back the rest. None: it sends no more.
+fn next_time(schedule: contracts.TaskSchedule, from: std.time.Timestamp, due: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> needs { std.sys.Clock } fails { std.sys.IoError } {
+    match schedule {
+        .Once { run_at } => {
+            let at = std.time.parse_rfc3339(run_at) catch { _ => return .None }
+            if at > from { .Some(at) } else { .None }
+        },
+        .Interval { every_ms } => {
+            let every = std.num.max(every_ms, LEAST_INTERVAL_MS) * 1_000_000
+            let .Some(slot) = due else { return .Some(std.time.Timestamp { ns: from.ns + every }) }
+            if from.ns < slot.ns { return .Some(slot) }
+            .Some(std.time.Timestamp { ns: from.ns + every - (from.ns - slot.ns) % every })
+        },
+        .FixedTime { time_of_day: words, weekdays } => {
+            let .Some(time) = time_of_day(words) else { return .None }
+            let days = weekdays ?? []
+            let today = std.time.local(from)?.date
+            // From yesterday: a time the clock skipped can fall past midnight.
+            for ahead in 0..=8 {
+                let day = std.time.add_days(today, ahead.to_i64() - 1)
+                // The first day of the count, 1970-01-01, was a Thursday.
+                let weekday = ((std.time.days_from_civil(day) + 4) % 7).to_u64()
+                if !days.is_empty() && !days.contains(weekday) { continue }
+                let at = instant_of(day, time)?
+                if at > from { return .Some(at) }
+            }
+            .None
+        },
+    }
+}
+
+/// The time to send for now, of a schedule due at `due`. None: the program wasn't running then, and no
+/// later time has come since. Only a time of day is left out like that: once, and every so often, are
+/// sent late.
+fn time_to_send(schedule: contracts.TaskSchedule, due: std.time.Timestamp, now: std.time.Timestamp) -> Option<std.time.Timestamp> needs { std.sys.Clock } fails { std.sys.IoError } {
+    if !(schedule is .FixedTime { .. }) || now.ns - due.ns <= GRACE_NS { return .Some(due) }
+    let slot = next_time(schedule, std.time.Timestamp { ns: now.ns - GRACE_NS - 1 }, .None)?
+    if slot is .Some(at) && at <= now { .Some(at) } else { .None }
+}

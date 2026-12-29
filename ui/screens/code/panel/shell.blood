@@ -1,0 +1,216 @@
+/// One shell tab: its session in the Terminal plug-in's program, and the grid that program sends.
+namespace panel
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Life { Starting, Live, Ended, Failed }
+
+@derive(kit.Takes)
+pub enum ShellMsg {
+    Started(kit.Answer)
+    Typed(str)
+    Paste
+    Pasted(kit.Answer)
+    Pressed { at: Cell, clicks: u32 }
+    Dragged(Cell)
+    PickAll
+    Copy
+    Left
+    Wrote(kit.Answer)
+    Sized { cols: u64, rows: u64 }
+    Scrolled(ui.InputEvent)
+    Done(kit.Answer)
+    Beat(kit.Answer)
+    Got(kit.Answer)
+    Restart
+    /// Said to the panel: the shell `sid` printed a local address.
+    Printed { sid: str, url: str }
+    /// Said to whoever holds it: the shell ended.
+    Over
+}
+
+/// Letters for the shell, typed or pasted.
+struct Words { text: str, paste: bool }
+
+/// The most the shell takes at once (`WRITE_MAX` in plugins/terminal/program/main.blood).
+const PASTE_MAX: u64 = 65_536
+
+pub struct Shell {
+    pub sid: str
+    pub cwd: str
+    pub life: Life = .Starting
+    /// Why it did not start, or that the last letters did not reach it.
+    pub trouble: str = ""
+    pub grid: Option<hub.TerminalScreen> = .None
+    /// The tab is the one shown. A hidden one is read when it comes back.
+    pub shown: bool = false
+    /// The last local web address the shell printed.
+    pub address: str = ""
+    /// The command line a new shell was opened for, typed once it has started.
+    queued: str = ""
+    priv cols: u64 = 80
+    priv rows: u64 = 24
+    /// What was typed and pasted while the last of it is on its way.
+    priv pending: Vec<Words> = []
+    /// What is selected, on the lines that show.
+    priv picked: Option<Picked> = .None
+    priv sending: bool = false
+    priv reading: bool = false
+    /// Something changed after the read on its way was asked.
+    priv stale: bool = false
+    priv offset: u64 = 0
+    priv tail: str = ""
+    /// Points scrolled that do not make a line yet.
+    priv rest: f32 = 0.0
+}
+
+/// How often a shown shell is read when nothing else asks: the program sends no news of its own.
+const BEAT_MS: u64 = 400
+
+/// A shell in the person's home folder, for one command line, typed once it has started, with nothing above what it says. It ends when that went well.
+pub fn Shell.doing(sid: str, line: str) -> Shell { Shell { sid: sid.clone(), cwd: "~", shown: true, queued: "clear; $line && exit" } }
+
+/// Starts a new session in the thread's folder.
+pub fn Shell.open(mut s: Shell, mut out: kit.Out<ShellMsg>) {
+    s.pending = []
+    s.picked = .None
+    s.sending = false
+    s.reading = false
+    s.offset = 0
+    s.tail = ""
+    s.grid = .None
+    if s.cwd.is_empty() {
+        s.life = .Failed
+        s.trouble = "This thread has no folder yet."
+        return
+    }
+    s.life = .Starting
+    s.trouble = ""
+    out.ask(hub.terminal_start(hub.TerminalStartInput { id: s.sid.clone(), cwd: s.cwd.clone() }), ShellMsg.Started)
+}
+
+/// Ends the session, for a tab that closes.
+pub fn Shell.close(s: Shell, mut out: kit.Out<ShellMsg>) { out.ask(hub.terminal_close(hub.TerminalCloseInput { id: s.sid.clone() }), ShellMsg.Done) }
+
+fn Shell.read(mut s: Shell, mut out: kit.Out<ShellMsg>) {
+    if s.life != .Live { return }
+    if s.reading {
+        s.stale = true
+        return
+    }
+    s.reading = true
+    s.stale = false
+    out.ask(hub.terminal_read(hub.TerminalReadInput { id: s.sid.clone(), after: .Some(s.offset) }), ShellMsg.Got)
+}
+
+fn Shell.write(mut s: Shell, mut out: kit.Out<ShellMsg>) {
+    if s.pending.is_empty() { return }
+    let Words { text, paste } = s.pending.remove(0) ?? Words { text: "", paste: false }
+    s.sending = true
+    out.ask(hub.terminal_write(hub.TerminalWriteInput { id: s.sid.clone(), text, paste: if paste { .Some(true) } else { .None } }), ShellMsg.Wrote)
+}
+
+/// Sends it now, or after what is on its way.
+fn Shell.tell(mut s: Shell, text: str, paste: bool, mut out: kit.Out<ShellMsg>) {
+    if s.life != .Live || text.is_empty() { return }
+    s.trouble = ""
+    s.picked = .None
+    let last = s.pending.len()
+    if !paste && last > 0 && !s.pending[last - 1].paste { s.pending[last - 1].text.push(text) } else { s.pending.push(Words { text: text.clone(), paste }) }
+    if !s.sending { s.write(mut out) }
+}
+
+fn Shell.resize(s: Shell, mut out: kit.Out<ShellMsg>) {
+    out.ask(hub.terminal_resize(hub.TerminalResizeInput { id: s.sid.clone(), cols: s.cols, rows: s.rows }), ShellMsg.Done)
+}
+
+fn Shell.take(mut s: Shell, a: kit.Answer, mut out: kit.Out<ShellMsg>) {
+    s.reading = false
+    let got = try a.read<hub.TerminalReadOutput>()
+    let .Ok(o) = move got else {
+        s.life = .Ended
+        out.send(.Over)
+        return
+    }
+    let hub.TerminalReadOutput { text, offset, alive, screen, .. } = move o
+    s.offset = offset
+    if text.len() > 0 {
+        let had = s.address.clone()
+        s.look_for_address(text)
+        if s.address != had { out.send(.Printed { sid: s.sid.clone(), url: s.address.clone() }) }
+    }
+    if screen is .Some(_) {
+        let was = s.copied()
+        s.grid = move screen
+        // What is selected stays while its own words do.
+        if s.picked is .Some(_) && s.copied() != was { s.picked = .None }
+    }
+    if !alive { s.life = .Ended; out.send(.Over) }
+    if s.stale { s.read(mut out) }
+}
+
+impl kit.Screen<ShellMsg> for Shell {
+    fn draw(s: Shell, cx: kit.Cx, mut v: ui.View<kit.Ev<ShellMsg>>) { s.show(cx, mut v) }
+    fn on(mut s: Shell, msg: ShellMsg, mut out: kit.Out<ShellMsg>) {
+        match msg {
+            .Started(a) => {
+                let got = try a.read<hub.TerminalStartOutput>()
+                if got is .Err(e) {
+                    s.life = .Failed
+                    s.trouble = e.message.clone()
+                    s.queued = ""
+                    return
+                }
+                s.life = .Live
+                if s.cols != 80 || s.rows != 24 { s.resize(mut out) }
+                let line = std.mem.replace(mut s.queued, "")
+                if !line.is_empty() { s.tell("$line\r", false, mut out) }
+                s.read(mut out)
+            }
+            .Typed(text) => s.tell(text, false, mut out)
+            .Paste => out.outside(kit.route("clipboard.read", ""), ShellMsg.Pasted)
+            .Pasted(a) => {
+                let text = kit.pasted(a)
+                if text.len() > PASTE_MAX { s.trouble = "That's too long to paste here." } else { s.tell(text, true, mut out) }
+            }
+            .Pressed { at, clicks } => s.press(at, clicks)
+            .Dragged(to) => { if s.picked is .Some(p) { s.picked = .Some(Picked { from: p.from, to }) } }
+            .PickAll => s.pick_all()
+            .Copy => {
+                let text = s.copied()
+                if text.len() > 0 { out.clip(text) }
+            }
+            .Left => { s.picked = .None }
+            .Wrote(a) => {
+                s.sending = false
+                if a is .Failed { .. } {
+                    s.pending = []
+                    s.trouble = "Couldn't reach the shell."
+                    return
+                }
+                if s.pending.len() > 0 { s.write(mut out) }
+                s.read(mut out)
+            }
+            .Sized { cols, rows } => {
+                if cols == s.cols && rows == s.rows { return }
+                s.cols = cols
+                s.rows = rows
+                if s.life == .Live { s.resize(mut out) }
+            }
+            .Scrolled(e) => {
+                let .Wheel { dy: points, .. } = e.kind else { return }
+                if s.life != .Live { return }
+                s.rest += points
+                let lines = std.f32.trunc(s.rest / LINE_H)
+                if lines == 0.0 { return }
+                s.rest -= lines * LINE_H
+                out.ask(hub.terminal_scroll(hub.TerminalScrollInput { id: s.sid.clone(), delta: lines.to_i64() }), ShellMsg.Done)
+            }
+            // The next one sends the size, or scrolls, again.
+            .Done(_) | .Beat(_) => s.read(mut out)
+            .Got(a) => s.take(a, mut out)
+            .Restart => { s.open(mut out); out.focus(GRID) }
+            .Printed { .. } | .Over => ()
+        }
+    }
+    fn reads(s: Shell, mut r: kit.Reads<ShellMsg>) { if s.shown && s.life == .Live { r.every(BEAT_MS, ShellMsg.Beat) } }
+}

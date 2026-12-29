@@ -1,0 +1,210 @@
+/// A thread as lists and its own header show it: the row, and what its runs, requests and
+/// background work add. Every condition uses the index T3's migrations made for it.
+namespace store
+
+/// A `/compact` the program sent, or one typed with nothing beside it: no reply of the thread's own.
+/// It shows only when it failed.
+priv fn is_silent(run: str) -> str {
+    "(${run}.status <> 'failed' AND EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_messages AS prompt
+        WHERE prompt.message_id = json_extract(${run}.payload_json, '$.userMessageId') AND prompt.role = 'user'
+          AND lower(trim(json_extract(prompt.payload_json, '$.text'), char(9, 10, 11, 12, 13, 32, 160))) = '/compact'
+          AND COALESCE(json_array_length(prompt.payload_json, '$.attachments'), 0) = 0
+          AND (json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
+            OR (json_extract(prompt.payload_json, '$.createdBy') = 'agent' AND json_extract(prompt.payload_json, '$.creationSource') = 'server'))
+      ) AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_turn_items AS compaction
+        WHERE compaction.thread_id = ${run}.thread_id AND compaction.run_id = ${run}.run_id AND compaction.type = 'compaction' AND compaction.status = 'failed'))"
+}
+
+/// The run the thread shows: its newest, less a held message and one cancelled before it started
+/// while an earlier run outlived it.
+priv fn presented_run() -> str {
+    "SELECT run.run_id, run.status, run.completed_at FROM orchestration_v2_projection_runs AS run
+      WHERE run.thread_id = ?1
+        AND NOT (run.status = 'queued' AND json_extract(run.payload_json, '$.queueHeld') IS 1)
+        AND NOT (run.status = 'cancelled' AND json_extract(run.payload_json, '$.startedAt') IS NULL AND run.completed_at IS NOT NULL AND (
+          SELECT 1 FROM orchestration_v2_projection_runs AS earlier
+          WHERE earlier.thread_id = run.thread_id AND earlier.ordinal < run.ordinal AND earlier.status <> 'queued' AND NOT ${is_silent("earlier")}
+            AND (earlier.completed_at IS NULL OR julianday(earlier.completed_at) >= julianday(run.completed_at))
+          ORDER BY earlier.ordinal DESC LIMIT 1) IS NOT NULL)
+        AND NOT ${is_silent("run")}
+      ORDER BY run.ordinal DESC, run.run_id DESC LIMIT 1"
+}
+
+/// The last run that ran, when a usage limit ended it: it holds the messages after it, so it is
+/// what the thread shows.
+priv const LIMITED_RUN: str = r"SELECT run.run_id, run.status, run.completed_at FROM (
+        SELECT run_id, status, completed_at, payload_json, thread_id FROM orchestration_v2_projection_runs
+        WHERE thread_id = ?1 AND status <> 'queued' AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+        ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC LIMIT 1) AS run
+      WHERE run.status = 'failed' AND (
+        SELECT json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+          AND COALESCE((
+            SELECT json_extract(session.payload_json, '$.lastError') FROM orchestration_v2_projection_provider_session_bindings AS binding
+            CROSS JOIN orchestration_v2_projection_provider_sessions AS session ON session.provider_session_id = binding.provider_session_id
+            WHERE binding.thread_id = ?1 AND session.provider_instance_id = (SELECT provider_instance_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1)
+            ORDER BY session.updated_at DESC, session.provider_session_id DESC LIMIT 1
+          ), json_extract(item.payload_json, '$.failure.message')) = json_extract(item.payload_json, '$.failure.message')
+        FROM orchestration_v2_projection_turn_items AS item
+        WHERE item.thread_id = ?1 AND item.run_id = run.run_id AND item.type = 'error' AND item.status = 'failed'
+          AND item.node_id IS json_extract(run.payload_json, '$.rootNodeId')
+        ORDER BY item.updated_at DESC, item.ordinal DESC, item.turn_item_id DESC LIMIT 1)"
+
+priv fn active_run() -> str {
+    "SELECT run.run_id FROM orchestration_v2_projection_runs AS run INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+      WHERE run.thread_id = ?1 AND run.status IN ('preparing', 'starting', 'running') AND NOT ${is_silent("run")}
+      ORDER BY run.ordinal DESC, run.run_id DESC LIMIT 1"
+}
+
+priv fn shell_of(db: native.Db, thread_id: str) -> Option<contracts.ThreadShell> needs { native.Sqlite } fails { Broken } {
+    let .Some(thread) = row<contracts.AppThread>(db, THREADS, thread_id)? else { return .None }
+    if thread.deleted_at.is_some() { return .None }
+    let latest = ask(db, LIMITED_RUN, [text(thread_id)])?
+    if latest.len() == 0 { latest = ask(db, presented_run(), [text(thread_id)])? }
+    let latest_run_id: Option<str> = if latest.len() == 0 { .None } else { text_of(latest[0][0]) }
+    let status: contracts.ShellThreadStatus = if latest.len() == 0 { .Idle } else { decoded(std.json.encode(text_of(latest[0][1]) ?? ""))? }
+    let ended: Option<str> = if latest.len() == 0 { .None } else { text_of(latest[0][2]) }
+    let active_run_id = word(db, active_run(), [text(thread_id)])?
+    let is_stopped = match latest_run_id { .Some(id) => has_stop_request(db, thread_id, id)?, .None => false }
+    let tasks = if active_run_id.is_none() && status is .Completed | .Failed | .Interrupted | .Cancelled | .Waiting { background_tasks(db, thread)? } else { [] }
+    let blocked = match active_run_id { .Some(id) => only_waits(db, thread_id, id)?, .None => false }
+    .Some(contracts.ThreadShell {
+        created_by: thread.created_by, creation_source: thread.creation_source, id: thread.id.clone(), project_id: thread.project_id.clone(), title: thread.title.clone(),
+        provider_instance_id: thread.provider_instance_id.clone(), model_selection: thread.model_selection.clone(),
+        runtime_mode: thread.runtime_mode, interaction_mode: thread.interaction_mode,
+        next_modes: thread.next_modes, next_selection: thread.next_selection.clone(),
+        branch: thread.branch.clone(), worktree_path: thread.worktree_path.clone(),
+        lineage: thread.lineage.clone(), forked_from: thread.forked_from.clone(), active_provider_thread_id: thread.active_provider_thread_id.clone(),
+        latest_run_id: move latest_run_id, latest_run_stop_requested: .Some(is_stopped), latest_run_completed_at: move ended, active_run_id: move active_run_id, status,
+        pending_runtime_request: asked(db, thread_id)?, pending_background_tasks: move tasks,
+        blocked_on_thread_wait: if blocked { .Some(true) } else { .None },
+        created_at: thread.created_at.clone(), updated_at: thread.updated_at.clone(), archived_at: thread.archived_at.clone(),
+        group: thread.group.clone(), title_regeneration: thread.title_regeneration.clone(), last_title_regeneration: thread.last_title_regeneration.clone(),
+        snoozed_until: thread.snoozed_until.clone(), snoozed_at: thread.snoozed_at.clone(),
+        settled_override: thread.settled_override, settled_at: thread.settled_at.clone(),
+    })
+}
+
+priv fn has_stop_request(db: native.Db, thread_id: str, run_id: str) -> bool needs { native.Sqlite } fails { Broken } {
+    number(db, r"SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
+        WHERE thread_id = ? AND run_id = ? AND type = 'run_interrupt_request' AND status <> 'cancelled')", [text(thread_id), text(run_id)])? == 1
+}
+
+/// Whether all the running reply has open is a wait for another chat, T3's `deriveBlockedOnThreadWait`. The row of a
+/// delegated task is the child's own work, so it doesn't count. The calls are read first: few replies have a wait.
+priv fn only_waits(db: native.Db, thread_id: str, run_id: str) -> bool needs { native.Sqlite } fails { Broken } {
+    let calls = ask(db, r"SELECT type, json_extract(payload_json, '$.toolName'), json_extract(payload_json, '$.input.mode')
+        FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
+        WHERE thread_id = ? AND run_id = ? AND type IN ('command_execution', 'dynamic_tool', 'subagent')
+          AND status NOT IN ('completed', 'interrupted', 'failed', 'cancelled') AND status IN ('running', 'waiting')
+          AND NOT (type = 'subagent' AND json_extract(payload_json, '$.origin') IS 'app_owned')", [text(thread_id), text(run_id)])?
+    if calls.len() == 0 { return false }
+    for call in calls {
+        let tool = text_of(call[1]) ?? ""
+        let waits = tool == "mcp__intra__threads_wait" || tool == "intra.threads_wait"
+        let hands_over = tool == "mcp__intra__delegate_task" || tool == "intra.delegate_task"
+        if text_of(call[0]) != Option<str>.Some("dynamic_tool") || !(waits || (hands_over && text_of(call[2]) == Option<str>.Some("wait"))) { return false }
+    }
+    number(db, r"SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+        WHERE thread_id = ? AND run_id = ? AND type IN ('file_change', 'file_search', 'web_search', 'compaction') AND status IN ('running', 'waiting'))", [text(thread_id), text(run_id)])? == 0
+}
+
+/// The request the thread waits on. An approval goes before a question.
+priv fn asked(db: native.Db, thread_id: str) -> Option<contracts.PendingRuntimeRequestSummary> needs { native.Sqlite } fails { Broken } {
+    let found = word(db, r"SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending'
+        ORDER BY (kind = 'user_input'), created_at DESC, runtime_request_id DESC LIMIT 1", [text(thread_id)])?
+    let .Some(json) = found else { return .None }
+    let request = decoded<contracts.RuntimeRequest>(json)?
+    .Some(contracts.PendingRuntimeRequestSummary {
+        id: request.id.clone(), kind: request.kind, created_at: request.created_at.clone(),
+        blocking: .Some(!(request.response_capability is .Message)), user_only: .None,
+    })
+}
+
+/// Work a tool or a subagent goes on with after the reply. A finished delegated task whose answer
+/// is still to be handed over holds its parent too.
+priv const OPEN_WORK: str = r"SELECT item.payload_json, thread.provider_instance_id
+      FROM orchestration_v2_projection_turn_items AS item INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx
+      LEFT JOIN orchestration_v2_projection_provider_threads AS thread ON thread.provider_thread_id = item.provider_thread_id
+      LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+      WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+        AND item.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
+        AND (item.run_id IS NULL OR run.status <> 'rolled_back')
+        AND item.status IN ('pending', 'running', 'waiting')
+        AND NOT (item.type = 'dynamic_tool' AND json_type(item.payload_json, '$.input.persistent') IS 'true')
+        AND item.thread_id = ?1
+    UNION ALL
+    SELECT item.payload_json, NULL
+      FROM orchestration_v2_projection_subagents AS task INDEXED BY orchestration_v2_projection_subagents_settled_idx
+      CROSS JOIN orchestration_v2_projection_runs AS run ON run.run_id = task.run_id
+      CROSS JOIN orchestration_v2_projection_turn_items AS item INDEXED BY orchestration_v2_projection_turn_items_node_ordinal_idx
+        ON item.node_id = task.subagent_id AND item.thread_id = task.thread_id AND item.type = 'subagent'
+      WHERE task.status IN ('completed', 'interrupted', 'failed', 'cancelled') AND run.status <> 'rolled_back'
+        AND task.completion_delivery_state IN ('claimed', 'pending') AND task.origin = 'app_owned' AND task.thread_id = ?1
+        AND item.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+        AND json_extract(run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+        AND json_extract(run.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL"
+
+/// One entry per task, and one per child thread however many messages it was sent.
+priv fn background_tasks(db: native.Db, thread: contracts.AppThread) -> Vec<contracts.PendingBackgroundTask> needs { native.Sqlite } fails { Broken } {
+    let all: Vec<contracts.PendingBackgroundTask> = []
+    let seen: Vec<str> = []
+    let provider_threads = words(db, r"SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1 AND (?2 IS NULL OR provider_thread_id = ?2)", [text(thread.id), maybe(thread.active_provider_thread_id)])?
+    for json in provider_threads {
+        let owner = decoded<contracts.ProviderThread>(json)?
+        for task in owner.pending_background_tasks {
+            let next = task.clone()
+            if next.kind == "subagent" { next.provider_instance_id = .Some(owner.provider_instance_id.clone()) }
+            add_task(mut all, mut seen, next)
+        }
+    }
+    for found in ask(db, OPEN_WORK, [text(thread.id)])? {
+        let item = decoded<contracts.TurnItem>(text_of(found[0]) ?? "")?
+        add_task(mut all, mut seen, task_of(item, text_of(found[1])))
+    }
+    all
+}
+
+priv fn add_task(mut all: Vec<contracts.PendingBackgroundTask>, mut seen: Vec<str>, task: contracts.PendingBackgroundTask) {
+    let child = if task.child_thread_id is .Some(id) && task.kind == "subagent" { "child:$id" } else { "" }
+    let key = "task:${task.task_id}"
+    if task.task_id.is_empty() || seen.contains(key) || (!child.is_empty() && seen.contains(child)) { return }
+    seen.push(move key)
+    if !child.is_empty() { seen.push(move child) }
+    all.push(task.clone())
+}
+
+priv fn task_of(item: contracts.TurnItem, instance: Option<str>) -> contracts.PendingBackgroundTask {
+    let native_id = match item.base.native_item_ref { .Some(ref) => ref.native_id ?? "", .None => "" }
+    let own_key = if native_id.is_empty() { item.base.id.clone() } else { native_id.clone() }
+    let task = contracts.PendingBackgroundTask {
+        task_id: own_key.clone(), run_id: item.base.run_id.clone(), description: description_of(item), command: .None, item_id: .None, source_thread_id: .None, parent_task_id: .None,
+        native_item_id: .None, awaited: .None, needs_user_action: .None, needs_user_action_at: .None, child_thread_id: .None, provider_instance_id: .None,
+    }
+    match item.kind {
+        .Subagent(child) => {
+            task.kind = "subagent"
+            task.child_thread_id = child.child_thread_id.clone()
+            task.provider_instance_id = instance.clone()
+            // The id its stop takes.
+            if child.origin == .AppOwned && !child.subagent_id.is_empty() { task.task_id = child.subagent_id.clone() }
+        },
+        .CommandExecution(command) => { task.kind = if command.monitor == .Some(true) { "monitor" } else { "command" } },
+        _ => {},
+    }
+    if task.task_id != own_key { task.native_item_id = .Some(item.base.id.clone()) }
+    task
+}
+
+priv fn description_of(item: contracts.TurnItem) -> Option<str> {
+    let title = (item.base.title ?? "").trim()
+    if !title.is_empty() { return .Some(title.clone()) }
+    let said: str = match item.kind {
+        .CommandExecution(command) => command.input.trim().clone(),
+        .DynamicTool(tool) => (tool.tool_name ?? "").trim().clone(),
+        .Subagent(child) => child.prompt.trim().clone(),
+        _ => "",
+    }
+    if said.is_empty() { .None } else { .Some(said) }
+}

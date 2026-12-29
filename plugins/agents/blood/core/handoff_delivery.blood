@@ -1,0 +1,65 @@
+/// Telling a provider what it missed, before or within its next prompt.
+namespace core
+
+/// What goes ahead of the person's words, and the handoffs that are told by it once it is taken.
+struct Inline { text: str, handoffs: Vec<contracts.ContextHandoff> }
+
+fn native_id_of(thread: contracts.ProviderThread) -> str { match thread.native_thread_ref { .Some(r) => (r.native_id ?? "").clone(), .None => "" } }
+
+fn with_inline_context(context: str, text: str) -> str { if context.is_empty() { text.clone() } else { "$context\n\nUser message:\n$text" } }
+
+fn strategy_words(strategy: contracts.HandoffStrategy) -> str { if strategy is .ForkDeltaSummary { "merge_back / fork_delta_summary" } else { word_of(strategy) } }
+
+/// Gives the provider's thread the handoffs it hasn't had: as history of its own when it can take
+/// that, or as words for the prompt. A command must open its prompt, so then the words wait for the next.
+fn deliver_handoffs(at: Starting, live: LiveRun) -> Inline needs { contracts.Threads, contracts.Events, contracts.Adapters, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let nothing = Inline { text: "", handoffs: [] }
+    let thread = live.provider_thread
+    if thread.handoff_ids.is_empty() { return nothing }
+    let native = native_id_of(thread)
+    let missing = contracts.Threads.records(at.thread.id, [.ContextHandoffs], contracts.RecordFilter {})?.context_handoffs.filter({ h => {
+        thread.handoff_ids.contains(h.id) && !(h.delivery is .Some(d) && d.native_thread_id == native && !(d.status is .Pending))
+    } })
+    if missing.is_empty() { return nothing }
+    let coverage: Vec<str> = []
+    let omitted: Vec<str> = []
+    let messages: Vec<contracts.HistoricalMessage> = []
+    let known: Set<str> = Set.new()
+    for h in missing {
+        let detail = match h.history { .Some(past) => past.coverage.clone(), .None => h.summary_text.clone() }
+        coverage.push("Context handoff (${strategy_words(h.strategy)}):\n$detail")
+        let .Some(past) = h.history else { continue }
+        for id in past.omitted_item_ids ?? [] { omitted.push(id.clone()) }
+        for m in past.messages { if known.insert(m.item_id.clone()) { messages.push(m.clone()) } }
+    }
+    let told = select_history(messages, std.text.join(coverage, "\n"), omitted, history_budget(thread, at.message.text, at.message.attachments))
+    for h in mut missing { h.delivery = .Some(delivery_of(h, native, at.run.id, told)) }
+    let takes = contracts.call_for_flag(live.session_id, .InjectHistory { input: contracts.AdapterInjectHistoryInput { messages: told.messages.clone(), context: told.context.clone(), provider_thread: thread.clone() } }) catch { _ => false }
+    if takes {
+        mark_told(at.run, missing, .Injected)?
+        return nothing
+    }
+    if is_slash_command(at.message.text) { return nothing }
+    Inline { text: history_text(told.messages, told.context), handoffs: missing }
+}
+
+fn delivery_of(handoff: contracts.ContextHandoff, native: str, run_id: str, told: Told) -> contracts.ContextHandoffDelivery {
+    let given: Vec<str> = []
+    let omitted: Vec<str> = []
+    if handoff.history is .Some(past) {
+        for id in past.omitted_item_ids ?? [] { omitted.push(id.clone()) }
+        for m in past.messages { if told.omitted.contains(m.item_id) { omitted.push(m.item_id.clone()) } else { given.push(m.item_id.clone()) } }
+    }
+    contracts.ContextHandoffDelivery { native_thread_id: native.clone(), status: .Pending, run_id: .Some(run_id.clone()), item_ids: given, omitted_item_ids: .Some(omitted) }
+}
+
+fn mark_told(run: contracts.Run, handoffs: Vec<contracts.ContextHandoff>, status: contracts.ContextHandoffDeliveryStatus) needs { contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    if handoffs.is_empty() { return }
+    let now = contracts.now()
+    let plan = Plan.new()
+    for h in handoffs {
+        let .Some(delivery) = h.delivery else { continue }
+        plan.add(run.thread_id, about_run(run), now, .ContextHandoffUpdated(contracts.ContextHandoff { delivery: .Some(contracts.ContextHandoffDelivery { status, ..delivery.clone() }), updated_at: now.clone(), ..h.clone() }))?
+    }
+    let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+}

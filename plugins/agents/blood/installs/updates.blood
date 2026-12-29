@@ -1,0 +1,123 @@
+/// Newer versions of the agents Intra put on this Mac, as T3 Code has them (`providerMaintenanceRunner.ts`): the list says that there is
+/// one, and it comes on the person's press alone. It goes beside the old one, which stays for as long as something runs from it. What
+/// Intra didn't put there is never touched: Claude and Codex keep themselves new, and so does what the person installed.
+namespace installs
+
+const FIRST_LOOK_MS: u64 = 10_000
+const NEXT_LOOK_MS: u64 = 3_600_000
+
+/// The slice's own work, for as long as the program lives: it looks for newer versions, and fetches none. Ends after `stop`.
+pub fn run() needs { contracts.Installs, Lifetime } {
+    let wait_ms = FIRST_LOOK_MS
+    while !Lifetime.wait_stop(wait_ms) {
+        contracts.Installs.look()
+        wait_ms = NEXT_LOOK_MS
+    }
+}
+
+pub fn stop() needs { Lifetime } { Lifetime.stop() }
+
+pub shareable service Lifetime {
+    fn stop();
+    /// Sleeps, at most until it is asked to stop. True: it was.
+    fn wait_stop(timeout_ms: u64) -> bool;
+}
+
+layer Lifetime.Flag: Lifetime {
+    let asked: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn stop() { asked.notify_all() }
+    fn wait_stop(timeout_ms: u64) -> bool { asked.wait_timeout(timeout_ms * 1_000_000) }
+}
+
+/// The version its command leads to. None when Intra didn't put it there, or it is gone.
+fn installed_version(one: Offer) -> Option<str> needs { contracts.Environment, contracts.Folders, std.sys.Fs } {
+    let to = std.sys.Fs.read_link(place_of(one, home() catch { _ => return .None })) catch { _ => return .None }
+    let ours = root_of(one, "")
+    if !to.starts_with(ours) || !is_taken(to) { return .None }
+    let rest = to[ours.len()..to.len()].clone()
+    let end = rest.find("/") catch { _ => return .None }
+    let version = rest[0..end].clone()
+    if is_version(version) { .Some(version) } else { .None }
+}
+
+/// Those of ours with a newer release, and which. None when the registry can't be had.
+fn find_newer() -> Option<Vec<(str, str)>> needs { Fetch, contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Process } {
+    let found: Vec<(str, str)> = []
+    let registry = ""
+    for one in offers() {
+        let .Some(here) = installed_version(one) else { continue }
+        clear_unused(one, here)
+        if registry.is_empty() { registry = Fetch.text(REGISTRY)? }
+        if release_in(registry, one) is .Some(release) && is_newer(release.version, here) { found.push((one.id.clone(), release.version.clone())) }
+    }
+    .Some(found)
+}
+
+/// Puts the newest release in the place of the one here.
+fn update_offer(one: Offer, here: str) needs { Fetch, Seal, contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Process } fails { contracts.ProviderError } {
+    let home = home()?
+    let place = place_of(one, home)
+    let .Some(release) = release_in(Fetch.text(REGISTRY) ?? "", one) else { fail unreachable_maker(one.maker) }
+    if !is_newer(release.version, here) { must_be_free(home, place)? }
+    let folder = private_folder(one.id)?
+    defer clear(folder)
+    let kept = package_of(one, release, folder)?
+    let root = root_of(one, release.version)
+    put(kept, root, one.maker)?
+    // In one step, so the command is never missing, and only while it is still ours.
+    let fresh = "$place.intra-new"
+    let _ = try std.sys.Fs.remove(fresh)
+    let is_ours = (std.sys.Fs.read_link(place) ?? "").starts_with("${root_of(one, here)}/")
+    if !is_ours || !(try { std.sys.Fs.symlink("$root/${within(one)}", fresh)?; std.sys.Fs.rename(fresh, place)?; true } catch { _ => false }) {
+        let _ = try std.sys.Fs.remove(fresh)
+        clear(root)
+        fail not_placed(one.maker)
+    }
+}
+
+/// Takes away the versions of ours that no command leads to and nothing runs from.
+fn clear_unused(one: Offer, here: str) needs { contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Process } {
+    let programs = "${contracts.Folders.data()}/programs"
+    for entry in std.sys.Fs.list(programs) ?? [] {
+        if entry.kind != .Dir || !entry.name.starts_with("${one.id}-") || entry.name == "${one.id}-$here" { continue }
+        if is_unused("$programs/${entry.name}") { clear("$programs/${entry.name}") }
+    }
+}
+
+/// Whether nothing on this Mac has a file in the folder open. False when that can't be told.
+fn is_unused(folder: str) -> bool needs { contracts.Environment, std.sys.Process } {
+    let command = std.sys.command("/usr/sbin/lsof")
+    command.args = ["-w", "-t", "+D", folder.clone()]
+    command.cwd = "/"
+    command.env = .Some(bare_environment())
+    command.timeout_ns = 30 * SECOND
+    let out = std.sys.run_bytes(command, TEXT_BYTES) catch { _ => return false }
+    // It ends with 1 for "none", and for a fault too, which it says in words.
+    !out.timed_out && !out.truncated && out.spawn is .None && out.status is .Code { code } && code <= 1 && out.stdout.is_empty() && out.stderr.is_empty()
+}
+
+/// By number, part by part; a release is newer than what came before it under the same number, such as 1.2.0-beta.1.
+fn is_newer(one: str, than: str) -> bool {
+    let (a, b) = (halves(one), halves(than))
+    match order(a.0, b.0) {
+        .Greater => true,
+        .Less => false,
+        .Equal => if a.1.is_empty() || b.1.is_empty() { a.1.is_empty() && !b.1.is_empty() } else { order(a.1, b.1) == .Greater },
+    }
+}
+
+fn halves(version: str) -> (str, str) {
+    let at = version.find("-") catch { _ => return (version.clone(), "") }
+    (version[0..at].clone(), version[at + 1..version.len()].clone())
+}
+
+fn order(a: str, b: str) -> Ordering {
+    let (left, right) = (a.split("."), b.split("."))
+    for i in 0..std.num.max(left.len(), right.len()) {
+        let (one, other) = (left.get_cloned(i) ?? "0", right.get_cloned(i) ?? "0")
+        let by_number = try { Option.Some(std.num.parse_u64(one)?.cmp(std.num.parse_u64(other)?)) } catch { _ => Option<Ordering>.None }
+        let found = by_number ?? one.cmp(other)
+        if found != .Equal { return found }
+    }
+    .Equal
+}

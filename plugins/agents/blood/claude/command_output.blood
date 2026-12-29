@@ -1,0 +1,98 @@
+/// The output of a command while it runs. The CLI tells it only when the command is over, but writes it to a
+/// file as it comes: this follows the file. T3's `ClaudeTaskOutputTail.ts`.
+///
+/// Where the file is is the CLI's own business and may change: then nothing shows until the command ends.
+namespace claude
+
+priv const LOOK_NS: u64 = 250000000
+/// The CLI makes the file a moment after it says the command began, or never.
+priv const LOOKS: u64 = 40
+/// Of a command that prints faster only the end is read.
+priv const MOST_READ: u64 = 262144
+
+struct Tail {
+    /// The call that runs the command, and its item.
+    tool: str,
+    thread: str,
+    item: str,
+    task: str,
+    native_session: str,
+    path: Option<str> = .None,
+    looks: u64 = 0,
+    offset: u64 = 0,
+    /// The start of a letter whose rest is not written yet.
+    held: Vec<u8> = [],
+    next: u64 = 0,
+}
+
+/// A command began that the turn waits for.
+fn follow_output(mut s: Session, t: Turn, task: str, tool: str, native_session: str) needs { std.sys.Clock } {
+    if !is_plain_name(task) || !is_plain_name(native_session) || s.tails.any({ tail => tail.tool == tool }) { return }
+    let .Some(at) = tool_index(t, tool) else { return }
+    if !(tool_kind(t.tools[at].name) is .Command) { return }
+    s.tails.push(Tail { tool: tool.clone(), thread: t.tools[at].place.thread.clone(), item: item_id(tool), task: task.clone(), native_session: native_session.clone(), next: std.sys.Clock.now() })
+}
+
+/// Names that come from outside stay names: no path out of the folder.
+priv fn is_plain_name(name: str) -> bool { !name.is_empty() && !name.starts_with(".") && !name.contains("/") }
+
+/// Tells what the commands printed since the last look, of all of them or of those whose time came. A line of
+/// the CLI that ends a command is taken after a last look at its file.
+fn read_outputs(mut s: Session, now: Option<u64>) needs { contracts.AdapterEvents, contracts.Environment, std.sys.Fs, std.sys.Clock } {
+    if s.tails.is_empty() { return }
+    let open: Set<str> = Set.new()
+    if s.active && s.turn is .Some(t) { for tool in t.tools { let _ = open.insert(tool.id.clone()) } }
+    let folder = home_or(if s.turn is .Some(t) { t.input.runtime_policy.cwd.clone() } else { .None })
+    for tail in std.mem.replace(mut s.tails, []) {
+        if !open.contains(tail.tool) { continue }
+        let one = tail.clone()
+        if now is .Some(at) && at < one.next { s.tails.push(one); continue }
+        one.next = std.sys.Clock.now() + LOOK_NS
+        if one.path.is_none() {
+            one.path = output_path(one, folder)
+            one.looks += 1
+            if one.path.is_none() && one.looks >= LOOKS { continue }
+        }
+        if one.path is .Some(path) {
+            let text = one.read(path) catch { _ => "" }
+            if !text.is_empty() { tell(s, .CommandOutputDelta { driver: DRIVER, thread_id: one.thread.clone(), item_id: one.item.clone(), chunk: text, replace: .None }) }
+        }
+        s.tails.push(one)
+    }
+}
+
+/// `/tmp`, not `TMPDIR`: the CLI does so on a Mac. `folder` is the one it works in.
+priv fn output_path(tail: Tail, folder: str) -> Option<str> needs { contracts.Environment, std.sys.Fs } {
+    let .Some(user) = std.os.current_euid() else { return .None }
+    let set = (contracts.Environment.var("CLAUDE_CODE_TMPDIR") ?? "").trim()
+    let base: str = if set.is_empty() { "/tmp" } else if set.starts_with("/") { set } else { std.path.join(folder, set) }
+    let root = std.path.join(base, "claude-$user")
+    let projects = std.sys.Fs.list(root) catch { _ => return .None }
+    for project in projects {
+        let path = "$root/${project.name}/${tail.native_session}/tasks/${tail.task}.output"
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+priv fn Tail.read(mut tail: Tail, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let size = std.sys.Fs.size(file)?
+    // Written anew.
+    if size < tail.offset { tail.offset = 0; tail.held = [] }
+    if size == tail.offset { return "" }
+    let skips = size - tail.offset > MOST_READ
+    if skips { tail.offset = size - MOST_READ; tail.held = [] }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(tail.held)
+    let read = std.sys.Fs.read_at(file, tail.offset, size - tail.offset, mut bytes)?
+    tail.offset += read
+    let all = std.bytes.Bytes.into_vec(move bytes)
+    let from: u64 = 0
+    if skips { while from < all.len() && all[from] & 0xc0 == 0x80 { from += 1 } }
+    let (text, left) = contracts.text_printed(all.slice(from, all.len()))
+    tail.held = all.slice(all.len() - left, all.len())
+    // Two lines that were apart stay apart.
+    if skips { "\n$text" } else { text }
+}

@@ -1,0 +1,150 @@
+/// The MCP door, /mcp: every route marked for agents as a tool, the plug-ins' as they are served now. A tool call is a
+/// call of its route with the caller's own token, so `trust` decides on it as on any other, and tools/list shows what
+/// it would allow. `trust` answers /mcp/token and /mcp/oauth/callback.
+namespace door
+
+priv const PROTOCOL: str = "2025-06-18"
+
+bundle McpNeeds = { programs.Registry, contracts.Trust, contracts.Fence }
+
+/// Who calls, before what is called.
+priv fn mcp_at_once(job: Job, get: contracts.Get) -> Decided needs { contracts.Trust } {
+    if get.method != "POST" {
+        // No stream the hub starts: every answer comes back on its own POST.
+        return .Now { taken: .Page { page: contracts.Page { status: 405, headers: [contracts.Header { name: "Allow", value: "POST" }], body: .Bytes { bytes: [] } } } }
+    }
+    match contracts.Trust.judge_door(job.by, "mcp") {
+        .Refused { refusal } => {
+            if refusal.message != contracts.UNKNOWN_TOKEN { return .Now { taken: .Refused { refusal } } }
+            let page = contracts.Page.text(401, "a hub token is needed")
+            page.headers.push(contracts.Header { name: "WWW-Authenticate", value: "Bearer" })
+            .Now { taken: .Page { page } }
+        },
+        .Pass { admitted, .. } => .Later { job: Job { admitted: .Some(admitted), ..job.clone() } },
+    }
+}
+
+/// One message of a caller the door let in.
+priv fn mcp(job: Job, get: contracts.Get, admitted: contracts.Admitted) -> Taken needs { McpNeeds } {
+    let .Some(it) = envelope_of(get.body) else { return .Refused { refusal: contracts.refusal(contracts.PARSE_ERROR, "not one JSON-RPC message") } }
+    // A notification, such as notifications/initialized: nothing to answer.
+    if it.id.is_empty() { return .Page { page: contracts.Page { status: 202, body: .Bytes { bytes: [] } } } }
+    let params = contracts.members(it.params) ?? []
+    match it.method {
+        "initialize" => message_page(result_message(it.id, welcome(params, instructions(job.by)))),
+        "ping" => message_page(result_message(it.id, "{}")),
+        "tools/list" => message_page(result_message(it.id, "{\"tools\":[${std.text.join(tools(job.by), ",")}]}")),
+        "tools/call" => tool_call(job, get, it.id, params, admitted) catch { refusal => message_page(refusal_message(it.id, refusal)) },
+        method => message_page(refusal_message(it.id, contracts.refusal(contracts.NO_ROUTE, "no MCP method ${contracts.quoted(method)}"))),
+    }
+}
+
+priv fn message_page(message: str) -> Taken {
+    .Page { page: contracts.Page { headers: [contracts.Header { name: "Content-Type", value: "application/json" }], body: .Bytes { bytes: std.bytes.of_str("$message\n") } } }
+}
+
+priv fn welcome(params: Vec<contracts.Member>, told: str) -> str {
+    let asked = std.json.decode<str>(contracts.member(params, "protocolVersion") ?? "\"\"") ?? ""
+    let version = if asked == "2025-03-26" { asked } else { PROTOCOL.clone() }
+    "{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"instructions\":${contracts.quoted(told)},\"protocolVersion\":\"$version\",\"serverInfo\":{\"name\":\"intra-hub\",\"version\":\"0.1.0\"}}"
+}
+
+/// Every tool this caller may call, by its route's name.
+priv fn tools(by: contracts.Presented) -> Vec<str> needs { McpNeeds } {
+    let all: Vec<contracts.Offered> = []
+    for set in programs.Registry.offered() {
+        for route in set.routes {
+            if contracts.Trust.may(by, route) { all.push(contracts.Offered { name: route.name.clone(), file: tool_json(route) }) }
+        }
+    }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    [one.file.clone() for one in all]
+}
+
+priv fn tool_json(route: contracts.Route) -> str {
+    let hints = "{\"destructiveHint\":${route.access == "delete"},\"idempotentHint\":${route.access != "write"},\"readOnlyHint\":${route.access == "read"}}"
+    let meta = if route.at_hand { "\"_meta\":{\"anthropic/alwaysLoad\":true}," } else { "" }
+    // Text from the web is answered only inside its fence, never as structured content beside it.
+    let output = if route.web_text { "" } else { "\"outputSchema\":${route.output}," }
+    "{$meta\"annotations\":$hints,\"description\":${contracts.quoted(route.description)},\"inputSchema\":${route.input},\"name\":${contracts.quoted(programs.tool_name(route.name))},$output\"title\":${contracts.quoted(route.name)}}"
+}
+
+/// When to reach for each set's tools, told to a caller that may call all of the set's.
+priv fn instructions(by: contracts.Presented) -> str needs { McpNeeds } {
+    let told: Vec<str> = []
+    let web = false
+    for set in programs.Registry.offered() {
+        let whole = true
+        for route in set.routes { if !contracts.Trust.may(by, route) { whole = false } else if route.web_text { web = true } }
+        if whole && !set.instructions.is_empty() { told.push(set.instructions.clone()) }
+    }
+    told.sort()
+    if web { told.push(contracts.Fence.note()) }
+    std.text.join(told, "\n\n")
+}
+
+priv fn tool_call(job: Job, get: contracts.Get, id: str, params: Vec<contracts.Member>, admitted: contracts.Admitted) -> Taken needs { programs.Registry } fails { contracts.Refusal } {
+    let what = "tools/call needs a name and arguments"
+    let name = std.json.decode<str>(contracts.member(params, "name") ?? "\"\"") catch { _ => fail contracts.bad_input(what) }
+    let given = contracts.member(params, "arguments") ?? "{}"
+    let arguments = contracts.members(if given == "null" { "{}" } else { given }) ?? fail contracts.bad_input(what)
+    let .Some(route) = programs.Registry.tool(name) else { fail contracts.bad_input("no tool ${contracts.quoted(name)}") }
+    // The caller's token. A handle is not the tool's to use.
+    let by = contracts.Presented { delegate: "", ..job.by.clone() }
+    let tool = Tool { id: id.clone(), web: route.web_text }
+    .Tool { tool, job: Job { number: job.number, by, id: "1", params: without_watch(arguments), traceparent: header(get.headers, "traceparent"), route: .Some(route) } }
+}
+
+/// A tool call is one answer: a route that lists answers what there is now and doesn't go on with changes.
+fn without_watch(arguments: Vec<contracts.Member>) -> str {
+    let all: Map<str, str> = Map.new()
+    for one in arguments { if one.name != "watch" { all.insert(one.name.clone(), one.value.clone()) } }
+    let parts: Vec<str> = []
+    all.for_each { name, value => parts.push("${contracts.quoted(name)}:$value") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The tool's answer, from its route's.
+priv fn tool_answer(tool: Tool, said: str) -> Taken needs { contracts.Fence } {
+    let message = tool_message(tool, said) catch { refusal => refusal_message(tool.id, refusal) }
+    message_page(message)
+}
+
+fn tool_message(tool: Tool, said: str) -> str needs { contracts.Fence } fails { contracts.Refusal } {
+    if said.is_empty() { fail contracts.unavailable("the route answered nothing") }
+    // As the route wrote it: an agent reads this text itself.
+    let .Some(text) = contracts.tight(said) else { fail contracts.unavailable("the route's answer is not JSON") }
+    let all = contracts.members(text) ?? fail contracts.unavailable("the route's answer is not JSON")
+    let failed = contracts.member(all, "error") ?? "null"
+    if failed != "null" {
+        let error = contracts.members(failed) ?? []
+        let why = std.json.decode<str>(contracts.member(error, "message") ?? "\"\"") ?? ""
+        fail contracts.refusal(std.num.parse_i64(contracts.member(error, "code") ?? "") ?? contracts.INTERNAL, told(tool, why)?)
+    }
+    let result = contracts.member(all, "result") ?? "null"
+    let it = contracts.members(result) ?? []
+    let did = string_in(it, "did")
+    let words = with_deeds(string_in(it, "text"), string_in(it, "where"), did)
+    let is_error = contracts.member(it, "error") is .Some(_)
+    let picture = contracts.members(contracts.member(it, "image") ?? "{}") ?? []
+    let data = string_in(picture, "data")
+    // A route that answers a picture is seen as one, not read as base64.
+    if !data.is_empty() {
+        let image = "{\"data\":${contracts.quoted(data)},\"mimeType\":${contracts.quoted(string_in(picture, "mimeType"))},\"type\":\"image\"}"
+        return result_message(tool.id, "{\"content\":[$image,${text_json(told(tool, words)?)}],\"isError\":$is_error}")
+    }
+    // What a script printed is read as it is, not as JSON, and ends on what it did.
+    if !did.is_empty() { return result_message(tool.id, "{\"content\":[${text_json(told(tool, words)?)}],\"isError\":$is_error}") }
+    let beside = if !tool.web && result.starts_with("{") { ",\"structuredContent\":$result" } else { "" }
+    result_message(tool.id, "{\"content\":[${text_json(told(tool, result)?)}]$beside}")
+}
+
+priv fn told(tool: Tool, text: str) -> str needs { contracts.Fence } fails { contracts.Refusal } { if tool.web { contracts.Fence.around(text)? } else { text.clone() } }
+priv fn text_json(text: str) -> str { "{\"text\":${contracts.quoted(text)},\"type\":\"text\"}" }
+priv fn string_in(all: Vec<contracts.Member>, name: str) -> str { std.json.decode<str>(contracts.member(all, name) ?? "\"\"") ?? "" }
+/// What a script printed, where it was and what it did, as one text.
+priv fn with_deeds(text: str, where: str, did: str) -> str {
+    if did.is_empty() { return text.clone() }
+    let over = if where.is_empty() { text.clone() } else { "$text\n$where".trim() }
+    "$over\n\nDid: $did".trim()
+}

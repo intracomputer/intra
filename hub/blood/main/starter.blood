@@ -1,0 +1,83 @@
+/// The hub's program waiting to be told to start the hub. The browser starts it as the first thing it does
+/// (chrome_exe_main_mac.c), before macOS knows the browser as an app whose files are downloads (LSFileQuarantineEnabled in
+/// its Info.plist). A hub the browser started later would have all that agents and the terminal write marked as
+/// downloaded, and macOS kills a marked program that nobody notarized.
+///
+/// The browser, over the socket it was started with, writes `s` when it needs a hub; the answer is the hub's pid and a
+/// line's end, or 0. That comes once its first window is made, half a second in, so when no hub serves the root the
+/// first one is started at once, and the first `s` is answered with it: chats are there with the window. This ends when
+/// the browser's end of the socket closes, however the browser ended.
+namespace main
+
+const STARTER: str = "starter"
+/// The descriptor the browser gives it, and nobody else has.
+priv const ORDERS: i32 = 3
+priv const START: u8 = 's'
+
+/// The same as the browser looks for a hub at (kHubListen in intra_hub.cc).
+priv const PORT: str = "127.0.0.1:48580"
+
+shareable extern service Asker {
+    fn parent() -> i32 = "getppid";
+    fn socket_option(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut length: [u32]) -> i32 = "getsockopt";
+}
+
+/// `given`: the browser's own `--intra-root`, when it has one.
+priv fn starter(given: Vec<str>) -> u8 needs { std.sys.Host, Asker, intra.Spawn } {
+    if !is_the_parents(ORDERS) {
+        std.sys.Stdio.eprintln("hub: only Intra starts it this way")
+        return 2
+    }
+    // Where it is now: the app may be replaced while it is open.
+    let hub = std.sys.Process.self_path() ?? return 1
+    intra.reap_unasked()
+    let orders = std.os.from_raw(ORDERS)
+    let early = if is_unserved(place_of(given, std.sys.Env.var("HOME") ?? "").0) { start_hub(hub, given) } else { 0 }
+    loop {
+        let said = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(orders, mut said, 1) catch { _ => 0 }
+        if n != 1 || said.byte(0) != START { break }
+        let pid = if intra.is_running(early) { early } else { start_hub(hub, given) }
+        let answer = std.bytes.of_str("$pid\n")
+        if (try std.sys.Net.send(orders, answer)).is_err() { break }
+    }
+    std.sys.Net.close_quiet(move orders)
+    0
+}
+
+/// Whether the root is there and names no hub: one that serves is left alone when the app is opened a second time.
+priv fn is_unserved(root: str) -> bool needs { std.sys.Fs } {
+    root.starts_with("/") && (std.sys.Fs.exists(root) ?? false) && !(std.sys.Fs.exists(std.path.join(root, "hub")) ?? true)
+}
+
+/// Whether descriptor `fd` is one end of a socket whose other end the program that started this one has.
+priv fn is_the_parents(fd: i32) -> bool needs { Asker } {
+    let peer: Vec<i32> = [0]
+    let length: Vec<u32> = [4]
+    // SOL_LOCAL, LOCAL_PEERPID.
+    Asker.socket_option(fd, 0, 2, mut peer.items.slice_mut(0, 1), mut length.items.slice_mut(0, 1)) == 0 && peer[0] > 1 && peer[0] == Asker.parent()
+}
+
+/// What the browser is told: the hub's pid, 0 when none started.
+priv fn start_hub(hub: str, given: Vec<str>) -> i32 needs { intra.Spawn, std.sys.Env, std.sys.Fs } {
+    let bundle = std.path.parent(hub) ?? return 0
+    let (root, listen) = place_of(given, std.sys.Env.var("HOME") ?? "")
+    if !root.starts_with("/") { return 0 }
+    // The hub knows by this file that the browser started it.
+    let launched = std.path.join(root, "hub.launched")
+    let _ = try std.sys.Fs.remove(launched)
+    let env = ["$name=$value" for (name, value) in std.sys.Env.vars()]
+    // As the app macOS names when it asks the person something (`agents`), which becomes this same hub.
+    let program = std.path.normalize("$bundle/../../Helpers/Intra Agents.app/Contents/MacOS/Intra Agents")
+    let pid = intra.stand_alone(intra.Start { program, args: ["--root=$root", "--listen=$listen", "--seed=$bundle"], cwd: bundle.clone(), env, errors: .File { path: std.path.join(root, "hub.log") } }) catch { _ => return 0 }
+    let _ = try std.sys.write_text(launched, "$pid\n")
+    pid
+}
+
+/// The hub's folder and where it listens. A test's hub takes any free port.
+fn place_of(given: Vec<str>, home: str) -> (str, str) {
+    for one in given {
+        for flag in ["--intra-root=", "-intra-root="] { if one.starts_with(flag) { return (one[flag.len()..one.len()].clone(), "127.0.0.1:0") } }
+    }
+    (own_root(home), PORT.clone())
+}

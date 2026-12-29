@@ -1,0 +1,330 @@
+/// The person's accounts, as the list shows them: found, added, signed in and removed.
+namespace claude
+
+/// Settings of somebody signed in, in a folder of this home.
+fn signs_in(home: str, folder: str, email: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home$folder")?
+    std.sys.write_text("$home$folder/.claude.json", if email.is_empty() { "{}" } else { "{\"email\":\"$email\"}" })?
+}
+
+/// What the person answers on Claude's page: who they are, or "no".
+fn allows(home: str, who: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("$home/allows", who)? }
+
+/// Each account offered: its name, who is signed in, and why it can't run.
+fn offered() -> str needs { contracts.ClaudeCli } {
+    let rows: Vec<str> = []
+    for one in contracts.ClaudeCli.providers() { if one.listed { rows.push("${one.name} ${one.email ?? ""}${one.message ?? ""}") } }
+    std.text.join(rows, ", ")
+}
+
+fn step() -> str needs { contracts.ClaudeCli } { if contracts.ClaudeCli.signing_in() is .Some(told) { told.text.clone() } else { "" } }
+
+/// Looks until it is so, for ten seconds; what it was last.
+fn until(want: str, look: () -> str) -> str needs { std.sys.Clock } {
+    let last = look()
+    for _ in 0..200 {
+        if last == want { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        last = look()
+    }
+    last
+}
+
+fn made_folders(data: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("$data/claude-accounts") ?? []).len() }
+
+fn id_named(name: str) -> str needs { contracts.ClaudeCli } {
+    for one in contracts.ClaudeCli.providers() { if one.name == name { return one.id.clone() } }
+    ""
+}
+
+fn why_not(id: str) -> str needs { contracts.ClaudeCli } { try { contracts.ClaudeCli.remove(id)?; "removed" } catch { error => error.reason.clone() } }
+
+test "accounts are found in the home, the default first, and stay once they were signed in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        signs_in(at, "", "")?
+        signs_in(at, "/.claude-empty", "")?
+        signs_in(at, "/.claude-work", "me@work.test")?
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude Work me@work.test") { offered() } == "Claude Work me@work.test"
+                let first = contracts.ClaudeCli.providers()[0].clone()
+                assert first.id.starts_with("claude-code:") && first.instance_id.starts_with("claudeAgent_") && first.folder == Option<str>.Some("~/.claude-work")
+                signs_in(at, "/.claude-empty", "me@new.test")?
+                signs_in(at, "", "me@home.test")?
+                let all = until("Claude me@home.test, Claude Empty me@new.test, Claude Work me@work.test") { offered() }
+                assert all.starts_with("Claude me@home.test, ") && all.contains("Claude Empty me@new.test") && all.contains("Claude Work me@work.test")
+            }
+        }
+        // Another run of the program, after the person signed out of one.
+        signs_in(at, "/.claude-work", "")?
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                let want = "Claude me@home.test, Claude Empty me@new.test, Claude Work Claude Code is not signed in."
+                assert until(want) { offered() } == want
+            }
+        }
+    }
+}
+
+test "each account's chat runs in its own folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        signs_in(at, "", "me@home.test")?
+        signs_in(at, "/.claude-work", "me@work.test")?
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude me@home.test, Claude Work me@work.test") { offered() } == "Claude me@home.test, Claude Work me@work.test"
+                let instance = contracts.ClaudeCli.providers()[1].instance_id.clone()
+                let chat = open_chat_on(instance, at, .FullAccess)?
+                chat.start("Say hello")?
+                assert turn_seen().turn == "completed"
+                assert std.sys.Fs.read_text("$at/log")?.contains("\"folder\": \"$at/.claude-work\"")
+                let gone = try { let _ = open_chat_on("claudeAgent_0000000000", at, .FullAccess)?; "" } catch { error => error.cause ?? "" }
+                assert gone.contains("That account is gone.")
+            }
+        }
+    }
+}
+
+test "an account is added in the app signed out, and stays so through a cancelled or wrong sign-in until one goes well" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        signs_in(at, "", "me@home.test")?
+        let look = contracts.ProviderLook { name: "Work", color: .Some("prism.2") }
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude me@home.test") { offered() } == "Claude me@home.test"
+                let id = contracts.ClaudeCli.add(look, .None)?
+                let out = "Claude me@home.test, Work Claude Code is not signed in."
+                assert offered() == out && made_folders(at) == 1 && step().is_empty()
+                let page = contracts.ClaudeCli.sign_in(id)?
+                assert page.starts_with("https://claude.ai/oauth/authorize?code=true&state=")
+                assert contracts.ClaudeCli.sign_in(id)? == page
+                let second = try { contracts.ClaudeCli.sign_in("claude-code")? } catch { error => error.reason.clone() }
+                assert second == "Another sign-in is under way. Finish or cancel it first."
+                assert why_not("claude-code") == "A sign-in is under way. Finish or cancel it first."
+                assert step() == "{\"step\":\"waiting\",\"provider\":\"$id\"}" && offered() == out
+                contracts.ClaudeCli.sign_in_cancel()
+                assert step().is_empty() && made_folders(at) == 1 && offered() == out
+                assert !std.sys.Fs.exists("$at/claude-sign-in")?
+
+                let _ = contracts.ClaudeCli.sign_in(id)?
+                allows(at, "no")?
+                let wrong = "{\"step\":\"failed\",\"message\":\"Claude Code could not finish sign-in. Start sign-in again.\",\"provider\":\"$id\"}"
+                assert until(wrong) { step() } == wrong
+                assert offered() == out
+
+                let _ = contracts.ClaudeCli.sign_in(id)?
+                allows(at, "me@work.test")?
+                assert until("Claude me@home.test, Work me@work.test") { offered() } == "Claude me@home.test, Work me@work.test"
+                assert until("") { step() } == ""
+                let made = contracts.ClaudeCli.providers()[1].clone()
+                assert made.folder.is_none() && made.color == Option<str>.Some("prism.2") && made_folders(at) == 1
+                contracts.ClaudeCli.update(made.id, contracts.ProviderLook { name: "Studio", color: .Some("prism.4") })?
+                let _ = contracts.ClaudeCli.add(contracts.ProviderLook { name: "Later", color: .None }, .None)?
+            }
+        }
+        // One whose sign-in was skipped is still there to sign in to.
+        let all = "Claude me@home.test, Studio me@work.test, Later Claude Code is not signed in."
+        assert after_restart(at, binary, all) == "$all prism.4"
+        // Its page is nobody's to find afterwards.
+        assert !std.sys.Fs.exists("$at/claude-sign-in")? && !std.sys.Fs.read_text("$at/claude.json")?.contains("redirect_uri")
+    }
+}
+
+/// What the program's next run offers, and the second account's color.
+fn after_restart(at: str, binary: str, wanted: str) -> str needs { contracts.AdapterEvents, contracts.AgentTools, contracts.Attachments, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let said = ""
+    provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+        scope {
+            let work = fork { run() }
+            said = until(wanted) { offered() }
+            let rows = contracts.ClaudeCli.providers()
+            if rows.len() > 1 { said = "$said ${rows[1].color ?? ""}" }
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+    }
+    said
+}
+
+test "an account signs in where it is signed out, and a program that stops ends a sign-in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude Claude Code is not signed in.") { offered() } == "Claude Claude Code is not signed in."
+                let _ = contracts.ClaudeCli.sign_in("claude-code")?
+                assert step() == "{\"step\":\"waiting\",\"provider\":\"claude-code\"}"
+                allows(at, "me@home.test")?
+                assert until("Claude me@home.test") { offered() } == "Claude me@home.test"
+                assert until("") { step() } == ""
+                let _ = contracts.ClaudeCli.sign_in(contracts.ClaudeCli.add(contracts.ProviderLook { name: "Late", color: .None }, .None)?)?
+            }
+        }
+    }
+}
+
+test "a removed account is gone, one made here with its folder, and the person's own folder is not touched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        signs_in(at, "", "me@home.test")?
+        signs_in(at, "/.claude-work", "me@work.test")?
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude me@home.test, Claude Work me@work.test") { offered() } == "Claude me@home.test, Claude Work me@work.test"
+                let _ = contracts.ClaudeCli.sign_in(contracts.ClaudeCli.add(contracts.ProviderLook { name: "Made", color: .None }, .None)?)?
+                allows(at, "me@made.test")?
+                let _ = until("") { step() }
+                let made = id_named("Made")
+                let instance = contracts.ClaudeCli.providers()[contracts.ClaudeCli.providers().find_index({ one => one.id == made }) ?? 0].instance_id.clone()
+                assert !made.is_empty() && why_not(made) == "removed" && made_folders(at) == 0
+                assert why_not(id_named("Claude Work")) == "removed"
+                assert why_not("claude-code") == "This is the only account signed in. Add another one first."
+                assert offered() == "Claude me@home.test" && id_named("Made") == made
+                // Its chats stay; nothing runs on them, and nothing makes its folder again.
+                assert contracts.ClaudeCli.check_sign_in(made) == Option<bool>.Some(false)
+                let gone = try { let _ = open_chat_on(instance, at, .FullAccess)?; "" } catch { error => error.cause ?? "" }
+                assert gone.contains("That account is gone.") && made_folders(at) == 0
+            }
+        }
+        assert std.sys.Fs.read_text("$at/.claude-work/.claude.json")?.contains("me@work.test")
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude me@home.test") { offered() } == "Claude me@home.test"
+                std.sys.Clock.sleep(std.time.millis(300))
+                assert offered() == "Claude me@home.test"
+            }
+        }
+    }
+}
+
+test "only a sign-in page of Claude's that comes back by itself is a link" {
+    let back = "redirect_uri=http%3A%2F%2Flocalhost%3A62987%2Fcallback"
+    for good in ["https://claude.com/cai/oauth/authorize?$back", " https://platform.claude.com/x?a=b&$back\n"] { assert sign_in_url(good).is_some() }
+    for bad in ["https://claude.ai/oauth/authorize?code=true", "http://claude.ai/x?$back", "https://notclaude.ai/x?$back", "https://claude.ai.evil.test/x?$back", "https://me:pw@claude.ai/x?$back", "https://claude.ai\\@evil.test/x?$back", "https://claude.ai/x y?$back", "claude.ai?$back"] { assert sign_in_url(bad).is_none() }
+}
+
+test "an account added in the app has the person's skills and settings, a sign-in of its own, and leaves them there when it is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        signs_in(at, "", "me@home.test")?
+        std.sys.Fs.make_dir_all("$at/.claude/skills/ship")?
+        std.sys.write_text("$at/.claude/skills/ship/SKILL.md", "ship it")?
+        std.sys.write_text("$at/.claude/settings.json", "{}")?
+        std.sys.write_text("$at/.claude/.credentials.json", "mine")?
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude me@home.test") { offered() } == "Claude me@home.test"
+                let id = contracts.ClaudeCli.add(contracts.ProviderLook { name: "Work", color: .None }, .None)?
+                let _ = contracts.ClaudeCli.sign_in(id)?
+                allows(at, "me@work.test")?
+                assert until("Claude me@home.test, Work me@work.test") { offered() } == "Claude me@home.test, Work me@work.test"
+                let _ = open_chat_on(contracts.ClaudeCli.providers()[1].instance_id.clone(), at, .FullAccess)?
+                let made = "$at/claude-accounts/${std.sys.Fs.list("$at/claude-accounts")?[0].name}"
+                assert std.sys.Fs.read_text("$made/skills/ship/SKILL.md")? == "ship it" && std.sys.Fs.exists("$made/settings.json")?
+                assert !std.sys.Fs.exists("$made/.credentials.json")? && !std.sys.Fs.exists("$made/agents")?
+                assert until("") { step() } == "" && why_not(id) == "removed" && made_folders(at) == 0
+                assert std.sys.Fs.read_text("$at/.claude/skills/ship/SKILL.md")? == "ship it" && std.sys.Fs.exists("$at/.claude/settings.json")?
+            }
+        }
+    }
+}
+
+/// Why a folder can't be an account.
+fn not_added(folder: str) -> str needs { contracts.ClaudeCli } { try { let _ = contracts.ClaudeCli.add(contracts.ProviderLook { name: "No", color: .None }, .Some(folder.clone()))?; "" } catch { error => error.reason.clone() } }
+
+test "an account can be a folder the person has already: it is ready when somebody is signed in there, and stays as it is when removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = replays(at, "claude_chat", "CLAUDE_ACCOUNTS=1")?
+        signs_in(at, "", "me@home.test")?
+        std.sys.write_text("$at/.claude/settings.json", "{}") catch { _ => {} }
+        signs_in(at, "/setups/work", "me@work.test")?
+        let look = contracts.ProviderLook { name: "Work", color: .None }
+        provide { contracts.Environment.At(account_env(at, binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                assert until("Claude me@home.test") { offered() } == "Claude me@home.test"
+                assert not_added("setups/work") == "Write the whole path of the folder, such as ~/.claude-work." && not_added("~/log/../x").starts_with("Write the whole path")
+                assert not_added("~/.claude") == contracts.TAKEN_FOLDER && not_added("~/claude.json") == "That is not a folder."
+                let id = contracts.ClaudeCli.add(look, .Some(" ~/setups/work/ "))?
+                assert contracts.ClaudeCli.check_sign_in(id) == Option<bool>.Some(true)
+                assert offered() == "Claude me@home.test, Work me@work.test" && not_added("~/setups/work") == contracts.TAKEN_FOLDER
+                assert contracts.ClaudeCli.providers()[1].folder == Option<str>.Some("~/setups/work") && made_folders(at) == 0
+                let _ = open_chat_on(contracts.ClaudeCli.providers()[1].instance_id.clone(), at, .FullAccess)?
+                assert !std.sys.Fs.exists("$at/setups/work/settings.json")?
+                assert why_not(id) == "removed" && std.sys.Fs.read_text("$at/setups/work/.claude.json")?.contains("me@work.test")
+                // Added again after it was removed, and one that is not there yet.
+                assert contracts.ClaudeCli.add(look, .Some("~/setups/work"))? == id && contracts.ClaudeCli.check_sign_in(id) == Option<bool>.Some(true)
+                let new = contracts.ClaudeCli.add(contracts.ProviderLook { name: "New", color: .None }, .Some("~/setups/new"))?
+                assert contracts.ClaudeCli.check_sign_in(new) == Option<bool>.Some(false) && std.sys.Fs.exists("$at/setups/new")?
+            }
+        }
+    }
+}

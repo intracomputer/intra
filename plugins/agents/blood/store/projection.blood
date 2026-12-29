@@ -1,0 +1,183 @@
+/// What each event does to the tables the reads use. A row is the record's JSON with some of its
+/// fields as columns, which SQLite takes out of the JSON itself.
+namespace store
+
+/// `columns` is `column=field` in order, the key first; `@` is the event's thread.
+priv struct Table { name: str, columns: str }
+
+priv fn id_column(table: Table) -> str { table.columns.split("=")[0].clone() }
+
+priv const THREADS: Table = Table { name: "orchestration_v2_projection_threads", columns: "thread_id=id project_id=projectId title=title default_provider=providerInstanceId provider_instance_id=providerInstanceId runtime_mode=runtimeMode interaction_mode=interactionMode active_provider_thread_id=activeProviderThreadId created_at=createdAt updated_at=updatedAt archived_at=archivedAt deleted_at=deletedAt" }
+priv const RUNS: Table = Table { name: "orchestration_v2_projection_runs", columns: "run_id=id thread_id=threadId ordinal=ordinal provider=providerInstanceId provider_instance_id=providerInstanceId provider_thread_id=providerThreadId status=status requested_at=requestedAt completed_at=completedAt" }
+priv const ATTEMPTS: Table = Table { name: "orchestration_v2_projection_run_attempts", columns: "attempt_id=id thread_id=@ run_id=runId attempt_ordinal=attemptOrdinal root_node_id=rootNodeId provider=providerInstanceId provider_instance_id=providerInstanceId provider_thread_id=providerThreadId provider_turn_id=providerTurnId status=status" }
+priv const NODES: Table = Table { name: "orchestration_v2_projection_nodes", columns: "node_id=id thread_id=threadId run_id=runId parent_node_id=parentNodeId root_node_id=rootNodeId kind=kind status=status started_at=startedAt completed_at=completedAt" }
+priv const SUBAGENTS: Table = Table { name: "orchestration_v2_projection_subagents", columns: "subagent_id=id thread_id=threadId run_id=runId parent_node_id=parentNodeId provider=providerInstanceId driver=driver provider_instance_id=providerInstanceId provider_thread_id=providerThreadId child_thread_id=childThreadId origin=origin status=status started_at=startedAt completed_at=completedAt updated_at=updatedAt completion_delivery_state=completionDelivery.state" }
+priv const PROVIDER_SESSIONS: Table = Table { name: "orchestration_v2_projection_provider_sessions", columns: "provider_session_id=id thread_id=@ provider=providerInstanceId driver=driver provider_instance_id=providerInstanceId status=status updated_at=updatedAt" }
+priv const PROVIDER_THREADS: Table = Table { name: "orchestration_v2_projection_provider_threads", columns: "provider_thread_id=id thread_id=appThreadId owner_node_id=ownerNodeId provider=providerInstanceId driver=driver provider_instance_id=providerInstanceId provider_session_id=providerSessionId status=status first_run_ordinal=firstRunOrdinal last_run_ordinal=lastRunOrdinal updated_at=updatedAt" }
+priv const PROVIDER_TURNS: Table = Table { name: "orchestration_v2_projection_provider_turns", columns: "provider_turn_id=id thread_id=@ provider_thread_id=providerThreadId node_id=nodeId run_attempt_id=runAttemptId ordinal=ordinal status=status started_at=startedAt completed_at=completedAt" }
+priv const RUNTIME_REQUESTS: Table = Table { name: "orchestration_v2_projection_runtime_requests", columns: "runtime_request_id=id thread_id=@ node_id=nodeId provider_turn_id=providerTurnId kind=kind status=status created_at=createdAt resolved_at=resolvedAt" }
+priv const MESSAGES: Table = Table { name: "orchestration_v2_projection_messages", columns: "message_id=id thread_id=threadId run_id=runId node_id=nodeId role=role streaming=streaming created_at=createdAt updated_at=updatedAt" }
+priv const PLANS: Table = Table { name: "orchestration_v2_projection_plans", columns: "plan_id=id thread_id=threadId run_id=runId node_id=nodeId kind=kind status=status" }
+priv const TURN_ITEMS: Table = Table { name: "orchestration_v2_projection_turn_items", columns: "turn_item_id=id thread_id=threadId run_id=runId node_id=nodeId provider_thread_id=providerThreadId provider_turn_id=providerTurnId parent_item_id=parentItemId ordinal=ordinal type=type status=status updated_at=updatedAt inline_work_output=!inline" }
+priv const SCOPES: Table = Table { name: "orchestration_v2_projection_checkpoint_scopes", columns: "scope_id=id thread_id=threadId run_id=runId node_id=nodeId provider_thread_id=providerThreadId kind=kind ordinal_within_parent=ordinalWithinParent advances_app_run_count=advancesAppRunCount created_at=createdAt" }
+priv const CHECKPOINTS: Table = Table { name: "orchestration_v2_projection_checkpoints", columns: "checkpoint_id=id thread_id=threadId scope_id=scopeId run_id=runId node_id=nodeId ordinal_within_scope=ordinalWithinScope app_run_ordinal=appRunOrdinal status=status captured_at=capturedAt" }
+priv const HANDOFFS: Table = Table { name: "orchestration_v2_projection_context_handoffs", columns: "context_handoff_id=id thread_id=threadId target_run_id=targetRunId to_provider_thread_id=toProviderThreadId strategy=strategy status=status updated_at=updatedAt" }
+priv const TRANSFERS: Table = Table { name: "orchestration_v2_projection_context_transfers", columns: "context_transfer_id=id source_thread_id=sourceThreadId target_thread_id=targetThreadId target_run_id=targetRunId type=type status=status updated_at=updatedAt" }
+
+/// Output the chat draws in place (HTML, app views, seen images, delegated tasks, widgets), so its
+/// work is never folded away. The same words as migration 95, which filled the column for old rows.
+priv const DRAWN_INLINE: str = "(json_extract(?1, '$.type') = 'dynamic_tool' AND (?1 LIKE '%htmlRender%' OR ?1 LIKE '%t3McpApp%' OR ?1 LIKE '%\"viewedImagePath\"%' OR ?1 LIKE '%sentMessage%' OR ?1 LIKE '%\"toolName\":\"%delegate_task\"%' OR ?1 LIKE '%\"toolName\":\"%send_to_user\"%' OR ?1 LIKE '%\"toolName\":\"%t3_widget_set\"%'))"
+
+priv fn value_of(field: str) -> str {
+    match field { "@" => "?2", "!inline" => DRAWN_INLINE.clone(), _ => "json_extract(?1, '$.$field')" }
+}
+
+/// Stores a record whole. `kept` names columns that take another value when the row is there.
+priv fn put(db: native.Db, table: Table, thread_id: str, payload: str, kept: str = "") needs { native.Sqlite } fails { Broken } {
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let sets: Vec<str> = []
+    for column in table.columns.split(" ") {
+        let parts = column.split("=")
+        names.push(parts[0].clone())
+        values.push(value_of(parts[1]))
+        if names.len() > 1 && !kept.contains("${parts[0]} = ") { sets.push("${parts[0]} = excluded.${parts[0]}") }
+    }
+    if !kept.contains("payload_json = ") { sets.push("payload_json = excluded.payload_json") }
+    if !kept.is_empty() { sets.push(kept.clone()) }
+    // WHERE true: without it SQLite reads ON CONFLICT as part of the SELECT.
+    tell(db, "INSERT INTO ${table.name} (${std.text.join(names, ", ")}, payload_json) SELECT ${std.text.join(values, ", ")}, ?1 WHERE true AND ?2 IS NOT NULL ON CONFLICT(${names[0]}) DO UPDATE SET ${std.text.join(sets, ", ")}", [text(payload), text(thread_id)])?
+}
+
+/// Stores the next piece of a record that grows. Setting a column to what it was still rewrites its
+/// indexes, so when only the text grew only the text is written.
+priv fn put_growing(db: native.Db, table: Table, thread_id: str, payload: str) needs { native.Sqlite } fails { Broken } {
+    let same: Vec<str> = []
+    for column in table.columns.split(" ") {
+        let parts = column.split("=")
+        if parts[0] != "updated_at" { same.push("${parts[0]} IS ${value_of(parts[1])}") }
+    }
+    let grown = words(db, "UPDATE ${table.name} SET updated_at = json_extract(?1, '$.updatedAt'), payload_json = ?1 WHERE ${id_column(table)} = json_extract(?1, '$.id') AND ?2 IS NOT NULL AND ${std.text.join(same, " AND ")} RETURNING ${id_column(table)}", [text(payload), text(thread_id)])?
+    if grown.len() == 0 { put(db, table, thread_id, payload)? }
+}
+
+/// A field some other write recorded stays when a run's next state leaves it out.
+priv fn kept_run_fields() -> str {
+    let json = "excluded.payload_json"
+    for path in ["$.delegatedCompletion", "$.restartCancelledBackgroundWork", "$.explicitQueue"] {
+        json = "CASE WHEN json_type(excluded.payload_json, '$path') IS NULL AND json_type(orchestration_v2_projection_runs.payload_json, '$path') IS NOT NULL THEN json_set($json, '$path', orchestration_v2_projection_runs.payload_json -> '$path') ELSE $json END"
+    }
+    // Only a submission sets the output.
+    "payload_json = CASE WHEN json_type(orchestration_v2_projection_runs.payload_json, '$.output') IS NOT NULL THEN json_set($json, '$.output', orchestration_v2_projection_runs.payload_json -> '$.output') ELSE $json END"
+}
+
+priv const KEPT_DELIVERY: str = r"completion_delivery_state = COALESCE(excluded.completion_delivery_state, orchestration_v2_projection_subagents.completion_delivery_state), payload_json = CASE WHEN json_type(excluded.payload_json, '$.completionDelivery') IS NULL AND json_type(orchestration_v2_projection_subagents.payload_json, '$.completionDelivery') IS NOT NULL THEN json_set(excluded.payload_json, '$.completionDelivery', orchestration_v2_projection_subagents.payload_json -> '$.completionDelivery') ELSE excluded.payload_json END"
+
+priv fn project(db: native.Db, event: contracts.DomainEvent, payload: str) needs { native.Sqlite } fails { Broken } {
+    let thread_id = event.base.thread_id
+    let is_cleanup = event.base.cleanup == .Some(true)
+    let moves_thread = !is_cleanup
+    match event.event {
+        .RunCreated(_) | .RunUpdated(_) => put(db, RUNS, thread_id, payload, kept_run_fields())?,
+        // These two change their one field, so they never undo what another write did to the run.
+        .RunBackgroundWorkCancelled(work) => tell(db, "UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$.restartCancelledBackgroundWork', json(?)) WHERE run_id = ? AND thread_id = ?", [text(std.json.encode(work.restart_cancelled_background_work)), text(work.run_id), text(thread_id)])?,
+        .RunOutputSubmitted(submitted) => tell(db, "UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$.output', json(?)) WHERE run_id = ? AND thread_id = ?", [text(std.json.encode(submitted.output)), text(submitted.run_id), text(thread_id)])?,
+        .RunAttemptCreated(_) | .RunAttemptUpdated(_) => put(db, ATTEMPTS, thread_id, payload)?,
+        // The payload has the provider's ids; older writers copied them into columns too.
+        .NodeUpdated(_) => put(db, NODES, thread_id, payload, "provider_thread_id = NULL, provider_turn_id = NULL")?,
+        .SubagentUpdated(_) => put(db, SUBAGENTS, thread_id, payload, KEPT_DELIVERY)?,
+        .ProviderSessionAttached(session) => {
+            put(db, PROVIDER_SESSIONS, thread_id, payload)?
+            tell(db, "INSERT OR IGNORE INTO orchestration_v2_projection_provider_session_bindings (provider_session_id, thread_id) VALUES (?, ?)", [text(session.id), text(thread_id)])?
+            // A session is a process; opening or ending one is no work on the thread.
+            moves_thread = false
+        },
+        .ProviderSessionUpdated(_) => {
+            put(db, PROVIDER_SESSIONS, thread_id, payload)?
+            moves_thread = false
+        },
+        .ProviderSessionDetached(gone) => {
+            tell(db, "DELETE FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id = ? AND thread_id = ?", [text(gone.provider_session_id), text(thread_id)])?
+            moves_thread = false
+        },
+        .ProviderThreadUpdated(thread) => put_provider_thread(db, event.base, thread)?,
+        .ProviderTurnUpdated(turn) => put(db, PROVIDER_TURNS, thread_id, std.json.encode(with_last_usage(db, turn)?))?,
+        .RuntimeRequestUpdated(_) => put(db, RUNTIME_REQUESTS, thread_id, payload)?,
+        .MessageUpdated(message) => if message.streaming { put_growing(db, MESSAGES, thread_id, payload)? } else { put(db, MESSAGES, thread_id, payload)? },
+        .PlanUpdated(_) => put(db, PLANS, thread_id, payload)?,
+        .TurnItemUpdated(item) => if item.base.status is .Pending | .Running | .Waiting { put_growing(db, TURN_ITEMS, thread_id, payload)? } else { put(db, TURN_ITEMS, thread_id, payload)? },
+        .CheckpointScopeCreated(_) => put(db, SCOPES, thread_id, payload)?,
+        .CheckpointCaptured(_) => put(db, CHECKPOINTS, thread_id, payload)?,
+        .CheckpointRollbackRequested(_) => {},
+        .ContextHandoffUpdated(_) => put(db, HANDOFFS, thread_id, payload)?,
+        .ContextTransferCreated(_) | .ContextTransferUpdated(_) => put(db, TRANSFERS, thread_id, payload)?,
+        .ThreadPullRequestLinkUpdated(_) | .ThreadVisitRecorded(_) => fail Broken { cause: "nothing stores a ${event.event.name()} yet" },
+        .ThreadCreated(thread) => {
+            put(db, THREADS, thread_id, payload)?
+            if thread.forked_from is .Some(.Run { thread_id: source, run_id }) { keep_fork_runs(db, thread_id, source, run_id)? }
+            moves_thread = false
+        },
+        // Every other thread event carries the whole thread, its own time with it.
+        _ => {
+            put(db, THREADS, thread_id, payload)?
+            moves_thread = false
+        },
+    }
+    if moves_thread {
+        tell(db, "UPDATE orchestration_v2_projection_threads SET updated_at = ?1, payload_json = json_set(payload_json, '$.updatedAt', ?1) WHERE thread_id = ?2", [text(event.base.occurred_at), text(thread_id)])?
+    }
+}
+
+/// A fork shows the runs its source had then, whatever the source does later.
+priv fn keep_fork_runs(db: native.Db, thread_id: str, source: str, run_id: str) needs { native.Sqlite } fails { Broken } {
+    tell(db, r"UPDATE orchestration_v2_projection_threads SET fork_run_ids_json = (
+          SELECT json_group_array(run_id) FROM orchestration_v2_projection_runs
+          WHERE thread_id = ?1 AND status <> 'rolled_back'
+            AND ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND run_id = ?2)
+        ) WHERE thread_id = ?3 AND fork_run_ids_json IS NULL", [text(source), text(run_id), text(thread_id)])?
+}
+
+priv fn put_provider_thread(db: native.Db, base: contracts.DomainEventBase, thread: contracts.ProviderThread) needs { native.Sqlite } fails { Broken } {
+    put(db, PROVIDER_THREADS, base.thread_id, std.json.encode(with_owned_tasks(db, base, thread)?))?
+    // One made for a queued run, that no session has taken yet, is not the thread's active one.
+    let is_placeholder = thread.status == .NotLoaded && thread.first_run_ordinal.is_none() && thread.native_thread_ref.is_none() && thread.provider_session_id.is_none()
+    if thread.app_thread_id is .Some(app_thread_id) && !is_placeholder {
+        let at: native.Sql = if base.cleanup == .Some(true) { .Null } else { text(thread.updated_at) }
+        tell(db, r"UPDATE orchestration_v2_projection_threads SET active_provider_thread_id = ?1, updated_at = COALESCE(?2, updated_at),
+              payload_json = json_set(payload_json, '$.activeProviderThreadId', ?1, '$.updatedAt', COALESCE(?2, json_extract(payload_json, '$.updatedAt')))
+            WHERE thread_id = ?3", [text(thread.id), at, text(app_thread_id)])?
+    }
+}
+
+/// A driver sends its whole list of background work each time, without runs. A task keeps the run
+/// it was first seen under, and a wait for the person keeps the time it began.
+priv fn with_owned_tasks(db: native.Db, base: contracts.DomainEventBase, thread: contracts.ProviderThread) -> contracts.ProviderThread needs { native.Sqlite } fails { Broken } {
+    let next = thread.clone()
+    if !next.pending_background_tasks.any({ task => task.run_id.is_none() || (task.needs_user_action == .Some(true) && task.needs_user_action_at.is_none()) }) { return next }
+    let before: Vec<contracts.PendingBackgroundTask> = match row<contracts.ProviderThread>(db, PROVIDER_THREADS, thread.id)? { .Some(found) => found.pending_background_tasks.clone(), .None => [] }
+    for task in mut next.pending_background_tasks {
+        let was_known = false
+        let known_run: Option<str> = .None
+        let known_wait: Option<str> = .None
+        for prior in before {
+            if prior.task_id != task.task_id { continue }
+            was_known = true
+            known_run = prior.run_id.clone()
+            known_wait = if prior.needs_user_action == .Some(true) { prior.needs_user_action_at.clone() } else { .None }
+        }
+        if task.run_id.is_none() { task.run_id = if was_known { known_run.clone() } else { base.run_id.clone() } }
+        if task.needs_user_action == .Some(true) && task.needs_user_action_at.is_none() { task.needs_user_action_at = .Some(known_wait ?? base.occurred_at.clone()) }
+    }
+    next
+}
+
+/// A turn that ends without saying its use keeps the last it said. OpenCode's last report leaves it
+/// out on purpose when the session was compacted after it.
+priv fn with_last_usage(db: native.Db, turn: contracts.ProviderTurn) -> contracts.ProviderTurn needs { native.Sqlite } fails { Broken } {
+    if turn.token_usage.is_some() { return turn.clone() }
+    let is_opencode = match turn.native_turn_ref { .Some(native) => native.driver == "opencode", .None => false }
+    if is_opencode && turn.completed_at.is_some() && turn.turn_token_usage.is_some() { return turn.clone() }
+    let next = turn.clone()
+    if row<contracts.ProviderTurn>(db, PROVIDER_TURNS, turn.id)? is .Some(before) { next.token_usage = before.token_usage.clone() }
+    next
+}

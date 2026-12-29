@@ -1,0 +1,251 @@
+/// Runs the programs: each of its runs is a task, from the start of its process to the end of all it started.
+namespace programs
+
+@repr(C) @derive(Copy)
+struct UsageInfo { words: [u64; 12] }
+@repr(C) @derive(Copy)
+struct Timebase { numer: u32, denom: u32 }
+
+pub shareable extern service Rusage {
+    // RUSAGE_INFO_V0: the uuid, then user and system time in the Mac's own ticks, and at 7 the memory in use.
+    priv fn usage(pid: i32, flavor: i32, mut into: UsageInfo) -> i32 = "proc_pid_rusage";
+    priv fn timebase(mut into: Timebase) -> i32 = "mach_timebase_info";
+    priv fn shutdown(io: i32, how: i32) -> i32 = "shutdown";
+}
+
+@derive(Copy)
+pub struct Used { pub cpu_ns: u64, pub memory: u64 }
+
+pub shareable service Usage {
+    /// What a process, one that has ended but wasn't collected too, used so far.
+    fn of(pid: i32) -> Used;
+}
+pub layer Usage.Mac: Usage needs { Rusage } {
+    fn of(pid: i32) -> Used {
+        let info = UsageInfo { words: [0; 12] }
+        let base = Timebase { numer: 1, denom: 1 }
+        if Rusage.usage(pid, 0, mut info) != 0 || Rusage.timebase(mut base) != 0 { return Used { cpu_ns: 0, memory: 0 } }
+        Used { cpu_ns: (info.words[2] + info.words[3]) * base.numer.to_u64() / base.denom.to_u64(), memory: info.words[8] }
+    }
+}
+
+pub bundle Needs = { Programs, Registry, Ask, Usage, Rusage, intra.Processes, contracts.Admission, contracts.Log, contracts.Here, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+
+/// Its own work, in a task of its own. Ends after `Programs.end`, with every program gone.
+pub fn run() needs { Needs } {
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ended)
+    scope {
+        let crew = intra.Crew.new()
+        while Programs.next() is .Some(keys) {
+            crew.reap(ended)
+            for key in keys {
+                let member = crew.next_key()
+                crew.add(fork { one_run(key, ended, member) })
+            }
+        }
+        intra.Crew.finish(move crew)
+    }
+}
+
+priv fn one_run(key: u64, ended: std.sync.Channel<u64>, member: u64) needs { Needs } {
+    match Programs.starting(key) {
+        .None => Programs.over(key, ""),
+        .Some(it) => {
+            if it.spec.folder.is_empty() { let _ = Programs.checked(key, check_attached(key, it, Programs.limits().start_ns)) } else {
+                let why = run_child(key, it)
+                if !why.is_empty() { contracts.Log.line("[${it.spec.plugin} routes] $why") }
+                Programs.over(key, why)
+            }
+        },
+    }
+    let _ = ended.send(member)
+}
+
+/// The executable a command's first word names: beside it, or on the login shell's PATH, or on the hub's own without one.
+priv fn executable(folder: str, name: str) -> Option<str> needs { contracts.Here, std.sys.Fs } {
+    let setup = contracts.Here.setup()
+    if name.starts_with("/") { return .Some(name.clone()) }
+    if name.contains("/") { return .Some(std.path.normalize(std.path.join(folder, name))) }
+    let places = setup.path.clone()
+    if places.is_empty() { for one in setup.environment { if one.starts_with("PATH=") { places = one[5..one.len()].clone() } } }
+    for place in places.split(":") {
+        if place.is_empty() { continue }
+        let path = std.path.join(place, name)
+        if (try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path)) is .Ok(stat) && stat.kind is .File && stat.mode & 0o111 != 0 { return .Some(path) }
+    }
+    .None
+}
+
+/// The hub's environment and the program's own. The last of a name counts.
+priv fn environment(it: Starting, socket: str) -> Vec<str> needs { contracts.Here } {
+    let setup = contracts.Here.setup()
+    let all = setup.environment.clone()
+    all.push("INTRA_SOCKET=$socket")
+    if !setup.path.is_empty() { all.push("PATH=${setup.path}") }
+    for one in it.spec.env { all.push(one.clone()) }
+    let seen: Set<str> = Set.new()
+    let kept: Vec<str> = []
+    all.reverse()
+    for one in all { if seen.insert(one.split("=")[0].clone()) { kept.push(one.clone()) } }
+    kept
+}
+
+/// The one program that has permissions of its own from macOS: it uses the Mac's other apps (plugins/computer). What every
+/// other program asks macOS for is asked for the hub. A hub no team signed has no name to give it: macOS would ask the
+/// person about a program from nobody, which works for no such hub anyway (`main/parent.blood` there).
+const ANSWERS_FOR_ITSELF: str = "computer"
+
+fn answers_for_itself(plugin: str, has_team: bool) -> bool { plugin == ANSWERS_FOR_ITSELF && has_team }
+
+/// One run of a program. Empty: it served and ended; else why it never did.
+priv fn run_child(key: u64, it: Starting) -> str needs { Needs } {
+    let socket = if it.at is .Unix { path } { path.clone() } else { "" }
+    let name = it.spec.command[0].clone()
+    let program = executable(it.spec.folder, name) ?? return "$name: not found on the login PATH"
+    // Of a program found elsewhere on this Mac only the folder that names it is checked.
+    let own = program.starts_with("${it.spec.folder}/")
+    contracts.Admission.program(it.spec.folder, if own { program.clone() } else { "" }) catch { refusal => return refusal.message.clone() }
+    let _ = try std.sys.Fs.remove(socket)
+    let child = intra.Processes.start(intra.Start { program: program.clone(), args: it.spec.command.slice(1, it.spec.command.len()), cwd: it.spec.folder.clone(), env: environment(it, socket), errors: .Output, alone: answers_for_itself(it.spec.plugin, contracts.Admission.has_team()) }) catch {
+        intra.SpawnError { code, .. } => return "$program: did not start (error $code)",
+        std.sys.IoError { .. } => return "$program: did not start: no socket for its output",
+    }
+    // All its input holds is its token.
+    let _ = try std.sys.Net.send(child.io, std.bytes.of_str(it.spec.token))
+    let _ = try std.sys.Net.shutdown_write(child.io)
+    Programs.began(key, child.pid)
+    let why = ""
+    let io = child.io.borrow().raw_fd()
+    scope {
+        let logging = fork { copy_log(io, it.spec.plugin) }
+        why = first_words(key, it, child)
+        if !why.is_empty() { stop_child(child.pid) }
+        intra.Processes.wait(child)
+        Programs.ending(key, Usage.of(child.pid).cpu_ns)
+        // What it started ends with it, before it is collected, so its group is still its own.
+        sweep(child.pid)
+        // One that left its group may still hold the output.
+        let _ = Rusage.shutdown(io, 2)
+        std.tasks.Task.join_ok(move logging)
+    }
+    let _ = intra.Processes.reap(move child)
+    let _ = try std.sys.Fs.remove(socket)
+    why
+}
+
+/// Asks its group to stop, and kills it when it doesn't in time.
+priv fn stop_child(pid: i32) needs { Programs, intra.Processes, std.sys.Clock } {
+    let _ = intra.Processes.signal(pid, 15)
+    let until = std.sys.Clock.now() + Programs.limits().stop_ns
+    while intra.Processes.signal(pid, 0) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let _ = intra.Processes.signal(pid, 9)
+}
+
+priv const SWEEP_NS: u64 = 3_000_000_000
+
+priv fn sweep(pid: i32) needs { intra.Processes, std.sys.Clock } {
+    let until = std.sys.Clock.now() + SWEEP_NS
+    while intra.Processes.signal(pid, 9) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// Waits until the program answers what it serves, and lets the calls in. Else why not.
+priv fn first_words(key: u64, it: Starting, child: intra.Child) -> str needs { Needs } {
+    let limit = Programs.limits().start_ns
+    let until = std.sys.Clock.now() + limit
+    loop {
+        if intra.Processes.ended(child) { return "exited before registering its routes" }
+        let now = std.sys.Clock.now()
+        if now >= until { return "did not answer program.routes within ${limit / 1_000_000_000} seconds" }
+        match Ask.ask(it.at, HELLO, until - now) {
+            .Answer { text } => return heard(key, it.spec.sets, text),
+            .Late => {},
+            .Unreachable => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+}
+
+const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"program.routes\",\"params\":{}}"
+
+priv fn heard(key: u64, sets: Vec<str>, text: str) -> str needs { Programs, Registry } {
+    let .Some(served) = served_in(text) else { return "program.routes answered no route sets" }
+    if mismatch(sets, served) is .Some(why) { return why }
+    let routes: Vec<str> = []
+    for set in served { for route in set.routes { routes.push(route.clone()) } }
+    Programs.serving(key, routes)
+    ""
+}
+
+/// Asks an attached program what it serves; the calls that wait for it hear the outcome.
+priv fn check_attached(key: u64, it: Starting, within_ns: u64) -> str needs { Programs, Registry, Ask } {
+    match Ask.ask(it.at, HELLO, within_ns) {
+        .Answer { text } => heard(key, it.spec.sets, text),
+        .Late => "did not answer program.routes in time",
+        .Unreachable => "it does not answer",
+    }
+}
+
+priv const ATTACH_NS: u64 = 5_000_000_000
+
+/// A program that runs already, such as the shell, serves `sets` from now on. Asks it, so it waits. The sets it may not
+/// serve, each with why.
+pub fn attach(name: str, at: Address, sets: Vec<str>) -> Vec<str> needs { Programs, Registry, Ask } fails { contracts.Refusal } {
+    for set in sets { if Registry.facts(set).is_none() { fail contracts.unavailable("$name: no route set ${contracts.quoted(set)} in the hub's contract") } }
+    let key = Programs.attach(name, at, sets)
+    let why = check_attached(key, Starting { spec: Spec { plugin: name.clone(), folder: "", command: [], sets: sets.clone() }, at: at.clone() }, ATTACH_NS)
+    let refused = Programs.checked(key, why)
+    if !why.is_empty() { fail contracts.unavailable("$name: $why") }
+    refused
+}
+
+/// One set as a program says it serves it.
+pub struct Served { pub set: str, pub version: str, pub routes: Vec<str> }
+
+pub fn served_in(text: str) -> Option<Vec<Served>> {
+    let answer = contracts.members(contracts.compact(text)?)?
+    let result = contracts.members(contracts.member(answer, "result")?)?
+    let all: Vec<Served> = []
+    for one in contracts.items(contracts.member(result, "sets") ?? "[]") {
+        let it = contracts.members(one)?
+        let routes: Vec<str> = []
+        for route in contracts.items(contracts.member(it, "routes") ?? "[]") { routes.push(std.json.decode<str>(route) ?? return .None) }
+        all.push(Served { set: text_at(it, "set"), version: text_at(it, "version"), routes })
+    }
+    .Some(all)
+}
+
+/// Why it can't serve what was declared for it. A subset of a set's routes is fine: one built before a route was added
+/// keeps serving the others. The shell is built apart from the hub, so of the browser's set neither version nor list counts.
+priv fn mismatch(declared: Vec<str>, served: Vec<Served>) -> Option<str> needs { Registry } {
+    let seen: Vec<str> = []
+    for one in served {
+        if !declared.contains(one.set) || seen.contains(one.set) { return .Some("program.routes answered set ${contracts.quoted(one.set)}, which it does not declare") }
+        seen.push(one.set.clone())
+        if one.set == "browser" { continue }
+        let known = Registry.facts(one.set) ?? Facts { version: "", routes: [] }
+        if one.version != known.version { return .Some("program.routes answered ${one.set} ${one.version}, the hub's contract is ${known.version}") }
+        for route in one.routes { if !known.routes.contains(route) { return .Some("program.routes answered ${one.set} route ${contracts.quoted(route)}, which the hub's contract does not have") } }
+    }
+    for set in declared { if !seen.contains(set) { return .Some("program.routes did not answer declared set ${contracts.quoted(set)}") } }
+    .None
+}
+
+/// The program's output, line by line, into the hub's log, until everybody who holds it is gone.
+priv fn copy_log(io: i32, plugin: str) needs { std.sys.Net, contracts.Log } {
+    let got = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(io)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut got, 65_536) catch { _ => 0 }
+        let from: u64 = 0
+        while from < got.len() {
+            let end = std.bytes.find_byte(got.view_of(), from, got.len(), '\n')
+            // A line that never ends goes out in parts.
+            if end == got.len() && n > 0 && got.len() - from < 65_536 { break }
+            contracts.Log.line("[$plugin routes] ${std.text.from_utf8_lossy(got.view_range(from, end))}")
+            from = std.num.min(end + 1, got.len())
+        }
+        got.consume(from)
+        if n == 0 { break }
+    }
+    let _ = std.os.into_raw(move fd)
+}

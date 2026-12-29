@@ -1,0 +1,71 @@
+/// files.read: a text file whole, or why it has no text.
+namespace program
+
+@derive(std.Json)
+priv struct Read { path: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct FileText {
+    checkout_id: str,
+    path: str,
+    size: u64,
+    encoding: str = "unsupported",
+    truncated: bool = false,
+    modified_at: str,
+    @std.Json(omit_empty: true)
+    content_hash: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    line_ending: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    text: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    read_only_reason: Option<str> = .None,
+}
+
+/// The file's bytes, at most `most`; opened so that a pipe or a link put there meanwhile never blocks.
+fn bytes_at(path: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < most {
+        if std.sys.Fs.read_some_max(file, mut bytes, most - bytes.len())? == 0 { break }
+    }
+    bytes
+}
+
+pub fn read_file(workspace: Workspace, call: intra.Call) -> str needs { std.sys.Fs } fails { intra.Refusal } {
+    let path = intra.input<Read>(call)?.path
+    check_entry(path)?
+    let stat = try { reach_file(workspace.root, path)? } catch { blocked => fail blocked.refusal() }
+    let answer = FileText { checkout_id: workspace.checkout.clone(), path: path.clone(), size: stat.len, modified_at: modified(stat) }
+    if stat.len > PREVIEW_BYTES {
+        answer.truncated = true
+        answer.read_only_reason = .Some("tooLarge")
+        return std.json.encode(answer)
+    }
+    let bytes = try { bytes_at(under(workspace.root, path), PREVIEW_BYTES + 1)? } catch {
+        e => {
+            if !(e.kind is .Denied) { fail broken(why(e)) }
+            answer.read_only_reason = .Some("permissionDenied")
+            return std.json.encode(answer)
+        },
+    }
+    answer.size = bytes.len()
+    answer.content_hash = .Some(content_hash(bytes.view_of()))
+    if has_nul(bytes.view_of()) {
+        answer.encoding = "binary"
+        answer.read_only_reason = .Some("binary")
+        return std.json.encode(answer)
+    }
+    let .Some(body) = body_of(bytes.view_of()) else {
+        answer.read_only_reason = .Some("unsupportedEncoding")
+        return std.json.encode(answer)
+    }
+    let ending = line_ending(body)
+    answer.encoding = if has_bom(bytes.view_of()) { "utf8Bom" } else { "utf8" }
+    answer.read_only_reason = if bytes.len() > EDITABLE_BYTES { .Some("tooLarge") } else if ending == "mixed" { .Some("mixedLineEndings") } else if is_read_only(stat) { .Some("permissionDenied") } else { .None }
+    answer.text = .Some(if ending == "crlf" { body.replace("\r\n", "\n") } else { move body })
+    answer.line_ending = .Some(ending)
+    std.json.encode(answer)
+}

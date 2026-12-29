@@ -1,0 +1,250 @@
+/// computer@0 as the hub asks it: the agent's tools, and what the person sees and says.
+namespace main
+
+fn is_person(call: intra.Call) -> bool { call.caller is .Some(who) && who.kind == "person" }
+
+fn route(kept: Kept, call: intra.Call, mut out: intra.Stream) -> str needs { computer.Mac, intra.Hub, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    match call.method {
+        "computer.windows" | "computer.open" | "computer.view" | "computer.act" | "computer.look" | "computer.script" => return agent_tool(kept, call, mut out)?,
+        _ => {},
+    }
+    if !is_person(call) { fail forbidden("${call.method}: only the person may") }
+    match call.method {
+        "computer.activity" => activity(kept),
+        "computer.answer" => answer(kept, call)?,
+        "computer.control" => control(kept, call)?,
+        "computer.picture" => picture(kept, call)?,
+        "computer.allowed" => allowed(),
+        "computer.allow" => allow(call)?,
+        _ => fail intra.no_route(call.method),
+    }
+}
+
+// --- the agent --------------------------------------------------------------------------------------------
+
+const BEAT_MS: u64 = 500
+
+@derive(std.Json)
+struct Working { state: str, step: str }
+
+fn agent_tool(kept: Kept, call: intra.Call, mut out: intra.Stream) -> str needs { computer.Mac, intra.Hub, std.tasks.Tasks, std.sys.Clock, std.sys.Net } fails { intra.Refusal } {
+    let .Some(caller) = call.caller else { fail forbidden("${call.method}: no caller is named") }
+    // The question needs a chat to be asked in.
+    if caller.kind != "agent" || caller.thread.is_empty() { fail forbidden("${call.method}: only an agent of a chat in Intra may, as the person is asked there") }
+    let chat = caller.thread.clone()
+    let given = std.json.Value.parse(call.params) ?? fail intra.bad_input("${call.method}: not an object")
+    if !given.is_object() { fail intra.bad_input("${call.method}: not an object") }
+    while !kept.desk.with_mutex({ mut desk => claim(mut desk, chat, tick()) }) {
+        if !beat(kept, chat, mut out) { fail forbidden(STOPPED) }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    name_chat(kept, chat)
+    let verb = call.method["computer.".len()..call.method.len()].clone()
+    let ended: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ended)
+    let done = scope {
+        let work = fork { work_and_tell(kept, chat, verb, given, ended) }
+        let last: u64 = 0
+        while ended.try_recv().ok() is .None {
+            if tick() - last >= BEAT_MS {
+                last = tick()
+                // Whoever stops the chat's reply hangs up: everything ends with it.
+                if !beat(kept, chat, mut out) { kept.desk.with_mutex { mut desk => stop_chat(mut desk, chat) } }
+            }
+            std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+        }
+        std.tasks.Task.join_ok(move work)
+    }
+    let quiet = kept.desk.with_mutex { mut desk => {
+        let i = seat(mut desk, chat, tick())
+        desk.chats[i].busy = false
+        desk.chats[i].used_ms = tick()
+        desk.chats[i].stopped && !others_work(desk, chat)
+    } }
+    if quiet { rest() }
+    said(done)
+}
+
+fn work_and_tell(kept: Kept, chat: str, verb: str, given: std.json.Value, ended: std.sync.Channel<bool>) -> Done needs { computer.Mac, std.sys.Clock } {
+    let done = use_tool(kept, chat, verb, given)
+    let _ = ended.send(true)
+    done
+}
+
+/// Says that the call goes on and what it waits for. False: nobody listens any more.
+fn beat(kept: Kept, chat: str, mut out: intra.Stream) -> bool needs { std.sys.Net } {
+    let now = kept.desk.with_mutex { mut desk => {
+        let at = desk.questions.find_index { one => one.chat == chat }
+        if at is .Some(i) { Working { state: "gate", step: desk.questions[i].text.clone() } }
+        else if chat_at(desk, chat) is .Some(i) && desk.chats[i].taken { Working { state: "takeover", step: "" } }
+        else { Working { state: "working", step: "" } }
+    } }
+    out.tell("computer.working", std.json.encode(now))
+}
+
+@derive(std.Json)
+struct Image { data: str, @std.Json(rename: "mimeType") mime_type: str }
+@derive(std.Json)
+struct Failure { code: i64, message: str }
+@derive(std.Json)
+struct Said { text: str, did: str, @std.Json(omit_empty: true) image: Option<Image>, @std.Json(omit_empty: true) error: Option<Failure> }
+
+fn said(done: Done) -> str {
+    let reply = done.reply
+    std.json.encode(Said {
+        text: if done.app.is_empty() { reply.text.clone() } else { "${reply.text}\n\nApp: ${done.app}" },
+        did: if done.did.is_empty() { "Not done" } else { done.did.clone() },
+        image: if reply.picture is .Some(picture) { .Some(Image { data: picture.jpeg.clone(), mime_type: "image/jpeg" }) } else { .None },
+        error: if reply.is_refusal { .Some(Failure { code: -32003, message: reply.text.clone() }) } else { .None },
+    })
+}
+
+@derive(std.Json)
+struct Thread { id: str, title: str = "", provider: str = "" }
+@derive(std.Json)
+struct Threads { threads: Vec<Thread> = [] }
+
+/// Who works in the chat, as the menu bar and the agent's pointer say it.
+fn name_chat(kept: Kept, chat: str) needs { intra.Hub, std.sys.Clock } {
+    let all = try { std.json.decode<Threads>(intra.Hub.call_within("threads.list", "{}", 2_000)?)?.threads } catch { _ => [] }
+    let by = "An agent"
+    for one in all { if one.id == chat { by = "${provider_name(one.provider)}${if one.title.is_empty() { "" } else { " · ${short(one.title)}" }}" } }
+    kept.desk.with_mutex { mut desk => {
+        let i = seat(mut desk, chat, tick())
+        desk.chats[i].by = by.clone()
+    } }
+}
+
+fn provider_name(id: str) -> str {
+    if id.is_empty() { return "An agent" }
+    capital(id)
+}
+
+fn short(words: str) -> str { if words.len() <= 32 { words.clone() } else { "${words[0..words.floor_char_boundary(31)]}…" } }
+
+// --- the person -------------------------------------------------------------------------------------------
+
+/// A window an agent has, named `w12` as the agent does.
+@derive(std.Json)
+struct Used { window: str, app: str, path: str, title: str, thread: str, by: str, turn: u64, pointer: Option<Pointed> }
+@derive(std.Json)
+struct Held { tab: str, state: str, step: Option<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Ask { id: str, thread: str, kind: str, app: str, path: str, window: str, text: str }
+@derive(std.Json)
+struct Activity { windows: Vec<Used>, control: Vec<Held>, questions: Vec<Ask> }
+
+fn window_name(id: u32) -> str { if id == 0 { "" } else { "w$id" } }
+
+fn activity(kept: Kept) -> str needs { std.sys.Clock } {
+    let now = tick()
+    std.json.encode(kept.desk.with_mutex { mut desk => {
+        let all = Activity { windows: [], control: [], questions: [] }
+        for one in desk.questions {
+            all.questions.push(Ask { id: "${one.id}", thread: one.chat.clone(), kind: one.kind.clone(), app: one.name.clone(), path: one.app.clone(), window: window_name(one.window), text: one.text.clone() })
+        }
+        for chat in desk.chats {
+            let waits = desk.questions.find_index { one => one.chat == chat.id && one.window != 0 }
+            let window = if waits is .Some(i) { desk.questions[i].window } else { chat.window }
+            if window == 0 || !(chat.busy || chat.taken || now - chat.used_ms < ACTIVE_MS) { continue }
+            let (app, path) = if waits is .Some(i) { (desk.questions[i].name.clone(), desk.questions[i].app.clone()) } else { (chat.name.clone(), chat.app.clone()) }
+            all.windows.push(Used { window: window_name(window), app, path, title: if window == chat.window { chat.title.clone() } else { "" }, thread: chat.id.clone(), by: chat.by.clone(), turn: chat.turn, pointer: pointed(chat, window) })
+            if chat.taken { all.control.push(Held { tab: window_name(window), state: "takeover", step: .None }) }
+            else if waits is .Some(i) { all.control.push(Held { tab: window_name(window), state: "gate", step: .Some(in_a_line(desk.questions[i])) }) }
+        }
+        all
+    } })
+}
+
+/// A question for the bar over the window. Empty for one that takes more to read: that is answered where it is shown whole.
+fn in_a_line(asked: Question) -> str {
+    if asked.kind == "script" || asked.text.contains("\n") || asked.text.len() > IN_A_LINE { "" } else { "${asked.text}" }
+}
+
+const IN_A_LINE: u64 = 100
+
+@derive(std.Json)
+struct Answered { id: str, answer: str }
+
+fn answer(kept: Kept, call: intra.Call) -> str needs { std.sys.Clock } fails { intra.Refusal } {
+    let given = intra.input<Answered>(call)?
+    if given.answer != "once" && given.answer != "chat" && given.answer != "no" { fail intra.bad_input("computer.answer: answer is once, chat or no") }
+    kept.desk.with_mutex { mut desk => {
+        let .Some(i) = desk.questions.find_index { one => "${one.id}" == given.id && one.answer.is_empty() } else { fail intra.bad_input("computer.answer: that is not asked any more") }
+        let one = desk.questions[i].clone()
+        if given.answer == "chat" && one.kind != "first" { fail intra.bad_input("computer.answer: this is asked each time") }
+        if given.answer == "chat" { let at = seat(mut desk, one.chat, tick()); desk.chats[at].grants.push(one.key.clone()) }
+        desk.questions[i].answer = given.answer.clone()
+    } }
+    "{\"answered\":true}"
+}
+
+@derive(std.Json)
+struct Control { window: str, action: str }
+
+fn chat_in(desk: Desk, window: str) -> Option<u64> {
+    let waits = desk.questions.find_index { one => window_name(one.window) == window && !window.is_empty() }
+    if waits is .Some(i) { return chat_at(desk, desk.questions[i].chat) }
+    desk.chats.find_index { chat => !window.is_empty() && window_name(chat.window) == window }
+}
+
+fn control(kept: Kept, call: intra.Call) -> str needs { computer.Mac, std.sys.Clock } fails { intra.Refusal } {
+    let given = intra.input<Control>(call)?
+    let (window, key) = kept.desk.with_mutex { mut desk => {
+        let .Some(i) = chat_in(desk, given.window) else { fail intra.bad_input("computer.control: no agent uses ${given.window}") }
+        let id = desk.chats[i].id.clone()
+        match given.action {
+            "takeOver" => {
+                desk.chats[i].taken = true
+                desk.questions.retain { one => one.chat != id }
+            },
+            "handBack" => { desk.chats[i].taken = false },
+            "stop" => stop_chat(mut desk, id),
+            _ => fail intra.bad_input("computer.control: action is takeOver, handBack or stop"),
+        }
+        (desk.chats[i].window, desk.chats[i].key.clone())
+    } }
+    if given.action == "takeOver" {
+        rest()
+        // The window itself comes to the front: it is the person who asks for that here.
+        try { may_window(.Some(window), false, Pass { key })?; computer.told(.Raise { window })? } catch { computer.Refusal { message } => fail refuse(-32004, "computer.control: $message") }
+    }
+    std.json.encode(Control { window: given.window.clone(), action: given.action.clone() })
+}
+
+@derive(std.Json)
+struct Pictured { window: str }
+
+/// The window as it looks now, for the tab that shows it. Judged as the agent's own look is.
+fn picture(kept: Kept, call: intra.Call) -> str needs { computer.Mac } fails { intra.Refusal } {
+    let given = intra.input<Pictured>(call)?
+    let found = kept.desk.with_mutex { mut desk => {
+        let at = desk.chats.find_index { chat => chat.window != 0 && !chat.key.is_empty() && window_name(chat.window) == given.window }
+        if at is .Some(i) { Option<(str, u32, str)>.Some((desk.chats[i].id.clone(), desk.chats[i].window, desk.chats[i].key.clone())) } else { Option<(str, u32, str)>.None }
+    } }
+    let .Some((chat, window, key)) = found else { fail intra.bad_input("computer.picture: no agent uses ${given.window}") }
+    try {
+        if !computer.allowed()?.see { fail no("macOS does not let Intra Computer Use take pictures of other apps yet.") }
+        let taken = provide { Limited(kept, chat, Pass { key }) } { computer.answered<computer.Picture>(.Look { window: .Some(window), area: .None, marks: [] })? }
+        "{\"data\":${std.json.encode(taken.jpeg)},\"width\":${taken.width},\"height\":${taken.height}}"
+    } catch { computer.Refusal { message } => fail refuse(-32004, message) }
+}
+
+@derive(std.Json)
+struct Allowed { act: bool, see: bool }
+
+fn allowed() -> str needs { computer.Mac } {
+    let may = computer.allowed() catch { computer.Refusal { .. } => computer.Allowed { act: false, see: false, host: "" } }
+    std.json.encode(Allowed { act: may.act, see: may.see })
+}
+
+@derive(std.Json)
+struct Wanted { what: str }
+
+/// The person presses this in Settings: macOS puts Intra Computer Use on its list and opens it there.
+fn allow(call: intra.Call) -> str needs { computer.Mac } fails { intra.Refusal } {
+    let what: computer.Permission = match intra.input<Wanted>(call)?.what { "act" => .Act, "see" => .See, _ => fail intra.bad_input("computer.allow: what is act or see") }
+    computer.ask_to_be_allowed(what) catch { computer.Refusal { message } => fail refuse(-32004, message) }
+    "{\"asked\":true}"
+}

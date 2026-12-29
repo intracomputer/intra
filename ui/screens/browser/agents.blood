@@ -1,0 +1,425 @@
+/// What agents do in the browser: whose a new tab is, and the mark in the header, which leads to the chat an agent works
+/// for, or lists them all with what the person can do about each. And what is told when the hub refuses.
+namespace browser
+
+/// The menu under the mark.
+const AGENTS: str = "agents"
+const AGENT_PILL: str = "agent-pill"
+const AGENTS_W: f32 = 340.0
+
+pub enum AgentAct {
+    /// The mark: goes to the one chat at work, or opens the menu.
+    Mark
+    Menu
+    /// Goes to a chat.
+    Chat(str)
+    Stop(str)
+    /// The person takes a tab, hands it back or says yes. Only for an agent without a chat: a chat shows its own.
+    Answer(str, hub.BrowserAgentControlInputAction)
+    /// Closes a Space with all its tabs.
+    End(str)
+}
+
+pub struct Agents {
+    /// Tabs an agent did something in just now, and those that wait for the person.
+    tabs: Vec<str> = []
+    pub control: Vec<hub.AgentControl> = []
+    /// What agents without a chat changed of the person's own: a chat shows its own, and what the person deleted is in way_back.blood.
+    undos: Vec<hub.BrowserAgentActivityOutputUndo> = []
+    pub spaces: Vec<hub.AgentSpace> = []
+    /// What the hub said last: only its news replaces what was just done here.
+    said: hub.BrowserAgentActivityOutput = nothing_heard()
+    said_spaces: Vec<hub.AgentSpace> = []
+    /// New tabs the hub was asked about, and those it has told of.
+    asked: Vec<str> = []
+    placed: Vec<str> = []
+    /// The chats, for their titles, as the menu found them.
+    chats: Vec<hub.Thread> = []
+    /// The tab the person took over here, and their own to go back to.
+    taken: str = ""
+    back: str = ""
+}
+
+fn nothing_heard() -> hub.BrowserAgentActivityOutput { std.Default.default() }
+
+/// Who works in the browser: a chat, an agent of another kind or a plug-in, with its tabs and Spaces.
+struct Worker { by: str, tabs: Vec<u64> = [], spaces: Vec<(hub.AgentSpace, u64)> = [], busy: bool = false }
+
+/// Whose the tabs are, by the Spaces there are now and those there were `before`. A pinned one is the person's.
+fn put_in_spaces(mut tabs: Vec<hub.Tab>, spaces: Vec<hub.AgentSpace>, before: Vec<hub.AgentSpace>) {
+    let names: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    for sp in before { for id in sp.tabs { names.insert(id.clone(), .None) } }
+    for sp in spaces { for id in sp.tabs { names.insert(id.clone(), .Some(sp.name.clone())) } }
+    if names.is_empty() { return }
+    for t in mut tabs {
+        if t.pinned { continue }
+        if names.get_cloned(t.id) is .Some(name) { t.agent_space = name }
+    }
+}
+
+/// `tabs` with their owners. A new one that opened behind may be an agent's: it is not listed until the hub says.
+fn Browser.with_owners(mut s: Browser, move tabs: Vec<hub.Tab>, first: bool, mut out: kit.Out<Msg>) -> Vec<hub.Tab> {
+    put_in_spaces(mut tabs, s.agents.spaces, [])
+    if first { return tabs }
+    let known: Set<str> = Set.new<str>()
+    for t in s.tabs { let _ = known.insert(t.id.clone()) }
+    for l in s.work.leavers { let _ = known.insert(l.tab.clone()) }
+    let unsure: Vec<str> = []
+    for t in tabs { if !t.active && !t.pinned && !is_agents(t) && !known.contains(t.id) && !s.agents.placed.contains(t.id) { unsure.push(t.id.clone()) } }
+    if unsure.is_empty() { return tabs }
+    if unsure.any(|id: str| -> bool { !s.agents.asked.contains(id) }) {
+        s.agents.asked = unsure.clone()
+        out.ask_for(std.text.join(unsure, "\n"), spaces_read(), Msg.Whose)
+    }
+    tabs.retain(|t: hub.Tab| -> bool { !unsure.contains(t.id) })
+    tabs
+}
+
+/// Whose the new tabs `ids` are. When the hub can't say, they are the person's.
+fn Browser.hear_whose(mut s: Browser, ids: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let told = ids.split("\n")
+    s.agents.asked.retain(|id: str| -> bool { !told.contains(id) })
+    s.agents.placed = move told
+    let got = try a.read<hub.BrowserSpaceListOutput>()
+    if got is .Ok(now) { s.agents.spaces = now.spaces.clone() }
+    s.take_tabs(false, mut out)
+}
+
+fn Browser.hear_spaces(mut s: Browser, a: kit.Answer) {
+    let got = a.read<hub.BrowserSpaceListOutput>() catch { _ => return }
+    if got.spaces == s.agents.said_spaces { return }
+    s.agents.said_spaces = got.spaces.clone()
+    put_in_spaces(mut s.tabs, got.spaces, s.agents.spaces)
+    s.agents.spaces = got.spaces.clone()
+    s.list_again()
+}
+
+fn Browser.hear_agent_acts(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let got = a.read<hub.BrowserAgentActivityOutput>() catch { _ => return }
+    // The first answer counts though it is empty: a deletion after it is a new one.
+    if got == s.agents.said && s.way.heard is .Some(_) { return }
+    s.agents.tabs = got.tabs.clone()
+    s.agents.control = got.control.clone()
+    s.agents.undos = chatless(got.undo)
+    s.way.said = if got.undo.find_index({ u => u.tab == PERSON }) is .Some(i) { got.undo[i].did.clone() } else { "" }
+    s.hear_deleted(got.deleted, mut out)
+    // What an agent changed, or an undo took back, may be of these.
+    if got.undo != s.agents.said.undo { for route in ["browser.settings", "browser.top-sites"] { out.refresh(route) } }
+    s.agents.said = move got
+}
+
+fn chatless(all: Vec<hub.BrowserAgentActivityOutputUndo>) -> Vec<hub.BrowserAgentActivityOutputUndo> { [u.clone() for u in all if hub.chat_of(u.tab).is_empty() && u.tab != PERSON] }
+
+/// The tabs agents have, by their place.
+fn Browser.agent_tabs(s: Browser) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.tabs.len() { if is_agents(s.tabs[i]) || s.agents.tabs.contains(s.tabs[i].id) { out.push(i) } }
+    out
+}
+
+fn Browser.control_of(s: Browser, tab: str) -> Option<hub.AgentControlState> {
+    let .Some(i) = s.agents.control.find_index(|c: hub.AgentControl| -> bool { c.tab == tab }) else { return .None }
+    .Some(s.agents.control[i].state)
+}
+
+/// How an agent stands in a tab it has. None once the person took it: nothing is an agent's then.
+fn Browser.agent_in(s: Browser, tab: str) -> Option<(kit.State, str)> {
+    let state = s.control_of(tab)
+    if state == .Some(.Takeover) || (state is .None && !s.agents.tabs.contains(tab)) { return .None }
+    let now = hub.stand_of(state)
+    .Some((now.mark, now.words.clone()))
+}
+
+/// Who works in the tab: who holds it, whose Space it is in, or who last did something in it; "" when nobody says.
+fn Browser.works_in(s: Browser, tab: str) -> str {
+    for c in s.agents.said.control { if c.tab == tab && c.by is .Some(by) && !by.is_empty() { return by.clone() } }
+    for x in s.agents.said.work { if x.tab == tab && !x.by.is_empty() { return x.by.clone() } }
+    for sp in s.agents.spaces { if sp.tabs.contains(tab) { return sp.owner.clone() ?? "" } }
+    ""
+}
+
+/// What an agent changed of the person's own; "" when nothing can be taken back.
+fn Browser.changed_by(s: Browser, by: str) -> str {
+    for u in s.agents.undos { if u.tab == by { return u.did.clone() } }
+    ""
+}
+
+/// Everyone with a tab, a question or a change to take back, those at work or waiting first.
+fn Browser.workers(s: Browser) -> Vec<Worker> {
+    let all: Vec<Worker> = []
+    for i in s.agent_tabs() {
+        let id = s.tabs[i].id
+        let by = s.works_in(id)
+        let at = all.find_index({ w => w.by == by }) ?? all.len()
+        if at == all.len() { all.push(Worker { by }) }
+        all[at].tabs.push(i)
+        if s.agents.tabs.contains(id) || s.control_of(id) is .Some(_) { all[at].busy = true }
+    }
+    for c in s.agents.control {
+        if !hub.in_no_tab(c.tab) { continue }
+        if all.find_index({ w => w.by == c.tab }) is .Some(at) { all[at].busy = true } else { all.push(Worker { by: c.tab.clone(), busy: true }) }
+    }
+    for u in s.agents.undos { if !all.any({ w => w.by == u.tab }) { all.push(Worker { by: u.tab.clone() }) } }
+    for sp in s.agents.spaces {
+        let n: u64 = 0
+        for id in sp.tabs { if tab_at(s.tabs, id) is .Some(_) { n += 1 } }
+        let by = sp.owner.clone() ?? ""
+        if n > 0 && all.find_index({ w => w.by == by }) is .Some(at) { all[at].spaces.push((sp.clone(), n)) }
+    }
+    let (now, rest): (Vec<Worker>, Vec<Worker>) = ([], [])
+    for w in move all { if w.busy { now.push(move w) } else { rest.push(move w) } }
+    for w in move rest { now.push(move w) }
+    now
+}
+
+/// The one chat at work, when that is all there is to choose from.
+fn Browser.sole_chat(s: Browser) -> Option<str> {
+    let all = s.workers()
+    if all.len() != 1 || !all[0].busy { return .None }
+    let chat = hub.chat_of(all[0].by)
+    if chat.is_empty() { .None } else { .Some(chat) }
+}
+
+fn Browser.on_agent(mut s: Browser, act: AgentAct, mut out: kit.Out<Msg>) {
+    match act {
+        // The window goes there.
+        .Mark => if s.sole_chat() is .None { s.on_agent(.Menu, mut out) }
+        .Menu => {
+            out.ask(hub.threads_list(), Msg.Chats)
+            out.open(AGENTS, "")
+        }
+        .Chat(_) => out.close(AGENTS)
+        .Stop(id) => ask_told(hub.stop_call(id, s.agents.chats), mut out)
+        .Answer(tab, action) => {
+            if action == .Undo { s.agents.undos.retain({ u => u.tab != tab }) } else { s.agents.control.retain({ c => c.tab != tab }) }
+            if action == .TakeOver && !hub.in_no_tab(tab) {
+                s.agents.control.push(hub.AgentControl { tab: tab.clone(), state: .Takeover, step: .None })
+                if s.agents.taken.is_empty() { s.agents.back = s.active.clone() }
+                s.agents.taken = tab.clone()
+                out.close(AGENTS)
+                s.activate(tab, mut out)
+            } else if action == .HandBack && s.agents.taken == tab { s.leave_agents(mut out) }
+            out.ask(hub.browser_agent_control(hub.BrowserAgentControlInput { tab: tab.clone(), action, private: OWN }), Msg.Controlled)
+        }
+        .End(name) => {
+            s.agents.spaces.retain({ sp => sp.name != name })
+            ask_told(hub.browser_space_close(hub.BrowserSpaceCloseInput { name: name.clone(), private: OWN }), mut out)
+        }
+    }
+}
+
+/// Back from an agent's tab to one of the person's: the one they came from, else the nearest.
+fn Browser.leave_agents(mut s: Browser, mut out: kit.Out<Msg>) {
+    let back = std.mem.replace(mut s.agents.back, "")
+    s.agents.taken = ""
+    if tab_at(s.tabs, back) is .Some(_) { s.activate(back, mut out); return }
+    for i in s.lists.order { if !is_agents(s.tabs[i]) { s.activate(s.tabs[i].id.clone(), mut out); return } }
+}
+
+/// Browser comes to the front with an agent's tab on screen, which the person had in its chat: here theirs is.
+fn Browser.come_front(mut s: Browser, mut out: kit.Out<Msg>) {
+    let .Some(i) = tab_at(s.tabs, s.active) else { return }
+    if is_agents(s.tabs[i]) && s.agents.taken != s.active { s.leave_agents(mut out) }
+}
+
+fn Browser.hear_chats(mut s: Browser, a: kit.Answer) {
+    let got = a.read<hub.ThreadsSnapshot>() catch { _ => return }
+    s.agents.chats = got.threads.clone()
+}
+
+/// A refused answer puts back what the agent waits for.
+fn Browser.controlled(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed("browser.agent-control", a, mut out)
+    if a is .Failed { .. } {
+        s.agents.control = s.agents.said.control.clone()
+        s.agents.undos = chatless(s.agents.said.undo)
+    }
+}
+
+/// Tells in the corner that `route` was refused, or takes that back once it works.
+fn Browser.failed(mut s: Browser, route: str, a: kit.Answer, mut out: kit.Out<Msg>, retry: bool = false) {
+    if a is .Failed { code, .. } {
+        s.toasts.refused(route, code, mut out, Msg.Toasts, retry)
+    } else {
+        s.toasts.done(route)
+    }
+}
+
+/// The same for an ask that can be made again.
+fn Browser.answered(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let at = std.json.decode<kit.Route>(asked) catch { _ => return }
+    s.answered_ask(move at, a, mut out)
+}
+
+fn Browser.answered_ask(mut s: Browser, move at: kit.Route, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let route = at.path()
+    if a is .Failed { code, .. } {
+        s.toasts.refused(route, code, mut out, Msg.Toasts, true)
+        s.refused.insert(route, move at)
+    } else {
+        s.toasts.done(route)
+        let _ = s.refused.remove(route)
+    }
+}
+
+/// The browser answers "no" when no video plays on the page or it floats already: not a refusal, but told all the same.
+fn Browser.floated(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.answered(asked, a, mut out)
+    let got = a.read<hub.BrowserNativePipOutput>() catch { _ => return }
+    if got.pip { s.toasts.unsay("pip") } else {
+        s.toasts.say(.{ id: "pip", title: "There is no video to float", text: "Play one on this page first. One that floats already can't float again." }, mut out, Msg.Toasts)
+    }
+}
+
+fn Browser.close_answered(mut s: Browser, kept: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let tabs = std.json.decode<Vec<hub.Tab>>(kept) catch { _ => return }
+    s.answered_ask(close_call(tabs.map(|t: hub.Tab| -> str { t.id.clone() })), a, mut out)
+}
+
+fn Browser.on_toast(mut s: Browser, e: kit.ToastEv, mut out: kit.Out<Msg>) {
+    if e is .Retry(id) && id.starts_with("run-") {
+        let route = id[4..id.len()].clone()
+        // Find's answer counts what was found, so it is asked as a step.
+        if route == "browser-native.find" { s.look_for(true, true, mut out) } else if s.refused.remove(route) is .Some(at) { ask_told(move at, mut out) }
+        s.toasts.done(route)
+        // It may have been a zoom: its level is read again.
+        if route == "browser.native" { s.zoom.page = "" }
+        return
+    }
+    if e is .Undo(id) && id == DELETED { s.bring_back(mut out) }
+    if e is .Undo(id) && id == PAST_DELETED { s.restore_past(mut out) }
+    if e is .Undo(id) && id == UNGROUPED { s.regroup(mut out) }
+    if e is .Retry(id) && id.starts_with(FALL) { s.on_download(.Retry, id[FALL.len()..id.len()], mut out) }
+    if e is .Open(id) && id.starts_with(FALL) { s.falls.fresh = []; s.on_download(.Open, id[FALL.len()..id.len()], mut out) }
+    s.toasts.on(e.clone(), mut out, Msg.Toasts)
+}
+
+/// Tells in the corner which read fails, for as long as it does.
+fn Browser.hear_failing(mut s: Browser, msg: Msg, mut out: kit.Out<Msg>) {
+    match msg {
+        .Tabs(a) => s.read_failing("browser-native.tabs", s.heard.value is .Some(_), a, mut out)
+        .Marks(a) => s.read_failing("browser.bookmark-tree", s.marks.loaded, a, mut out)
+        .Folds(a) => s.read_failing("data.list", s.folds_heard.value is .Some(_), a, mut out)
+        .Locks(a) => s.read_failing("browser.agent-locks", false, a, mut out)
+        .AgentActs(a) => s.read_failing("browser.agent-activity", false, a, mut out)
+        .Spaces(a) => s.read_failing("browser.space-list", false, a, mut out)
+        .Settings(a) => s.read_failing("browser.settings", false, a, mut out)
+        .Extensions(a) => s.read_failing("browser.extension-list", false, a, mut out)
+        .Imported(a) => s.read_failing("browser.extensions", false, a, mut out)
+        .Downloads(a) => s.read_failing("browser.downloads", s.downloads_heard.value is .Some(_), a, mut out)
+        .PastRows(_, a) => s.read_failing("browser.history-query", false, a, mut out)
+        .Sources(a) => s.read_failing("browser.import-sources", false, a, mut out)
+        .Sites(a) => s.read_failing("browser.top-sites", false, a, mut out)
+        .Rows(_, a) => s.read_failing("browser.omnibox", false, a, mut out)
+        .Matches(_, a) => s.read_failing("browser.autocomplete", false, a, mut out)
+        .Words(_, a) => s.read_failing("browser.suggest", false, a, mut out)
+        _ => ()
+    }
+}
+
+/// Of a read nobody looks at any more nothing is said in the corner.
+fn Browser.forget_ended(mut s: Browser) {
+    if s.field.at is .None { s.toasts.forget("browser.omnibox") }
+    if s.field.asked.is_empty() { for route in ["browser.autocomplete", "browser.suggest"] { s.toasts.forget(route) } }
+    if !s.on_blank() { s.toasts.forget("browser.top-sites") }
+    if !s.on_past() { s.toasts.forget("browser.history-query") }
+    for (over, route) in [(Over.Downloads, "browser.downloads"), (Over.Tools, "browser.import-sources")] {
+        if s.over != over { s.toasts.forget(route) }
+    }
+}
+
+/// `had`: there was a value before, which stays while the read comes back.
+fn Browser.read_failing(mut s: Browser, route: str, had: bool, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let refused: Option<kit.Refused> = if a is .Failed { code, message, .. } { .Some(kit.Refused { code: code.clone(), message: message.clone() }) } else { .None }
+    s.toasts.read(route, kit.Data<bool> { value: if had { .Some(true) } else { .None }, refused }, mut out, Msg.Toasts)
+}
+
+/// What the most urgent of the tabs that wait is.
+fn Browser.agents_state(s: Browser) -> Option<hub.AgentControlState> {
+    for state in [hub.AgentControlState.Gate, hub.AgentControlState.Prompt] {
+        if s.agents.control.any(|c: hub.AgentControl| -> bool { c.state == state }) { return .Some(state) }
+    }
+    if s.agents.control.is_empty() { .None } else { .Some(.Takeover) }
+}
+
+/// In the header while an agent has a tab.
+fn Browser.draw_agent_pill(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if s.agents.control.is_empty() && s.agents.undos.is_empty() && s.agent_tabs().is_empty() { return }
+    let now = hub.stand_of(s.agents_state())
+    let rests = s.agents.control.is_empty() && s.agents.tabs.is_empty()
+    kit.badge_button(mut v, cx, AGENT_PILL, if rests { if s.agent_tabs().is_empty() { "Agent's changes" } else { "Agent's tabs" } } else { now.words }, if rests { kit.Badge { variant: .Secondary, icon: .Some(.Robot) } } else { kit.Badge { variant: now.variant, state: .Some(now.mark) } }, .Agent(.Mark))
+    kit.on_right(mut v, .Agent(.Menu))
+}
+
+fn Browser.draw_agent_menu(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if cx.open(AGENTS) is .None { return }
+    let all = s.workers()
+    kit.float(mut v, cx, AGENTS, "Agents in the browser", .{ at: .Key(AGENT_PILL), place: .BottomEnd, offset: .S1_5, w: .Pt(AGENTS_W), pad: .S1 }) { mut v =>
+        kit.col(mut v, cx, "agents-rows", .{ gap: .S0_5 }) { mut v =>
+            if all.is_empty() { kit.quiet_line(mut v, cx, "agents-none", "No agent is in the browser now") }
+            for w in all { s.draw_worker(w, cx, mut v) }
+        }
+    }
+}
+
+/// How urgent what stands in the worker's tabs is, as its mark. One that rests has none, only the icon of its kind.
+fn Browser.worker_mark(s: Browser, w: Worker) -> kit.Lead {
+    let mark: kit.Lead = if w.busy { .State(.Working, "") } else { .Icon(.Robot) }
+    for i in w.tabs { if s.control_of(s.tabs[i].id) is .Some(state) { if hub.stand_of(.Some(state)).mark == .Approval { return .State(.Approval, "") }; mark = .State(.Paused, "") } }
+    if s.control_of(w.by) is .Some(_) { return .State(.Approval, "") }
+    mark
+}
+
+fn Browser.draw_worker(s: Browser, w: Worker, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let key = "agents-${w.by}"
+    let chat = hub.chat_of(w.by)
+    let look = kit.Item { lead: s.worker_mark(w), hint: if w.tabs.is_empty() { "" } else if w.tabs.len() == 1 { "1 tab" } else { "${w.tabs.len()} tabs" }, float: true }
+    if chat.is_empty() {
+        kit.item_still(mut v, cx, key, if w.by.starts_with("plugin:") { w.by["plugin:".len()..].clone() } else { "Agent without a chat" }, look) { mut _v => () }
+        for i in w.tabs { s.draw_waiting(s.tabs[i], cx, mut v) }
+        s.draw_own(w.by, cx, mut v)
+    } else {
+        let (title, runs) = ("A chat", false)
+        for t in s.agents.chats { if t.id == chat { if !t.title.is_empty() { title = t.title.clone() }; runs = t.status == .Running || t.status == .Waiting } }
+        kit.item_with(mut v, cx, key, title, look, .Agent(.Chat(chat.clone()))) { mut v =>
+            if runs { kit.button_named(mut v, cx, "$key-stop", "Stop", "Stop $title", .{ variant: .Ghost, size: .Xs }, .Say(.Agent(.Stop(chat.clone())))) }
+        }
+    }
+    for sp in w.spaces { draw_space(sp.0, sp.1, cx, mut v) }
+}
+
+/// What an agent without a chat asks in no tab, and what it changed of the person's own.
+fn Browser.draw_own(s: Browser, by: str, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    for c in s.agents.control {
+        if c.tab != by { continue }
+        kit.item_still(mut v, cx, "agents-ask-$by", "Approval needed", .{ lead: .Icon(.ShieldWarning), meta: hub.as_sentence(c.step.clone() ?? ""), stacked: true, float: true }) { mut v =>
+            kit.button(mut v, cx, "agents-ask-$by-no", "Don't allow", .{ variant: .Ghost, size: .Xs }, .Agent(.Answer(by.clone(), .TakeOver)))
+            kit.button(mut v, cx, "agents-ask-$by-yes", "Approve", .{ variant: .Outline, size: .Xs, asked: .Some((c.step.clone() ?? "").hash()) }, .Agent(.Answer(by.clone(), .Approve)))
+        }
+    }
+    let did = s.changed_by(by)
+    if did.is_empty() { return }
+    kit.item_still(mut v, cx, "agents-did-$by", "Changed in the browser", .{ lead: .Icon(.Globe), meta: did, stacked: true, float: true }) { mut v => kit.button(mut v, cx, "agents-did-$by-undo", "Undo", .{ variant: .Outline, size: .Xs }, .Agent(.Answer(by.clone(), .Undo))) }
+}
+
+/// A tab of an agent that has no chat to show it in.
+fn Browser.draw_waiting(s: Browser, t: hub.Tab, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let title = hub.called(t)
+    let (key, state) = ("agents-tab-${t.id}", s.control_of(t.id))
+    let step = ""
+    for c in s.agents.control { if c.tab == t.id { step = c.step.clone() ?? "" } }
+    let asked = step.hash()
+    kit.item_still(mut v, cx, key, title, .{ lead: site_mark(title, s.icon_of(t), t.url, s.icon_comes(t)), meta: step, stacked: !step.is_empty(), float: true }) { mut v =>
+        if state != .Some(.Takeover) { kit.button(mut v, cx, "$key-take", "Take over", .{ variant: .Ghost, size: .Xs }, .Agent(.Answer(t.id.clone(), .TakeOver))) }
+        if state == .Some(.Takeover) || state == .Some(.Prompt) { kit.button(mut v, cx, "$key-back", "Hand back", .{ variant: .Outline, size: .Xs }, .Agent(.Answer(t.id.clone(), .HandBack))) }
+        if state == .Some(.Gate) { kit.button(mut v, cx, "$key-yes", "Approve", .{ variant: .Outline, size: .Xs, asked: .Some(asked) }, .Agent(.Answer(t.id.clone(), .Approve))) }
+    }
+}
+
+/// A Space, which ends with all its tabs. The name of one the agent did not name says nothing to a person.
+fn draw_space(sp: hub.AgentSpace, n: u64, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let key = "agent-space-${sp.name}"
+    let name = if sp.name.starts_with("chat-") || sp.name.starts_with("agent-") { "Background tabs" } else { sp.name.clone() }
+    let meta = "${if sp.isolated { "isolated · " } else { "" }}${if n == 1 { "1 tab" } else { "$n tabs" }}"
+    kit.item_still(mut v, cx, key, name, .{ lead: .Icon(.Stack), meta, float: true }) { mut v => kit.button_named(mut v, cx, "$key-end", "End", "End $name", .{ variant: .Ghost, size: .Xs }, .Say(.Agent(.End(sp.name.clone())))) }
+}

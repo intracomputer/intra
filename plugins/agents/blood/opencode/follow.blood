@@ -1,0 +1,205 @@
+/// The stream of events, followed for as long as the session is open. One that breaks is opened again,
+/// and what was missed meanwhile is asked for.
+namespace opencode
+
+const RECONNECTING: str = "The OpenCode event stream was lost. Reconnecting."
+const LOST_FOR_GOOD: str = "The OpenCode event stream was lost and could not reconnect."
+const ATTEMPTS: u64 = 5
+const SECOND_NS: u64 = 1_000_000_000
+const ACTIVE_MS: u64 = 15_000
+
+fn follow(desk: Desk, id: str) needs { Server, Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Some(source) = desk.table.with_mutex({ mut table => table.follow(id) }) else { return }
+    defer std.tasks.CancelSource.close(move source)
+    let runs = desk.with(id) { mut open =>
+        open.followed = !open.closing
+        open.followed
+    } ?? false
+    if !runs { return }
+    listen_on(desk, id, source.token())
+    let _ = desk.with(id) { mut open => open.followed = false }
+    desk.ring()
+}
+
+fn Table.follow(table: Table, id: str) -> Option<std.tasks.CancelSource> {
+    let .Some(at) = table.place(id) else { return .None }
+    .Some(table.entries.view_linear()[at].follow.share())
+}
+
+fn listen_on(desk: Desk, id: str, cancel: std.tasks.CancelToken) needs { Server, Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Some(at) = desk.at(id) else { return }
+    try {
+        let feed = Feed.open(at, cancel, 0)?
+        defer Feed.close(move feed)
+        desk.heard(id, .None)
+        hear_all(desk, id, mut feed, cancel)
+    } catch { Refused { .. } => {} }
+    while !cancel.is_cancelled() {
+        desk.heard(id, .Some(RECONNECTING))
+        if come_back(desk, id, cancel) { continue }
+        if !cancel.is_cancelled() { fail_all(desk, id) }
+        return
+    }
+}
+
+/// Says whether the stream is there, to the core and to a turn that waits for it.
+fn Desk.heard(desk: Desk, id: str, broken: Option<str>) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let _ = desk.on(id) { mut open =>
+        open.broken = broken.clone()
+        open.listening = true
+        open.set_phase(if broken is .Some(_) { .Some("connecting") } else { .None })
+    }
+    desk.ring()
+}
+
+fn hear_all(desk: Desk, id: str, mut feed: Feed, cancel: std.tasks.CancelToken) needs { Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while feed.next(cancel) is .Some(event) {
+        let after = desk.on(id) { mut open => open.hear(event) } ?? After.Nothing
+        settle_after(desk, id, after)
+    }
+}
+
+/// What an event leaves to do, now that OpenCode may be asked.
+fn settle_after(desk: Desk, id: str, after: After) needs { Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    match after {
+        .Nothing => {},
+        .End(ending) => end_turn(desk, id, ending),
+        .Models(directory) => Work.give(.Models { id: id.clone(), directory: directory.clone() }),
+        .Output { tool, shell, directory } => Work.give(.Output { id: id.clone(), tool: tool.clone(), shell: shell.clone(), directory: directory.clone() }),
+        .Rules { session } => {
+            let found = desk.on(id) { mut open =>
+                let owner = open.owner(session)
+                match open.chat(owner) { .Some(at) => Option<Chat>.Some(open.chats[at].clone()), .None => Option<Chat>.None }
+            } ?? Option<Chat>.None
+            if found is .Some(root) { let _ = try write_rules(desk, id, session, root.policy, root.given.map({ one => one.name.clone() })) }
+        },
+        .Interrupt { sessions } => if desk.at(id) is .Some(at) { for one in sessions { let _ = stop_at(at, one) } },
+        .Allow { session, ask } => if desk.at(id) is .Some(at) { let _ = deliver(at, .Post, permission_path(session, ask.id()), "{\"decision\":\"once\"}") },
+        .Refuse { session, ask } => if desk.at(id) is .Some(at) { let _ = refuse(at, session, ask) },
+        .Unshowable { session, form, what } => {
+            let .Some(at) = desk.at(id) else { return }
+            if !refuse(at, session, .Form { id: form.clone(), form: .Null }) { abandon(desk, id, session); return }
+            let _ = give_up(desk, id, session, "OpenCode asked for $what, which Intra can't show. The question was declined.")
+        },
+    }
+}
+
+/// Opens the stream again, with a new server if the old one is gone, and follows it until it breaks.
+/// False: it can't be had.
+fn come_back(desk: Desk, id: str, cancel: std.tasks.CancelToken) -> bool needs { Server, Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    for tried in 0..ATTEMPTS {
+        // 2, 4, 8 and 16 seconds.
+        if tried > 0 && cancel.wait_timeout(SECOND_NS << tried) { return false }
+        let at = try { Server.connect()? } catch { Trouble { .. } => continue }
+        let moved = false
+        let back = try {
+            let feed = Feed.open(at, cancel, 0)?
+            defer Feed.close(move feed)
+            moved = true
+            desk.move_to(id, at)
+            // What happens from now on waits in the stream until what was missed is known.
+            catch_up(desk, id, at)?
+            desk.heard(id, .None)
+            hear_all(desk, id, mut feed, cancel)
+            Option<Refused>.None
+        } catch { refused => .Some(refused) }
+        let .Some(refused) = back else { return true }
+        if !moved { Server.release(at) }
+        let status = refused.status
+        if status == 400 || status == 401 || status == 403 || status == 404 || status == 422 { return false }
+        if cancel.is_cancelled() { return false }
+    }
+    false
+}
+
+/// The session runs on this server from now on, which knows nothing it was told before.
+fn Desk.move_to(desk: Desk, id: str, at: Connection) needs { Server, contracts.AdapterEvents } {
+    let old = desk.on(id) { mut open =>
+        for chat in mut open.chats { chat.instructions = .None }
+        for turn in mut open.turns { turn.missed = true }
+        std.mem.replace(mut open.at, at.clone())
+    }
+    if old is .Some(connection) { Server.release(connection) }
+}
+
+/// Settles what happened while no one listened: turns that ended, questions asked and taken back.
+fn catch_up(desk: Desk, id: str, at: Connection) needs { Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let (turns, roots, idle) = desk.on(id) { mut open =>
+        // An agent's turn ends before the one that waits for it.
+        let running = open.deepest_first()
+        let roots = [chat.session.clone() for chat in open.chats if chat.kid is .None && open.has_background(chat.session)]
+        (running.map({ turn => (turn.session.clone(), turn.row.id.clone(), turn.interrupted, turn.unsent) }), roots, open.busy.len() == 0)
+    } ?? { return }
+    if turns.len() == 0 && roots.len() == 0 && idle { return }
+    let active = Wire.ask(at, .Get, "/api/session/active", "", ACTIVE_MS)?
+    let _ = desk.on(id) { mut open => open.busy.retain({ one => active.get_view(one) is .Some(_) }) }
+    for (session, turn, stopped, unsent) in turns {
+        if unsent { continue }
+        if active.get_view(session) is .None {
+            let history = items(Wire.ask(at, .Get, "/api/session/$session/message?order=desc&limit=50", "", CHECK_MS)?)
+            let _ = desk.on(id) { mut open => open.tools_missed(session, history) }
+            end_turn(desk, id, Ending { session: session.clone(), turn_id: turn.clone(), terminal: outcome_of(history, stopped) })
+            continue
+        }
+        let asks = asked_now(at, session)?
+        let gone = desk.on(id) { mut open => open.pending.filter({ one => one.session == session && !asks.any({ ask => ask.id() == one.ask.id() }) }).map({ one => one.request.id.clone() }) } ?? []
+        for request in gone { let _ = desk.on(id) { mut open => open.settle(request, false) } }
+        for ask in asks {
+            let after = desk.on(id) { mut open => open.ask(session, ask.clone()) } ?? After.Nothing
+            settle_after(desk, id, after)
+        }
+    }
+    commands_missed(desk, id, at)
+    let _ = desk.on(id) { mut open => for root in roots { open.lose_background(root) { session => active.get_view(session) is .Some(_) } } }
+}
+
+fn Open.deepest_first(open: Open) -> Vec<Turn> {
+    let turns = open.turns.clone()
+    turns.sort_by_key({ turn => 1_000 - open.above(turn.session).len() })
+    turns
+}
+
+const LOST_BACKGROUND: str = "Intra lost its connection to OpenCode while this subagent ran, so its result is not shown."
+
+/// Ends what is not at work any more: its report went by unheard.
+fn Open.lose_background(mut open: Open, root: str, works: str -> bool) needs { std.sys.Clock, std.sys.Random } {
+    for n in open.working(open.tree(root)) {
+        let .Some(c) = open.call_at(n) else { continue }
+        if open.calls[c].background && !works(open.calls[c].kid) { open.settle_call(n, .Interrupted, .Some(LOST_BACKGROUND.clone())) }
+    }
+    for session in open.tree(root) {
+        if open.chat(session) is .Some(at) {
+            let _ = open.drop_wakes(std.mem.take(mut open.chats[at].wakes))
+            open.chats[at].reports = []
+        }
+        open.tell_background(session)
+    }
+}
+
+/// How the last turn ended, by the session's own history.
+fn outcome_of(history: Vec<std.json.Value>, stopped: bool) -> Terminal {
+    let outcome = ""
+    for one in history { if text(one, "type") == "idle" { outcome = text(one, "outcome"); break } }
+    match outcome {
+        "succeeded" => if stopped { .Interrupted } else { .Completed },
+        "failed" => .Failed(failure(UNREADABLE, .ProviderError)),
+        _ => .Interrupted,
+    }
+}
+
+/// The stream is gone for good: every turn fails, and the session with them.
+fn fail_all(desk: Desk, id: str) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let turns = desk.on(id) { mut open =>
+        open.broken = .Some(LOST_FOR_GOOD.clone())
+        open.turns.map({ turn => (turn.session.clone(), turn.row.id.clone()) })
+    } ?? []
+    desk.ring()
+    for (session, turn) in turns { end_turn(desk, id, Ending { session: session.clone(), turn_id: turn.clone(), terminal: .Failed(failure(LOST_FOR_GOOD, .TransportError)), broken: true }) }
+    let _ = desk.on(id) { mut open =>
+        for n in [one.n for one in open.calls if is_working(one.row.status)] { open.settle_call(n, .Failed, .Some(LOST_FOR_GOOD.clone())) }
+        for one in open.left.clone() { open.command_over(one.tool.shell, .Failed, .None, .Null) }
+        for at in 0..open.chats.len() { open.chats[at].wakes = []; open.chats[at].reports = [] }
+        open.set_status(.Error, .Some(LOST_FOR_GOOD.clone()))
+        open.out.said.push(contracts.SessionSaid.Ended)
+    }
+}

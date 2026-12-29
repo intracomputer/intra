@@ -1,0 +1,83 @@
+/// What a session may do without asking: OpenCode's permission rules, of which the last that fits wins.
+namespace opencode
+
+@derive(std.Eq)
+struct Rule { action: str, resource: str, effect: str }
+
+fn rule(action: str, effect: str) -> Rule { Rule { action: action.clone(), resource: "*", effect: effect.clone() } }
+
+fn rules_json(rules: Vec<Rule>) -> str {
+    let parts = rules.map({ one => "{\"action\":${quote(one.action)},\"resource\":${quote(one.resource)},\"effect\":${quote(one.effect)}}" })
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn rules_in(list: Vec<std.json.Value>) -> Vec<Rule> {
+    list.map({ one => Rule { action: text(one, "action"), resource: text(one, "resource"), effect: text(one, "effect") } })
+}
+
+/// The MCP servers a chat has at OpenCode: those it may use, and those it had and no longer may.
+struct ServerNames { mine: Vec<str>, stale: Vec<str> }
+
+/// `own` are the paths the agent itself may touch, `grants` what the person allowed for the session.
+/// `skills_off` come last, so that nothing lets them in again.
+fn session_rules(policy: contracts.AdapterRuntimePolicy, own: Vec<Rule>, grants: Vec<Rule>, servers: ServerNames, skills_off: Vec<str>) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    if policy.runtime_mode == .FullAccess { rules.push(rule("*", "allow")) } else {
+        rules.push(rule("shell", "ask"))
+        rules.push(rule("edit", if policy.runtime_mode == .AutoAcceptEdits { "allow" } else { "ask" }))
+        rules.push(rule("external_directory", "ask"))
+        if policy.workspace is .Some(workspace) {
+            for root in workspace.extra_roots {
+                if root.contains("*") || root.contains("?") { continue }
+                let folder = if root.ends_with("/") { root[..root.len() - 1].clone() } else { root.clone() }
+                rules.push(Rule { action: "external_directory", resource: "$folder/*", effect: "allow" })
+            }
+        }
+        for one in grants { rules.push(one.clone()) }
+    }
+    if policy.interaction_mode == .Plan { rules.push(rule("edit", "deny")) }
+    for one in own { rules.push(one.clone()) }
+    // Another chat's servers are at the same folder, and are not this one's.
+    rules.push(rule("t3u-*", "deny"))
+    let named = servers.mine.map({ name => rule("${name}_*", "allow") })
+    for name in servers.stale { named.push(rule("${name}_*", "deny")) }
+    named.sort_by_key({ one => one.action.len() })
+    for one in named { rules.push(one.clone()) }
+    for name in skills_off { rules.push(Rule { action: "skill", resource: name.clone(), effect: "deny" }) }
+    rules
+}
+
+/// The paths an agent's own rules open: its plans' folder is one.
+fn paths_of(rules: Vec<Rule>) -> Vec<Rule> {
+    rules.filter({ one => one.effect == "allow" && one.resource != "*" && (one.action == "edit" || one.action == "external_directory") })
+}
+
+/// The agents' paths together, each once; a later agent's word stands.
+fn merged_paths(known: Vec<Agent>, names: Vec<str>) -> Vec<Rule> {
+    let all: Vec<Rule> = []
+    for name in names {
+        for agent in known {
+            if agent.id != name { continue }
+            for path in agent.paths {
+                let same = all.find_index({ one => one.action == path.action && one.resource == path.resource })
+                if same is .Some(at) { all[at] = path.clone() } else { all.push(path.clone()) }
+            }
+        }
+    }
+    all
+}
+
+struct Agent { id: str, paths: Vec<Rule> }
+
+const AGENTS_NS: u64 = 5_000_000_000
+
+/// OpenCode's agents at a folder. A cold server lists none at first.
+fn read_agents(at: Connection, directory: str) -> Vec<Agent> needs { Wire, std.sys.Clock } {
+    let until = std.sys.Clock.now() + AGENTS_NS
+    loop {
+        let listed = try { items(Wire.ask(at, .Get, in_folder("/api/agent", directory), "", REPLY_MS)?) } catch { Refused { .. } => return [] }
+        if listed.len() > 0 { return listed.map({ one => Agent { id: text(one, "id"), paths: paths_of(rules_in(list_at(one, "permissions"))) } }) }
+        if std.sys.Clock.now() >= until { return [] }
+        std.sys.Clock.sleep(std.time.millis(SETTLE_EVERY_MS))
+    }
+}

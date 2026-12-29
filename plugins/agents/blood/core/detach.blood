@@ -1,0 +1,51 @@
+/// Letting go of a thread's provider sessions: it is put away or deleted, or its next turn needs a new one.
+namespace core
+
+/// `revoke`: for good, so what the session was let do through our tools ends with it.
+fn detach_all(command_id: str, thread_id: str, sessions: Vec<contracts.ProviderSession>, reason: str, revoke: bool, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    for s in sessions {
+        plan.add(thread_id, About { driver: .Some(s.driver.clone()), instance_id: .Some(s.provider_instance_id.clone()) }, now, .ProviderSessionDetached(contracts.ProviderSessionDetached { provider_session_id: s.id.clone(), detached_at: now.clone(), reason: .Some(reason.clone()) }))?
+        plan.leave(command_id, thread_id, ":${s.id}", .ProviderSessionDetach { provider_session_id: s.id.clone(), detail: .Some(reason.clone()), revoke_mcp_credential: .Some(revoke), handoff_provider_thread: .None, handoff_run_id: .None })
+    }
+}
+
+/// `provider-session.detach`. A session of this thread alone is closed, and the turn in it was stopped, by `reason`. One it
+/// shares goes on for the others: only what this thread has there is stopped and unloaded.
+fn detach_session(thread_id: str, session_id: str, reason: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let .Some(open) = LiveRuns.session(session_id) else { return }
+    if !open.provider_session.capabilities.sessions.supports_multiple_provider_threads_per_session {
+        stop_runs(close_session(session_id), reason)?
+        return
+    }
+    let seen = contracts.Threads.records(thread_id, [.ProviderThreads, .ProviderTurns], contracts.RecordFilter {})?
+    let here = seen.provider_threads.filter({ t => t.provider_session_id is .Some(id) && id == session_id })
+    for turn in seen.provider_turns {
+        if !(turn.status is .Running) { continue }
+        let .Some(owner) = here.find({ t => t.id == turn.provider_thread_id }) else { continue }
+        tell_session(session_id, .InterruptTurn { input: contracts.AdapterInterruptInput { provider_thread: owner.clone(), provider_turn_id: turn.id.clone(), request_runtime_restart: .None } })
+    }
+    // What a deleted thread still says is kept nowhere.
+    if seen.thread.deleted_at is .Some(_) { for live in LiveRuns.of_session(session_id) { if live.run.thread_id == thread_id { LiveRuns.let_go(live.attempt.id) } } }
+    for t in here { if t.native_thread_ref is .Some(_) { tell_session(session_id, .UnloadThread { provider_thread: t.clone(), await_closed: false, archive: false }) } }
+}
+
+/// Under the lock of whoever opens it, so the next message never gets the session that is closing.
+fn close_session(session_id: str) -> Vec<LiveRun> needs { contracts.Adapters, LiveRuns, ThreadLocks } {
+    ThreadLocks.enter(session_id)
+    defer { ThreadLocks.leave(session_id) }
+    close_held(session_id)
+}
+
+/// The caller holds the session's lock.
+fn close_held(session_id: str) -> Vec<LiveRun> needs { contracts.Adapters, LiveRuns } {
+    let runs = LiveRuns.closed(session_id)
+    contracts.Adapters.close(session_id)
+    runs
+}
+
+/// A thread is put away also when its provider can't take the word.
+fn tell_session(session_id: str, call: contracts.AdapterCall) needs { contracts.Adapters, std.sys.Stdio } {
+    try { let _ = contracts.Adapters.call(session_id, call)? } catch {
+        contracts.AdapterError { driver, fault, cause } => std.sys.Stdio.eprintln("agents: a thread could not leave its session: ${contracts.without_secrets(contracts.AdapterError { driver, fault, cause }.message())}"),
+    }
+}

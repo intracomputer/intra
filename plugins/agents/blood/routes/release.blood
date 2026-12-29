@@ -1,0 +1,108 @@
+/// The worktrees of threads that are there already: one more repository, and removal on archive.
+namespace routes
+
+@derive(std.Json)
+struct RepositoryInput { cwd: Option<str>, repository: Option<str> }
+
+@derive(std.Json)
+struct RepositoryAnswer { path: str, branch: Option<str> }
+
+/// One more repository of a thread's task folder gets a worktree there.
+fn add_repository(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<RepositoryInput>(call)?
+    let cwd = need(input.cwd, "cwd")?
+    let repository = need(input.repository, "repository")?
+    let marked = std.sys.Fs.exists(std.path.join(cwd, ".intra-task.json")) ?? false
+    let folder: Option<git.LinkedWorktree> = if marked { git.Git.linked_worktree(cwd) } else { .None }
+    let .Some(task) = folder else { fail invalid("$cwd is not a thread's folder of worktrees") }
+    for shell in every_shell()? { if shell.worktree_path == Option<str>.Some(cwd.clone()) { who.allow(modes_of(shell))? } }
+    only_chosen(task.project_root, [repository.clone()])?
+    let wanted = WorktreeWanted { branch: task.branch.clone(), base: .None, from_default_branch: .None, track: .None, repositories: .Some([repository.clone()]) }
+    let made = from_git<Made>(intra.Hub.call_within("git.worktree-add", std.json.encode(WorktreeAdd { cwd: task.project_root.clone(), dest: cwd.clone(), wanted }), GIT_LIMIT_MS)?)?
+    std.json.encode(RepositoryAnswer { path: std.path.join(or_else(made.path, cwd), repository), branch: made.branch.clone() })
+}
+
+fn every_shell() -> Vec<contracts.ThreadShell> needs { contracts.Threads } fails { intra.Refusal } {
+    try { contracts.Threads.shells()? } catch { error => fail no_store(error) }
+}
+
+@derive(std.Json)
+struct AtPath { path: str }
+
+@derive(std.Json)
+struct Removed { reason: Option<str> }
+
+/// Whether somebody still has this folder: a thread that isn't archived works in it, inside it or in one that holds it,
+/// or it is a project of its own or holds one.
+fn is_worked_in(folder: str) -> bool needs { contracts.Threads, contracts.Projects, std.sys.Fs } {
+    let here = canonical(folder)
+    // A list that can't be read means someone may work there.
+    let shells = contracts.Threads.shells() catch { _ => return true }
+    for shell in shells {
+        if shell.archived_at.is_some() { continue }
+        let .Some(path) = shell.worktree_path else { continue }
+        let there = canonical(path)
+        if is_within(there, here) || is_within(here, there) { return true }
+    }
+    let projects = contracts.Projects.list() catch { _ => return true }
+    projects.any({ project => is_within(canonical(project.workspace_root), here) })
+}
+
+fn is_within(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+/// The hub asks for it once a thread was archived and what ran in it was told to end; archiving again asks again.
+fn release_worktree(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let shell = shell_of(need(read<KeepingInput>(call)?.thread_id, "threadId")?)?
+    who.allow(modes_of(shell))?
+    // Brought back meanwhile: it is worked in.
+    let kept = release(shell) catch { _ => .Some("It could not be removed just now.") }
+    std.json.encode(Archived { thread: thread_at(shell.id)?, worktree_kept: kept, worktree_missing: .None })
+}
+
+/// Removes an archived thread's worktree, unless a thread still works there or git keeps it. Answers why it was kept,
+/// when that is worth a word.
+fn release(shell: contracts.ThreadShell) -> Option<str> needs { Writing } fails { intra.Refusal } {
+    let .Some(folder) = shell.worktree_path else { return .None }
+    if is_worked_in(folder) { return .None }
+    let answer = intra.Hub.call_within("git.worktree-remove", std.json.encode(AtPath { path: folder.clone() }), GIT_LIMIT_MS)?
+    let .Some(reason) = from_git<Removed>(answer)?.reason else {
+        // Brought back while git was at it.
+        if is_worked_in(folder) { let _ = rebuild(shell) }
+        return .None
+    }
+    match reason {
+        // One with files git ignores is simply kept: nothing was asked of the person.
+        "not-ours" | "ignored" => .None,
+        "in-use" => .Some("A program still runs in it."),
+        "dirty" => .Some("It has uncommitted or untracked work."),
+        _ => .Some("Its commits are on no remote branch and not merged into main."),
+    }
+}
+
+/// `git.worktree-add`'s input for one that was removed.
+@derive(std.Json)
+struct WorktreeAgain { cwd: str, dest: str, branch: str, again: bool }
+
+/// What is said when a worktree could not be made again: what the person can do something about, by its cause. Git's own
+/// words are in the hub's log.
+fn not_again(why: str) -> str {
+    for held in ["in_worktree: ", "already used by worktree", "already checked out"] {
+        if why.contains(held) { return "Its branch is open in another folder. Switch that one to another branch, then archive this thread and bring it back." }
+    }
+    if why.contains("is gone, and so is") { return "Its branch is gone, and so is what was on it." }
+    if why.contains("already exists") { return "Something else is in its folder's place now." }
+    "Git could not make its folder again."
+}
+
+/// Makes the worktree of a thread that comes back once more, when archiving had removed it. Answers why it
+/// could not. Only one made here: archiving removes no other.
+fn rebuild(shell: contracts.ThreadShell) -> Option<str> needs { Writing } {
+    let .Some(folder) = shell.worktree_path else { return .None }
+    let trees = std.path.join(contracts.Folders.data(), "trees")
+    if !folder.starts_with("$trees/") && !folder.starts_with("${canonical(trees)}/") { return .None }
+    let project = contracts.Projects.project(shell.project_id, false) catch { _ => return .Some(not_again("")) }
+    let .Some(home) = project else { return .None }
+    let wanted = WorktreeAgain { cwd: home.workspace_root.clone(), dest: folder.clone(), branch: or_else(shell.branch, ""), again: true }
+    let _ = try { intra.Hub.call_within("git.worktree-add", std.json.encode(wanted), GIT_LIMIT_MS)? } catch { refusal => return .Some(not_again(refusal.message)) }
+    .None
+}

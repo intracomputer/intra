@@ -1,0 +1,169 @@
+/// `reload <name> <checkout> <copy> <fonts> <picture> <theme> <command>...`: builds the image with `<command> -o <file>`, shows it, and
+/// does so again at every save. `<copy>` is the workspace Blood builds in (scripts/blood.sh), which gets what was saved. `<picture>` is a
+/// PNG written after each save, `-dark` and `-light`, with no window; "" opens a window in `<theme>`. A first word `once` ends after one.
+namespace reload
+
+/// A loaded image, and what was saved: mac.c.
+extern service Images {
+    fn load(path: [u8]) -> u64 = "reload_load"
+    fn call(image: u64, what: u32, kept: u64, with: u64, words: [u8]) -> u64 = "reload_call"
+    fn watch(folders: [u8]) -> bool = "reload_watch"
+    fn saved(ms: u32, mut out: [u8]) -> u64 = "reload_saved"
+}
+
+struct Job { name: str, repo: str, copy: str, fonts: str, picture: str, dark: bool, once: bool, command: Vec<str> }
+
+/// What is open: one window, or one for each theme's picture.
+struct Shown { image: u64 = 0, plays: Vec<Kept> = [] }
+
+@derive(Copy)
+struct Kept { raw: u64, dark: bool }
+
+fn job(args: Vec<str>) -> Option<Job> {
+    let once = args.len() > 0 && args[0] == "once"
+    let a = args.slice(if once { 1 } else { 0 }, args.len())
+    if a.len() < 7 { return .None }
+    .Some(Job { name: a[0].clone(), repo: a[1].clone(), copy: a[2].clone(), fonts: a[3].clone(), picture: a[4].clone(), dark: a[5] != "light", once, command: a.slice(6, a.len()) })
+}
+
+fn say(words: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(words) }
+
+/// Lets the window go on for a moment. False once it was closed.
+fn Shown.turn(s: Shown, ms: u64) -> bool needs { Images } {
+    for p in s.plays { if Images.call(s.image, TURN, p.raw, ms, []) == 0 { return false } }
+    true
+}
+
+/// Builds the next image; the window lives on meanwhile. `.None` when it did not build, and then what Blood said is told.
+fn build(j: Job, shown: Shown, n: u64) -> Option<str> needs { Images, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = "${j.copy}/.live/${j.name.replace("/", "-")}-${std.sys.Process.pid()}-$n.dylib"
+    let words: Vec<std.bytes.Bytes> = []
+    for w in j.command { words.push(bytes_of(w)) }
+    for w in ["-o".clone(), out.clone()] { words.push(bytes_of(w)) }
+    let command = std.sys.RawCommand.new(move words)
+    command.in_dir(j.copy)
+    let child = std.sys.spawn_stdout_raw(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .MergeStdout, own_group: false, reset_sigpipe: true })?
+    let said = std.bytes.Bytes.new()
+    let windowed = j.picture.is_empty() && shown.plays.len() > 0
+    let open = true
+    loop {
+        let more = child.read_within(mut said, if windowed { 0 } else { 1_000_000_000 }) catch { e => if e.kind == .TimedOut { 1 } else { 0 } }
+        if more == 0 { break }
+        if windowed && open { open = shown.turn(30) }
+    }
+    let good = child.close()? == .Code { code: 0 }
+    if good { return .Some(move out) }
+    say((said.to_str() catch { std.Malformed { .. } => "the build failed" }).trim())
+    .None
+}
+
+priv fn bytes_of(words: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(words)
+    b
+}
+
+/// Shows what `path` draws, in the windows there are and with what they keep. False: it does not know the name.
+fn Shown.swap(mut s: Shown, j: Job, path: str) -> bool needs { Images, std.sys.Fs, std.sys.Stdio } {
+    let image = Images.load(std.bytes.of_str(path))
+    // It is in memory now.
+    std.sys.Fs.remove(path) catch { _ => () }
+    if image == 0 { say("what was built does not load"); return true }
+    let words = std.bytes.of_str("${j.name}\n${j.fonts}\n${j.repo}")
+    let shown = if j.picture.is_empty() { SHOWN } else { 0 }
+    if s.plays.is_empty() {
+        for dark in [true, false] {
+            if j.picture.is_empty() && dark != j.dark { continue }
+            let raw = Images.call(image, OPEN, 0, shown | (if dark { DARK } else { 0 }), words)
+            if raw == 0 { return false }
+            s.plays.push(Kept { raw, dark })
+        }
+        s.image = image
+        return true
+    }
+    let fresh = false
+    for p in mut s.plays {
+        let dark = if p.dark { DARK } else { 0 }
+        if Images.call(image, RENEW, p.raw, dark, []) == 1 { continue }
+        fresh = true
+        let window = Images.call(s.image, LEAVE, p.raw, 0, [])
+        p.raw = Images.call(image, OPEN, window, shown | dark, words)
+    }
+    if fresh { say("its state has another shape now, so it begins again") }
+    s.image = image
+    true
+}
+
+fn Shown.shoot(s: Shown, j: Job) needs { Images } {
+    let stem = if j.picture.ends_with(".png") { "${j.picture[0..j.picture.len() - 4]}" } else { j.picture.clone() }
+    for p in s.plays { let _ = Images.call(s.image, SHOOT, p.raw, 0, std.bytes.of_str("$stem-${if p.dark { "dark" } else { "light" }}.png")) }
+}
+
+/// What was saved since: the oldest of its times, or none.
+struct Saved { at: Option<i64> = .None, whole: bool = false, names: Vec<str> = [] }
+
+/// A saved file goes into the copy by itself. One that is new, gone, or that others are made from needs all of scripts/blood.sh's own copying.
+fn Saved.take(mut s: Saved, j: Job, path: str) needs { std.sys.Fs } {
+    let ui = "${j.repo}/ui/"
+    let made_from = path.starts_with("${j.repo}/hub/") && path.ends_with("theme-defaults.json")
+    if !path.starts_with(ui) && !made_from || path.ends_with("_tests.blood") || path.ends_with("~") { return }
+    let name: str = if made_from { "theme-defaults.json" } else { "${path[ui.len()..path.len()]}" }
+    // A hidden file is an editor's own. The checkout itself may lie in a hidden folder.
+    if name.starts_with(".") || name.contains("/.") { return }
+    let now = std.sys.Fs.read(path) catch { _ => [] }
+    let had = std.sys.Fs.read("${j.copy}/$name") catch { _ => [] }
+    if made_from || !name.ends_with(".blood") || now.is_empty() || had.is_empty() { s.whole = true } else {
+        if now == had { return }
+        std.sys.Fs.write("${j.copy}/$name", now) catch { _ => { s.whole = true } }
+    }
+    let at = (std.sys.Fs.stat(path) catch { _ => return }).modified.ns
+    if s.at is .None || at < (s.at ?? 0) { s.at = .Some(at) }
+    if !s.names.contains(name) { s.names.push(move name) }
+}
+
+/// Waits for a save, the window alive meanwhile. `.None`: the window was closed.
+fn wait(j: Job, shown: Shown) -> Option<Saved> needs { Images, std.sys.Fs } {
+    let names: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let saved = Saved {}
+    let windowed = j.picture.is_empty()
+    loop {
+        let n = Images.saved(if windowed { 0 } else { 1000 }, mut names.items.slice_mut(0, names.len()))
+        for path in std.text.from_utf8_lossy(names.view_of()[0..n]).lines() { saved.take(j, path) }
+        if saved.at.is_some() || saved.whole { return .Some(move saved) }
+        if windowed && !shown.turn(50) { return .None }
+    }
+}
+
+fn run(j: Job) -> u8 needs { Images, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${j.copy}/.live")?
+    if !Images.watch(std.bytes.of_str("${j.repo}/ui\n${j.repo}/hub")) { say("the Mac does not say what is saved"); return 1 }
+    let shown = Shown {}
+    let n: u64 = 0
+    let since = std.sys.Clock.wall().ns
+    let saved = Saved { at: .Some(since) }
+    loop {
+        n += 1
+        if saved.whole {
+            let c = std.sys.command("${j.repo}/scripts/blood.sh")
+            c.args = ["stage", "${j.repo}/ui"]
+            let _ = std.sys.Process.run_status(c)?
+        }
+        let made = build(j, shown, n)?
+        if made is .Some(path) {
+            if !shown.swap(j, path) { say("there is no ${j.name}"); return 1 }
+            if !j.picture.is_empty() { shown.shoot(j) }
+            let took = (std.sys.Clock.wall().ns - (saved.at ?? since)) / 1_000_000
+            say("${if n == 1 { "ready" } else { std.text.join(saved.names, ", ") }}: $took ms")
+        } else if n == 1 { return 1 }
+        if j.once { return 0 }
+        let .Some(next) = wait(j, shown) else { return 0 }
+        saved = move next
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Images } {
+        let .Some(j) = job(std.os.args()) else { say("reload [once] <name> <checkout> <copy> <fonts> <picture> <theme> <command>..."); return 2 }
+        run(j) catch { e => { say("reload: $e"); 1 } }
+    }
+}

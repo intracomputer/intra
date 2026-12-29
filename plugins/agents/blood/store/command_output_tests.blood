@@ -1,0 +1,64 @@
+namespace store
+
+priv fn command(at: u64, run: contracts.Run, id: str, status: contracts.TurnItemStatus, output: Option<str>) -> contracts.DomainEvent {
+    event("event:$id:$at", run.thread_id, .TurnItemUpdated(contracts.TurnItem {
+        base: contracts.TurnItemBase {
+            deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+            id: id.clone(), thread_id: run.thread_id.clone(), run_id: .Some(run.id.clone()), node_id: .None, provider_thread_id: .None, provider_turn_id: .None,
+            native_item_ref: .None, parent_item_id: .None, ordinal: 1, status, title: .None, started_at: .None, completed_at: .None, updated_at: "2027-01-02T03:04:05.678Z",
+        },
+        kind: .CommandExecution(contracts.CommandExecutionItem { input: "make", description: .None, output: output.clone(), output_omitted: .None, output_indicates_failure: .None, exit_code: .None, monitor: .None, completion_wake: .None }),
+    }))
+}
+
+priv fn stored_output(run: contracts.Run, id: str) -> Option<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    let .Some(item) = contracts.Threads.turn_item(run.thread_id, id)? else { return .Some("no item") }
+    if item.kind is .CommandExecution(ran) { ran.output.clone() } else { .Some("no command") }
+}
+
+test "a command keeps what it printed when it is stopped, and its provider's own output wins" {
+    provide { std.sys.Host, native.Sqlite, std.tasks.PoolTasks } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Threads, Bells.Kept, CommandOutput, Events } {
+            let run = hung()?
+            let _ = contracts.Events.write(contracts.Write { events: [command(1, run, "a", .Running, .None), command(2, run, "b", .Running, .None)] })?
+            contracts.CommandOutput.append(run.thread_id, "a", "half a", false)
+            contracts.CommandOutput.append(run.thread_id, "b", "half b", false)
+            // While it runs nothing of it is stored.
+            let _ = contracts.Events.write(contracts.Write { events: [command(3, run, "a", .Running, .None)] })?
+            assert stored_output(run, "a")?.is_none()
+            // A write that commits nothing leaves it.
+            let refused = contracts.Events.write(contracts.Write { events: [command(4, run, "a", .Interrupted, .None)], guards: [.RunCurrent { thread_id: run.thread_id.clone(), run_id: run.id.clone(), attempt_id: "another", status: .Running, unless_interrupted: false }] })?
+            assert !refused.committed && contracts.CommandOutput.text("a") == .Some("half a")
+            let _ = contracts.Events.write(contracts.Write { events: [command(5, run, "a", .Interrupted, .None)] })?
+            assert stored_output(run, "a")? == .Some("half a")
+            assert contracts.CommandOutput.text("a").is_none() && contracts.CommandOutput.text("b") == .Some("half b")
+            let _ = contracts.Events.write(contracts.Write { events: [command(6, run, "b", .Completed, .Some("all of b"))] })?
+            assert stored_output(run, "b")? == .Some("all of b")
+        }
+    }
+}
+
+test "who waits hears of the first output, and only so many commands are kept" {
+    provide { std.sys.Host, native.Sqlite, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Bells.Kept, CommandOutput, Events } {
+            assert !contracts.Events.wait_printed("t", 0, 0, 5)
+            scope {
+                let follower = fork { contracts.Events.wait_printed("t", 0, 0, 60000) }
+                contracts.CommandOutput.append("other", "x", "x", false)
+                contracts.CommandOutput.append("t", "a", "1", false)
+                assert std.tasks.Task.join_ok(move follower)
+            }
+            let first = contracts.CommandOutput.since("t", 0)
+            assert first.texts == [contracts.PrintedText { item_id: "a", text: "1" }]
+            assert contracts.CommandOutput.since("t", first.mark).texts.is_empty()
+            contracts.CommandOutput.append("t", "a", "2", true)
+            assert contracts.CommandOutput.since("t", first.mark).texts == [contracts.PrintedText { item_id: "a", text: "2" }]
+            for i in 0..COMMANDS { contracts.CommandOutput.append("t", "item $i", "x", false) }
+            assert contracts.CommandOutput.since("t", 0).texts.len() == COMMANDS && contracts.CommandOutput.text("a").is_none()
+        }
+    }
+}

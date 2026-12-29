@@ -1,0 +1,73 @@
+/// What an agent says by itself between two turns. It is kept until the core gives it a turn of its own.
+namespace acp
+
+/// A frame that waits. `rpc`: the request's id, empty for a word that wants no answer.
+struct Kept { rpc: str, method: str, said: std.json.Value }
+
+struct Wake {
+    frames: Vec<Kept> = [],
+    /// The core was asked for a turn.
+    said: bool = false,
+    /// The person stopped it: what still comes is for nobody.
+    muted: bool = false,
+    /// The thread and the provider's thread of the last turn.
+    of: Option<(str, str)> = .None,
+}
+
+fn Session.may_wake(s: Session) -> bool { s.about.goes_on && !s.closing && !s.wake.muted && s.turns.is_empty() && s.wake.of is .Some(_) }
+
+/// Keeps what it says outside a turn, and asks for a turn once there is something to show.
+fn Session.keep(mut s: Session, rpc: str, method: str, said: std.json.Value) {
+    if !s.may_wake() { return }
+    let update = in_it(said, "update")
+    let id = said_in(update, "toolCallId") ?? ""
+    let words = text_in(in_it(update, "content"), "text") ?? ""
+    let begins = false
+    if rpc.is_empty() {
+        match text_in(update, "sessionUpdate") ?? "" {
+            "agent_message_chunk" => { if words.is_empty() { return }; begins = !contracts.is_blank(words) },
+            "agent_thought_chunk" => if words.is_empty() { return },
+            "tool_call" | "tool_call_update" => {
+                let status = text_in(update, "status") ?? ""
+                // Late word of an old call is nothing new.
+                if text_in(update, "sessionUpdate") != .Some("tool_call") && !s.wake.frames.any({ one => said_in(in_it(one.said, "update"), "toolCallId") == .Some(id.clone()) }) { return }
+                begins = status == "completed" || status == "failed"
+            },
+            "plan" => {},
+            "usage_update" => if s.wake.frames.is_empty() { return },
+            _ => return,
+        }
+    } else { begins = true }
+    s.wake.frames.push(Kept { rpc: rpc.clone(), method: method.clone(), said: said.clone() })
+    if !begins || s.wake.said { return }
+    let .Some(of) = s.wake.of.clone() else { return }
+    s.wake.said = true
+    s.told.push(.Wake { thread_id: of.0.clone(), provider_thread_id: of.1.clone(), reports: [], detail: .None })
+}
+
+/// The turn the core gave it: it plays what was kept, and ends as a held turn does.
+fn Session.begin_woken(mut s: Session, input: contracts.AdapterTurnInput) -> bool {
+    if s.closing || s.native.is_empty() || !s.turns.is_empty() { return false }
+    let frames = std.mem.replace(mut s.wake.frames, [])
+    s.open_turn(input, [])
+    s.turns[0].answered = true
+    s.turns[0].worked = true
+    s.turns[0].held = true
+    for one in frames { s.replay(one) }
+    s.still_here()
+    true
+}
+
+fn Session.replay(mut s: Session, one: Kept) { if one.rpc.is_empty() { s.notified(one.method, one.said) } else { s.asked(one.rpc, one.method, one.said) } }
+
+/// A person's turn came first. It answers what the agent waits for, and the rest waits on for its own turn.
+fn Session.answer_kept(mut s: Session) {
+    let frames = std.mem.replace(mut s.wake.frames, [])
+    for one in frames { if !one.rpc.is_empty() { s.replay(one) } else if s.wake.said { s.wake.frames.push(one.clone()) } }
+}
+
+/// Its turn was called off.
+fn Session.drop_wake(mut s: Session) {
+    for one in std.mem.replace(mut s.wake.frames, []) { if !one.rpc.is_empty() { s.answer(one.rpc, if one.method == "session/request_permission" { NO_LEAVE } else { NO_ANSWER }) } }
+    s.wake.said = false
+}

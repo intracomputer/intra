@@ -1,0 +1,265 @@
+/// Every program, which one answers a route, and when each starts and stops. Pure: `work.blood` does what it says.
+namespace programs
+
+/// Where a program listens. `path` goes before "/rpc": the shell's own.
+@derive(Eq)
+pub enum Address { Unix { path: str }, Local { port: u16, path: str } }
+
+pub struct Limits {
+    /// A program that isn't warm stops after this long without a call.
+    pub idle_ns: u64 = 600_000_000_000,
+    /// How long a program may take to answer `program.routes`.
+    pub start_ns: u64 = 120_000_000_000,
+    /// How long a program may take to answer a call whose budget is no longer than this; one that hangs is found out.
+    pub answer_ns: u64 = 120_000_000_000,
+    /// How long one that was asked to stop may take before it is killed.
+    pub stop_ns: u64 = 3_000_000_000,
+    /// How long a call waits for a shell that hasn't come.
+    pub shell_ns: u64 = 10_000_000_000,
+}
+
+/// A plug-in's program. `sets` it serves; `uses` it may call as its caller; `env` are its own variables. `held`: the person
+/// has it turned off, and nothing starts it.
+pub struct Spec { pub plugin: str, pub folder: str, pub command: Vec<str>, pub warm: bool = false, pub held: bool = false, pub sets: Vec<str>, pub uses: Vec<str> = [], pub env: Vec<str> = [], pub token: str = "" }
+
+/// One program: one the hub runs, or one attached by its address, whose `folder` is empty.
+struct One {
+    key: u64,
+    spec: Spec,
+    at: Address,
+    /// The sets it was let serve, the routes it said it serves, and why some were refused.
+    serves: Vec<str> = [],
+    claims: Set<str>,
+    refused: Vec<str> = [],
+    /// It is to run. `busy`: a task is at it, which may still be its end.
+    wanted: bool = false,
+    busy: bool = false,
+    up: bool = false,
+    pid: i32 = 0,
+    /// Goes up when a run ends or a start fails, so a call knows which run it waits for.
+    generation: u64 = 0,
+    failed_at: Option<u64> = .None,
+    error: str = "",
+    /// Runs since it was last wanted: one after the first is a restart.
+    row: u64 = 0,
+    restarts: u64 = 0,
+    began_ns: u64 = 0,
+    cold_ns: u64 = 0,
+    cpu_ns: u64 = 0,
+    rest_ns: u64 = LEAST_REST,
+    again_at: u64 = 0,
+    kill_at: Option<u64> = .None,
+    inflight: u64 = 0,
+    used_ns: u64 = 0,
+    /// Calls to ring once it is up, or isn't going to be.
+    waiting: Vec<u64> = [],
+}
+
+const LEAST_REST: u64 = 100_000_000
+const MOST_REST: u64 = 5_000_000_000
+/// A run this long was a good one.
+const GOOD_RUN: u64 = 10_000_000_000
+
+struct Book {
+    ones: Vec<One> = [],
+    last: u64 = 0,
+    limits: Limits,
+    closing: bool = false,
+    /// Calls that came before the attached program they are for, to ring once one attaches.
+    early: Vec<u64> = [],
+    /// The sets an attached program has served since the hub began.
+    came: Set<str> = Set.new(),
+}
+
+fn is_managed(one: One) -> bool { !one.spec.folder.is_empty() }
+
+fn Book.at(book: Book, key: u64) -> Option<u64> { book.ones.find_index { one => one.key == key } }
+
+/// Which program answers a call.
+pub enum Pick {
+    One { key: u64, plugin: str, uses: Vec<str>, managed: bool },
+    /// Only the program that makes the call.
+    Loop,
+    None,
+}
+
+/// The one that serves a set unless a route says otherwise: the first of its providers, by plug-in.
+fn Book.serving(book: Book, set: str) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..book.ones.len() {
+        let one = book.ones[i]
+        if one.serves.contains(set) && (first.is_none() || one.spec.plugin < book.ones[first ?? 0].spec.plugin) { first = .Some(i) }
+    }
+    first
+}
+
+/// Among the set's providers that said they serve the route: one the hub runs before one attached, whose half a plug-in
+/// wraps; then the one that claims fewest routes; then the first by plug-in. One that named its routes is taken at
+/// its word. `origin` made the call and never gets it back.
+fn Book.pick(book: Book, route: str, set: str, origin: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let named = false
+    for i in 0..book.ones.len() {
+        let one = book.ones[i]
+        if one.spec.plugin == origin || !one.serves.contains(set) { continue }
+        named = named || one.claims.len() > 0
+        if !one.claims.contains(route) { continue }
+        let .Some(b) = best else {
+            best = .Some(i)
+            continue
+        }
+        let other = book.ones[b]
+        let better = if is_managed(one) != is_managed(other) { is_managed(one) } else if one.claims.len() != other.claims.len() { one.claims.len() < other.claims.len() } else { one.spec.plugin < other.spec.plugin }
+        if better { best = .Some(i) }
+    }
+    if best.is_some() || named { return best }
+    let i = book.serving(set)?
+    if book.ones[i].spec.plugin == origin { .None } else { .Some(i) }
+}
+
+fn Book.picked(book: Book, route: str, set: str, origin: str) -> Pick {
+    let .Some(i) = book.pick(route, set, origin) else {
+        return if !origin.is_empty() && book.pick(route, set, "") is .Some(_) { .Loop } else { .None }
+    }
+    told_of(book.ones[i])
+}
+
+priv fn told_of(one: One) -> Pick { .One { key: one.key, plugin: one.spec.plugin.clone(), uses: one.spec.uses.clone(), managed: is_managed(one) } }
+
+/// The attached program for a route: the browser's native half is the shell's, whoever else serves that route.
+fn Book.attached(book: Book, route: str, set: str) -> Pick {
+    let found: Option<u64> = .None
+    for i in 0..book.ones.len() {
+        let one = book.ones[i]
+        if is_managed(one) { continue }
+        if one.claims.contains(route) { return told_of(one) }
+        if found.is_none() && one.serves.contains(set) { found = .Some(i) }
+    }
+    if found is .Some(i) { told_of(book.ones[i]) } else { .None }
+}
+
+/// Whether the attached program of a set is still to come: `number` is rung then once it is there. For one that came
+/// and left nobody waits.
+fn Book.awaits(mut book: Book, set: str, number: u64) -> bool {
+    if book.closing || book.came.contains(set) { return false }
+    if !book.early.contains(number) { book.early.push(number) }
+    true
+}
+
+/// An attached program is there: whom to ring.
+fn Book.arrived(mut book: Book, key: u64) -> Vec<u64> {
+    let .Some(i) = book.at(key) else { return [] }
+    if is_managed(book.ones[i]) { return [] }
+    for set in book.ones[i].serves { let _ = book.came.insert(set.clone()) }
+    std.mem.replace(mut book.early, [])
+}
+
+/// Where a call may go now.
+pub enum Reach { Up { at: Address, generation: u64 }, Wait { after: u64 }, No { cause: str } }
+
+/// `after`: the run it needs, or a later one; none for the one there is. Starts a program that is stopped. A call that
+/// waits is rung.
+fn Book.reach(mut book: Book, key: u64, after: Option<u64>, number: u64, now: u64) -> Reach {
+    let i = book.at(key) ?? return .No { cause: "program stopped" }
+    let from = after ?? book.ones[i].generation
+    if book.closing { return .No { cause: "program stopped" } }
+    if book.ones[i].spec.held { return .No { cause: "it is turned off" } }
+    if book.ones[i].up && book.ones[i].generation >= from { return .Up { at: book.ones[i].at.clone(), generation: book.ones[i].generation } }
+    if book.ones[i].failed_at is .Some(at) && at >= from { return .No { cause: book.ones[i].error.clone() } }
+    launch(mut book.ones[i], now)
+    if !book.ones[i].waiting.contains(number) { book.ones[i].waiting.push(number) }
+    .Wait { after: from }
+}
+
+/// Turns a plug-in's program off, or lets it be started again. The calls to ring.
+fn Book.hold(mut book: Book, plugin: str, held: bool) -> Vec<u64> {
+    let rung: Vec<u64> = []
+    for one in mut book.ones {
+        if one.spec.plugin != plugin || !is_managed(one) { continue }
+        one.spec.held = held
+        if held {
+            halt(mut one)
+            rung.append_move(std.mem.replace(mut one.waiting, []))
+        }
+    }
+    rung
+}
+
+fn launch(mut one: One, now: u64) {
+    if one.wanted { return }
+    one.wanted = true
+    one.row = 0
+    one.rest_ns = LEAST_REST
+    one.again_at = 0
+    one.used_ns = now
+}
+
+/// What is to be done now, and when to look again.
+pub struct Due {
+    /// Programs to run, now marked busy.
+    pub run: Vec<u64> = [],
+    /// Process groups to ask to stop, and to kill.
+    pub stop: Vec<i32> = [],
+    pub kill: Vec<i32> = [],
+    pub next_at: Option<u64> = .None,
+    pub over: bool = false,
+}
+
+priv fn Due.look_at(mut due: Due, at: u64) { due.next_at = .Some(std.num.min(due.next_at ?? at, at)) }
+
+fn Book.due(mut book: Book, now: u64) -> Due {
+    let due = Due {}
+    let idle = book.limits.idle_ns
+    let grace = book.limits.stop_ns
+    for one in mut book.ones {
+        if one.wanted && is_managed(one) && !one.spec.warm {
+            // Nobody tells when its last call ends, so it is looked at again after a while.
+            if one.inflight > 0 { due.look_at(now + idle) } else if now >= one.used_ns + idle { halt(mut one) } else { due.look_at(one.used_ns + idle) }
+        }
+        if !one.wanted && one.pid != 0 && one.kill_at.is_none() {
+            due.stop.push(one.pid)
+            one.kill_at = .Some(now + grace)
+        }
+        if one.kill_at is .Some(at) {
+            if now < at { due.look_at(at) } else if one.pid != 0 {
+                due.kill.push(one.pid)
+                one.kill_at = .Some(now + grace)
+                due.look_at(now + grace)
+            }
+        }
+        if one.wanted && !one.busy && !one.up {
+            if now < one.again_at { due.look_at(one.again_at) } else {
+                one.busy = true
+                due.run.push(one.key)
+            }
+        }
+    }
+    due.over = book.closing && !(book.ones.any { one => one.busy })
+    due
+}
+
+fn halt(mut one: One) {
+    one.wanted = false
+    one.up = false
+}
+
+/// The run is over, or never was: `why` says what went wrong with its start. The calls to ring.
+fn ended(mut one: One, why: str, now: u64, closing: bool) -> Vec<u64> {
+    one.up = false
+    one.pid = 0
+    one.kill_at = .None
+    if !why.is_empty() {
+        one.failed_at = .Some(one.generation)
+        one.error = why.clone()
+    }
+    one.generation += 1
+    one.busy = false
+    // One that was stopped and is wanted again meanwhile starts at once.
+    if one.row > 0 {
+        if now - one.began_ns > GOOD_RUN { one.rest_ns = LEAST_REST }
+        one.again_at = now + one.rest_ns
+        one.rest_ns = std.num.min(one.rest_ns * 2, MOST_REST)
+    }
+    if closing { one.wanted = false }
+    std.mem.replace(mut one.waiting, [])
+}

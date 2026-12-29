@@ -1,0 +1,106 @@
+/// threads.diff: what one reply changed in its folder, or what the whole thread did, from the checkpoints its replies
+/// left. T3's `CheckpointDiffQuery`.
+namespace routes
+
+/// How much of one file's change is told.
+const PATCH_BYTES: u64 = 65_536
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DiffInput { thread_id: Option<str>, run_id: Option<str> }
+
+@derive(std.Json)
+struct FileChange { path: str, added: u64, removed: u64, diff: str, truncated: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Ended { run_id: str, number: u64, ended_at: str }
+
+/// `edited`: nothing was kept, though a reply told of an edit.
+@derive(std.Json)
+struct Changes { kept: bool, @std.Json(omit_empty: true) edited: Option<bool> = .None, files: Vec<FileChange>, replies: Vec<Ended> }
+
+/// Two checkpoints of a folder, by their refs.
+struct Range { cwd: str, from: str, to: str }
+
+/// It worked and is over. A message taken back while it waited never did.
+fn reply_ended(run: contracts.Run) -> bool { run.status is .Completed | .Interrupted | .Failed | .Cancelled && run.started_at.is_some() }
+
+fn last_ended(runs: Vec<contracts.Run>) -> Option<contracts.Run> {
+    let last: Option<contracts.Run> = .None
+    for run in runs { if reply_ended(run) && (last is .None || (last is .Some(l) && l.ordinal < run.ordinal)) { last = .Some(run.clone()) } }
+    last
+}
+
+/// The newest first, each with its place among them, by the id its rows have: the message that started it.
+fn replies_of(runs: Vec<contracts.Run>) -> Vec<Ended> {
+    let ended = runs.filter { run => reply_ended(run) }
+    ended.sort_by({ a, b => if a.ordinal > b.ordinal { .Less } else if a.ordinal < b.ordinal { .Greater } else { .Equal } })
+    let n = ended.len()
+    [Ended { run_id: ended[i].user_message_id.clone(), number: n - i, ended_at: ended[i].completed_at.clone() ?? "" } for i in 0..n]
+}
+
+fn diff(call: intra.Call) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<DiffInput>(call)?
+    let thread = need(input.thread_id, "threadId")?
+    let chat = shell_of(thread)?
+    let kept = try { contracts.Threads.records(thread, [.Runs, .Messages], contracts.RecordFilter { message_roles: .Some([.User]) })? } catch { error => fail no_store(error) }
+    let run = last_ended(kept.runs)
+    if input.run_id is .Some(name) {
+        let .Some(named) = run_named(kept, name) else { fail invalid("no reply $name in this thread") }
+        run = if reply_ended(named) { .Some(named) } else { .None }
+    }
+    // Nothing has ended, so nothing is missing; without git nothing will be kept either.
+    let in_git = git.Git.is_repository(or_else(thread_of(chat)?.cwd, ""))
+    let replies = if in_git { replies_of(kept.runs) } else { [] }
+    let .Some(over) = run else { return std.json.encode(Changes { kept: in_git, edited: if in_git { .None } else { told_edit(thread, .None)? }, files: [], replies }) }
+    let .Some(range) = range_of(over, input.run_id.is_none())? else {
+        let asked: Option<str> = if input.run_id is .Some(_) { .Some(over.id.clone()) } else { .None }
+        return std.json.encode(Changes { kept: false, edited: told_edit(thread, asked)?, files: [], replies })
+    }
+    let changes = try { changes_in(range)? } catch {
+        git.GitError { stderr, .. } => fail broke("The changes could not be read: $stderr"),
+        std.sys.IoError { .. } => fail broke("The changes could not be read."),
+    }
+    std.json.encode(Changes { kept: true, files: changes, replies })
+}
+
+/// Whether the thread, or one run of it, has an edit among its rows. None for no.
+fn told_edit(thread: str, run: Option<str>) -> Option<bool> needs { Writing } fails { intra.Refusal } {
+    let rows = try { contracts.Threads.records(thread, [.TurnItems], contracts.RecordFilter { turn_item_run_id: run.clone(), turn_item_types: .Some(["file_change"]) })? } catch { error => fail no_store(error) }
+    if rows.turn_items.is_empty() { .None } else { .Some(true) }
+}
+
+/// From before the reply, or before the thread's first, to after it. None: one of the two was not kept.
+fn range_of(run: contracts.Run, whole: bool) -> Option<Range> needs { Writing } fails { intra.Refusal } {
+    // The reply may have ended a moment ago, with its checkpoint still being taken.
+    let seen = try {
+        if run.checkpoint_id is .None { contracts.Outbox.await_settled("effect:checkpoint.capture:${run.id}")? }
+        contracts.Threads.records(run.thread_id, [.CheckpointScopes, .Checkpoints], contracts.RecordFilter {})?
+    } catch { error => fail no_store(error) }
+    let .Some(after) = seen.checkpoints.find({ c => c.run_id == Option<str>.Some(run.id.clone()) && c.status is .Ready }) else { return .None }
+    let .Some(scope) = seen.checkpoint_scopes.find({ s => s.id == after.scope_id }) else { return .None }
+    if after.ordinal_within_scope == 0 { return .None }
+    let start: u64 = if whole { 0 } else { after.ordinal_within_scope - 1 }
+    let .Some(before) = seen.checkpoints.find({ c => c.scope_id == after.scope_id && c.ordinal_within_scope == start }) else { return .None }
+    // The refs go with their repository, whatever the rows say.
+    for one in [before.ref.clone(), after.ref.clone()] { if !(git.Git.has_ref(scope.cwd, one) catch { _ => false }) { return .None } }
+    .Some(Range { cwd: scope.cwd.clone(), from: before.ref.clone(), to: after.ref.clone() })
+}
+
+fn changes_in(range: Range) -> Vec<FileChange> needs { Writing } fails { git.GitError, std.sys.IoError } {
+    let folder = git.Git.prefix(range.cwd)?
+    let files = git.own_changes(range.cwd, range.from, range.to)?
+    [FileChange {
+        path: seen_from(folder, one.file.path), added: one.file.additions, removed: one.file.deletions, diff: one.patch.clone(), truncated: one.cut,
+    } for one in git.Git.patches(range.cwd, range.from, range.to, files, PATCH_BYTES)?]
+}
+
+/// A path of the repository, from a folder in it.
+fn seen_from(folder: str, path: str) -> str {
+    if path.starts_with(folder) { return path[folder.len()..].clone() }
+    let out = ""
+    for i in 0..folder.len() { if folder.byte(i) == '/' { out.push("../") } }
+    out.push(path)
+    out
+}

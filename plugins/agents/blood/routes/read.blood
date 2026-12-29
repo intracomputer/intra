@@ -1,0 +1,84 @@
+/// threads.read: a thread's items whole, paged or by id, for an agent that needs what a summary left
+/// out. An item is T3's own turn item, as it is stored, with where each of a message's files is kept;
+/// its checkpoints are bookkeeping and stay out.
+namespace routes
+
+const READ_PAGE: u64 = 100
+const READ_MOST: u64 = 500
+
+@derive(std.Json)
+struct ReadInput { thread: Option<str>, ids: Option<Vec<str>>, before: Option<str>, limit: Option<u64> }
+
+@derive(std.Json)
+struct ReadItem { id: str, event: str, data: contracts.Any }
+
+@derive(std.Json)
+struct ReadAnswer { thread: str, items: Vec<ReadItem>, next: Option<str> }
+
+@derive(std.Json)
+struct KeptFile {
+    @std.Json(flatten: true)
+    file: contracts.Attachment,
+    path: Option<str>,
+}
+
+/// A JSON object with one field of it written anew, added when it has none of that name.
+fn with_field(json: str, name: str, value: str) -> str fails { std.json.Bad } {
+    let out = "{"
+    let there = false
+    let whole = std.json.Cursor.new(std.bytes.of_str(json))
+    while whole.next_field()? is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        let key = field.key_str()?
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key == name { there = true }
+        if key == name { out.push(value) } else { out.push(std.text.from_utf8_slice(field.value.raw()?) ?? "null") }
+    }
+    if !there { out.push("${if out.len() > 1 { "," } else { "" }}${std.json.encode(name)}:$value") }
+    out.push("}")
+    out
+}
+
+fn read_item(item: contracts.TurnItem) -> ReadItem needs { contracts.Attachments } fails { intra.Refusal } {
+    let data = std.json.encode(item)
+    if item.kind is .UserMessage(said) {
+        if !said.attachments.is_empty() {
+            let files: Vec<KeptFile> = []
+            for file in said.attachments { files.push(KeptFile { file: file.clone(), path: contracts.Attachments.path(file) }) }
+            data = with_field(data, "attachments", std.json.encode(files)) catch { error => fail broke(error.format()) }
+        }
+    }
+    ReadItem { id: row_id(item), event: "item.updated", data: contracts.Any { text: data } }
+}
+
+fn by_ordinal(a: contracts.TurnItem, b: contracts.TurnItem) -> Ordering {
+    if a.base.ordinal < b.base.ordinal { return .Less }
+    if a.base.ordinal > b.base.ordinal { return .Greater }
+    std.text.cmp(a.base.id, b.base.id)
+}
+
+fn read_thread(call: intra.Call) -> str needs { contracts.Threads, contracts.Attachments } fails { intra.Refusal } {
+    let input = read<ReadInput>(call)?
+    let thread = need(input.thread, "thread")?
+    let _ = shell_of(thread)?
+    let items = try { contracts.Threads.records(thread, [.TurnItems], contracts.RecordFilter {})?.turn_items.clone() } catch { error => fail no_store(error) }
+    items.retain({ item => !(item.kind is .Checkpoint(_)) })
+    items.sort_by(by_ordinal)
+    let page: Vec<ReadItem> = []
+    if input.ids is .Some(ids) {
+        for id in ids {
+            if items.find_index({ item => row_id(item) == id }) is .Some(at) { page.push(read_item(items[at])?) }
+        }
+        return std.json.encode(ReadAnswer { thread, items: page, next: .None })
+    }
+    let end = items.len()
+    if input.before is .Some(before) {
+        let .Some(at) = items.find_index({ item => row_id(item) == before }) else { fail invalid("no item $before in this thread") }
+        end = at
+    }
+    let limit = std.num.clamp(input.limit ?? READ_PAGE, 1, READ_MOST)
+    let start: u64 = if end > limit { end - limit } else { 0 }
+    for at in start..end { page.push(read_item(items[at])?) }
+    std.json.encode(ReadAnswer { thread, items: page, next: if start > 0 { .Some(row_id(items[start])) } else { .None } })
+}

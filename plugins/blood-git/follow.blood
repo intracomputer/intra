@@ -1,0 +1,130 @@
+/// A running git: one task reads both its outputs and feeds it, so neither side can wait on the other.
+namespace git
+
+priv const CHUNK: u64 = 65_536
+/// How long a steady command may take, whatever its caller's patience.
+priv const STEADY_NS: u64 = 30_000_000_000
+priv const TIDY_NS: u64 = 2_000_000_000
+/// How long what a hook left running may keep the outputs open once git has ended.
+priv const SETTLE_NS: u64 = 500_000_000
+/// The pause between two looks at a quiet git: from this, doubling to this.
+priv const SOON_NS: u64 = 50_000
+priv const LATER_NS: u64 = 50_000_000
+
+/// What is still open between us and a git, by its two tokens.
+struct Talk { poller: std.sys.Poller, sent: u64, fed: bool, out_open: bool, err_open: bool }
+
+priv const IO: std.sys.Token = std.sys.Token { raw: 1 }
+priv const ERRORS: std.sys.Token = std.sys.Token { raw: 2 }
+
+priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+priv fn open_talk(child: intra.Child, input: std.bytes.Bytes) -> Talk needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let talk = Talk { poller, sent: 0, fed: input.is_empty(), out_open: true, err_open: false }
+    std.sys.Net.set_nonblocking(child.io, true)?
+    // A quick git may have ended already.
+    if talk.fed { let _ = try std.sys.Net.shutdown_write(child.io) }
+    std.sys.Poll.register_fd(mut talk.poller, child.io.borrow(), IO, if talk.fed { readable() } else { readable().with(.Writable) })?
+    if child.errors is .Some(errors) {
+        std.sys.Net.set_nonblocking(errors, true)?
+        std.sys.Poll.register_fd(mut talk.poller, errors.borrow(), ERRORS, readable())?
+        talk.err_open = true
+    }
+    talk
+}
+
+/// Reads what is there. False: that end is closed.
+priv fn read(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    into.clear()
+    try { std.sys.Net.recv_upto(fd, mut into, CHUNK)? > 0 } catch { error => error.kind is .WouldBlock || error.is_interrupted() }
+}
+
+/// A git that refuses its input closes it early; its own words say why.
+priv fn feed(child: intra.Child, mut talk: Talk, input: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let lost = try { talk.sent += std.sys.Net.send_from(child.io, input, talk.sent)?; false } catch { error => !(error.kind is .WouldBlock) && !error.is_interrupted() }
+    if !lost && talk.sent < input.len() { return }
+    talk.fed = true
+    let _ = try std.sys.Net.shutdown_write(child.io)
+    if talk.out_open { let _ = try std.sys.Poll.modify_fd(mut talk.poller, child.io.borrow(), IO, readable()) }
+}
+
+/// Waits up to `ns` for one of its ends to be ready and serves it. False: nothing was.
+priv fn serve(child: intra.Child, mut talk: Talk, mut ran: Ran, input: std.bytes.Bytes, limit: u64, mut chunk: std.bytes.Bytes, ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut talk.poller, mut events, .Some(ns)) ?? 0
+    if ready == 0 { return false }
+    for one in events {
+        let gives = one.readable || one.hangup || one.error
+        if one.token.raw == ERRORS.raw && gives && talk.err_open && child.errors is .Some(errors) {
+            talk.err_open = read(errors, mut chunk)
+            ran.hear(true, chunk.view_of(), limit)
+            if !talk.err_open { let _ = try std.sys.Poll.deregister_fd(mut talk.poller, errors.borrow()) }
+        }
+        if one.token.raw == IO.raw {
+            if one.writable && !talk.fed { feed(child, mut talk, input) }
+            if gives && talk.out_open {
+                talk.out_open = read(child.io, mut chunk)
+                ran.hear(false, chunk.view_of(), limit)
+                if !talk.out_open { let _ = try std.sys.Poll.deregister_fd(mut talk.poller, child.io.borrow()) }
+            }
+        }
+    }
+    true
+}
+
+/// Serves it until it ended and said all, its output passed the limit, or nobody waits any more, and
+/// says how it ended.
+fn follow(move child: intra.Child, mut ran: Ran, ask: Ask) needs { intra.Processes, Caller, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.from_vec(std.bytes.of_str(ask.input))
+    let until = std.sys.Clock.now() + if ask.steady { STEADY_NS } else { Caller.patience_ns() }
+    let talk = try { open_talk(child, input)? } catch {
+        error => {
+            ran.stopped = .Some(Stopped.NotStarted { why: std.text.show(error) })
+            let _ = intra.Processes.reap(move child)
+            return
+        },
+    }
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let settled: u64 = 0
+    let pause = SOON_NS
+    let left = loop {
+        let open = talk.out_open || talk.err_open
+        let busy = open && serve(child, mut talk, mut ran, input, ask.limit, mut chunk, pause)
+        if ran.cut { break true }
+        let now = std.sys.Clock.now()
+        if intra.Processes.ended(child) {
+            if settled == 0 { settled = now + SETTLE_NS }
+            if !(talk.out_open || talk.err_open) || now >= settled { break false }
+        }
+        if now >= until || (!ask.steady && !Caller.waits()) {
+            ran.stopped = .Some(if now >= until { Stopped.TimedOut } else { Stopped.Cancelled })
+            break true
+        }
+        if busy {
+            pause = SOON_NS
+            continue
+        }
+        if !open { std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() }) }
+        pause = std.num.min(pause * 2, LATER_NS)
+    }
+    if left {
+        tidy(child, mut talk, mut ran, input, ask.limit, mut chunk)
+        let _ = intra.Processes.reap(move child)
+    } else {
+        ran.code = .Some(intra.Processes.finish(move child).to_i64())
+    }
+    let _ = try std.sys.Poll.close(mut talk.poller)
+}
+
+/// SIGTERM, and time for every process in the group to take its lock files away.
+priv fn tidy(child: intra.Child, mut talk: Talk, mut ran: Ran, input: std.bytes.Bytes, limit: u64, mut chunk: std.bytes.Bytes) needs { intra.Processes, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let _ = intra.Processes.signal(child.pid, 15)
+    let until = std.sys.Clock.now() + TIDY_NS
+    // Signal 0 asks whether anyone is left.
+    while std.sys.Clock.now() < until && intra.Processes.signal(child.pid, 0) {
+        // Read on, or a hook that says goodbye could never end.
+        let open = talk.out_open || talk.err_open
+        if !open || !serve(child, mut talk, mut ran, input, limit, mut chunk, 10_000_000) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}

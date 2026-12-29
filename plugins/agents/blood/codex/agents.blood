@@ -1,0 +1,223 @@
+/// The agents Codex starts itself. Each has a thread of Codex's own, shown as a chat beside the one
+/// that started it.
+namespace codex
+
+/// The turn an agent works for, kept after that turn is gone.
+struct Owner {
+    turn: str,
+    provider_thread_id: str,
+    /// Its thread at Codex, and the agent it is a turn of.
+    thread: str,
+    agent: Option<str>,
+    input: contracts.AdapterTurnInput,
+}
+
+struct Agent {
+    /// Its thread at Codex.
+    native: str,
+    owner: Owner,
+    row: contracts.Subagent,
+    thread: contracts.ProviderThread,
+    app: contracts.AppThread,
+    /// The node its first turn is told under.
+    root: str,
+    ordinal: u64,
+    started_at: str,
+    /// The number of its last turn before this session.
+    before: u64 = 0,
+    /// Its turns since, by Codex's id.
+    turns: Vec<str> = [],
+    /// The person is stopping it alone.
+    stopping: bool = false,
+}
+
+/// A turn of a thread nobody has named as an agent's yet.
+struct EarlyTurn { thread: str, turn: str, at: str }
+
+/// A question of ours what model an agent runs on. `loading`: its second and last form.
+struct ModelLook { request: u64, thread: str, loading: bool }
+
+/// How an agent is named by what started it.
+struct Spawn {
+    native: str, item: str, call: str, prompt: str, title: Option<str>, model: Option<str>, effort: Option<str>, count: u64,
+    /// Its thread is older than this session.
+    resumed: bool = false,
+}
+
+/// `again`: a new turn, which alone reopens an agent that ended.
+struct AgentNews {
+    status: contracts.SubagentStatus,
+    again: bool = false,
+    progress: Option<str> = .None,
+    result: Option<str> = .None,
+    started_at: Option<str> = .None,
+    completed_at: Option<str> = .None,
+}
+
+/// A run of its own only a person's turn has.
+fn run_of(agent: Option<str>, input: contracts.AdapterTurnInput) -> Option<str> { if agent is .Some(_) { .None } else { .Some(input.run_id.clone()) } }
+
+fn Turn.run(turn: Turn) -> Option<str> { run_of(turn.agent, turn.input) }
+
+fn Turn.owner(turn: Turn) -> Owner {
+    Owner { turn: turn.id.clone(), provider_thread_id: turn.provider_thread_id.clone(), thread: turn.thread.clone(), agent: turn.agent.clone(), input: turn.input.clone() }
+}
+
+fn Session.agent_at(s: Session, native: str) -> Option<u64> { s.agents.find_index { agent => agent.native == native } }
+
+fn is_working(status: contracts.SubagentStatus) -> bool {
+    match status { .Completed | .Failed | .Cancelled | .Interrupted => false, _ => true }
+}
+
+fn agent_end(status: contracts.ProviderTurnStatus) -> contracts.SubagentStatus {
+    match status { .Completed => .Completed, .Interrupted => .Interrupted, .Cancelled => .Cancelled, _ => .Failed }
+}
+
+/// `subAgentActivity`: an agent began, was spoken to, or ended. `t`: the turn that says so, while it lives.
+fn Session.agent_active(mut s: Session, t: Option<u64>, item: std.json.Value) {
+    let native = text_in(item, "agentThreadId") ?? ""
+    let kind = text_in(item, "kind") ?? ""
+    let known = s.agent_at(native)
+    if kind == "started" || (kind == "interacted" && known is .None) {
+        let .Some(turn) = t else { return }
+        s.turns[turn].has_agents = true
+        // An agent may speak to the thread that started them all, which is no agent.
+        if known is .Some(_) || (kind == "interacted" && native_thread(s.turns[turn].input.provider_thread) == .Some(native.clone())) { return }
+        let root = s.turns[turn].input.root_node_id.clone()
+        let count: u64 = 1
+        for agent in s.agents { if agent.owner.input.root_node_id == root { count += 1 } }
+        let call = text_in(item, "id") ?? ""
+        s.agent_begun(turn, Spawn { item: "$call:$native", native, call, prompt: "", title: text_in(item, "agentPath"), model: .None, effort: .None, count, resumed: kind == "interacted" })
+        return
+    }
+    let .Some(a) = known else { return }
+    match kind {
+        "completed" => s.tell_agent(a, AgentNews { status: .Completed }),
+        "interrupted" => s.tell_agent(a, AgentNews { status: .Interrupted }),
+        _ => {},
+    }
+}
+
+/// `collabAgentToolCall`, as an older Codex tells of its agents.
+fn Session.agents_called(mut s: Session, t: Option<u64>, item: std.json.Value) {
+    if t is .Some(turn) && text_in(item, "tool") == .Some("spawnAgent") {
+        s.turns[turn].has_agents = true
+        let call = text_in(item, "id") ?? ""
+        let count: u64 = 0
+        for native in texts_in(item, "receiverThreadIds") {
+            count += 1
+            if s.agent_at(native) is .Some(_) { continue }
+            s.agent_begun(turn, Spawn { native: native.clone(), item: "$call:$native", call: call.clone(), prompt: text_in(item, "prompt") ?? "", title: .None, model: said_in(item, "model"), effort: said_in(item, "reasoningEffort"), count })
+        }
+    }
+    let call = text_in(item, "id") ?? ""
+    if t is .Some(turn) { s.turns[turn].waits = [id.clone() for id in s.turns[turn].waits if id != call] }
+    for state in entries_in(item, "agentsStates") {
+        let .Some(a) = s.agent_at(state.key) else { continue }
+        let status: contracts.SubagentStatus = match text_in(state.value, "status") ?? "" {
+            "pendingInit" => .Pending,
+            "running" => .Running,
+            "interrupted" => .Interrupted,
+            "completed" => .Completed,
+            "shutdown" => .Cancelled,
+            _ => .Failed,
+        }
+        s.tell_agent(a, AgentNews { status, result: text_in(state.value, "message") })
+    }
+}
+
+/// Makes a thread of Codex's an agent of this turn's.
+fn Session.agent_begun(mut s: Session, t: u64, spawn: Spawn) {
+    let owner = s.turns[t].owner()
+    let now = s.now.clone()
+    let id = contracts.provider_item_id("node", DRIVER, spawn.item)
+    let root = contracts.provider_item_id("node", DRIVER, "${spawn.item}:thread-root")
+    let child = contracts.subagent_thread_id(DRIVER, spawn.native, .None)
+    let ordinal = s.place(t, spawn.item, .None).ordinal
+    let instance = owner.input.model_selection.instance_id.clone()
+    let thread = contracts.ProviderThread {
+        id: contracts.provider_thread_id(DRIVER, spawn.native, .None), driver: DRIVER, provider_instance_id: instance.clone(),
+        provider_session_id: owner.input.provider_thread.provider_session_id.clone(), app_thread_id: .Some(child.clone()), owner_node_id: .None,
+        native_thread_ref: .Some(native_ref(spawn.native)), native_conversation_head_ref: .None, status: .Idle,
+        first_run_ordinal: .None, last_run_ordinal: .None, handoff_ids: [],
+        forked_from: .Some(contracts.ProviderThreadForkedFrom { provider_thread_id: owner.provider_thread_id.clone(), provider_turn_id: .Some(owner.turn.clone()), checkpoint_id: .None }),
+        pending_background_tasks: [], context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now.clone(),
+    }
+    let choice: Option<contracts.ModelSelection> = match spawn.model {
+        .Some(model) => .Some(contracts.ModelSelection { instance_id: instance.clone(), model: model.clone(), options: match spawn.effort { .Some(effort) => .Some([option("reasoningEffort", effort)]), .None => .None } }),
+        .None => .None,
+    }
+    let row = contracts.Subagent {
+        id: id.clone(), thread_id: owner.input.thread_id.clone(), run_id: run_of(owner.agent, owner.input), parent_node_id: owner.input.root_node_id.clone(),
+        origin: .ProviderNative, created_by: .Agent, driver: DRIVER, provider_instance_id: instance, provider_thread_id: .Some(thread.id.clone()),
+        child_thread_id: .Some(child.clone()), remote_child: .None, native_task_ref: .Some(native_ref(spawn.item)), prompt: spawn.prompt.clone(),
+        title: spawn.title.clone(), model: spawn.model.clone(), model_selection: choice, executed_model: .None, completion_wake: .None,
+        completion_delivery: .None, cancelled_run_id: .None, status: .Running, parked: .None, progress: .None, workflow: .None, result: .None,
+        started_at: .Some(now.clone()), completed_at: .None, updated_at: now.clone(), prompt_omitted: .None, result_omitted: .None,
+    }
+    let app = contracts.agent_chat(owner.input.app_thread, row, child, contracts.agent_chat_title(owner.input.app_thread.title, spawn.title, spawn.prompt, spawn.count))
+    app.provider_instance_id = row.provider_instance_id.clone()
+    app.active_provider_thread_id = .Some(thread.id.clone())
+    // Its effort can differ from the parent's: none is shown until Codex tells it.
+    if row.model_selection is .None {
+        let own = owner.input.model_selection
+        app.model_selection = contracts.ModelSelection { instance_id: row.provider_instance_id.clone(), model: own.model.clone(), options: match own.options { .Some(options) => .Some([one.clone() for one in options if one.id != "reasoningEffort"]), .None => .None } }
+    }
+    let before: u64 = 0
+    if spawn.resumed { for known in owner.input.agent_turns { if known.provider_thread_id == thread.id { before = known.last_ordinal } } }
+    s.agents.push(Agent { before, native: spawn.native.clone(), owner: owner.clone(), row, thread: thread.clone(), app: app.clone(), root: root.clone(), ordinal, started_at: now.clone() })
+    let a = s.agents.len() - 1
+    s.tell(.AppThreadCreated { driver: DRIVER, app_thread: app, create_only: if spawn.resumed { .Some(true) } else { .None } })
+    s.tell_agent_node(a, .Running, spawn.call, .None)
+    // An older one's next turn has a root of its own.
+    if !spawn.resumed { s.tell_agent_root(a, root.clone(), .None, .Running, now, .None) }
+    s.tell(.ProviderThreadUpdated { driver: DRIVER, provider_thread: thread, pending_background_work: .None, session_scoped: .None, retained_native_turn_ids: .None })
+    if !spawn.prompt.is_empty() { s.tell_agent_prompt(a, "${spawn.item}:prompt", .None, root, spawn.prompt, 100, now) }
+    s.tell_agent(a, AgentNews { status: .Running })
+    let early = std.mem.replace(mut s.early, [])
+    for turn in early { if turn.thread == spawn.native { s.agent_turn_started(a, turn.turn, turn.at) } else { s.early.push(turn.clone()) } }
+    if spawn.model is .None { s.ask_agent_model(spawn.native, false) }
+}
+
+fn option(id: str, value: str) -> contracts.OptionSelection { contracts.OptionSelection { id: id.clone(), value: .Text(value.clone()) } }
+
+/// Asks what an agent runs on. Codex knows it at once, or once it loads the thread.
+fn Session.ask_agent_model(mut s: Session, native: str, loading: bool) {
+    let params = Obj {}
+    params.put("threadId", native)
+    params.raw(if loading { "excludeTurns" } else { "includeTurns" }, if loading { "true" } else { "false" })
+    let request = s.ask(if loading { "thread/resume" } else { "thread/read" }, params.done())
+    s.looks.push(ModelLook { request, thread: native.clone(), loading })
+}
+
+fn Session.agent_model_told(mut s: Session, request: u64, reply: Reply) {
+    let .Some(i) = s.looks.find_index { look => look.request == request } else { return }
+    let look = s.looks[i].clone()
+    let _ = s.looks.try_remove(i)
+    let value: std.json.Value = match reply { .Result { value } => value.clone(), _ => .Null }
+    let thread = in_it(value, "thread")
+    let from = if look.loading { value } else { thread }
+    if text_in(thread, "id") == .Some(look.thread.clone()) && said_in(from, "model") is .Some(model) {
+        // What Codex said by itself since is newer.
+        if s.agent_at(look.thread) is .Some(a) && s.agents[a].row.model is .None { s.agent_runs_on(look.thread, model, said_in(from, "reasoningEffort"), said_in(from, "serviceTier")) }
+        return
+    }
+    if !look.loading { s.ask_agent_model(look.thread, true) }
+}
+
+fn Session.agent_runs_on(mut s: Session, native: str, model: str, effort: Option<str>, tier: Option<str>) {
+    let .Some(a) = s.agent_at(native) else { return }
+    if model.trim().is_empty() { return }
+    let before: Option<Vec<contracts.OptionSelection>> = match s.agents[a].row.model_selection { .Some(choice) => choice.options.clone(), .None => .None }
+    let options: Vec<contracts.OptionSelection> = []
+    if before is .Some(old) { for one in old { if (one.id == "reasoningEffort" && effort is .None) || (one.id == "serviceTier" && tier is .None) { options.push(one.clone()) } } }
+    if effort is .Some(level) { options.push(option("reasoningEffort", level)) }
+    if tier is .Some(name) { options.push(option("serviceTier", name)) }
+    let choice = contracts.ModelSelection { instance_id: s.agents[a].row.provider_instance_id.clone(), model: model.trim().clone(), options: if options.is_empty() && before is .None { .None } else { .Some(options) } }
+    if s.agents[a].row.model_selection == .Some(choice.clone()) { return }
+    s.agents[a].row.model = .Some(choice.model.clone())
+    s.agents[a].row.model_selection = .Some(choice)
+    s.agents[a].row.updated_at = s.now.clone()
+    let subagent = s.agents[a].row.clone()
+    s.tell(.SubagentUpdated { driver: DRIVER, subagent, session_scoped: .None })
+}

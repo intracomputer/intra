@@ -1,0 +1,98 @@
+/// threads.places: the checkouts a thread wrote in over its life, its agents' too, and the pull requests it made. Code
+/// lists a chat's changes from them; the reply's own folder says nothing of the others.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct WroteInput { thread_id: Option<str>, after: Option<str>, cwd: Option<str> }
+
+/// `first` and `last`: when it wrote there, of what was read.
+@derive(std.Json)
+struct Checkout { path: str, first: str, last: str }
+
+/// `own`: the thread's own folder. `after` and `cwd` are for the next call, which then reads only what came since.
+@derive(std.Json)
+struct WroteIn { own: str, places: Vec<Checkout>, urls: Vec<str>, after: str, cwd: str }
+
+/// The folder whose repository this path is in; None for one in none, or gone.
+fn checkout_of(path: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let at = path.clone()
+    // A folder that is gone may be a worktree put away: what is above it is another checkout.
+    if at.contains("/worktrees/") && !(std.sys.Fs.exists(at) ?? false) && !(std.sys.Fs.exists(std.path.parent(at) ?? "/") ?? false) { return .None }
+    while at.len() > 1 && at != home {
+        if std.sys.Fs.exists("$at/.git") ?? false { return .Some(canonical(at)) }
+        at = std.path.parent(at) ?? "/"
+    }
+    .None
+}
+
+fn WroteIn.add(mut all: WroteIn, path: str, at: str) {
+    for i in 0..all.places.len() {
+        if all.places[i].path != path { continue }
+        if at < all.places[i].first { all.places[i].first = at.clone() }
+        if at > all.places[i].last { all.places[i].last = at.clone() }
+        return
+    }
+    all.places.push(Checkout { path: path.clone(), first: at.clone(), last: at.clone() })
+}
+
+fn WroteIn.add_url(mut all: WroteIn, url: str) { if !all.urls.contains(url) { all.urls.push(url.clone()) } }
+
+/// Reads one thread's work that ended after `after`, or goes on. Answers where its shell was left by the replies that
+/// are over, and when the last of those ended.
+fn WroteIn.read(mut all: WroteIn, chat: contracts.ThreadShell, from: str, after: str, home: str) -> (str, str) needs { contracts.Threads, std.sys.Fs } fails { intra.Refusal } {
+    let runs = runs_of(chat.id)?.filter { run => run.started_at.is_some() && (run.completed_at ?? "~") > after }
+    runs.sort_by({ a, b => a.ordinal.cmp(b.ordinal) })
+    let left = from.clone()
+    let read_to = after.clone()
+    let going = false
+    let shell = Shell { home: home.clone(), cwd: from.clone() }
+    // One reply at a time: a long chat's commands and all they printed don't fit in memory at once.
+    for run in runs {
+        let kept = try { contracts.Threads.records(chat.id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(run.id.clone()), turn_item_types: .Some(["command_execution", "file_change"]) })? } catch { error => fail no_store(error) }
+        let items = kept.turn_items.clone()
+        items.sort_by({ a, b => a.base.ordinal.cmp(b.base.ordinal) })
+        for item in items {
+            let at = item.base.completed_at ?? item.base.updated_at
+            shell.wrote.clear()
+            match item.kind {
+                .FileChange(edit) => {
+                    if edit.changes is .Some(changes) { for one in changes { shell.write_at(Word { text: one.path.clone(), sure: true }) } } else { shell.write_at(Word { text: edit.file_name.clone(), sure: true }) }
+                }
+                .CommandExecution(ran) => {
+                    let output = ran.output ?? ""
+                    shell.read(ran.input)
+                    if reset_to(output) is .Some(back) { shell.cwd = back.clone() }
+                    for url in pulls_made(ran.input, output) { all.add_url(url) }
+                }
+                _ => {}
+            }
+            for path in shell.wrote { if checkout_of(path, home) is .Some(root) { all.add(root, at) } }
+        }
+        if run.completed_at is .Some(end) && !going {
+            left = shell.cwd.clone()
+            if end > read_to { read_to = end.clone() }
+        } else { going = true }
+    }
+    (left, read_to)
+}
+
+fn places(call: intra.Call) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<WroteInput>(call)?
+    let chat = shell_of(need(input.thread_id, "threadId")?)?
+    let home = contracts.Environment.var("HOME") ?? ""
+    let own = or_else(thread_of(chat)?.cwd, "")
+    let after = input.after ?? ""
+    let all = WroteIn { own: own.clone(), places: [], urls: [], after: after.clone(), cwd: own.clone() }
+    let (cwd, read_to) = all.read(chat, input.cwd ?? own, after, home)?
+    all.cwd = cwd
+    all.after = read_to
+    let kept = try { contracts.Threads.records(chat.id, [], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
+    for link in kept.thread.pull_requests ?? [] { all.add_url(link.url) }
+    for agent in with_agents(chat, every_shell()?) {
+        if agent.id == chat.id { continue }
+        let folder = or_else(thread_of(agent)?.cwd, own)
+        let _ = all.read(agent, folder, after, home)?
+    }
+    std.json.encode(all)
+}

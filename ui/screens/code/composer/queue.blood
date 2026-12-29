@@ -1,0 +1,155 @@
+/// The messages that wait while a reply runs, as the box deals with them: one is written again in the box, sent now, moved or
+/// removed. The chat draws them (`kit.waiting_bubble`), and the shared state holds them (`code.Queue`).
+namespace composer
+
+/// What the hub was asked about a waiting message. `words`: what an edit made of it, and `said` what it was.
+struct QueueAsk { id: str, thread: str, message: str, does: QueueDoes, said: str = "", words: str = "", was: Vec<code.Waiting> = [] }
+
+@derive(Copy, Eq)
+enum QueueDoes { Edit, Remove, Move, SendNow }
+
+const ANSWER_FIRST: str = "Answer the question above the composer first, then edit the queue."
+const WAS_SENT: str = "That message had already been sent, so it wasn't removed."
+const NOT_REMOVED: str = "Couldn't remove that queued message — it's still queued above."
+const NOT_UPDATED: str = "Couldn't update that queued message — your edit is back in the composer."
+const NOT_SENT_NOW: str = "Couldn't send that queued message now — it's still queued above."
+
+/// A press on a message that waits.
+fn Composer.on_queue(mut s: Composer, mut w: code.Shared, id: str, press: kit.WaitsPress, mut out: kit.Out<Msg>) {
+    match press {
+        .Edit => s.rewrite(mut w, id, mut out)
+        .Remove => s.unqueue(mut w, id, mut out)
+        .SendNow => s.send_now(w, id, mut out)
+        .Up => s.move_queued(mut w, id, true, mut out)
+        .Down => s.move_queued(mut w, id, false, mut out)
+        .Said(_) => ()
+    }
+    // Cancel, Remove and Send now go with what they did, so the cursor goes back to the words.
+    if press is .Remove | .SendNow { out.focus(s.own_field()) }
+}
+
+fn Composer.rewrite(mut s: Composer, mut w: code.Shared, id: str, mut out: kit.Out<Msg>) {
+    if s.waits_on(w, .Question) is .Some(_) { w.trouble = .Some(ANSWER_FIRST); return }
+    w.rewrite(id)
+    out.focus(s.own_field())
+}
+
+/// Removes it, or ends its edit.
+fn Composer.unqueue(mut s: Composer, mut w: code.Shared, id: str, mut out: kit.Out<Msg>) {
+    let .Some(open) = s.chat(w) else { return }
+    let thread = open.to_owned()
+    if s.rewriting(w) is .Some(now) && now == id { w.end_rewrite(thread); return }
+    let ask = s.queue_ask(thread, id, .Remove)
+    out.ask_for(ask, hub.threads_steer_cancel(hub.ThreadsSteerCancelInput { thread_id: thread.clone(), run_id: id.clone() }), Msg.QueueHeard)
+}
+
+fn Composer.send_now(mut s: Composer, w: code.Shared, id: str, mut out: kit.Out<Msg>) {
+    let .Some(open) = s.chat(w) else { return }
+    let thread = open.to_owned()
+    let ask = s.queue_ask(thread, id, .SendNow)
+    out.ask_for(ask, hub.threads_steer_send_now(hub.ThreadsSteerSendNowInput { thread_id: thread.clone(), run_id: id.clone() }), Msg.QueueHeard)
+}
+
+fn Composer.move_queued(mut s: Composer, mut w: code.Shared, id: str, up: bool, mut out: kit.Out<Msg>) {
+    let .Some(open) = s.chat(w) else { return }
+    let thread = open.to_owned()
+    let was = w.waits()
+    // The third is out of sight until the second goes under it.
+    if !up && !w.queue.whole && was.len() > code.QUEUE_FIRST + 1 && was[code.QUEUE_FIRST - 1].id == id { w.queue.whole = true }
+    let .Some(place) = w.move_waiting(id, up) else { return }
+    let ask = s.queue_ask(thread, id, .Move)
+    s.queue_asks[s.queue_asks.len() - 1].was = move was
+    out.ask_for(ask, hub.threads_steer_move(hub.ThreadsSteerMoveInput { thread_id: thread.clone(), run_id: id.clone(), to_index: place }), Msg.QueueHeard)
+}
+
+fn Composer.queue_ask(mut s: Composer, thread: str, message: str, does: QueueDoes) -> str {
+    s.seq += 1
+    let id = "queue-${s.seq}"
+    s.queue_asks.push(QueueAsk { id: id.clone(), thread: thread.clone(), message: message.clone(), does })
+    id
+}
+
+/// Return while a waiting message is in the box: it says this now. With no words it is left alone.
+fn Composer.reword(mut s: Composer, mut w: code.Shared, mut out: kit.Out<Msg>) {
+    let (.Some(open), .Some(at)) = (s.chat(w), s.rewriting(w)) else { return }
+    if !s.has_words() { return }
+    let (thread, id) = (open.to_owned(), at.to_owned())
+    let words = linked(s.field.text, s.menus.picks)
+    let all = w.waits()
+    let said = if all.find_index({ q => q.id == id }) is .Some(i) { all[i].text.clone() } else { "" }
+    w.end_rewrite(thread)
+    w.reword(thread, id, words)
+    w.queue.saving.push(code.Held { thread: thread.clone(), id: id.clone() })
+    let ask = s.queue_ask(thread, id, .Edit)
+    let last = s.queue_asks.len() - 1
+    s.queue_asks[last].said = said
+    s.queue_asks[last].words = words.clone()
+    out.ask_for(ask, hub.threads_steer_edit(hub.ThreadsSteerEditInput { text: words.clone(), thread_id: thread.clone(), run_id: id }), Msg.QueueHeard)
+}
+
+fn Composer.queue_heard(mut s: Composer, mut w: code.Shared, id: str, a: kit.Answer) {
+    let .Some(i) = s.queue_asks.find_index(|q: QueueAsk| -> bool { q.id == id }) else { return }
+    let .Some(q) = (try s.queue_asks.remove(i)).ok() else { return }
+    let here = s.chat(w) == .Some(q.thread)
+    if q.does == .Edit { w.queue.saving.retain(|h: code.Held| -> bool { h.id != q.message }) }
+    if a is .Failed { message, .. } {
+        match q.does {
+            .Remove => { if here { w.trouble = .Some(NOT_REMOVED) } }
+            .SendNow => { if here { w.trouble = .Some(if message.is_empty() { NOT_SENT_NOW } else { message.clone() }) } }
+            .Move => w.put_waiting(q.thread, q.was)
+            .Edit => {
+                w.reword(q.thread, q.message, q.said)
+                if !here || s.rewriting(w) is .Some(_) { w.drafts.give_back(q.thread, code.Draft { text: q.words.clone() }) } else {
+                    w.rewrite_as(q.thread, q.message, "", q.words)
+                    w.trouble = .Some(NOT_UPDATED)
+                }
+            }
+        }
+        return
+    }
+    match q.does {
+        .Remove => {
+            let taken = if (try a.read<hub.ThreadsSteerCancelOutput>()).ok() is .Some(o) { o.taken } else { false }
+            if !taken { w.unqueue(q.thread, q.message) } else if here { w.trouble = .Some(WAS_SENT) }
+        }
+        .Edit => {
+            let taken = if (try a.read<hub.ThreadsSteerEditOutput>()).ok() is .Some(o) { o.taken } else { false }
+            if taken {
+                // It went out as it was.
+                w.reword(q.thread, q.message, q.said)
+                if q.words != q.said {
+                    w.drafts.give_back(q.thread, code.Draft { text: q.words.clone() })
+                    if here { w.trouble = .Some(code.EDIT_LOST) }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The keys of the queue: ⌥↑ writes the newest again, ⌘↩ with nothing written sends the next now, ⌘↑ and ⌘↓ move the newest.
+fn Composer.queue_key(mut s: Composer, mut w: code.Shared, key: ui.KeyIn, mods: ui.Mods, mut out: kit.Out<Msg>) -> bool {
+    if s.field.composing() || s.rewriting(w) is .Some(_) || !mods.cmd && !mods.opt || mods.ctrl { return false }
+    let all = w.waits()
+    if all.is_empty() { return false }
+    let (first, last) = (all[0].id.clone(), all[all.len() - 1].id.clone())
+    if mods.opt && !mods.cmd && !mods.shift && key == .Up { s.rewrite(mut w, last, mut out); return true }
+    if !mods.cmd { return false }
+    match key {
+        .Enter => s.send_now(w, first, mut out)
+        .Up => s.move_queued(mut w, last, true, mut out)
+        .Down => s.move_queued(mut w, last, false, mut out)
+        _ => { return false }
+    }
+    true
+}
+
+/// A key of the queue, or ⌘↩ with something written: that waits for the reply to end.
+fn Composer.queue_or_later(mut s: Composer, mut w: code.Shared, key: ui.KeyIn, mods: ui.Mods, mut out: kit.Out<Msg>) -> bool {
+    if key == .Enter && mods.cmd && !mods.shift && (s.has_words() || !s.shown.is_empty()) {
+        s.submit(mut w, mut out, true)
+        s.keep(mut w)
+        return true
+    }
+    s.queue_key(mut w, key, mods, mut out)
+}

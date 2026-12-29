@@ -1,0 +1,157 @@
+/// A tool call as an agent tells it: a first word, then updates that carry only what changed.
+namespace acp
+
+/// How much of a tool's output is kept. An agent sends all of it again each time it grows.
+const MOST_OUTPUT: u64 = 8_000
+
+struct Tool {
+    id: str,
+    item: str,
+    /// ACP's own word: read, edit, delete, move, search, execute, think, fetch, switch_mode or other.
+    kind: str = "",
+    title: str = "",
+    /// `pending`, `in_progress`, `completed` or `failed`.
+    status: str = "pending",
+    input: std.json.Value = .Null,
+    output: std.json.Value = .Null,
+    content: Vec<std.json.Value> = [],
+    /// The files it named itself.
+    paths: Vec<str> = [],
+    /// Every file any word of it named, for what it may change.
+    changed: Changed = .Files { paths: [] },
+    /// It reads its file through us, and may never say that it did. Its package marks such a call.
+    through_us: bool = false,
+    /// We answered it, and it got the file.
+    asked_us: bool = false,
+    got: bool = false,
+    /// How it may go on after the answer, by the marks of `LASTS`; empty: it doesn't.
+    lasts: str = "",
+    /// How long its output was when last told, and the updates since that weren't.
+    told: Option<u64> = .None,
+    untold: u64 = 0,
+}
+
+/// Takes in an update. A key that isn't there leaves what is known; one that is null clears it.
+fn Tool.merge(mut tool: Tool, update: std.json.Value) {
+    tool.changed = tool.changed.with(changed_by(update))
+    if is_true(update, THROUGH_US) { tool.through_us = true }
+    if text_in(update, LASTS) is .Some(how) { tool.lasts = how }
+    if update.get_view("kind") is .Some(_) { tool.kind = said_in(update, "kind") ?? "" }
+    if update.get_view("title") is .Some(_) { tool.title = said_in(update, "title") ?? "" }
+    match text_in(update, "status") ?? "" {
+        "cancelled" | "failed" => { tool.status = "failed" },
+        "inProgress" | "in_progress" => { tool.status = "in_progress" },
+        "pending" => { tool.status = "pending" },
+        "completed" => { tool.status = "completed" },
+        _ => {},
+    }
+    if update.get_view("rawInput") is .Some(_) {
+        let input = in_it(update, "rawInput")
+        if input.is_null() || !input.is_object() || input.len() > 0 { tool.input = input }
+    }
+    if update.get_view("rawOutput") is .Some(_) { tool.output = in_it(update, "rawOutput") }
+    if update.get_view("content") is .Some(_) { tool.content = items_in(update, "content") }
+    if update.get_view("locations") is .Some(_) {
+        tool.paths = []
+        for place in items_in(update, "locations") { if contracts.unless_blank(text_in(place, "path")) is .Some(path) && !tool.paths.contains(path) { tool.paths.push(path.clone()) } }
+    }
+}
+
+fn Tool.is_over(tool: Tool) -> bool { tool.status == "completed" || tool.status == "failed" }
+
+const PATH_KEYS: str = "path filePath file_path"
+/// Where an agent's package puts the file a call is about, when the agent names it by a key of its own.
+/// It is only shown: what a call may change is told from the keys the policy knows.
+pub const FILE_KEY: str = "file"
+pub const THROUGH_US: str = "throughClient"
+
+/// What we read is read, whatever it says of the call after.
+fn Tool.settle_read(mut tool: Tool) {
+    if !tool.got || tool.status == "completed" { return }
+    if tool.status == "failed" { tool.output = .Null }
+    tool.status = "completed"
+}
+
+/// The file or address it is about.
+fn Tool.path(tool: Tool) -> Option<str> {
+    if !tool.paths.is_empty() { return .Some(tool.paths[0].clone()) }
+    for diff in tool.diffs() { if contracts.unless_blank(text_in(diff, "path")) is .Some(path) { return .Some(path) } }
+    match first_text(tool.input, "$PATH_KEYS $FILE_KEY".split(" ")) { .Some(path) => .Some(path), .None => first_text(tool.output, PATH_KEYS.split(" ")) }
+}
+
+fn Tool.diffs(tool: Tool) -> Vec<std.json.Value> { [one.clone() for one in tool.content if text_in(one, "type") == .Some("diff")] }
+
+/// The command it runs: its own words, or the part of its title in backticks.
+fn Tool.command(tool: Tool) -> Option<str> {
+    if words_in_order(in_it(tool.input, "command")) is .Some(command) { return .Some(command) }
+    if said_in(tool.input, "executable") is .Some(program) {
+        return .Some(match words_in_order(in_it(tool.input, "args")) { .Some(args) => "$program $args", .None => program })
+    }
+    if tool.kind != "execute" { return .None }
+    let parts = tool.title.split("`")
+    if parts.len() > 2 { contracts.unless_blank(.Some(parts[1].trim())) } else { .None }
+}
+
+fn words_in_order(value: std.json.Value) -> Option<str> {
+    if value.as_str() is .Some(text) { return contracts.unless_blank(.Some(text.trim())) }
+    let parts: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(one) && one.as_str() is .Some(text) && !text.trim().is_empty() { parts.push(text.trim()) } }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, " ")) }
+}
+
+/// The words in what a tool gave back, whatever the shape.
+fn words_of(value: std.json.Value) -> Option<str> {
+    if value.as_str() is .Some(text) { return .Some(text) }
+    if value.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..value.len() { if value.at_view(i) is .Some(one) && words_of(one.to_owned()) is .Some(text) && !text.is_empty() { parts.push(text.clone()) } }
+        return if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n")) }
+    }
+    if !value.is_object() { return .None }
+    for key in ["output_for_prompt", "stdout", "stderr", "output", "combinedOutput", "combined_output", "content", "text", "message"] {
+        let inner = in_it(value, key)
+        if inner.is_null() { continue }
+        let .Some(words) = words_of(inner) else { continue }
+        if words.is_empty() { continue }
+        let errors = if key == "stdout" { text_in(value, "stderr") ?? "" } else { "" }
+        return .Some(if errors.is_empty() { words } else if words.ends_with("\n") { "$words$errors" } else { "$words\n$errors" })
+    }
+    .None
+}
+
+/// The words it gave back, no more than are kept.
+fn Tool.words(tool: Tool) -> Option<str> {
+    let said = words_of(tool.output)
+    if contracts.unless_blank(said) is .None {
+        let parts: Vec<str> = []
+        for one in tool.content { if text_in(one, "type") == .Some("content") && text_in(in_it(one, "content"), "text") is .Some(text) && !text.trim().is_empty() { parts.push(text.trim()) } }
+        said = if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n")) }
+    }
+    match said { .Some(words) => .Some(kept_end(words)), .None => .None }
+}
+
+pub fn kept_end(words: str) -> str {
+    if words.len() <= MOST_OUTPUT || (words.starts_with(contracts.OUTPUT_CUT) && words.len() <= MOST_OUTPUT + contracts.OUTPUT_CUT.len()) { return words.clone() }
+    let from = words.len() - MOST_OUTPUT
+    while !words.is_char_boundary(from) { from += 1 }
+    "${contracts.OUTPUT_CUT}${words[from..words.len()]}"
+}
+
+const MOST_GROWTH: u64 = 256
+const MOST_UNTOLD: u64 = 10
+
+/// Whether an update changes the row that is stored: output that grows a little does now and then, and a
+/// running command's never (`tell_output`).
+fn Tool.is_news(mut tool: Tool, before: Option<Tool>) -> bool {
+    let length = (tool.words() ?? "").len()
+    let news = match before {
+        .None => true,
+        .Some(old) => {
+            let grown = match old.told { .Some(told) => if length > told { length - told } else { told - length }, .None => MOST_GROWTH }
+            let changed = old.input != tool.input || (tool.kind != "execute" && (old.output != tool.output || old.content != tool.content))
+            tool.is_over() || old.title != tool.title || old.status != tool.status || old.kind != tool.kind || old.paths != tool.paths || (changed && (grown >= MOST_GROWTH || old.untold + 1 >= MOST_UNTOLD))
+        },
+    }
+    if news { tool.told = .Some(length); tool.untold = 0 } else { tool.untold += 1 }
+    news
+}

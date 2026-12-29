@@ -1,0 +1,91 @@
+/// The program over a socket, as the hub speaks to it, in folders made here.
+namespace program
+
+layer NoHub: intra.Hub {
+    fn call(method: str, params: str) -> str fails { intra.Refusal } { fail intra.no_route(method) }
+    fn call_within(method: str, params: str, limit_ms: u64) -> str fails { intra.Refusal } { fail intra.no_route(method) }
+    fn call_as(call: intra.Call, method: str, params: str) -> str fails { intra.Refusal } { fail intra.no_route(method) }
+}
+
+fn attend_one(door: std.sync.Channel<std.os.Fd>) needs { intra.Routes, std.sys.Fs, std.sys.Net } {
+    if door.try_recv().ok() is .Some(io) { intra.attend(move io) }
+}
+
+fn shut(move door: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.into_vec(move door).drain_with { move io => { let _ = try std.sys.Net.close(move io) } }
+}
+
+fn talk(io: std.os.Fd, body: str) -> str needs { std.sys.Net } {
+    let answer = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.send(io, std.bytes.of_str("POST /rpc HTTP/1.1\r\ncontent-length: ${body.len()}\r\n\r\n$body"))?
+        while !std.text.from_utf8_lossy(answer).contains("indexing") { if std.sys.Net.recv_upto(io, mut answer, 65_536)? == 0 { break } }
+    } catch { _ => {} }
+    std.text.from_utf8_lossy(answer)
+}
+
+/// The program's answer to a search by name.
+fn search_in(folder: str, query: str) -> str needs { intra.Routes, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    defer shut(move door)
+    let (ours, theirs) = std.sys.Unix.pair()?
+    match door.send(move theirs) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { let _ = try std.sys.Net.close(move item) },
+        .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) },
+    }
+    let answer = ""
+    scope {
+        let served = fork { attend_one(door) }
+        answer = talk(ours, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"projects.files\",\"params\":{\"cwd\":\"$folder\",\"query\":\"$query\"}}")
+        let _ = try std.sys.Net.close(move ours)
+        std.tasks.Task.join_ok(move served)
+    }
+    answer
+}
+
+test "a search answers while the first walk is still to be made, and finds all once it is" {
+    let folders = new_folders()
+    defer drop_folders(move folders)
+    let names = new_names()
+    defer drop_home(move names)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_jobs(move jobs)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, Drawing, intra.Process, intra.Storage, intra.Children, git.Caller.Patient, NoHub } {
+        provide { git.Command.Mac(git.environment()), Person.At("", ""), Desk.Kept("", "", folders.share(), names.share(), jobs.sink()), Program("") } {
+            let temp = std.test.TempDir.with_prefix("files")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let folder = std.sys.Fs.resolve(temp.path())?
+            std.sys.Fs.make_dir_all("$folder/slow")?
+            std.sys.write_text("$folder/slow/late.txt", "")?
+            // Nobody does the background work yet, as while a first walk is slow.
+            let early = search_in(folder, "late")?
+            assert early.contains("\"indexing\":true")
+            scope {
+                let keeper = fork { run_jobs(folders, jobs) }
+                let late = ""
+                for _ in 0..50 {
+                    late = search_in(folder, "late") ?? ""
+                    if late.contains("\"indexing\":false") { break }
+                }
+                jobs.close()
+                std.tasks.Task.join_ok(move keeper)
+                assert late.contains("\"path\":\"slow/late.txt\"")
+            }
+        }
+    }
+}
+
+test "a newer search stops the one before, which runs once the newer is answered" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let all: Vec<Found> = [Found { path: "src/list.rs", id: 0 }, Found { path: "src/main.rs", id: 0 }]
+        let turns = Turns.new()
+        let old = turns.take()
+        assert best(all, By.Typed("main"), false, 10, turns, old).is_some()
+        let new = turns.take()
+        assert best(all, By.Typed("main"), false, 10, turns, old).is_none()
+        assert best(all, By.Typed("main"), false, 10, turns, new).is_some()
+        turns.over(new)
+        assert best(all, By.Typed("main"), false, 10, turns, old).is_some()
+    }
+}

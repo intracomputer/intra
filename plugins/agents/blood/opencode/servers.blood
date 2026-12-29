@@ -1,0 +1,86 @@
+/// The MCP servers a chat gets: Intra's own and those the person connected. OpenCode is given each for
+/// the chat's folder, under a name only this chat may use.
+namespace opencode
+
+/// What OpenCode is told of a server. It may hold secrets: it goes to OpenCode, and nowhere else.
+struct ServerConfig { name: str, json: str }
+
+fn wanted_servers(thread_id: str) -> Vec<ServerConfig> needs { contracts.AgentTools } {
+    let prefix = server_prefix(thread_id)
+    let all: Vec<ServerConfig> = []
+    if contracts.AgentTools.server(thread_id) is .Some(own) {
+        let env: Vec<contracts.ServerSecret> = []
+        own.env.for_each { name, value => env.push(contracts.ServerSecret { name: name.clone(), value: value.clone() }) }
+        all.push(ServerConfig { name: "$prefix${own.name}", json: local_server(own.command, own.args, env) })
+    }
+    for one in contracts.AgentTools.connected(thread_id) {
+        all.push(ServerConfig {
+            name: "$prefix${one.name}",
+            json: match one.transport {
+                .Local { command, args, env } => local_server(command, args, env),
+                .Remote { url, headers } => "{\"type\":\"remote\",\"url\":${quote(url)},\"headers\":${pairs(headers)}}",
+            },
+        })
+    }
+    all
+}
+
+fn local_server(command: str, args: Vec<str>, env: Vec<contracts.ServerSecret>) -> str {
+    let words: Vec<str> = [quote(command)]
+    for one in args { words.push(quote(one)) }
+    "{\"type\":\"local\",\"command\":[${std.text.join(words, ",")}],\"environment\":${pairs(env)}}"
+}
+
+fn pairs(secrets: Vec<contracts.ServerSecret>) -> str {
+    "{${std.text.join(secrets.map({ one => "${quote(one.name)}:${quote(one.value)}" }), ",")}}"
+}
+
+fn server_path(one: GivenServer) -> str { in_folder("/api/experimental/mcp/${encoded(one.name)}", one.directory) }
+
+fn take_server(at: Connection, one: GivenServer) -> bool needs { Wire } {
+    try { let _ = Wire.ask(at, .Delete, server_path(one), "", CHECK_MS)?; true } catch { refused => refused.is_gone() }
+}
+
+/// OpenCode before this loaded a server's tools after it had answered.
+const WAITS_FOR_SERVERS: str = "2.2.6"
+const SERVER_SETTLE_MS: i64 = 250
+
+/// Gives OpenCode the chat's servers, takes back those it may no longer have, and says how each began.
+fn give_servers(desk: Desk, id: str, at: Connection, session: str, thread_id: str, directory: str, wanted: Vec<ServerConfig>) needs { Wire, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock } {
+    let had = desk.on(id) { mut open => match open.chat(session) { .Some(chat) => open.chats[chat].given.clone(), .None => [] } } ?? []
+    let given: Vec<GivenServer> = []
+    for one in had {
+        let stays = one.directory == directory && wanted.any({ config => config.name == one.name })
+        if stays || !take_server(at, one) { given.push(one.clone()) }
+    }
+    let fresh = false
+    for config in wanted {
+        let one = GivenServer { name: config.name.clone(), directory: directory.clone() }
+        if !given.contains(one) {
+            given.push(one.clone())
+            fresh = true
+        }
+        // One that can't be added is shown by what OpenCode lists.
+        let _ = try Wire.ask(at, .Put, server_path(one), "{\"config\":${config.json}}", CHECK_MS)
+    }
+    if fresh && !at_least(at.version, WAITS_FOR_SERVERS) { std.sys.Clock.sleep(std.time.millis(SERVER_SETTLE_MS)) }
+    let listed = try { items(Wire.ask(at, .Get, in_folder("/api/mcp", directory), "", REPLY_MS)?) } catch { Refused { .. } => [] }
+    let _ = desk.on(id) { mut open =>
+        if open.chat(session) is .Some(chat) {
+            open.chats[chat].given = given.clone()
+            open.chats[chat].servers = listed.map({ one => text(one, "name") })
+        }
+    }
+    let prefix = server_prefix(thread_id)
+    for one in listed {
+        let name = text(one, "name")
+        if !name.starts_with(prefix) { continue }
+        let how: Option<contracts.ServerStart> = match text(one, "status.status") {
+            "connected" => .Some(.Started),
+            "needs_auth" => .Some(.NeedsSignIn),
+            "failed" | "needs_client_registration" => .Some(.Failed),
+            _ => .None,
+        }
+        if how is .Some(start) { contracts.AgentTools.started(thread_id, name[prefix.len()..].clone(), start) }
+    }
+}

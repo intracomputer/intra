@@ -1,0 +1,226 @@
+/// What Cursor says in words of its own, put in the protocol's.
+namespace cursor
+
+/// What is known of one of our sessions between its frames.
+struct Chat {
+    session: str,
+    /// Its own id of the chat. Its helpers speak in chats of theirs.
+    native: str = "",
+    /// Calls that only carry its to-do list or its plan, which it tells another way too.
+    hidden: Vec<str> = [],
+    /// Calls that start a helper, until one is there.
+    starting: Vec<(str, std.json.Value)> = [],
+    helpers: Vec<Helper> = [],
+    todos: Vec<Todo> = [],
+    /// Words that may be why it stopped, held until the turn is over.
+    held: str = "",
+}
+
+/// `chat`: its own chat. `call`: the call that started it. `words`: what it said since it last did something.
+/// One that a helper started is not `shown`, but it may ask for leave.
+struct Helper { chat: str, call: str, shown: bool, words: str = "" }
+
+struct Todo { id: str, content: str, status: str }
+
+pub shareable service Heard {
+    fn change(session: str, frame: std.json.Value) -> Option<std.json.Value>;
+    fn forget(session: str);
+}
+
+pub layer Heard.Kept: Heard {
+    let chats: std.sync.Shared<std.sync.Mutex<Vec<Chat>>> = std.sync.Shared.new_mutex(Vec.new<Chat>())
+    defer drop_chats(move chats)
+
+    fn change(session: str, frame: std.json.Value) -> Option<std.json.Value> {
+        chats.with_mutex { mut all =>
+            let at = all.find_index({ one => one.session == session }) ?? all.len()
+            if at == all.len() { all.push(Chat { session: session.clone() }) }
+            all[at].hear(frame)
+        }
+    }
+
+    fn forget(session: str) { chats.with_mutex { mut all => all = [one.clone() for one in all if one.session != session] } }
+}
+
+fn drop_chats(move chats: std.sync.Shared<std.sync.Mutex<Vec<Chat>>>) { std.sync.Shared.release_mutex(move chats) }
+
+fn quoted(words: str) -> str { std.json.encode(words) }
+
+fn Chat.hear(mut known: Chat, frame: std.json.Value) -> Option<std.json.Value> {
+    let said = acp.in_it(frame, "params")
+    match acp.text_in(frame, "method") ?? "" {
+        "" => .Some(known.answered(frame)),
+        "session/update" => known.told(frame, said),
+        "session/request_permission" => .Some(if known.helper_of(acp.text_in(said, "sessionId") ?? "") is .Some(_) { known.as_main(frame) } else { frame.clone() }),
+        "cursor/update_todos" => known.todos_told(said),
+        "cursor/create_plan" => .Some(acp.with(acp.with(frame, "method", quoted(acp.PLAN_PROPOSED)), "params", plan_in(said))),
+        _ => .Some(frame.clone()),
+    }
+}
+
+fn Chat.helper_of(known: Chat, chat: str) -> Option<u64> { known.helpers.find_index { one => one.chat == chat } }
+
+/// The frame as one of the main chat.
+fn Chat.as_main(known: Chat, frame: std.json.Value) -> std.json.Value {
+    acp.with(frame, "params", acp.with(acp.in_it(frame, "params"), "sessionId", quoted(known.native)).encode())
+}
+
+/// Why it stopped, as it says it: in the middle of its answer, and the turn ends as if all went well.
+fn trouble_in(words: str) -> Option<acp.Trouble> {
+    match words.trim() {
+        "Upgrade your plan to continue" => .Some(acp.Trouble { words: "Your Cursor plan doesn't include this model. Pick another one, such as Auto, or upgrade at cursor.com." }),
+        "Please sign in to continue" => .Some(acp.Trouble { words: SIGNED_OUT, code: acp.NEEDS_SIGN_IN }),
+        "Add a payment method to continue" => .Some(acp.Trouble { words: "Cursor needs a payment method to go on. Add one at cursor.com." }),
+        "Check your settings to continue" => .Some(acp.Trouble { words: "Cursor stopped because of a setting of your account. Check it at cursor.com." }),
+        other => if other.starts_with("Error: ") { .Some(acp.Trouble { words: contracts.without_secrets(other[7..other.len()]) }) } else { .None },
+    }
+}
+
+/// An answer to a request of ours.
+fn Chat.answered(mut known: Chat, frame: std.json.Value) -> std.json.Value {
+    let error = acp.in_it(frame, "error")
+    if acp.whole_in(error, "code") == .Some(acp.NEEDS_SIGN_IN) { return acp.with(frame, "error", acp.with(error, "message", quoted(SIGNED_OUT)).encode()) }
+    let held = std.mem.replace(mut known.held, "")
+    if acp.text_in(acp.in_it(frame, "result"), "stopReason") != .Some("end_turn") { return frame.clone() }
+    known.starting = []
+    let .Some(trouble) = trouble_in(held) else { return frame.clone() }
+    let failed = acp.Obj {}
+    failed.raw("id", acp.in_it(frame, "id").encode())
+    failed.raw("error", "{\"code\":${trouble.code},\"message\":${quoted(trouble.words)}}")
+    std.json.Value.parse(failed.done()) catch { _ => frame.clone() }
+}
+
+fn Chat.told(mut known: Chat, frame: std.json.Value, said: std.json.Value) -> Option<std.json.Value> {
+    let chat = acp.text_in(said, "sessionId") ?? ""
+    if known.native.is_empty() { known.native = chat.clone() }
+    let update = acp.in_it(said, "update")
+    let kind = acp.text_in(update, "sessionUpdate") ?? ""
+    if kind == "subagent_spawned" { return known.helper_begun(frame, chat, update) }
+    if kind == "subagent_state_update" { return known.helper_ended(frame, update) }
+    if kind.starts_with("tool_call") {
+        let call = acp.text_in(update, "toolCallId") ?? ""
+        match acp.text_in(acp.in_it(update, "rawInput"), "_toolName") ?? "" { "updateTodos" | "createPlan" => if !known.hidden.contains(call) { known.hidden.push(call.clone()) }, _ => {} }
+        if known.hidden.contains(call) { return .None }
+        update = with_plain_diffs(update)
+    }
+    if known.helper_of(chat) is .Some(i) { return known.helper_told(i, frame, kind, update) }
+    if chat != known.native { return .None }
+    if kind.starts_with("tool_call") { return known.call_told(frame, update) }
+    let content = acp.in_it(update, "content")
+    if kind == "agent_message_chunk" && acp.text_in(content, "text") is .Some(words) {
+        let whole = "${known.held}$words"
+        // Each comes whole, in one piece.
+        if known.held.is_empty() && words.starts_with("\n\n") && trouble_in(words) is .Some(_) { known.held = whole; return .None }
+        known.held = ""
+        return .Some(acp.with_update(frame, acp.with(update, "content", acp.with(content, "text", quoted(whole)).encode())))
+    }
+    .Some(acp.with_update(frame, update))
+}
+
+/// A call of the main chat. One that starts a helper is told once the helper is there, for only then is it known what it does.
+fn Chat.call_told(mut known: Chat, frame: std.json.Value, update: std.json.Value) -> Option<std.json.Value> {
+    let call = acp.text_in(update, "toolCallId") ?? ""
+    // The helper itself says how it ended.
+    if known.helpers.any({ one => one.shown && one.call == call }) { return .None }
+    let at = known.starting.find_index({ one => one.0 == call })
+    if at is .None && acp.text_in(acp.in_it(update, "rawInput"), "_toolName") != .Some("task") { return .Some(acp.with_update(frame, update)) }
+    let whole = match at { .Some(i) => acp.laid_over(known.starting[i].1, update), .None => update.clone() }
+    known.starting = [one.clone() for one in known.starting if one.0 != call]
+    let status = acp.text_in(update, "status") ?? ""
+    if status != "completed" && status != "failed" { known.starting.push((call, whole)); return .None }
+    // It was over before any helper began.
+    .Some(acp.with_update(frame, acp.with(acp.with(whole, "sessionUpdate", quoted("tool_call")), "status", quoted("failed"))))
+}
+
+fn Chat.helper_begun(mut known: Chat, frame: std.json.Value, chat: str, update: std.json.Value) -> Option<std.json.Value> {
+    let .Some(own) = acp.said_in(update, "subagentSessionId") else { return .None }
+    if known.helper_of(own) is .Some(_) { return .None }
+    if chat != known.native {
+        let .Some(i) = known.helper_of(chat) else { return .None }
+        known.helpers.push(Helper { chat: own, call: known.helpers[i].call.clone(), shown: false })
+        return .None
+    }
+    let call = acp.said_in(acp.in_it(acp.in_it(update, "_meta"), "cursor"), "toolCallId") ?? own.clone()
+    let asked: std.json.Value = .Null
+    for one in known.starting { if one.0 == call { asked = acp.in_it(one.1, "rawInput") } }
+    known.starting = [one.clone() for one in known.starting if one.0 != call]
+    known.helpers.push(Helper { chat: own, call: call.clone(), shown: true })
+    let mark = acp.Obj {}
+    mark.put("title", acp.said_in(asked, "description") ?? acp.said_in(update, "name") ?? "")
+    mark.put("prompt", acp.text_in(asked, "prompt") ?? acp.text_in(update, "task") ?? "")
+    mark.raw(acp.WAITS, "true")
+    let begun = acp.Obj {}
+    begun.put("sessionUpdate", "tool_call")
+    begun.put("toolCallId", call)
+    begun.put("status", "in_progress")
+    begun.raw(acp.HELPER, mark.done())
+    with_new_update(frame, begun.done())
+}
+
+/// Its last words are what it gives back.
+fn Chat.helper_ended(mut known: Chat, frame: std.json.Value, update: std.json.Value) -> Option<std.json.Value> {
+    let .Some(i) = known.helper_of(acp.text_in(update, "subagentSessionId") ?? "") else { return .None }
+    let state = acp.text_in(update, "state") ?? ""
+    let ended = state == "completed" || state == "failed" || state == "cancelled" || state == "disconnected"
+    if !known.helpers[i].shown || !ended { return .None }
+    let over = acp.Obj {}
+    over.put("sessionUpdate", "tool_call_update")
+    over.put("toolCallId", known.helpers[i].call)
+    over.put("status", if state == "completed" { "completed" } else { "failed" })
+    over.raw("content", "[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(known.helpers[i].words.trim())}}}]")
+    with_new_update(known.as_main(frame), over.done())
+}
+
+fn Chat.helper_told(mut known: Chat, i: u64, frame: std.json.Value, kind: str, update: std.json.Value) -> Option<std.json.Value> {
+    if !known.helpers[i].shown { return .None }
+    if kind == "agent_message_chunk" { known.helpers[i].words.push(acp.text_in(acp.in_it(update, "content"), "text") ?? "") } else if kind.starts_with("tool_call") { known.helpers[i].words = "" }
+    .Some(acp.with_update(known.as_main(frame), acp.with(update, acp.OF_HELPER, quoted(known.helpers[i].call))))
+}
+
+fn with_new_update(frame: std.json.Value, update: str) -> Option<std.json.Value> {
+    let said = std.json.Value.parse(update) catch { _ => return .None }
+    .Some(acp.with_update(frame, said))
+}
+
+/// Its to-do list, or what changed of it, as the steps of the turn. Only the main chat's list is shown.
+fn Chat.todos_told(mut known: Chat, said: std.json.Value) -> Option<std.json.Value> {
+    if !known.hidden.contains(acp.text_in(said, "toolCallId") ?? "") { return .None }
+    if !acp.is_true(said, "merge") { known.todos = [] }
+    for one in acp.items_in(said, "todos") {
+        let todo = Todo { id: acp.text_in(one, "id") ?? "", content: acp.text_in(one, "content") ?? "", status: acp.text_in(one, "status") ?? "pending" }
+        match known.todos.find_index({ old => old.id == todo.id }) {
+            .Some(i) => { if todo.content.is_empty() { todo.content = known.todos[i].content.clone() }; known.todos[i] = todo },
+            .None => known.todos.push(todo),
+        }
+    }
+    let entries: Vec<str> = []
+    for one in known.todos {
+        if one.status == "cancelled" { continue }
+        entries.push("{\"content\":${quoted(one.content)},\"priority\":\"medium\",\"status\":${quoted(one.status)}}")
+    }
+    let frame = "{\"method\":\"session/update\",\"params\":{\"sessionId\":${quoted(known.native)},\"update\":{\"sessionUpdate\":\"plan\",\"entries\":${acp.json_list(entries)}}}}"
+    (try std.json.Value.parse(frame)).ok()
+}
+
+/// It goes on once the plan is taken in. The person says in the chat what is to come of it.
+fn plan_in(said: std.json.Value) -> str {
+    let plan = acp.Obj {}
+    plan.put("toolCallId", acp.text_in(said, "toolCallId") ?? "")
+    plan.put("markdown", acp.said_in(said, "plan") ?? acp.said_in(said, "overview") ?? "")
+    plan.raw("answer", "{\"outcome\":{\"outcome\":\"accepted\"}}")
+    plan.done()
+}
+
+/// Of a new file it tells the two lines a patch begins with as if they were text.
+fn with_plain_diffs(update: std.json.Value) -> std.json.Value {
+    let blocks: Vec<str> = []
+    let found = false
+    for one in acp.items_in(update, "content") {
+        if acp.text_in(one, "type") != .Some("diff") || acp.text_in(one, "oldText") != .Some("-- /dev/null") { blocks.push(one.encode()); continue }
+        found = true
+        let words = acp.text_in(one, "newText") ?? ""
+        if words.starts_with("++ b/") { words = match (try words.find("\n")).ok() { .Some(at) => words[at + 1..words.len()].clone(), .None => "" } }
+        blocks.push(acp.with(acp.with(one, "oldText", "null"), "newText", quoted(words)).encode())
+    }
+    if found { acp.with(update, "content", acp.json_list(blocks)) } else { update.clone() }
+}

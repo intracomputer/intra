@@ -1,0 +1,164 @@
+/// One git command. It never prompts, opens an editor or reads a pager, and it says what went wrong in
+/// English. The configuration it runs with is the person's, and what `args` add.
+namespace git
+
+/// Who a command runs for.
+pub shareable service Caller {
+    /// How long a command that starts now may take.
+    fn patience_ns() -> u64;
+    /// False: nobody wants the answer any more, so git and its hooks are stopped.
+    fn waits() -> bool;
+}
+
+/// For work nobody can call off: 30 seconds for each command.
+pub layer Caller.Patient: Caller {
+    fn patience_ns() -> u64 { 30_000_000_000 }
+    fn waits() -> bool { true }
+}
+
+pub struct Ask {
+    pub cwd: str,
+    pub args: Vec<str>,
+    /// On top of ours, as `NAME=value`.
+    pub env: Vec<str> = [],
+    pub input: str = "",
+    /// Past this many bytes of output git is stopped, and `cut` says so.
+    pub limit: u64 = 1_000_000,
+    /// Runs on when the caller has gone: work that takes back what was half made.
+    pub steady: bool = false,
+}
+
+pub shareable service Command { fn run(ask: Ask) -> Ran; }
+
+@derive(std.Eq)
+pub enum Stopped { TimedOut, Cancelled, NotStarted { why: str } }
+
+/// Who spoke, and how much it had said by then.
+priv struct Said { is_error: bool, to: u64 }
+
+/// How it ended. `code` None: it never ran, or was stopped.
+pub struct Ran {
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub code: Option<i64> = .None,
+    pub stopped: Option<Stopped> = .None,
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub err: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub cut: bool = false,
+    priv said: Vec<Said> = [],
+}
+
+/// Taken out of the environment: what would point git at another repository than the folder's, and
+/// what decides over the words below.
+const DROPPED: [str; 9] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_LITERAL_PATHSPECS", "LC_ALL", "LANGUAGE"]
+/// A reader must not take the locks the person's own git needs.
+const GIVEN: [str; 8] = ["GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS_REQUIRE=never", "GCM_INTERACTIVE=never", "GIT_OPTIONAL_LOCKS=0", "GIT_EDITOR=:", "LC_MESSAGES=C"]
+
+priv fn name_of(pair: str) -> str { pair[..pair.find("=") ?? pair.len()].clone() }
+
+/// `more` over `base`: a name is there once, or a program would read the older one.
+priv fn with(base: [str], more: [str]) -> Vec<str> {
+    let names: Vec<str> = [name_of(one) for one in more]
+    let whole: Vec<str> = []
+    for one in base { if !names.contains(name_of(one)) { whole.push(one.clone()) } }
+    for one in more { whole.push(one.clone()) }
+    whole
+}
+
+priv fn is_dropped(name: str) -> bool {
+    for one in DROPPED { if one == name { return true } }
+    false
+}
+
+/// The environment every git gets, from the program's own.
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    let own: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { if !is_dropped(name) { own.push("$name=$value") } }
+    with(own, GIVEN)
+}
+
+/// Git where Apple's developer tools are, in the order macOS looks: the ones a person chose, Xcode, and the small set.
+const TOOLS: [str; 3] = ["/var/db/xcode_select_link/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git"]
+
+/// The git these folders lead to. Never Apple's stand-in in /usr/bin: without the tools it opens their installer over what the person
+/// does, and with them it looks for the git behind it at each start, which takes 10 ms, twice as long as git itself.
+fn git_in_folders(folders: str, tools: [str]) -> Option<str> needs { std.sys.Fs } {
+    for folder in folders.split(":") {
+        if folder == "/usr/bin" {
+            for one in tools { if std.sys.Fs.exists(one) ?? false { return .Some(one.clone()) } }
+        } else if !folder.is_empty() {
+            let own = "$folder/git"
+            if std.sys.Fs.exists(own) ?? false { return .Some(own) }
+        }
+    }
+    .None
+}
+
+priv fn folders_of(env: [str]) -> str {
+    for one in env { if one.starts_with("PATH=") { return one[5..].clone() } }
+    "/usr/bin"
+}
+
+/// Git on this Mac. `env` is what `environment` answered.
+pub layer Command.Mac(env: Vec<str>): Command needs { intra.Processes, Caller, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    fn run(ask: Ask) -> Ran {
+        let ran = Ran { args: ask.args.clone(), cwd: ask.cwd.clone() }
+        let .Some(program) = git_in_folders(folders_of(env), TOOLS) else {
+            ran.stopped = .Some(Stopped.NotStarted { why: "this Mac has no git" })
+            return ran
+        }
+        let args: Vec<str> = ["-C", ask.cwd.clone()]
+        for one in ask.args { args.push(one.clone()) }
+        let whole = if ask.env.is_empty() { env.clone() } else { with(env, ask.env) }
+        try {
+            follow(intra.Processes.start(intra.Start { program, args, cwd: "/", env: whole, errors: .Read })?, mut ran, ask)
+        } catch {
+            intra.SpawnError { code, .. } => ran.stopped = .Some(Stopped.NotStarted { why: std.os.Errno.message(std.os.Errno { code }) }),
+            std.sys.IoError { kind, .. } => ran.stopped = .Some(Stopped.NotStarted { why: std.text.show(std.sys.IoError { kind, path: "git" }) }),
+        }
+        ran
+    }
+}
+
+/// Keeps what one of its outputs said.
+fn Ran.hear(mut ran: Ran, is_error: bool, bytes: [u8], limit: u64) {
+    let had = if is_error { ran.err.len() } else { ran.out.len() }
+    let room = if had < limit { limit - had } else { 0 }
+    let taken = std.num.min(room, bytes.len())
+    if is_error { ran.err.push_bytes(bytes[..taken]) } else { ran.out.push_bytes(bytes[..taken]) }
+    // Errors past the limit are dropped; an output past it is worth stopping git for.
+    if !is_error && taken < bytes.len() { ran.cut = true }
+    let last = ran.said.len()
+    if last > 0 && ran.said[last - 1].is_error == is_error { ran.said[last - 1].to = had + taken } else { ran.said.push(Said { is_error, to: had + taken }) }
+}
+
+pub fn Ran.ok(ran: Ran) -> bool { ran.code == Option<i64>.Some(0) }
+
+/// Its output as text.
+pub fn Ran.text(ran: Ran) -> str { std.text.from_utf8_lossy(ran.out) }
+
+/// Its output without the last line's end.
+pub fn Ran.line(ran: Ran) -> str {
+    let end = ran.out.len()
+    while end > 0 && (ran.out.byte(end - 1) == '\n' || ran.out.byte(end - 1) == '\r') { end -= 1 }
+    std.text.from_utf8_lossy(ran.out.view_range(0, end))
+}
+
+pub fn Ran.words(ran: Ran) -> str { std.text.from_utf8_lossy(ran.err).trim() }
+
+/// Both its outputs as they came, which is where hooks speak.
+pub fn Ran.all_words(ran: Ran) -> str {
+    let whole = std.bytes.Bytes.with_capacity(ran.out.len() + ran.err.len())
+    let out: u64 = 0
+    let err: u64 = 0
+    for one in ran.said {
+        if one.is_error {
+            whole.push_bytes(ran.err.view_range(err, one.to))
+            err = one.to
+        } else {
+            whole.push_bytes(ran.out.view_range(out, one.to))
+            out = one.to
+        }
+    }
+    std.text.from_utf8_lossy(whole).trim()
+}

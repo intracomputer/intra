@@ -1,0 +1,437 @@
+/// The History page: every page this browser kept, by day, the newest first, searched, and deleted from. It is a tab of the
+/// browser at the browser's own address for it, and drawn here, as an empty tab is. Its other half is the threads, which Code
+/// draws under the head that stays here (`shell.House.past`).
+namespace browser
+
+const HISTORY_FIELD: str = "history-search-field"
+const HISTORY_MENU: str = "history-row-menu"
+/// The toast of the last deletion.
+const PAST_DELETED: str = "history-deleted"
+/// How many rows are read at once.
+const HISTORY_ROWS: u64 = 200
+/// How often the page looks whether today is still today.
+const DAY_MS: u64 = 60000
+
+/// Where a page of the list opens: in this tab, or in a new one, behind this one or in front.
+@derive(Copy, Eq)
+pub enum Into { Here, Behind, Front, Window }
+
+/// `DeleteDay` names its day by a moment of it.
+pub enum PastAct { More, Open(str, Into), Step(bool), Menu(str), Copy(str), Delete(str), DeleteDay(u64), NoSearch, Threads(bool) }
+
+/// What the page keeps, also while another tab is shown, until its own is closed.
+pub struct Past {
+    /// The tab it is, and whether that is the shown one.
+    tab: str = ""
+    here: bool = false
+    pub field: input.Input = kit.line("")
+    pub rows: Vec<hub.HistoryRow> = []
+    /// The browser has not answered for all their icons yet.
+    icons_late: bool = false
+    /// The address of the row Enter opens, which the arrows moved to.
+    pub lit: str = ""
+    /// The address of the row the list was last brought to: the lit one, or the first that an Undo put back. It stays where it is
+    /// when others go.
+    seen: str = ""
+    /// The words the rows are looked up by.
+    sought: str = ""
+    /// Rows are read from before this moment. 0: from the newest.
+    before: u64 = 0
+    /// There is nothing older.
+    done: bool = false
+    /// Older rows are on their way.
+    waiting: bool = false
+    /// The window that was answered last, by `before`.
+    last: str = ""
+    /// An answer came for these words.
+    heard: bool = false
+    refused: Option<str> = .None
+    clock: kit.Now = kit.Now { now: 0 }
+}
+
+/// A deletion: the rows that went, and what the hub calls it once it is done. A whole day has the moments it is between, for
+/// not all its rows need have been read.
+/// `part`: it was the last day of those read, so there may be more of it than `rows`.
+struct PastGone { key: str, says: str, sought: str, rows: Vec<hub.HistoryRow>, day: Option<(u64, u64)> = .None, undo: str = "", part: bool = false }
+
+/// Whether a row is on its way out: its deletion is not answered yet.
+fn Browser.is_going(s: Browser, h: hub.HistoryRow) -> bool {
+    s.past_gone.any(|g: PastGone| -> bool {
+        g.undo.is_empty() && (if g.day is .Some(d) { h.visited_at_ms >= d.0 && h.visited_at_ms < d.1 } else { g.rows.any(|x: hub.HistoryRow| -> bool { x.url == h.url }) })
+    })
+}
+
+/// Whether the History page is what is shown. Beside another tab there is no room for it (`follow_past`).
+fn Browser.on_past(s: Browser) -> bool { s.over == .None && (if s.shown() is .Some(t) { is_history(t.url) && t.split is .None } else { false }) }
+
+/// Goes to the window's History tab, which the browser finds or makes, as Chrome does.
+fn Browser.open_past(mut s: Browser, shown: str, mut out: kit.Out<Msg>) {
+    s.lay_over(.None)
+    s.leave(false)
+    // Who comes from a chat looks for one.
+    if !s.front { s.past_threads = true }
+    // The browser keeps nothing of a private window and has no History tab for one.
+    if s.profile == PRIVATE {
+        return s.toasts.say(.{ id: "history-private", title: "A private window keeps no history", text: "Pages you open here are forgotten when it closes. Your history is in your other windows." }, mut out, Msg.Toasts)
+    }
+    if s.on_past() { out.focus(HISTORY_FIELD) } else { ask_told(native_call(.History, s.own, shown), mut out) }
+}
+
+/// The page came to be shown, or went. Its search has the keyboard when it comes.
+fn Browser.follow_past(mut s: Browser, mut out: kit.Out<Msg>) {
+    // Half a page has no room for it: however it came to stand there, it leaves the other half.
+    let pair = if s.shown() is .Some(t) { t.split.clone() ?? "" } else { "" }
+    let half = if !pair.is_empty() && s.tabs.any(|t: hub.Tab| -> bool { t.split == .Some(pair.clone()) && is_history(t.url) }) { pair.clone() } else { "" }
+    if half != s.past_half && !half.is_empty() { ask_told(split_call([], s.own), mut out) }
+    s.past_half = half
+    if !s.on_past() {
+        s.past.here = false
+        if !s.past.tab.is_empty() && s.heard.value is .Some(_) && tab_at(s.tabs, s.past.tab) is .None { s.past = Past { clock: s.past.clock } }
+        return
+    }
+    let id = if s.shown() is .Some(t) { t.id.clone() } else { "" }
+    if s.past.here && s.past.tab == id { return }
+    if s.past.tab != id { s.past = Past { clock: s.past.clock, tab: id } }
+    s.past.here = true
+    // What was visited meanwhile is the newest, also when older pages were read last.
+    s.past.before = 0
+    if s.field.at is .None && s.front { out.focus(HISTORY_FIELD) }
+}
+
+/// Reads from the newest again.
+fn Browser.read_past_again(mut s: Browser, mut out: kit.Out<Msg>) {
+    s.past.before = 0
+    s.past.done = false
+    s.past.waiting = false
+    s.past.heard = false
+    out.refresh("browser.history-query")
+}
+
+fn Browser.reads_history(s: Browser, mut r: kit.Reads<Msg>) {
+    r.every(DAY_MS, Msg.PastClock)
+    if s.past_threads { return }
+    let before: Option<u64> = if s.past.before > 0 { .Some(s.past.before) } else { .None }
+    let input = hub.BrowserHistoryQueryInput { query: .Some(s.past.sought.clone()), limit: .Some(HISTORY_ROWS), before_ms: before, profile: .Some(s.profile.clone()), private: OWN }
+    r.query_for("${s.past.before}", hub.browser_history_query(input), Msg.PastRows)
+}
+
+fn Browser.hear_history(mut s: Browser, before: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.past.waiting = false
+    if a is .Failed { message, .. } {
+        s.past.refused = .Some(message.clone())
+        return
+    }
+    let got = a.read<hub.BrowserHistoryQueryOutput>() catch {
+        why => {
+            s.past.refused = .Some(why.message.clone())
+            return
+        }
+    }
+    s.past.refused = .None
+    // The older pages that were read for these words follow a full window of the newest.
+    let older: Vec<hub.HistoryRow> = []
+    if before == "0" && s.past.heard && got.rows.len() == HISTORY_ROWS {
+        let seen: Set<str> = Set.new<str>()
+        for h in got.rows { let _ = seen.insert(h.url.clone()) }
+        let from = got.rows[got.rows.len() - 1].visited_at_ms
+        older = s.past.rows.filter(|h: hub.HistoryRow| -> bool { h.visited_at_ms <= from && !seen.contains(h.url) })
+    }
+    s.past.heard = true
+    if older.is_empty() { s.past.done = got.rows.len() < HISTORY_ROWS }
+    s.past.icons_late = got.icons_late == .Some(true)
+    s.icons_late("browser.history-query", got.icons_late, mut out)
+    let rows = got.rows.filter(|h: hub.HistoryRow| -> bool { !s.is_going(h) })
+    if before == "0" {
+        s.past.rows = move rows
+        s.past.rows.append_move(move older)
+        return
+    }
+    // The same rows again bring the icons they were without.
+    for h in got.rows {
+        if h.favicon is .None { continue }
+        if s.past.rows.find_index(|x: hub.HistoryRow| -> bool { x.url == h.url }) is .Some(i) { s.past.rows[i].favicon = h.favicon.clone() }
+    }
+    let known: Set<str> = Set.new<str>()
+    for h in s.past.rows { let _ = known.insert(h.url.clone()) }
+    let fresh = rows.filter(|h: hub.HistoryRow| -> bool { !known.contains(h.url) })
+    // The same window asked for again has nothing new, and there may be more after it.
+    if fresh.is_empty() && before != s.past.last { s.past.done = true }
+    s.past.last = before.clone()
+    s.past.rows.append_move(move fresh)
+}
+
+fn Browser.wrote_history(mut s: Browser, e: ui.InputEvent, mut out: kit.Out<Msg>) {
+    if e.kind is .Key { key: pressed, .. } && !s.past.field.composing() && !s.past_threads {
+        if (pressed == .Down || pressed == .Up) && (e.mods == ui.Mods {}) { return s.step_past(pressed == .Down, mut out) }
+        if pressed == .Enter {
+            if !s.past.lit.is_empty() { s.on_history(.Open(s.past.lit.clone(), if !e.mods.cmd { .Here } else if e.mods.shift { .Front } else { .Behind }), mut out) }
+            return
+        }
+    }
+    let _ = kit.typed(mut s.past.field, e, mut out, Msg.PastPasted)
+    s.seek_history()
+}
+
+/// Reads again from the newest once the field says something else. The rows stay until the new ones are here.
+fn Browser.seek_history(mut s: Browser) {
+    if s.past.field.text == s.past.sought { return }
+    s.past.sought = s.past.field.text.clone()
+    s.past.lit = ""
+    s.past.seen = ""
+    s.past.before = 0
+    s.past.done = false
+    s.past.waiting = false
+    s.past.heard = false
+}
+
+fn Past.at(p: Past, url: str) -> Option<u64> { p.rows.find_index(|h: hub.HistoryRow| -> bool { h.url == url }) }
+
+/// Moves the light a row, and stops at both ends. At the last of the rows it asks for older ones.
+fn Browser.step_past(mut s: Browser, down: bool, mut out: kit.Out<Msg>) {
+    let n = s.past.rows.len()
+    let to: Option<u64> = if s.past.at(s.past.lit) is .Some(i) { if down { .Some(i + 1) } else { .Some(i.saturating_sub(1)) } } else if down { .Some(0) } else { .None }
+    let .Some(i) = to else { return }
+    if i < n { s.past.lit = s.past.rows[i].url.clone(); s.past.seen = s.past.lit.clone() } else { s.on_history(.More, mut out) }
+}
+
+fn Browser.on_history(mut s: Browser, act: PastAct, mut out: kit.Out<Msg>) {
+    match act {
+        .More => {
+            if s.past.waiting || s.past.done || s.past.rows.is_empty() { return }
+            s.past.waiting = true
+            let before = s.past.rows[s.past.rows.len() - 1].visited_at_ms + 1
+            // The same place again: the last try failed.
+            if s.past.before == before { out.refresh("browser.history-query") }
+            s.past.before = before
+        }
+        .Step(down) => {
+            // A press on the page took the keyboard from the field, and Enter is heard there.
+            out.focus(HISTORY_FIELD)
+            s.step_past(down, mut out)
+        }
+        .Open(url, .Here) => s.go(url, url, .Page, mut out)
+        .Open(url, into) => if s.connected() { ask_told(s.opens(if into == .Front { s.open_new_call(url) } else { s.open_behind_call(url) }), mut out) } else { s.hold(url, url, .Box) }
+        .Menu(url) => out.open(HISTORY_MENU, url)
+        .Copy(url) => out.clip(url)
+        .Delete(url) => if s.past.at(url) is .Some(i) {
+            let h = s.past.rows[i].clone()
+            let name = if h.title.is_empty() { bare(h.url) } else { h.title.clone() }
+            s.delete_past([h], "Deleted “${kit.short(name, NAMED)}” from history", .None, hub.BrowserHistoryDeleteInput { url: .Some(url.clone()), profile: .Some(s.profile.clone()), private: OWN }, mut out)
+        }
+        .DeleteDay(at) => {
+            let (from, to) = s.past.day_ends(at)
+            let day = s.past.day_words(at)
+            let says = if day == "Today" || day == "Yesterday" { "Deleted ${day.lower()}'s history" } else { "Deleted the history of $day" }
+            let these = s.past.rows.filter(|h: hub.HistoryRow| -> bool { h.visited_at_ms >= from && h.visited_at_ms < to })
+            s.delete_past(these, says, .Some((from, to)), hub.BrowserHistoryDeleteInput { from_ms: .Some(from), to_ms: .Some(to), profile: .Some(s.profile.clone()), private: OWN }, mut out)
+        }
+        .Threads(on) => {
+            s.past_threads = on
+            out.focus(HISTORY_FIELD)
+        }
+        .NoSearch => {
+            s.past.field.set("", [], 0)
+            s.seek_history()
+            out.focus(HISTORY_FIELD)
+        }
+    }
+}
+
+/// The rows go at once; that it is done, and Undo, is told when the browser has done it.
+fn Browser.delete_past(mut s: Browser, move these: Vec<hub.HistoryRow>, says: str, day: Option<(u64, u64)>, move input: hub.BrowserHistoryDeleteInput, mut out: kit.Out<Msg>) {
+    let going: Set<str> = Set.new<str>()
+    for h in these { let _ = going.insert(h.url.clone()) }
+    // The light goes to the row that comes in the place of the lit one.
+    s.past.seen = ""
+    if going.contains(s.past.lit) && s.past.at(s.past.lit) is .Some(i) {
+        let next = s.past.rows.slice(i, s.past.rows.len()).find_index(|h: hub.HistoryRow| -> bool { !going.contains(h.url) })
+        s.past.lit = if next is .Some(n) { s.past.rows[i + n].url.clone() } else { "" }
+        s.past.seen = s.past.lit.clone()
+    }
+    let n = s.past.rows.len()
+    let part = day is .Some(d) && !s.past.done && n > 0 && s.past.rows[n - 1].visited_at_ms < d.1
+    s.past.rows.retain(|h: hub.HistoryRow| -> bool { !going.contains(h.url) })
+    s.past_n += 1
+    let key = "${s.past_n}"
+    s.past_gone.push(PastGone { key: key.clone(), says: says.clone(), sought: s.past.sought.clone(), rows: move these, day, part })
+    out.ask_for(key, hub.browser_history_delete(input), Msg.PastDeleted)
+}
+
+/// Puts the rows of a deletion back in their places by their times, and the list where they are.
+fn Browser.rows_back(mut s: Browser, gone: PastGone, mut out: kit.Out<Msg>) {
+    if gone.rows.is_empty() || gone.sought != s.past.sought { return s.read_past_again(mut out) }
+    // The rest of such a day was never read, and stands between these and what was read since: it is read from there on.
+    if gone.part {
+        let last = gone.rows[gone.rows.len() - 1].visited_at_ms
+        s.past.rows.retain(|h: hub.HistoryRow| -> bool { h.visited_at_ms >= last })
+        s.past.done = false
+        s.past.waiting = false
+    }
+    s.past.seen = gone.rows[0].url.clone()
+    for h in gone.rows {
+        if s.past.at(h.url) is .Some(_) { continue }
+        let at = s.past.rows.find_index(|x: hub.HistoryRow| -> bool { x.visited_at_ms < h.visited_at_ms }) ?? s.past.rows.len()
+        let _ = try s.past.rows.insert(at, h.clone())
+    }
+    s.fill_past(mut out)
+}
+
+/// Few rows are left: older ones are asked for, or all again when there is none to ask from.
+fn Browser.fill_past(mut s: Browser, mut out: kit.Out<Msg>) {
+    if s.past.done || s.past.rows.len() >= HISTORY_ROWS / 2 { return }
+    if s.past.rows.is_empty() { s.read_past_again(mut out) } else { s.on_history(.More, mut out) }
+}
+
+fn Browser.history_deleted(mut s: Browser, key: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed("browser.history-delete", a, mut out)
+    // Cleared meanwhile.
+    let .Some(i) = s.past_gone.find_index(|g: PastGone| -> bool { g.key == key }) else { return }
+    if a is .Failed { .. } {
+        let gone = s.past_gone[i].clone()
+        let _ = s.past_gone.try_remove(i)
+        return s.rows_back(gone, mut out)
+    }
+    s.fill_past(mut out)
+    let got = try a.read<hub.BrowserHistoryDeleteOutput>()
+    let undo = if got is .Ok(done) { done.undo.clone() ?? "" } else { "" }
+    // Nothing was there to delete: the Undo that stands is still the last one.
+    let stands = s.past_gone.any(|g: PastGone| -> bool { !g.undo.is_empty() })
+    if !(undo.is_empty() && stands) { s.toasts.say(.{ id: PAST_DELETED.clone(), title: s.past_gone[i].says.clone(), undo: !undo.is_empty() }, mut out, Msg.Toasts) }
+    if undo.is_empty() {
+        let _ = s.past_gone.try_remove(i)
+        return
+    }
+    // Undo is of the last one that is done. Those that are still to be answered stay.
+    s.past_gone[i].undo = undo
+    s.way.fresh = false
+    s.past_gone.retain(|g: PastGone| -> bool { g.key == key || g.undo.is_empty() })
+}
+
+fn Browser.restore_past(mut s: Browser, mut out: kit.Out<Msg>) {
+    let .Some(i) = s.past_gone.find_index(|g: PastGone| -> bool { !g.undo.is_empty() }) else { return }
+    out.ask_for(s.past_gone[i].key, hub.browser_history_restore(hub.BrowserHistoryRestoreInput { undo: s.past_gone[i].undo.clone(), private: OWN }), Msg.PastRestored)
+}
+
+fn Browser.history_restored(mut s: Browser, key: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed("browser.history-restore", a, mut out)
+    let .Some(i) = s.past_gone.find_index(|g: PastGone| -> bool { g.key == key }) else { return s.read_past_again(mut out) }
+    let gone = s.past_gone[i].clone()
+    let _ = s.past_gone.try_remove(i)
+    if !(a is .Failed { .. }) { s.rows_back(gone, mut out) }
+}
+
+/// The day a moment is on, counted from 1970, where the Mac is.
+fn Past.day(p: Past, ms: u64) -> i64 { shell.day_at(ms, p.clock.zone) }
+fn Past.day_words(p: Past, ms: u64) -> str { shell.day_words(ms, p.clock.now, p.clock.zone) }
+fn Past.time_words(p: Past, ms: u64) -> str { shell.time_words(ms, p.clock.zone) }
+
+/// When the day of this moment begins, and when the next one does.
+fn Past.day_ends(p: Past, ms: u64) -> (u64, u64) {
+    let from = (p.day(ms) * 86400 - p.clock.zone) * 1000
+    (std.num.max(from, 0).to_u64(), std.num.max(from + 86_400_000, 0).to_u64())
+}
+
+/// A page that was visited. `day`: the day's name over the first of it, and `ends`, a moment of it, when it can be deleted
+/// whole.
+@derive(Hash)
+struct HistoryLine { url: str, title: str, icon: str, comes: bool, words: str, day: str, ends: Option<u64>, lit: bool }
+
+fn HistoryLine.to(h: HistoryLine, into: Into) -> Msg { .Past(.Open(h.url.clone(), into)) }
+
+impl kit.Part<Msg> for HistoryLine {
+    fn draw(h: HistoryLine, cx: kit.Cx, key: str, mut v: ui.View<kit.Ev<Msg>>) {
+        kit.col(mut v, cx, "$key-room", .{ px: .Some(.S6), pb: .Some(.S0_5) }) { mut v =>
+            if !h.day.is_empty() {
+                kit.col(mut v, cx, "$key-day-room", .{ pt: .Some(.S4) }) { mut v =>
+                    kit.section_title_with(mut v, cx, "$key-day", h.day) { mut v =>
+                        if h.ends is .Some(at) { kit.section_act(mut v, cx, "$key-day-delete", .Trash, "Delete this day from history", .{}, .Past(.DeleteDay(at))) }
+                    }
+                }
+            }
+            let does = kit.Does<Msg> { press: h.to(.Here), middle: .Some(h.to(.Behind)), command: .Some(h.to(.Behind)), front: .Some(h.to(.Front)), right: .Some(.Past(.Menu(h.url.clone()))) }
+            kit.item_does(mut v, cx, "$key-row", h.title, kit.Item { lead: site_mark(h.title, h.icon, h.url, h.comes), meta: h.words.clone(), selected: h.lit, acts: 2 }, move does) { mut v =>
+                kit.acts(mut v, cx, "$key-acts", 2) { mut v =>
+                    kit.act(mut v, cx, "$key-delete", .Trash, "Delete from history", .Past(.Delete(h.url.clone())))
+                    kit.act(mut v, cx, "$key-new-tab", .Plus, "Open in new tab", h.to(.Behind))
+                }
+            }
+        }
+    }
+}
+
+fn Browser.history_line(s: Browser, i: u64) -> HistoryLine {
+    let h = s.past.rows[i].clone()
+    let starts = i == 0 || s.past.day(s.past.rows[i - 1].visited_at_ms) != s.past.day(h.visited_at_ms)
+    let (host, time) = (hub.host_of(h.url), s.past.time_words(h.visited_at_ms))
+    HistoryLine {
+        title: if h.title.is_empty() { h.url.clone() } else { h.title.clone() }
+        words: if host.is_empty() { time } else { "$host · $time" }
+        day: if starts { s.past.day_words(h.visited_at_ms) } else { "" }
+        // Of a search only some of the day is there to see.
+        ends: if starts && s.past.sought.is_empty() { .Some(h.visited_at_ms) } else { .None }
+        icon: h.favicon.clone() ?? ""
+        comes: s.past.icons_late
+        lit: s.past.lit == h.url
+        url: h.url.clone()
+    }
+}
+
+fn Browser.draw_history(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let rows = s.past.rows.len()
+    let threads = s.past_threads
+    kit.col(mut v, cx, "history-page", .{ h: if threads { .Hug } else { .Fill } }) { mut v =>
+        v.name("history-page", .Group, "", 0)
+        if !threads { for down in [false, true] { v.key(if down { .Down } else { .Up }, ui.Mods {}, .Say(.Past(.Step(down)))) } }
+        kit.row(mut v, cx, "history-head", .{ px: .Some(.S8), pt: .Some(.S8), pb: .Some(.S4), gap: .S2 }) { mut v =>
+            kit.page_header(mut v, cx, "history-header", "History", .{ text: if threads { "Every thread, newest first, settled and archived ones too." } else { "Every page this browser kept, newest first. Search covers all of it." } })
+            if !threads { kit.icon_button(mut v, cx, "history-clear", .Trash, "Clear browsing data", .{ variant: .Ghost }, .Clear(.Open)) }
+        }
+        kit.row(mut v, cx, "history-kinds", .{ px: .Some(.S8), pb: .Some(.S4) }) { mut v =>
+            kit.tabs_list(mut v, cx, "history-kind", "History of", [kit.Tab { id: "pages", label: "Pages", icon: .Some(.Globe) }, kit.Tab { id: "threads", label: "Threads", icon: .Some(.ChatDots) }], if threads { "threads" } else { "pages" }, .{}, { id => Msg.Past(.Threads(id == "threads")) })
+        }
+        kit.row(mut v, cx, "history-search-row", .{ px: .Some(.S8), pb: .Some(.S2) }) { mut v =>
+            let escape: Option<Msg> = if s.past.field.text.is_empty() { .None } else { .Some(.Past(.NoSearch)) }
+            kit.search_field(mut v, cx, HISTORY_FIELD, s.past.field, if threads { "Search threads" } else { "Search history" }, Msg.WrotePast, .Past(.NoSearch), move escape)
+        }
+        if threads { return }
+        if rows == 0 {
+            kit.col(mut v, cx, "history-state-box", .{ px: .Some(.S8) }) { mut v => s.draw_no_history(cx, mut v) }
+            return
+        }
+        let ids = s.past.rows.map(|h: hub.HistoryRow| -> u64 { h.url.hash() })
+        // A new search, and a tab made anew, begin at the newest.
+        kit.list_late(mut v, cx, "history-list-${s.past.tab}-${s.past.sought.hash()}", rows, kit.List { rev: ids.hash(), row_h: 32.0, reveal: s.past.at(s.past.seen) }, .Past(.More), |i: u64| -> u64 { ids[i] }) { mut v, i =>
+            kit.part(mut v, cx, "history-row-${s.past.day(s.past.rows[i].visited_at_ms)}-$i", s.history_line(i))
+        }
+        if s.past.refused is .Some(_) && !s.past.waiting {
+            kit.row(mut v, cx, "history-more", .{ py: .Some(.S1_5), gap: .S2, justify: .Center }) { mut v =>
+                kit.quiet_line(mut v, cx, "history-more-failed", "Older pages could not be read")
+                kit.button(mut v, cx, "history-more-btn", "Try again", .{ variant: .Ghost }, .Past(.More))
+            }
+        }
+    }
+}
+
+fn Browser.draw_no_history(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if s.past.refused is .Some(why) {
+        kit.failed(mut v, cx, "history-failed", "History could not be read", if why.is_empty() { "The browser did not answer." } else { why.clone() }) { mut v => }
+    } else if !s.past.heard {
+        kit.loading_lines(mut v, cx, "history-loading", 4)
+    } else if s.past_gone.any(|g: PastGone| -> bool { g.undo.is_empty() }) {
+        kit.quiet_line(mut v, cx, "history-deleting", "Deleting…")
+    } else if s.past.sought.is_empty() {
+        kit.empty(mut v, cx, "history-empty", .File, "No history yet", "Pages this browser visits show up here.") { mut v => }
+    } else {
+        kit.empty(mut v, cx, "history-empty", .File, "Nothing matches", "No page matches \"${s.past.sought}\".") { mut v => }
+    }
+}
+
+fn Browser.draw_history_menus(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if cx.open(HISTORY_MENU) is .Some(url) {
+        kit.menu(mut v, cx, HISTORY_MENU, "Page", .Pointer) { mut v =>
+            kit.menu_item(mut v, cx, "open-new", "Open in new tab", .{ icon: .Some(.Plus) }, .Past(.Open(url.clone(), .Behind)))
+            kit.menu_item(mut v, cx, "copy", "Copy address", .{ icon: .Some(.Copy) }, .Past(.Copy(url.clone())))
+            kit.menu_item(mut v, cx, "delete", "Delete from history", .{ icon: .Some(.Trash), danger: true }, .Past(.Delete(url.clone())))
+        }
+    }
+}

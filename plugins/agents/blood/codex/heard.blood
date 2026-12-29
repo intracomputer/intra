@@ -1,0 +1,111 @@
+/// What the app-server says, each word to the step it is for.
+namespace codex
+
+fn Session.notified(mut s: Session, method: str, said: std.json.Value) {
+    match method {
+        "turn/started" => s.turn_started(said),
+        "turn/completed" => s.turn_completed(said),
+        "item/started" => s.item_started(said),
+        "item/completed" => s.item_completed(said),
+        "item/agentMessage/delta" => s.delta(said, .Answer, ""),
+        "item/plan/delta" => s.delta(said, .Plan, ""),
+        "item/reasoning/summaryTextDelta" => s.delta(said, .Summary, "summaryIndex"),
+        "item/reasoning/textDelta" => s.delta(said, .Thought, "contentIndex"),
+        "item/commandExecution/outputDelta" => {
+            let .Some(t) = s.said_turn(said) else { return }
+            let thread_id = s.turns[t].input.thread_id.clone()
+            let item_id = contracts.provider_item_id("turn-item", DRIVER, text_in(said, "itemId") ?? "")
+            s.tell(.CommandOutputDelta { driver: DRIVER, thread_id, item_id, chunk: text_in(said, "delta") ?? "", replace: .None })
+        },
+        "turn/plan/updated" => s.steps_updated(said),
+        "thread/tokenUsage/updated" => s.tokens_counted(said),
+        "thread/settings/updated" => {
+            let thread = s.thread_at(text_in(said, "threadId") ?? "")
+            let settings = in_it(said, "threadSettings")
+            s.threads[thread].model = text_in(settings, "model")
+            s.agent_runs_on(text_in(said, "threadId") ?? "", text_in(settings, "model") ?? "", said_in(settings, "effort"), said_in(settings, "serviceTier"))
+        },
+        "model/rerouted" => {
+            let thread = s.thread_at(text_in(said, "threadId") ?? "")
+            // Until it is told again, what the thread runs on isn't known.
+            s.threads[thread].model = .None
+            if s.live_turn(said) is .Some(t) { s.turns[t].rerouted = text_in(said, "toModel") }
+            s.agent_runs_on(text_in(said, "threadId") ?? "", text_in(said, "toModel") ?? "", .None, .None)
+        },
+        "error" => s.error_told(said),
+        "mcpServer/startupStatus/updated" => s.server_started(said),
+        "thread/closed" => {
+            let native = text_in(said, "threadId") ?? ""
+            let thread = s.thread_at(native)
+            s.threads[thread].unloading = false
+            s.threads[thread].servers = []
+            s.over.push("closed:$native")
+            s.end_background(native)
+        },
+        "account/login/completed" => {
+            let id = text_in(said, "loginId") ?? ""
+            s.logins.push(id.clone())
+            s.over.push("login:$id")
+        },
+        "hook/completed" => s.hook_completed(said),
+        "item/autoApprovalReview/completed" => {
+            let .Some(t) = s.said_turn(said) else { return }
+            let review = in_it(said, "review")
+            let .Some(item) = text_in(said, "targetItemId") else { return }
+            if text_in(review, "status") == .Some("denied") && said_in(review, "rationale") is .Some(why) { s.turns[t].denials.insert(item, "Auto-review denied this command: $why") }
+        },
+        _ => {},
+    }
+}
+
+fn Session.delta(mut s: Session, said: std.json.Value, stream: Stream, index: str) {
+    let .Some(t) = s.live_turn(said) else { return }
+    let text = text_in(said, "delta") ?? ""
+    if text.is_empty() { return }
+    s.recover(t)
+    s.append(t, text_in(said, "itemId") ?? "", stream, count_in(said, index) ?? 0, text)
+}
+
+fn Session.server_started(mut s: Session, said: std.json.Value) {
+    let .Some(native) = text_in(said, "threadId") else { return }
+    let name = text_in(said, "name") ?? ""
+    let how: contracts.ServerStart = match text_in(said, "status") ?? "" {
+        "ready" => .Started,
+        // An expired sign-in has a name; a missing one only text that says to run the command.
+        "failed" => if text_in(said, "failureReason") == .Some("reauthenticationRequired") || (text_in(said, "error") ?? "").contains("mcp login") { .NeedsSignIn } else { .Failed },
+        _ => return,
+    }
+    let thread = s.thread_at(native)
+    match s.threads[thread].app.clone() {
+        .Some(thread_id) => s.servers.push(ServerNews { thread_id, name, how }),
+        .None => s.threads[thread].starts.push((name, how)),
+    }
+}
+
+/// Which thread of ours one of Codex's is.
+fn Session.belongs(mut s: Session, native: str, app: str) {
+    let thread = s.thread_at(native)
+    s.threads[thread].app = .Some(app.clone())
+    for start in std.mem.replace(mut s.threads[thread].starts, []) { s.servers.push(ServerNews { thread_id: app.clone(), name: start.0.clone(), how: start.1 }) }
+}
+
+/// Ends what still ran after the turns of a thread that is no longer loaded.
+fn Session.end_background(mut s: Session, native: str) {
+    let t: u64 = 0
+    while t < s.turns.len() {
+        if s.turns[t].thread != native || !s.turns[t].settled { t += 1; continue }
+        s.end_left(t)
+    }
+}
+
+/// Ends what a settled turn left running, and forgets it.
+fn Session.end_left(mut s: Session, t: u64) {
+    let now = s.now.clone()
+    for command in s.turns[t].commands.clone() { s.end_command(t, command, .Interrupted, now) }
+    for tool in s.turns[t].tools.clone() { s.tell_tool(t, tool, .Some(.Interrupted), now) }
+    s.stop_drawing(t, now)
+    s.turns[t].commands = []
+    s.turns[t].tools = []
+    s.turns[t].unknown = []
+    s.release(t)
+}

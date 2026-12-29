@@ -1,0 +1,382 @@
+/// A picture seen closer: pinched, scrolled with Command or Control, pressed or by a key, and moved about. One piece for every
+/// place that shows one. What it does is T3 Code's `ZoomableImage.tsx`. Only the drawing moves: a scale and a shift about the
+/// point under the hand, so nothing is laid out for it. Once it rests, what is in sight is read again at its own pixels.
+namespace kit
+
+/// From the whole of it to this much.
+const ZOOM_MOST: f32 = 8.0
+/// What a press goes to, and back from.
+const ZOOM_PRESS: f32 = 2.0
+/// What `+` and `-` do, and how far an arrow goes.
+const ZOOM_KEY: f32 = 1.5
+const ZOOM_ARROW: f32 = 40.0
+/// How much a point of the wheel does.
+const ZOOM_WHEEL: f32 = 0.01
+/// A pointer that moved less than this pressed it.
+const ZOOM_SLOP: f32 = 4.0
+/// How much of a hand's way past an edge it still goes.
+const ZOOM_GIVES: f32 = 0.35
+/// How long it stands still before it is read again.
+const ZOOM_RESTS_MS: f32 = 120.0
+
+/// The room a thing is seen through and how large the whole of it is in there, in points; the pixels it has, and whether it is
+/// sharp without them, and seen through somewhere. `of` tells one from another in the same place, and `web` is the web view it is in.
+@derive(Copy, Eq, Show)
+struct Fits { w: f32, h: f32, wide: f32, tall: f32, across: f32 = 0.0, down: f32 = 0.0, drawn: bool = false, clear: bool = false, of: u64 = 0, web: u32 = 0 }
+
+/// How large it is against the whole of it, and how far its middle is from the room's.
+@derive(Copy, Eq, Show)
+struct Closer { by: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0 }
+
+/// The part of the room that is read again, in whole points of it, for the thing standing as `at`.
+@derive(Copy, Eq)
+struct Sharp { at: Closer, part: ui.Rect }
+
+/// A pointer that holds it, from where, and where it was on its way to; or two fingers, and how much they asked for so far.
+@derive(Copy, Eq)
+enum Grip { None, Hand { x: f32, y: f32, from: Closer, to: Closer, moved: bool, first: bool }, Fingers { by: f32 } }
+
+@derive(Eq)
+enum Zooming { Here(Fits), Point(ui.InputEvent), By(f32), Whole, Press, Pan(f32, f32), Rested(u64) }
+
+@derive(Copy)
+struct Zoomed { id: ui.Id, part: u64, fits: Fits, at: Closer = Closer {}, seen: Closer = Closer {}, secs: f32 = 0.0, grip: Grip = .None, turn: u64 = 0, sharp: Option<Sharp> = .None, was: Option<Sharp> = .None }
+
+/// How far its middle may be from the room's, across and down.
+priv fn Fits.most(f: Fits, by: f32) -> (f32, f32) { (std.f32.max((f.wide * by - f.w) * 0.5, 0.0), std.f32.max((f.tall * by - f.h) * 0.5, 0.0)) }
+
+/// Without a gap at an edge it could fill.
+fn Fits.within(f: Fits, c: Closer) -> Closer {
+    let (x, y) = f.most(c.by)
+    Closer { by: c.by, x: std.num.clamp<f32>(c.x, 0.0 - x, x), y: std.num.clamp<f32>(c.y, 0.0 - y, y) }
+}
+
+/// `by` as large, with what is under the point still under it. The point is measured from the room's middle.
+fn Fits.about(f: Fits, c: Closer, by: f32, x: f32, y: f32) -> Closer {
+    let more = by / c.by
+    f.within(Closer { by, x: x - (x - c.x) * more, y: y - (y - c.y) * more })
+}
+
+priv fn held_to(by: f32) -> f32 { std.num.clamp<f32>(by, 1.0, ZOOM_MOST) }
+
+/// Past its ends it gives less and less.
+fn zoom_gives(by: f32) -> f32 {
+    let end = held_to(by)
+    if by == end { by } else { end * std.f32.pow(by / end, ZOOM_GIVES) }
+}
+
+priv fn past(at: f32, most: f32) -> f32 {
+    let end = std.num.clamp<f32>(at, 0.0 - most, most)
+    end + (at - end) * ZOOM_GIVES
+}
+
+/// What of the room is in sight, in whole points of it: the picture is drawn from there, and a part of a point would be eight.
+fn Fits.sight(f: Fits, c: Closer) -> ui.Rect {
+    let (mx, my) = (f.w * 0.5, f.h * 0.5)
+    let x = std.f32.max((mx + (0.0 - mx - c.x) / c.by).floor(), 0.0)
+    let y = std.f32.max((my + (0.0 - my - c.y) / c.by).floor(), 0.0)
+    let right = std.f32.min((mx + (mx - c.x) / c.by).ceil(), f.w.ceil())
+    let end = std.f32.min((my + (my - c.y) / c.by).ceil(), f.h.ceil())
+    ui.Rect.new(x, y, right - x, end - y)
+}
+
+/// Whether it has more to show than was read for the whole of it.
+priv fn Fits.has_more(f: Fits) -> bool { f.web == 0 && (f.drawn || f.across > f.wide) }
+
+/// `r` of the room in shares of the picture.
+fn Fits.shares(f: Fits, r: ui.Rect) -> ui.Rect { ui.Rect.new((r.x - (f.w - f.wide) * 0.5) / f.wide, (r.y - (f.h - f.tall) * 0.5) / f.tall, r.w / f.wide, r.h / f.tall) }
+
+/// Whether the point, from the middle, is on it.
+priv fn Fits.on(f: Fits, x: f32, y: f32) -> bool { x.abs() <= f.wide * 0.5 && y.abs() <= f.tall * 0.5 }
+
+/// Where the event is, from the room's middle, which is the middle of every box that hears one.
+priv fn from_middle(e: ui.InputEvent) -> (f32, f32) { (e.x - e.rect.w * 0.5, e.y - e.rect.h * 0.5) }
+
+/// The keys it answers, but for those that are letters (`ZOOM_LETTERS`).
+priv fn zoom_key(e: ui.InputEvent) -> Option<Zooming> {
+    let .Key { key, repeat } = e.kind else { return .None }
+    if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .None }
+    match key {
+        .Enter | .Space => if repeat { .None } else { .Some(.Press) }
+        .Left => .Some(.Pan(ZOOM_ARROW, 0.0))
+        .Right => .Some(.Pan(0.0 - ZOOM_ARROW, 0.0))
+        .Up => .Some(.Pan(0.0, ZOOM_ARROW))
+        .Down => .Some(.Pan(0.0, 0.0 - ZOOM_ARROW))
+        _ => .None
+    }
+}
+
+/// A letter comes from the Mac as text, which only what is written in hears: these are bound. Shift makes a plus on some keyboards.
+const ZOOM_LETTERS: [(u32, bool); 6] = [('+', false), ('+', true), ('=', false), ('=', true), ('-', false), ('0', false)]
+
+priv fn zoom_letter(ch: u32) -> Zooming { if ch == '0' { .Whole } else { .By(if ch == '-' { 1.0 / ZOOM_KEY } else { ZOOM_KEY }) } }
+
+/// Whether it moves about by `x` and `y`. What is no wider than its room leaves left and right to whoever turns to the next one.
+priv fn Fits.pans(f: Fits, c: Closer, x: f32, y: f32) -> bool { c.by > 1.0 && (x == 0.0 || f.most(c.by).0 > 0.0) && (x != 0.0 || y != 0.0) }
+
+/// What the event asks of it, or nothing. `held`: a hand has it. A pointer that only passes over it asks nothing.
+priv fn asks_of(f: Fits, c: Closer, held: bool, move e: ui.InputEvent) -> Option<Zooming> {
+    if f.wide > 0.0 && zoom_key(e) is .Some(z) {
+        if z is .Pan(x, y) && !f.pans(c, x, y) { return .None }
+        return .Some(move z)
+    }
+    let (x, y) = from_middle(e)
+    let ours = f.wide > 0.0 && match e.kind {
+        .Down { button, .. } => button == .Left && (c.by > 1.0 || f.on(x, y))
+        .Move => held
+        // One that comes before the next draw finds `held` as it was: a quick press.
+        .Up { .. } | .Cancel => true
+        _ => false
+    }
+    if ours { .Some(.Point(move e)) } else { .None }
+}
+
+/// It goes to `to`, over `secs` seconds.
+priv fn Zoomed.go(mut z: Zoomed, to: Closer, secs: f32) { z.at = to; z.secs = secs }
+
+fn Zoomed.does(mut z: Zoomed, what: Zooming) {
+    let f = z.fits
+    match what {
+        .Here(_) | .Rested(_) => ()
+        .Whole => z.go(Closer {}, 0.0)
+        .By(by) => z.go(f.about(z.at, held_to(z.at.by * by), 0.0, 0.0), 0.0)
+        .Press => z.go(if z.at.by > 1.0 { Closer {} } else { f.about(z.at, ZOOM_PRESS, 0.0, 0.0) }, 0.0)
+        .Pan(x, y) => z.go(f.within(Closer { by: z.at.by, x: z.at.x + x, y: z.at.y + y }), 0.0)
+        .Point(e) => z.point(e)
+    }
+}
+
+priv fn Zoomed.point(mut z: Zoomed, e: ui.InputEvent) {
+    let f = z.fits
+    let (x, y) = from_middle(e)
+    match e.kind {
+        // A hand takes it from where it is drawn, on its way too.
+        .Down { clicks, .. } => {
+            let to = z.at
+            z.go(z.seen, 0.0)
+            z.grip = .Hand { x, y, from: z.at, to, moved: false, first: clicks == 1 }
+        }
+        .Move => if z.grip is .Hand { x: x0, y: y0, from, to, moved, first } {
+            let (dx, dy) = (x - x0, y - y0)
+            z.grip = .Hand { x: x0, y: y0, from, to, moved: moved || dx.abs() > ZOOM_SLOP || dy.abs() > ZOOM_SLOP, first }
+            if from.by <= 1.0 { return }
+            let (mx, my) = f.most(from.by)
+            z.go(Closer { by: from.by, x: past(from.x + dx, mx), y: past(from.y + dy, my) }, 0.0)
+        }
+        .Up { .. } => {
+            let next = f.within(z.at)
+            // The second press of two leaves it on its way.
+            if z.grip is .Hand { to, moved: false, first, .. } { next = if !first { to } else if to.by > 1.0 { Closer {} } else { f.about(z.at, ZOOM_PRESS, x, y) } }
+            z.grip = .None
+            z.go(next, MOVE)
+        }
+        .Cancel => { z.grip = .None; z.go(f.within(z.at), MOVE) }
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd || e.mods.ctrl {
+                z.go(f.about(z.seen, held_to(z.seen.by * (0.0 - dy * ZOOM_WHEEL).exp()), x, y), 0.0)
+            } else { z.go(f.within(Closer { by: z.seen.by, x: z.seen.x - dx, y: z.seen.y - dy }), 0.0) }
+            // Several may come before the next frame.
+            z.seen = z.at
+        }
+        .Pinch { by, phase } => {
+            let asked = if z.grip is .Fingers { by: b } { b } else { z.go(z.seen, 0.0); z.at.by }
+            asked = std.f32.max(asked * (1.0 + by), 0.1)
+            if phase == .Ended || phase == .Cancelled || phase == .None {
+                z.grip = .None
+                z.go(f.about(z.at, held_to(asked), x, y), MOVE)
+            } else {
+                z.grip = .Fingers { by: asked }
+                z.go(f.about(z.at, zoom_gives(asked), x, y), 0.0)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// It stands still since the turn `n`: what is in sight is read again, if there is more to see.
+fn Zoomed.rested(mut z: Zoomed, n: u64) -> bool {
+    if n != z.turn || !(z.grip is .None) { return false }
+    let next: Option<Sharp> = if z.at.by > 1.0 && z.fits.has_more() { .Some(Sharp { at: z.at, part: z.fits.sight(z.at) }) } else { .None }
+    if next == z.sharp { return false }
+    z.was = z.sharp
+    z.sharp = next
+    true
+}
+
+/// How thing `id` stands; the whole of it in a room it was not in before.
+fn Kept.zoomed(k: Kept, id: ui.Id, f: Fits) -> Option<Zoomed> {
+    for z in k.zooms { if z.id == id && z.fits == f { return .Some(z) } }
+    .None
+}
+
+/// A hand or a key on thing `id`. The number of this turn, and how many milliseconds after it the thing has rested.
+fn Kept.zoom(mut k: Kept, a: Act) -> Option<(u64, i64)> {
+    let .Zoom(what) = a.to else { return .None }
+    let bump = false
+    let wait: Option<(u64, i64)> = .None
+    for z in mut k.zooms {
+        if z.id.bits != a.id { continue }
+        if what is .Rested(n) { bump = z.rested(n); continue }
+        z.does(what)
+        z.turn += 1
+        bump = true
+        if z.grip is .None { wait = .Some((z.turn, (ZOOM_RESTS_MS + z.secs * 1000.0).to_i64())) }
+    }
+    if bump { k.bump(a.part) }
+    wait
+}
+
+/// After layout: the things in sight, and where each is drawn. One that went, or has another room, starts whole again.
+fn Kept.take_zooms<Msg>(mut k: Kept, scene: ui.Scene<Ev<Msg>>) {
+    let now: Vec<Zoomed> = []
+    if scene.routing.current is .Some(block) {
+        for m in scene.bindings[block].msgs {
+            if m is .Keep(a) && a.to is .Zoom(.Here(fits)) {
+                let id = ui.Id { bits: a.id }
+                let z = Zoomed { id, part: a.part, fits }
+                if k.zoomed(id, fits) is .Some(old) { z = Zoomed { part: a.part, ..old } }
+                z.seen = if scene.pose_of(id.child("moved")) is .Some(p) { Closer { by: p.wide, x: p.x, y: p.y } } else { z.at }
+                now.push(move z)
+            }
+        }
+    }
+    k.zooms = move now
+}
+
+/// How a picture that can be seen closer stands. `keys`: the window's keys are for it, as in a sheet; elsewhere it answers them
+/// while it has the keyboard.
+@derive(Copy)
+pub struct Zoom { pub w: f32, pub h: f32, pub keys: bool = false }
+
+/// A still or a drawing, whole in its room until it is zoomed, and never larger than its own points unless it is drawn. Another `src`
+/// under the same `key` is the next picture: it starts whole, and has the keyboard if the one before had it.
+pub fn zoom<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, src: str, label: str, z: Zoom) {
+    let whole = Wanted { src: src.clone(), w: z.w, h: z.h, fit: .Own }
+    let of = whole.id()
+    let at = if src.is_empty() { (ui.Picture.Failed, ui.ImageId.none()) } else { hang(mut v, cx, move whole) }
+    // Until it is read the small copy stands where it will, and takes a hand as it does.
+    let small: Option<(ui.Picture, ui.ImageId)> = if at.0 == .Coming { cx.kept.small(src) } else { .None }
+    if small is .Some(s) { at = s }
+    let f = Fits { w: z.w, h: z.h, of, ..Fits.of(at.0, z) }
+    let id = v.scope_id().child("$key-room")
+    let c = cx.kept.zoomed(id, f)
+    let stands = if c is .Some(c) { c.at } else { Closer {} }
+    let clip = v.style(ui.Style { clip_children: true, radius: cx.theme.radius(.Xl) })
+    let room = v.open_stack("$key-room", ui.Box { style: clip, w: .Fixed { pt: f.w }, h: .Fixed { pt: f.h } })
+    if f.wide > 0.0 {
+        if z.keys { zoom_keys(mut v, cx, id, f, stands) }
+        let moved = zoom_moved(mut v, c)
+        let sharp = sharp_of(mut v, cx, src, f, c)
+        // One sees two over each other through a picture that is clear somewhere.
+        if !(f.clear && sharp is .Some(_)) { still_in(mut v, small is .Some(_), f, at.1) }
+        if sharp is .Some((image, part)) {
+            let g = v.open_col("sharp-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: part.x, top: part.y, right: 0.0, bottom: 0.0 } })
+            v.image("sharp", ui.Size { w: part.w, h: part.h }, image)
+            v.decorative()
+            v.end(move g)
+        }
+        v.end(move moved)
+    } else {
+        // A page of a PDF is there in a moment, and is no file to wait for.
+        let words = if src.is_empty() { "No image" } else if at.0 == .Failed || cx.kept.unread(src) { "Image unavailable" } else if src.starts_with("data:") { "" } else { "Opening…" }
+        row(mut v, cx, "$key-none", .{ w: .Pt(z.w), h: .Pt(z.h), align: .Center, justify: .Center }) { mut v =>
+            v.name("$key-none", .Image, label, 0)
+            if !words.is_empty() { text(mut v, cx, "$key-words", words, .{ type: .Small, ink: .MutedForeground }) }
+        }
+    }
+    // What takes the hand lies over it, no larger than the picture until it is zoomed.
+    let over = v.open_col("hand-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center })
+    zoom_hand(mut v, cx, id, key, label, f, c)
+    v.end(move over)
+    v.end(move room)
+    zoom_wheel(mut v, cx, id, f, stands)
+}
+
+/// The picture whole in its room. The large one was read with the room around it, the small copy without.
+priv fn still_in<Msg>(mut v: ui.View<Ev<Msg>>, small: bool, f: Fits, image: ui.ImageId) {
+    if !small { v.image("still", ui.Size { w: f.w, h: f.h }, image); v.decorative(); return }
+    let g = v.open_col("still-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center })
+    v.image("still", ui.Size { w: f.wide, h: f.tall }, image)
+    v.decorative()
+    v.end(move g)
+}
+
+/// How large the picture is in its room; nothing while it is not here.
+priv fn Fits.of(p: ui.Picture, z: Zoom) -> Fits {
+    let .Here { w: across, h: down, drawn, clear } = p else { return Fits { w: z.w, h: z.h, wide: 0.0, tall: 0.0 } }
+    let (nw, nh) = (across.to_f32(), down.to_f32())
+    let fit = std.f32.min(z.w / nw, z.h / nh)
+    let by = if drawn { fit } else { std.f32.min(fit, 1.0) }
+    Fits { w: z.w, h: z.h, wide: nw * by, tall: nh * by, across: nw, down: nh, drawn, clear }
+}
+
+/// What was read of the part in sight, or the one before it until it is there.
+priv fn sharp_of<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, src: str, f: Fits, c: Option<Zoomed>) -> Option<(ui.ImageId, ui.Rect)> {
+    let .Some(z) = c else { return .None }
+    for s in [z.sharp, z.was] {
+        let .Some(s) = s else { continue }
+        if f.clear && s.at != z.at { continue }
+        let got = hang(mut v, cx, Wanted { src: src.clone(), w: s.part.w * s.at.by, h: s.part.h * s.at.by, fit: .Part(f.shares(s.part)), passing: true })
+        if got.0 is .Here { .. } { return .Some((got.1, s.part)) }
+    }
+    .None
+}
+
+/// Opens the box that moves.
+priv fn zoom_moved<Msg>(mut v: ui.View<Ev<Msg>>, c: Option<Zoomed>) -> ui.Group {
+    let (at, secs): (Closer, f32) = if c is .Some(z) { (z.at, z.secs) } else { (Closer {}, 0.0) }
+    let g = v.open_stack("moved", ui.Box { w: .Fill, h: .Fill })
+    v.name("moved", .Group, "", 0)
+    let _ = v.moves(ui.Moves { at: ui.Pose { x: at.x, y: at.y, wide: at.by, tall: at.by }, over: over(secs, .Settle) })
+    g
+}
+
+/// What takes the hand and the keyboard for the thing `id`, and tells of it.
+priv fn zoom_hand<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, id: ui.Id, key: str, label: str, f: Fits, c: Option<Zoomed>) {
+    v.msgs.push(cx.keep(id, .Zoom(.Here(f))))
+    let at = if c is .Some(z) { z.at } else { Closer {} }
+    let held = c is .Some(z) && z.grip is .Hand { .. }
+    let closer = at.by > 1.0
+    let style = v.style(ui.Style { cursor: if !closer { .ZoomIn } else if held { .Grabbing } else { .Grab } })
+    v.col("hand", ui.Box { style, w: .Fixed { pt: if closer { f.w } else { f.wide } }, h: .Fixed { pt: if closer { f.h } else { f.tall } } }) { mut v =>
+        // A reader hears how large it is, and so do the stories.
+        if f.wide > 0.0 { v.name(key, .Image, if at.by == 1.0 { label.clone() } else { "$label, ${(at.by * 100.0).round().to_u64()}% zoom" }, ui.engine.NAME_FOCUSABLE) }
+    }
+    v.on_input(.{ press: true, moves: false, leave: false, keys: .Held, lifts: false, focus: false }, { move e: ui.InputEvent => zoom_answer(cx, id, f, at, held, move e) })
+    zoom_wheel(mut v, cx, id, f, at)
+    if f.wide > 0.0 { for l in ZOOM_LETTERS { v.on_key(.Char { ch: l.0 }, ui.Mods { shift: l.1 }, cx.keep(id, .Zoom(zoom_letter(l.0)))) } }
+}
+
+/// A diagram in all the room it is given, which can be seen closer like a picture. The page that draws it moves it, as `Stage.webs`
+/// says, so it is as sharp at any size.
+fn zoom_diagram<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, is: Web) {
+    let id = v.scope_id().child("$key-room")
+    let room = v.open_stack("$key-room", ui.Box { w: .Fill, h: .Fill })
+    let web_id = v.scope_id().child(key)
+    let (w, h) = (room_w(mut v, cx, key), room_h(mut v, cx, web_id))
+    web(mut v, cx, key, is, .Fill)
+    let f = Fits { w, h, wide: w, tall: h, drawn: true, of: is.html.hash(), web: web_slot(web_id.bits) }
+    let c = cx.kept.zoomed(id, f)
+    let moved = zoom_moved(mut v, c)
+    v.end(move moved)
+    if w > 0.0 && h > 0.0 { zoom_hand(mut v, cx, id, "$key-closer", "Diagram", f, c) }
+    v.end(move room)
+}
+
+priv fn zoom_answer<Msg>(cx: Cx, id: ui.Id, f: Fits, at: Closer, held: bool, move e: ui.InputEvent) -> ui.Reply<Ev<Msg>> {
+    if asks_of(f, at, held, move e) is .Some(z) { .Send(cx.keep(id, .Zoom(z))) } else { .Pass }
+}
+
+/// The wheel over it moves what is larger than its room, and with Command, or two fingers that pinch, makes it larger.
+fn zoom_turns(f: Fits, at: Closer) -> Option<ui.Turns> { if f.wide <= 0.0 { .None } else if at.by > 1.0 { .Some(.All) } else { .Some(.Zooms) } }
+
+priv fn zoom_wheel<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, id: ui.Id, f: Fits, at: Closer) {
+    if zoom_turns(f, at) is .Some(turns) { v.on_wheel(turns, { move e => cx.keep(id, .Zoom(.Point(move e))) }) }
+}
+
+/// The same keys for the whole window. Enter and Space press what has the keyboard.
+priv fn zoom_keys<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, id: ui.Id, f: Fits, at: Closer) {
+    for l in ZOOM_LETTERS { v.key(.Char { ch: l.0 }, ui.Mods { shift: l.1 }, cx.keep(id, .Zoom(zoom_letter(l.0)))) }
+    let ways: [(ui.KeyIn, f32, f32); 4] = [(.Left, ZOOM_ARROW, 0.0), (.Right, 0.0 - ZOOM_ARROW, 0.0), (.Up, 0.0, ZOOM_ARROW), (.Down, 0.0, 0.0 - ZOOM_ARROW)]
+    for w in ways { if f.pans(at, w.1, w.2) { v.key(w.0, ui.Mods {}, cx.keep(id, .Zoom(.Pan(w.1, w.2)))) } }
+}

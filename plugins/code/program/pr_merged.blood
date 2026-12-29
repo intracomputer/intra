@@ -1,0 +1,97 @@
+/// Which chats have nothing left to do: what they linked and the pull request of their own worktree's branch are over,
+/// asked in one request, and so is every other change of their list.
+namespace program
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ChatPulls { thread_id: str, cwd: str, urls: Vec<str> = [] }
+
+@derive(std.Json)
+struct ChatsAsked { chats: Vec<ChatPulls> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct MergedChat { thread_id: str, at: str }
+
+@derive(std.Json)
+struct MergedChats { merged: Vec<MergedChat> }
+
+@derive(std.Json)
+struct Head { branch: Option<str>, worktree: bool }
+
+/// One pull request, or a branch's last one, that a chat has. `linked`: since when.
+struct ChatPull { chat: str, repository: str, number: Option<u64>, branch: str, linked: str }
+
+const MOST_CHATS: u64 = 50
+
+const END: str = "state mergedAt headRepository { nameWithOwner }"
+
+/// `wanted`: the fields to have of it.
+fn ChatPull.query(one: ChatPull, at: u64, wanted: str) -> str {
+    let parts = one.repository.split("/")
+    let pull = if one.number is .Some(n) { "byNumber: pullRequest(number: $n) { $wanted }" } else { "ofBranch: pullRequests(headRefName: ${std.json.encode(one.branch)}, last: 1) { nodes { $wanted } }" }
+    "pr$at: repository(owner: ${std.json.encode(parts[0])}, name: ${std.json.encode(parts[1])}) { $pull }"
+}
+
+fn chat_pulls(chat: ChatPulls) -> Vec<ChatPull> needs { intra.Hub } fails { intra.Refusal } {
+    let all: Vec<ChatPull> = []
+    for url in chat.urls { if repository_in(url) is .Some(repository) && number_in(url) is .Some(n) { all.push(ChatPull { chat: chat.thread_id.clone(), repository, number: .Some(n), branch: "", linked: "" }) } }
+    let repository = repository_at(chat.cwd)
+    for link in links_of(chat.thread_id)?.prs {
+        let from = if link.repository.is_empty() { repository.clone() } else { link.repository.clone() }
+        if link.number > 0 && !from.is_empty() { all.push(ChatPull { chat: chat.thread_id.clone(), repository: from, number: .Some(link.number.to_u64()), branch: "", linked: link.at.clone() }) }
+    }
+    // A chat whose folder is gone or is no repository has only what it linked.
+    if repository.is_empty() { return all }
+    // The branch of a shared folder is nobody's own.
+    let head = ask<Folder, Head>("git.head", Folder { cwd: chat.cwd.clone() }) catch { intra.Refusal { .. } => return all }
+    if head.worktree && head.branch is .Some(branch) { all.push(ChatPull { chat: chat.thread_id.clone(), repository, number: .None, branch: branch.clone(), linked: "" }) }
+    all
+}
+
+/// How it ended; None for one that isn't there, or a stranger's branch of the same name.
+fn ChatPull.end_in(one: ChatPull, node: Option<GhNode>) -> Option<GhEnd> {
+    let .Some(there) = node else { return .None }
+    if one.number is .Some(_) { return there.by_number.clone() }
+    let .Some(list) = there.of_branch else { return .None }
+    for found in list.nodes {
+        if found is .Some(end) && end.head_repository is .Some(from) && std.text.lower(from.name_with_owner) == std.text.lower(one.repository) { return .Some(end.clone()) }
+    }
+    .None
+}
+
+fn pr_merged(call: intra.Call, home: str) -> str needs { intra.Hub, std.sys.Process } fails { intra.Refusal } {
+    let chats = intra.input<ChatsAsked>(call)?.chats
+    if chats.len() > MOST_CHATS { fail intra.bad_input("chats: $MOST_CHATS at most") }
+    let pulls: Vec<ChatPull> = []
+    for chat in chats { for one in chat_pulls(chat)? { pulls.push(one.clone()) } }
+    if pulls.is_empty() { return std.json.encode(MergedChats { merged: [] }) }
+    let parts: Vec<str> = []
+    for at in 0..pulls.len() { parts.push(pulls[at].query(at, END)) }
+    // With no account on this Mac there is nothing to know.
+    let .Ok(answer) = gh_graph(home, "query { ${std.text.join(parts, " ")} }")? else { return std.json.encode(MergedChats { merged: [] }) }
+    if answer.errors.any({ e => given(e.r#type) == "RATE_LIMITED" }) { fail broke("gh api graphql: over GitHub's limit for now") }
+    let merged: Vec<MergedChat> = []
+    for chat in chats {
+        let last = ""
+        let open = false
+        for at in 0..pulls.len() {
+            if pulls[at].chat != chat.thread_id { continue }
+            let end = pulls[at].end_in(node_in(answer, "pr$at"))
+            if end is .None {
+                // One it linked that can't be read may still be open.
+                if pulls[at].number is .Some(_) { open = true }
+                continue
+            }
+            let .Some(how) = end else { continue }
+            if how.state == "OPEN" { open = true }
+            // Linked when it was merged already, it is what the chat is about, not what it waits for.
+            if how.merged_at is .Some(when) && when > last && when > pulls[at].linked { last = when.clone() }
+        }
+        if open || last.is_empty() { continue }
+        // What it did elsewhere may still wait, which only its whole list says: as it is now, else as it was last known.
+        let links = brought_up(chat.thread_id, home) catch { intra.Refusal { .. } => links_of(chat.thread_id)? }
+        if !links.is_open() { merged.push(MergedChat { thread_id: chat.thread_id.clone(), at: last }) }
+    }
+    std.json.encode(MergedChats { merged })
+}

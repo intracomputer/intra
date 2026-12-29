@@ -1,0 +1,190 @@
+/// How a thread's policy and model become the CLI's flags.
+namespace claude
+
+/// A model choice as the CLI takes it.
+@derive(std.Eq)
+struct Choice {
+    model: str,
+    effort: Option<str>,
+    thinking: Option<bool>,
+    fast: Option<bool>,
+    ultracode: Option<bool>,
+    /// "ultrathink" is a word in the prompt, not a level.
+    ultrathink: bool,
+}
+
+fn option_text(selection: contracts.ModelSelection, id: str) -> Option<str> {
+    if selection.options is .Some(options) {
+        for option in options { if option.id == id && option.value is .Text(text) { return .Some(text.clone()) } }
+    }
+    .None
+}
+fn option_flag(selection: contracts.ModelSelection, id: str) -> Option<bool> {
+    if selection.options is .Some(options) {
+        for option in options { if option.id == id && option.value is .Flag(on) { return .Some(on) } }
+    }
+    .None
+}
+
+/// A model we don't know goes to the CLI as it was asked for.
+fn Catalog.choice(c: Catalog, selection: contracts.ModelSelection) -> Choice {
+    let asked = option_text(selection, "effort") ?? ""
+    let .Some(rule) = c.rule(selection.model) else {
+        return Choice {
+            model: selection.model.clone(),
+            effort: if asked.is_empty() || asked == "ultrathink" { .None } else { .Some(asked) },
+            thinking: option_flag(selection, "thinking"),
+            fast: .None,
+            ultracode: .None,
+            ultrathink: false,
+        }
+    }
+    let level = if rule.levels.contains(asked) { asked.clone() } else { rule.level.clone() }
+    Choice {
+        model: if rule.size(selection) is .Some(size) { "${rule.slug}${size.suffix}" } else { rule.slug.clone() },
+        effort: rule.word(level),
+        thinking: if rule.thinks { option_flag(selection, "thinking") } else { .None },
+        fast: if rule.fast { .Some(option_flag(selection, "fastMode") ?? false) } else { .None },
+        ultracode: if rule.levels.contains("ultracode") { .Some(option_flag(selection, "ultracode") ?? (level == "ultracode")) } else { .None },
+        ultrathink: level == "ultrathink",
+    }
+}
+
+/// What the CLI calls a level.
+fn ModelRule.word(rule: ModelRule, level: str) -> Option<str> {
+    for one in rule.words { if one.level == level { return one.word.clone() } }
+    match level {
+        "" | "ultrathink" => .None,
+        "ultracode" => .Some("xhigh"),
+        other => .Some(other.clone()),
+    }
+}
+
+/// The window asked for, or the model's own; none when it has but one.
+fn ModelRule.size(rule: ModelRule, selection: contracts.ModelSelection) -> Option<WindowSize> {
+    let asked = option_text(selection, "contextWindow") ?? ""
+    for one in rule.windows { if one.id == asked { return .Some(one.clone()) } }
+    for one in rule.windows { if one.is_default { return .Some(one.clone()) } }
+    .None
+}
+
+/// How many tokens the model reads at once.
+fn Catalog.window(c: Catalog, selection: contracts.ModelSelection) -> Option<u64> {
+    let .Some(rule) = c.rule(selection.model) else { return .None }
+    if rule.size(selection) is .Some(size) { size.tokens } else { rule.window }
+}
+
+/// Thinking needs a new process, and so does dropping a level.
+fn applies_live(live: Choice, next: Choice) -> bool {
+    live.thinking == next.thinking && (next.effort.is_some() || live.effort.is_none())
+}
+
+fn approval_word(policy: contracts.AdapterRuntimePolicy) -> Option<str> {
+    if policy.approval_policy is .Some(any) { try { std.json.Value.parse(any.text)?.as_str() } catch { std.json.Bad { .. } => .None } } else { .None }
+}
+
+fn sandbox_kind(policy: contracts.AdapterRuntimePolicy) -> str {
+    if policy.sandbox_policy is .Some(any) { try { text_or(std.json.Value.parse(any.text)?, "type") } catch { std.json.Bad { .. } => "" } } else { "" }
+}
+fn reads_anywhere(policy: contracts.AdapterRuntimePolicy) -> bool {
+    if policy.sandbox_policy is .Some(any) {
+        try { text_under(std.json.Value.parse(any.text)?, "access", "type") == .Some("fullAccess") } catch { std.json.Bad { .. } => false }
+    } else { false }
+}
+
+fn permission_mode(policy: contracts.AdapterRuntimePolicy) -> str {
+    if policy.interaction_mode is .Plan { return "plan" }
+    let sandbox = sandbox_kind(policy)
+    if approval_word(policy) is .Some(word) {
+        if word != "never" { return "default" }
+        return match sandbox {
+            "readOnly" => "dontAsk",
+            "dangerFullAccess" | "externalSandbox" => "bypassPermissions",
+            _ => match policy.runtime_mode {
+                .ApprovalRequired => "dontAsk",
+                .AutoAcceptEdits => "acceptEdits",
+                .Auto => "bypassPermissions",
+                .FullAccess => "bypassPermissions",
+            },
+        }
+    }
+    if sandbox == "readOnly" { return "dontAsk" }
+    if sandbox == "dangerFullAccess" { return if policy.runtime_mode is .ApprovalRequired { "default" } else { "bypassPermissions" } }
+    match policy.runtime_mode {
+        .ApprovalRequired => "default",
+        .AutoAcceptEdits => "acceptEdits",
+        .Auto => "auto",
+        .FullAccess => "bypassPermissions",
+    }
+}
+
+/// Whether the CLI asks us before it uses a tool.
+fn asks_us(policy: contracts.AdapterRuntimePolicy, mode: str) -> bool {
+    if mode == "plan" || mode == "auto" { return true }
+    if approval_word(policy) is .Some(word) { return word != "never" }
+    policy.runtime_mode is .ApprovalRequired || policy.runtime_mode is .AutoAcceptEdits
+}
+
+fn needs_person(policy: contracts.AdapterRuntimePolicy, mode: str) -> bool { asks_us(policy, mode) || mode == "bypassPermissions" }
+
+/// A flag and its value as one word: a value may start with a dash.
+fn flag(mut args: Vec<str>, name: str, value: str) { args.push("--$name=$value") }
+
+/// The CLI's arguments. Nothing secret is here: any program on the Mac can read them.
+fn arguments(policy: contracts.AdapterRuntimePolicy, choice: Choice, mode: str, native_thread: str, resume: bool, fork_of: Option<str>, back_to: Option<str>, folders: Vec<str>, has_server: bool, skills_off: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
+    let thinks = choice.thinking != .Some(false)
+    if thinks { flag(mut args, "thinking", "adaptive"); flag(mut args, "thinking-display", "summarized") }
+    if choice.effort is .Some(effort) { flag(mut args, "effort", effort) }
+    flag(mut args, "model", choice.model)
+    flag(mut args, "permission-prompt-tool", "stdio")
+    if fork_of is .Some(source) { flag(mut args, "resume", source); args.push("--fork-session") } else if resume { flag(mut args, "resume", native_thread) }
+    let read_only = sandbox_kind(policy) == "readOnly"
+    let allowed: Vec<str> = []
+    if read_only && reads_anywhere(policy) { allowed.push("Read,Glob,Grep") }
+    if has_server && !read_only { allowed.push("mcp__intra__*") }
+    if !allowed.is_empty() { flag(mut args, "allowedTools", std.text.join(allowed, ",")) }
+    flag(mut args, "tools", if read_only { "Read,Glob,Grep" } else { "default" })
+    flag(mut args, "permission-mode", mode)
+    if mode == "bypassPermissions" { args.push("--allow-dangerously-skip-permissions") }
+    args.push("--include-partial-messages")
+    for folder in folders { flag(mut args, "add-dir", folder) }
+    if back_to is .Some(at) { flag(mut args, "resume-session-at", at) }
+    if !resume || fork_of.is_some() { flag(mut args, "session-id", native_thread) }
+    let settings = Obj {}
+    if choice.thinking is .Some(on) { settings.flag("alwaysThinkingEnabled", on) }
+    if choice.fast is .Some(on) { settings.flag("fastMode", on) }
+    if choice.ultracode is .Some(on) { settings.flag("ultracode", on) }
+    if thinks { settings.flag("showThinkingSummaries", true) }
+    if !skills_off.is_empty() {
+        let off = Obj {}
+        for name in skills_off { off.text(name, "off") }
+        settings.raw("skillOverrides", off.done())
+    }
+    flag(mut args, "settings", settings.done())
+    args
+}
+
+fn home_or(folder: Option<str>) -> str needs { contracts.Environment } { folder.clone() ?? (contracts.Environment.var("HOME") ?? "/") }
+
+/// What the CLI is not to have of ours: the folder of another account, and what a Claude session the
+/// app was started from left, with which the CLI would act as a part of that one.
+priv const STAYS_OUT: str = " NODE_OPTIONS DEBUG ELECTRON_RUN_AS_NODE CLAUDE_CONFIG_DIR CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_HOST_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXECPATH CLAUDE_CODE_DESKTOP_APP_VERSION CLAUDE_EFFORT CLAUDE_PID "
+
+/// The CLI's whole environment: ours, with what makes it speak to us, and the chat `intra` in its shell speaks for.
+fn environment(folder: Option<str>, resume: bool, thread_id: str) -> Vec<str> needs { contracts.Environment } {
+    let set: Map<str, str> = Map.new()
+    for pair in contracts.Environment.all() {
+        let (name, value) = pair
+        if !STAYS_OUT.contains(" $name ") { set.insert(name.clone(), value.clone()) }
+    }
+    set.insert("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")
+    set.insert("CLAUDE_AGENT_SDK_VERSION", "0.3.321")
+    set.insert("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1")
+    if resume && !set.contains("MCP_CONNECTION_NONBLOCKING") { set.insert("MCP_CONNECTION_NONBLOCKING", "0") }
+    if !thread_id.is_empty() { set.insert("INTRA_MCP_THREAD", thread_id.clone()) }
+    if folder is .Some(path) { set.insert("CLAUDE_CONFIG_DIR", path.clone()) }
+    let all: Vec<str> = []
+    set.for_each { name, value => all.push("$name=$value") }
+    all
+}

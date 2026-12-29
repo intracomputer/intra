@@ -1,0 +1,113 @@
+/// How a hub starts and ends on its folder: one hub for each, and an address file only while it serves.
+namespace parts
+
+pub struct NoStart { pub cause: str, pub running: bool = false }
+
+pub bundle Starts = { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process }
+
+/// Takes the root, reads the contract and listens on `listen`; or serves the socket `handed` over, on the same address.
+/// Answers what this hub was started with, its own sets, the root's lock and its socket.
+pub fn ready(asked: contracts.Setup, listen: str, move handed: Option<std.os.Fd>) -> (contracts.Setup, Vec<contracts.RouteSet>, std.os.Fd, std.os.Fd) needs { Starts } fails { NoStart } {
+    let setup = asked.clone()
+    let lock = locked(setup.root) catch { why => {
+        if move handed is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        fail why
+    } }
+    let ready = try { read_and_listen(mut setup, listen, move handed)? }
+    match move ready {
+        .Ok((own, listener)) => (setup, own, lock, listener),
+        .Err(why) => {
+            unlock(move lock)
+            fail why
+        },
+    }
+}
+
+priv fn locked(root: str) -> std.os.Fd needs { std.sys.Fs } fails { NoStart } {
+    let path = std.path.join(root, "hub.lock")
+    let lock = try {
+        state.make_folder(root)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+    } catch { _ => fail NoStart { cause: "$path can't be written" } }
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        fail NoStart { cause: "another hub is running on this root", running: true }
+    }
+    lock
+}
+
+/// The lock is the open file's, and a program being started may hold that a moment longer: so it is given up first.
+priv fn unlock(move lock: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(lock, .Unlock)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn read_and_listen(mut setup: contracts.Setup, listen: str, move handed: Option<std.os.Fd>) -> (Vec<contracts.RouteSet>, std.os.Fd) needs { Starts } fails { NoStart } {
+    let listener = match move handed { .Some(fd) => fd, .None => listening(listen)? }
+    errdefer std.sys.Net.close_quiet(move listener)
+    if !setup.deliveries.is_empty() {
+        let version = deliver.current_version(setup.deliveries) catch { deliver.Trouble { cause } => fail NoStart { cause } }
+        setup.plugins = std.path.join(version, "plugins")
+        setup.contract = std.path.join(version, "contract/generated")
+    }
+    let own = programs.read_contract(setup.contract) catch { programs.ContractError { cause } => fail NoStart { cause } }
+    setup.port = std.sys.Net.local_port(listener) ?? 0
+    if setup.port == 0 { fail NoStart { cause: "its socket has no port" } }
+    setup.url = "http://127.0.0.1:${setup.port}"
+    // Its path is short: a socket's may have about 100 bytes, so not under a deep temporary folder.
+    setup.sockets = "/tmp/intra-hub-${state.random_hex(6) ?? "0"}"
+    std.sys.Fs.create_dir_mode(setup.sockets, 0o700) catch { _ => fail NoStart { cause: "${setup.sockets} can't be made" } }
+    (own, listener)
+}
+
+/// Only on this machine, whoever asks for more.
+priv fn listening(listen: str) -> std.os.Fd needs { std.sys.Net, std.sys.Process } fails { NoStart } {
+    if !listen.starts_with("127.0.0.1:") { fail NoStart { cause: "$listen: the hub listens on 127.0.0.1 alone" } }
+    let digits = listen[10..listen.len()].clone()
+    let port = std.num.parse_u64(digits) catch { _ => fail NoStart { cause: "$listen is not an address" } }
+    if port > 65_535 { fail NoStart { cause: "$listen is not an address" } }
+    std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() }, std.sys.ListenOptions { backlog: 1_024 }) catch {
+        error => {
+            let busy = error.kind is .Other { code } && code == std.os.EADDRINUSE
+            fail NoStart { cause: if busy { taken(digits) } else { "$listen can't be listened on" } }
+        },
+    }
+}
+
+priv const LOOK_NS: u64 = 1_000_000_000
+
+/// Who has the port, when that is known within a second.
+priv fn taken(port: str) -> str needs { std.sys.Process } {
+    let look = std.sys.Command { program: "/usr/sbin/lsof", args: ["-nP", "-t", "-iTCP:$port", "-sTCP:LISTEN"], cwd: "/", env: .Some(["PATH=/usr/bin:/bin"]), stdout: .Capture, stderr: .Null, timeout_ns: LOOK_NS }
+    let said = try std.sys.run_bytes(look, 4_096)
+    let pid = if said is .Ok(it) { std.text.from_utf8_lossy(it.stdout.view_of()).trim().split("\n")[0].clone() } else { "" }
+    if pid.is_empty() { "port $port is taken by another process" } else { "port $port is taken by another process (pid $pid)" }
+}
+
+pub bundle Opens = { deliver.Serves, contracts.Kept, contracts.Tokens, contracts.Here, trust.Phones, std.sys.Clock }
+
+/// Serves the first plug-ins, then tells where the hub is: whoever reads the address file finds a hub that answers.
+pub fn opened() needs { Opens } fails { NoStart } {
+    let setup = contracts.Here.setup()
+    let began = std.sys.Clock.now()
+    let phones = try trust.open_phones()
+    if phones is .Err(refusal) { fail NoStart { cause: refusal.message.clone() } }
+    deliver.serve(setup.plugins) catch { deliver.Trouble { cause } => fail NoStart { cause } }
+    if !setup.deliveries.is_empty() { contracts.Log.line("hub: serving ${std.path.file_name(std.path.parent(setup.plugins) ?? "") ?? ""} (${(std.sys.Clock.now() - began) / 1_000_000}ms)") }
+    let address = "{\"url\":${contracts.quoted(setup.url)},\"token\":${contracts.quoted(contracts.Tokens.person())}}"
+    contracts.Kept.replace(address_file(setup), std.bytes.of_str(address)) catch { contracts.KeptError { cause, .. } => fail NoStart { cause } }
+}
+
+priv fn address_file(setup: contracts.Setup) -> str { std.path.join(setup.root, "hub") }
+
+/// Nobody finds this hub any more, and its parts end.
+pub fn closing() needs { Everything, contracts.Here, std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(address_file(contracts.Here.setup()))
+    stop()
+}
+
+/// The root is free for the next hub. The socket still listens, for whoever has it next.
+pub fn freed(move lock: std.os.Fd, setup: contracts.Setup) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(setup.sockets)
+    unlock(move lock)
+}

@@ -1,0 +1,127 @@
+/// What a test asks of the running hub's insides: one JSON line on stdin, one back.
+namespace test_hub
+
+bundle Insides = { programs.Programs, programs.Registry, contracts.Tokens, trust.Tokens, trust.Phones, contracts.Here, Elsewhere, std.sys.Net, std.sys.Clock, std.sys.Random }
+
+/// What the test declared a plug-in may ask for.
+struct Declared { plugin: str, sets: Vec<str>, asks: Vec<str>, granted: Vec<str> = [] }
+
+fn problem(why: str) -> str { "{\"error\":${contracts.quoted(why)}}" }
+priv fn list_of(all: Vec<str>) -> str { "[${std.text.join([contracts.quoted(one) for one in all], ",")}]" }
+
+fn answer_to(line: str, mut declared: Vec<Declared>) -> str needs { Insides } {
+    let it = contracts.members(contracts.compact(line) ?? "{}") ?? []
+    let plugin = text_of(it, "plugin")
+    match text_of(it, "op") {
+        "issue" => {
+            let token = try {
+                if !plugin.is_empty() { contracts.Tokens.issue(plugin)? } else {
+                    let thread = text_of(it, "thread")
+                    trust.Tokens.add(.Agent { id: "agent-${state.random_hex(6) ?? "0"}", browser: !thread.is_empty() || contracts.member(it, "on") == .Some("true"), thread })?
+                }
+            } catch {
+                contracts.Refusal { message, .. } => return problem(message),
+                trust.MacError { what } => return problem(what),
+            }
+            "{\"token\":${contracts.quoted(token)}}"
+        }
+        "declare" => {
+            let manifest = object_of(it, "manifest")
+            let one = Declared { plugin: text_of(manifest, "plugin"), sets: texts_of(manifest, "sets"), asks: texts_of(manifest, "permissions") }
+            declared.retain { other => other.plugin != one.plugin }
+            declared.push(one.clone())
+            settled(one)
+        }
+        "grant" => {
+            for one in mut declared {
+                if one.plugin != plugin { continue }
+                for wanted in texts_of(it, "permissions") {
+                    if !one.asks.contains(wanted) { return problem("$plugin asks no $wanted") }
+                    if !one.granted.contains(wanted) { one.granted.push(wanted.clone()) }
+                }
+                return settled(one)
+            }
+            problem("no such plug-in: $plugin")
+        }
+        "granted" => "{\"permissions\":${list_of(trust.Tokens.reach(plugin).permissions)}}",
+        "holder" => {
+            let token = text_of(it, "token")
+            if trust.Tokens.known(contracts.Presented { entry: .Local, authorization: "Bearer $token" }) is .Some(known) { return "{\"holder\":${holder(known.who)}}" }
+            // A phone's is good at the network's door alone, and Go's tests ask for it by its digest.
+            for device in trust.Phones.list() { if device.digest == token || trust.Phones.find(token) is .Some(found) && found.id == device.id { return "{\"holder\":${holder(.Device { id: device.id.clone() })}}" } }
+            problem("unknown token")
+        }
+        "programs" => {
+            let all: Vec<str> = []
+            for one in programs.Programs.stats() {
+                all.push("{\"plugin\":${contracts.quoted(one.plugin)},\"kind\":\"routes\",\"pid\":${one.pid},\"up\":${one.up},\"restarts\":${one.restarts},\"refused\":${list_of(one.refused)}}")
+            }
+            "{\"programs\":[${std.text.join(all, ",")}]}"
+        }
+        "lookup" => {
+            let name = text_of(it, "route")
+            let route = programs.Registry.route(name) ?? return "{}"
+            if programs.Programs.pick(name, route.set, "") is .One { plugin: serves, .. } { "{\"plugin\":${contracts.quoted(serves)}}" } else { "{}" }
+        }
+        "providers" => "{\"providers\":${list_of(programs.Programs.providers(text_of(it, "route")))}}",
+        "remove" => {
+            programs.Programs.remove(plugin)
+            "{}"
+        }
+        "remote" => {
+            let now = trust.Phones.state(0)
+            "{\"url\":${contracts.quoted(now.address.replace("https://", ""))},\"print\":${contracts.quoted(now.fingerprint)}}"
+        }
+        "serve" => served_from(it) catch { std.sys.IoError { .. } => problem("the hub's socket broke off") },
+        op => problem("no op $op"),
+    }
+}
+
+priv fn settled(one: Declared) -> str needs { trust.Tokens } {
+    try { trust.Tokens.settle(one.plugin, one.sets, one.granted)? } catch { contracts.Refusal { message, .. } => return problem(message) }
+    "{}"
+}
+
+/// As Go's perm.Holder.
+priv fn holder(who: trust.Who) -> str {
+    match who {
+        .Person => "{\"Person\":true}",
+        .Device { id } => "{\"Device\":true,\"ID\":${contracts.quoted(id)}}",
+        .Agent { id, browser, thread } => "{\"Agent\":true,\"ID\":${contracts.quoted(id)},\"Browser\":$browser,\"Thread\":${contracts.quoted(thread)}}",
+        .Plugin { id } => "{\"Plugin\":${contracts.quoted(id)}}",
+    }
+}
+
+/// One request as if from another address, which no test can really have: over the hub's own socket, by a connection the
+/// door is told is from there.
+priv fn served_from(it: Vec<contracts.Member>) -> str needs { contracts.Here, Elsewhere, std.sys.Net } fails { std.sys.IoError } {
+    let io = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: contracts.Here.setup().port }, .None)?
+    defer std.sys.Net.close_quiet(move io)
+    Elsewhere.tell("127.0.0.1:${std.sys.Net.local_port(io)?}", text_of(it, "peer"))
+    let body = text_of(it, "body")
+    let request = "${text_of(it, "method")} ${text_of(it, "path")} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body.len()}\r\n"
+    for one in object_of(it, "header") {
+        for value in contracts.items(one.value) { request.push("${one.name}: ${std.json.decode<str>(value) ?? ""}\r\n") }
+    }
+    std.sys.Net.send(io, "$request\r\n$body")?
+    let got = std.bytes.Bytes.new()
+    loop {
+        let end = std.bytes.find(got.view_of(), 0, got.len(), "\r\n\r\n")
+        if end < got.len() {
+            let lines = (got.to_str_range(0, end) ?? "").lines()
+            let headers: Vec<str> = []
+            let length: u64 = 0
+            for i in 1..lines.len() {
+                let colon = lines[i].find(": ") ?? continue
+                let value = lines[i][colon + 2..lines[i].len()].clone()
+                if lines[i][0..colon] == "Content-Length" { length = std.num.parse_u64(value) ?? 0 }
+                headers.push("${contracts.quoted(lines[i][0..colon])}:[${contracts.quoted(value)}]")
+            }
+            if got.len() >= end + 4 + length {
+                let text = got.to_str_range(end + 4, end + 4 + length) ?? ""
+                return "{\"status\":${lines[0][9..12]},\"header\":{${std.text.join(headers, ",")}},\"body\":${contracts.quoted(text)}}"
+            }
+        }
+        if std.sys.Net.recv_upto(io, mut got, 65_536)? == 0 { return problem("the hub closed the connection") }
+    }
+}

@@ -1,0 +1,148 @@
+/// The thread's folder as git sees it, and the bar under the changes: stage, commit, push.
+/// Ported from plugins/code/house/h-git.ts and ui/commit-bar.tsx.
+namespace panel
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GitWork { Staging, Committing, Pushing, Opening }
+
+@derive(kit.Takes)
+pub enum RepoMsg {
+    Head(kit.Answer)
+    Status(kit.Answer)
+    Stage { path: str, on: bool }
+    StageAll(bool)
+    Edit(ui.InputEvent)
+    Pasted(kit.Answer)
+    Commit
+    Push
+    /// The branch becomes a pull request, pushed first.
+    CreatePull
+    OpenPull
+    Done(kit.Answer)
+    CloseError
+    /// Said to the changes tab: the status is new.
+    Changed
+    /// Said to the panel: git answered, or refused to.
+    Heard
+}
+
+pub struct Repo {
+    pub cwd: str = ""
+    /// What it is called among several of its project; "" for the folder itself.
+    pub name: str = ""
+    /// Its status is wanted: the bar is in view, or the Files tab, whose rows wear git's letters.
+    pub shown: bool = false
+    pub in_view: bool = false
+    /// It offers the pull requests of the chat's project, to open one as a chat.
+    pub pulls: bool = true
+    /// The chat it is of, and whether its branch has work for a pull request and none yet.
+    pub thread: str = ""
+    pub makes: bool = false
+    pub disk: u64 = 0
+    pub status: Option<hub.GitStatus> = .None
+    /// Why the status could not be read, the last time it was asked for.
+    pub refused: Option<kit.Refused> = .None
+    /// The commit message being written.
+    field: input.Input
+    pub busy: Option<GitWork> = .None
+    pub error: str = ""
+    /// Whether the folder is in a repository, so that its status can be asked; none until that is read.
+    priv known: Option<bool> = .None
+}
+
+/// Whether it is still being read what git says of the folder.
+fn Repo.reading(r: Repo) -> bool {
+    if r.cwd.is_empty() || r.status is .Some(_) || r.refused is .Some(_) { return false }
+    r.known ?? true
+}
+
+pub fn Repo.new() -> Repo { Repo { field: kit.area("") } }
+
+pub fn Repo.staged(r: Repo) -> u64 {
+    let n: u64 = 0
+    if r.status is .Some(s) { for f in s.files { if f.staged { n += 1 } } }
+    n
+}
+
+fn Repo.work(mut r: Repo, what: GitWork, move at: kit.Route, mut out: kit.Out<RepoMsg>) {
+    if r.busy is .Some(_) { return }
+    r.busy = .Some(what)
+    r.error = ""
+    out.ask(move at, RepoMsg.Done)
+}
+
+fn Repo.commit(mut r: Repo, mut out: kit.Out<RepoMsg>) {
+    if r.busy is .Some(_) || r.status is .None { return }
+    let message = r.field.text.trim()
+    if message.is_empty() {
+        r.error = "Write a commit message first."
+        return
+    }
+    if r.staged() == 0 {
+        r.error = "Stage a file first."
+        return
+    }
+    r.work(.Committing, hub.git_commit(hub.GitCommitInput { cwd: r.cwd.clone(), message }), mut out)
+}
+
+/// Stages or unstages some files, or all of them.
+fn stage(cwd: str, move paths: Option<Vec<str>>, on: bool) -> kit.Route {
+    let all: Option<bool> = if paths is .None { .Some(true) } else { .None }
+    if on { hub.git_stage(hub.GitStageInput { cwd: cwd.clone(), paths: move paths, all }) } else { hub.git_unstage(hub.GitUnstageInput { cwd: cwd.clone(), paths: move paths, all }) }
+}
+
+impl kit.Screen<RepoMsg> for Repo {
+    fn draw(s: Repo, cx: kit.Cx, mut v: ui.View<kit.Ev<RepoMsg>>) { s.show(cx, mut v) }
+    fn on(mut s: Repo, msg: RepoMsg, mut out: kit.Out<RepoMsg>) {
+        match msg {
+            .Head(a) => {
+                let got = try a.read<hub.GitHeadOutput>()
+                if move got is .Ok(h) { s.known = .Some(code.in_repo(h)) }
+                else if s.known is .None { s.known = .Some(false) }
+            }
+            .Status(a) => {
+                out.send(.Heard)
+                s.refused = if a is .Failed { code, message, field } { .Some(kit.Refused { code: code.clone(), message: message.clone(), field: field.clone() }) } else { .None }
+                let got = try a.read<hub.GitStatus>()
+                let .Ok(status) = move got else { return }
+                if s.status is .Some(old) && old == status { return }
+                let none = s.staged() == 0
+                s.status = .Some(move status)
+                // With something to commit, its message is what is written next.
+                if none && s.in_view && s.staged() > 0 { out.focus(s.message()) }
+                out.send(.Changed)
+            }
+            .Stage { path, on } => s.work(.Staging, stage(s.cwd, .Some([path.clone()]), on), mut out)
+            .StageAll(on) => s.work(.Staging, stage(s.cwd, .None, on), mut out)
+            .Edit(e) => if kit.typed(mut s.field, e, mut out, RepoMsg.Pasted) { s.commit(mut out) }
+            .Pasted(a) => kit.paste(mut s.field, a)
+            .Commit => s.commit(mut out)
+            .Push => s.work(.Pushing, hub.git_push(hub.GitPushInput { cwd: s.cwd.clone() }), mut out)
+            .CreatePull => s.work(.Opening, hub.code_pr_create(hub.CodePrCreateInput { thread_id: s.thread.clone(), path: s.cwd.clone() }), mut out)
+            .Done(a) => {
+                let was = s.busy
+                s.busy = .None
+                if a is .Failed { message, .. } {
+                    s.error = if message.is_empty() { "Git action failed." } else { message.clone() }
+                    return
+                }
+                if was == .Some(.Committing) { s.field.set("", [], 0) }
+                out.refresh("git.status")
+                // A commit may be a pull request's first, and a new one has its title from there.
+                if was != .Some(.Staging) { out.refresh("code.changes") }
+            }
+            .CloseError => { s.error = "" }
+            .OpenPull | .Changed | .Heard => ()
+        }
+    }
+    fn reads(s: Repo, mut r: kit.Reads<RepoMsg>) {
+        if !s.shown || s.cwd.is_empty() { return }
+        r.since(s.disk)
+        r.query(hub.git_head(hub.GitHeadInput { cwd: s.cwd.clone(), dirty: .Some(true) }), RepoMsg.Head)
+        if s.known == .Some(true) { r.query(hub.git_status(hub.GitStatusInput { cwd: s.cwd.clone() }), RepoMsg.Status) }
+    }
+    fn children(mut s: Repo, mut c: kit.Children<RepoMsg>) {
+        let key = s.message()
+        c.area(mut s.field, key, 1, 3)
+    }
+}

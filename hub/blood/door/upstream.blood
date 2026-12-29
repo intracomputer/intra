@@ -1,0 +1,252 @@
+/// A call on its way through a program: the request to it, and its answer as it comes.
+namespace door
+
+/// The call goes to a program, and keeps it from stopping until it is over.
+fn Door.send(mut door: Door, number: u64, sending: Sending) needs { Needs } {
+    let live = door.live(number) ?? return
+    programs.Programs.enter(sending.key)
+    door.lives[live].sending = .Some(sending.clone())
+    door.go(number)
+}
+
+/// The call no longer holds its program, which can't call back for it any more.
+fn let_go(sending: Sending) needs { programs.Programs, contracts.Trust } {
+    programs.Programs.leave(sending.key)
+    if !sending.handle.is_empty() { contracts.Trust.close_handle(sending.handle) }
+}
+
+/// Sends it once its program is up; until then the program's bell rings here.
+fn Door.go(mut door: Door, number: u64) needs { Needs } {
+    let live = door.live(number) ?? return
+    let .Some(sending) = door.lives[live].sending.clone() else { return }
+    match programs.Programs.reach(sending.key, sending.after, number) {
+        .Up { at, generation } => {
+            door.lives[live].sending = .Some(Sending { after: .Some(generation), ..sending.clone() })
+            door.lives[live].since_ns = std.sys.Clock.now()
+            door.expect(live, patience(sending))
+            door.ask_program(number, at, request_to(at, sending.message, sending.traceparent), sending.set)
+        },
+        .Wait { after } => door.lives[live].sending = .Some(Sending { after: .Some(after), ..sending }),
+        .No { cause } => door.broken(number, cause, false),
+    }
+}
+
+/// What went wrong between the hub and the program. `sent`: the program may have had it.
+fn Door.broken(mut door: Door, number: u64, cause: str, sent: bool) needs { Needs } {
+    let live = door.live(number) ?? return
+    if door.lives[live].asker != 0 {
+        door.answer_hub(number, if sent { .Dropped { cause: cause.clone() } } else { .Gone { cause: cause.clone() } })
+        return
+    }
+    let set = if door.lives[live].sending is .Some(sending) { sending.set.clone() } else { "" }
+    door.refuse(number, contracts.unavailable("$set: $cause"))
+}
+
+/// The program went away before it answered, or is `late`. The call goes once more, to its next run.
+fn Door.broke_off(mut door: Door, number: u64, late: bool) needs { Needs } {
+    let live = door.live(number) ?? return
+    let program = door.lives[live].program
+    door.lives[live].program = 0
+    if program != 0 { door.close(program) }
+    let .Some(sending) = door.lives[live].sending.clone() else {
+        door.broken(number, "its program ${if late { "did not answer in time" } else { "ended before it answered" }}", true)
+        return
+    }
+    let why = if late { "did not answer within ${patience(sending) / 1_000_000_000} seconds" } else { "ended before it answered" }
+    let generation = sending.after ?? 0
+    if programs.Programs.failed(sending.key, generation, late) && !sending.again {
+        door.expect(live, patience(sending))
+        door.lives[live].sending = .Some(Sending { again: true, after: .Some(generation + 1), ..sending })
+        door.go(number)
+    } else { door.broken(number, "${sending.plugin} program $why", true) }
+}
+
+/// How long a program may take to answer this call: as long as any may, and longer when its route's budget says so, up to an hour.
+fn patience(sending: Sending) -> u64 needs { programs.Programs } {
+    std.num.max(programs.Programs.limits().answer_ns, std.num.min(sending.budget_ms, 3_600_000) * 1_000_000)
+}
+
+/// It is late when nothing has come `within_ns` from now.
+fn Door.expect(mut door: Door, live: u64, within_ns: u64) needs { std.sys.Clock } {
+    let at = std.sys.Clock.now() + within_ns
+    door.lives[live].late_at = at
+    door.look_at(at)
+}
+
+fn Door.look_at(mut door: Door, at: u64) { if door.late_at == 0 || at < door.late_at { door.late_at = at } }
+
+/// Every call whose program or asker has waited long enough, and when to look again.
+fn Door.end_the_late(mut door: Door) needs { Needs } {
+    let now = std.sys.Clock.now()
+    door.late_at = 0
+    let late: Vec<u64> = []
+    for live in door.lives {
+        for at in [live.late_at, live.limit_at] {
+            if at == 0 || live.number == 0 { continue }
+            if at <= now { late.push(live.number) } else if door.late_at == 0 || at < door.late_at { door.late_at = at }
+        }
+    }
+    for number in late {
+        let live = door.live(number) ?? continue
+        let limit = door.lives[live].limit_at
+        if limit != 0 && limit <= now { door.answer_hub(number, .Late) }
+        else if door.lives[live].held is .Some(job) { door.refuse(number, contracts.unavailable("${if job.route is .Some(route) { route.set.clone() } else { "" }}: $NOBODY")) }
+        else if door.lives[live].program == 0 { door.broken(number, "its program did not come up again", true) }
+        else { door.broke_off(number, true) }
+    }
+}
+
+fn request_to(at: programs.Address, message: str, traceparent: str) -> std.bytes.Bytes {
+    let trace = if traceparent.is_empty() { "" } else { "Traceparent: $traceparent\r\n" }
+    let (host, path) = match at { .Unix { .. } => ("intra", ""), .Local { port, path } => ("127.0.0.1:$port", path.clone()) }
+    let request = std.bytes.Bytes.with_capacity(message.len() + 256)
+    request.push_str("POST $path/rpc HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\n${trace}Content-Length: ${message.len()}\r\n\r\n$message")
+    request
+}
+
+fn Door.ask_program(mut door: Door, number: u64, at: programs.Address, move request: std.bytes.Bytes, set: str) needs { Needs } {
+    let i = door.kept.len()
+    while i > 0 {
+        i -= 1
+        let place = door.at(door.kept[i]) ?? continue
+        if door.conns[place].at == at {
+            let token = door.kept[i]
+            door.kept = door.kept.filter { one => one != token }
+            door.conns[place].used = true
+            door.send_request(number, place, move request, at, set)
+            return
+        }
+    }
+    door.over_a_new_one(number, move request, at, set)
+}
+
+fn Door.over_a_new_one(mut door: Door, number: u64, move request: std.bytes.Bytes, at: programs.Address, set: str) needs { Needs } {
+    let fd = try { dial(at)? } catch {
+        _ => {
+            door.broke_off(number, false)
+            return
+        },
+    }
+    let token = door.add(fd, .Program, contracts.Presented { entry: .Local }) ?? {
+        door.broken(number, "too many calls are open", false)
+        return
+    }
+    if door.at(token) is .Some(place) { door.send_request(number, place, move request, at, set) }
+}
+
+fn Door.send_request(mut door: Door, number: u64, place: u64, move request: std.bytes.Bytes, at: programs.Address, set: str) needs { Needs } {
+    let token = door.conns[place].token
+    door.conns[place].use_ = .Program
+    door.conns[place].call = number
+    door.conns[place].set = set.clone()
+    door.conns[place].at = at.clone()
+    door.conns[place].tx = move request
+    if door.live(number) is .Some(live) { door.lives[live].program = token }
+    door.flush(token)
+}
+
+const MOST_KEPT: u64 = 64
+
+/// The answer is whole: the connection waits for the next call, unless the program said it closes.
+fn Door.keep(mut door: Door, number: u64, place: u64) {
+    let live = door.live(number) ?? return
+    let conn = door.conns[place]
+    let says = if conn.head is .Some(head) { header(head.headers, "connection") } else { "close" }
+    if !(conn.body is .Done) || !conn.rx.is_empty() || has_token(says, "close") || door.kept.len() >= MOST_KEPT { return }
+    door.lives[live].program = 0
+    door.kept.push(conn.token)
+    door.conns[place].use_ = .Kept
+    door.conns[place].head = .None
+    door.conns[place].lines = false
+    door.conns[place].got = std.bytes.Bytes.new()
+    door.conns[place].rx = std.bytes.Bytes.new()
+    door.conns[place].used = false
+}
+
+/// Both answer at once: the program listens on this machine.
+fn dial(at: programs.Address) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let io = match at {
+        .Unix { path } => provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? },
+        .Local { port, path: _ } => std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }, .None)?,
+    }
+    try { std.sys.Net.set_nonblocking(io, true)? } catch {
+        error => {
+            let _ = try std.sys.Net.close(move io)
+            fail error
+        },
+    }
+    std.os.into_raw(move io)
+}
+
+/// What a program has sent so far, and whether it hung up.
+fn Door.program_said(mut door: Door, token: u64, over: bool) needs { Needs } {
+    let place = door.at(token) ?? return
+    let number = door.conns[place].call
+    let set = door.conns[place].set.clone()
+    while door.conns[place].head is .None {
+        match read_head(mut door.conns[place].rx) {
+            .More => {
+                if !over { return }
+                let request = std.mem.replace(mut door.conns[place].request, std.bytes.Bytes.new())
+                if door.conns[place].used && door.conns[place].rx.is_empty() && !request.is_empty() {
+                    let at = door.conns[place].at.clone()
+                    door.close(token)
+                    if door.live(number) is .Some(live) { door.lives[live].program = 0 }
+                    door.over_a_new_one(number, move request, at, set)
+                } else { door.broke_off(number, false) }
+                return
+            },
+            .Bad => {
+                door.broken(number, "its program's answer is not HTTP", true)
+                return
+            },
+            .Whole { head } => {
+                if head.line.starts_with("HTTP/1.1 100") { continue }
+                door.conns[place].body = body_of(head.headers, .UntilClose) ?? Body.UntilClose
+                door.conns[place].lines = header(head.headers, "content-type").starts_with("application/x-ndjson")
+                door.answer_began(number, head)
+                door.conns[place].head = .Some(head)
+                door.conns[place].request = std.bytes.Bytes.new()
+            },
+        }
+    }
+    let conn = std.mem.replace(mut door.conns[place], Conn.new())
+    let fine = take_body(mut conn.body, mut conn.rx, mut conn.got)
+    let whole = conn.body is .Done || (over && conn.body is .UntilClose)
+    let got = if conn.lines { lines_of(mut conn.got, whole) } else { [] }
+    let long = conn.got.len() > LONGEST
+    let lines = conn.lines
+    door.conns[place] = conn
+    if got.len() > 0 {
+        for line in got { door.pass_on(number, line, true) }
+        door.flush_caller(number)
+    }
+    if !fine || long {
+        door.broken(number, if long { "answer from $set is larger than $LONGEST bytes and was not forwarded" } else { "its program's answer broke off" }, true)
+        return
+    }
+    if whole && lines {
+        door.keep(number, place)
+        door.hush(number)
+    } else if whole {
+        let answer = door.conns[place].got.to_str() catch { _ => "" }
+        door.keep(number, place)
+        if answer.trim().is_empty() { door.broken(number, "its program answered nothing", true) } else { door.pass_on(number, answer.trim_end(), false) }
+    } else if over { door.broken(number, "its program ended before it was done", true) }
+}
+
+/// The whole lines at the front of `got`, blank ones left out; with `rest`, what is after them too.
+fn lines_of(mut got: std.bytes.Bytes, rest: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    let from: u64 = 0
+    while from < got.len() {
+        let end = std.bytes.find_byte(got.view_of(), from, got.len(), '\n')
+        if end == got.len() && !rest { break }
+        let line = std.text.from_utf8_lossy(got.view_range(from, end)).trim()
+        if !line.is_empty() { all.push(line) }
+        from = std.num.min(end + 1, got.len())
+    }
+    got.consume(from)
+    if got.is_empty() { got = std.bytes.Bytes.new() }
+    all
+}

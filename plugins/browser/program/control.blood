@@ -1,0 +1,478 @@
+/// The person's hold over the tabs agents work in: a step only they may approve, a tab they took over,
+/// a site's permission question. An agent's change waits here until they answer.
+namespace program
+
+const HOLD_MS: u64 = 300_000
+/// A reader that stopped listening is noticed at the next beat.
+const BEAT_MS: u64 = 500
+/// How long an ended hold waits for the call it answers.
+const KEEP_ENDED_MS: u64 = 30_000
+
+/// `by` is who worked in the tab when it began, as `holder_of` names them.
+/// `tab` is the one it holds, or who asks when the step is in none (ask_person). `state` is gate, takeover or prompt; `end` is "" while it holds, then approved or taken.
+struct Held { seq: u64, tab: str, by: str, state: str, step: str, prompt: str, end: str, ended: u64 }
+
+/// Who worked in a tab last, and when. `holds`: an agent of a chat, in a turn that has not ended since.
+struct Worked { by: str, at: u64, holds: bool }
+
+/// Where an agent last pointed in a tab, in points of the page as it shows; `presses` only grows.
+@derive(Copy)
+struct Pointer { x: f64, y: f64, presses: i64 }
+
+struct Control {
+    holds: Vec<Held>,
+    seq: u64,
+    /// Per tab, the refs of its last snapshot only the person may use, with the step each is.
+    gates: std.SecureMap<str, Vec<(str, str)>>,
+    /// Per tab, the question the person handed back over: it holds the tab no more until it changes.
+    dismissed: std.SecureMap<str, str>,
+    reading: bool,
+    /// The tabs agents worked in.
+    active: std.SecureMap<str, Worked>,
+    /// The chats whose turn ended and no other began since, by their holder.
+    resting: std.SecureMap<str, bool>,
+    /// Per tab, until the person takes it or it closes.
+    pointers: std.SecureMap<str, Pointer>,
+    /// Per tab, the names of the refs of its last snapshot.
+    names: std.SecureMap<str, Vec<(str, str)>>,
+    /// The tabs a script watches.
+    pages: std.SecureMap<str, WatchedPage>,
+    /// Per tab, its movie: one that runs, or the last until it is asked for (recordings.blood).
+    recordings: std.SecureMap<str, Recording>,
+    /// Per caller, their last script's changes to the person's own, and what the person deleted, newest last (undo.blood).
+    undos: std.SecureMap<str, Vec<Undo>>,
+    /// The callers the person let see their history and downloads (visits.blood).
+    visits: std.SecureMap<str, bool>,
+}
+
+fn new_control() -> Control needs { Place } {
+    Control { holds: [], seq: 0, gates: keyed(), dismissed: keyed(), reading: false, active: keyed(), resting: keyed(), pointers: keyed(), names: keyed(), pages: keyed(), recordings: keyed(), undos: keyed(), visits: keyed() }
+}
+
+fn now_held(ctl: Control, tab: str) -> Option<u64> { ctl.holds.find_index { held => held.tab == tab && held.end.is_empty() } }
+
+fn start_hold(mut ctl: Control, tab: str, by: str, state: str, step: str, prompt: str) -> u64 {
+    ctl.seq += 1
+    ctl.holds.push(Held { seq: ctl.seq, tab: tab.clone(), by: by.clone(), state: state.clone(), step: step.clone(), prompt: prompt.clone(), end: "", ended: 0 })
+    ctl.seq
+}
+
+fn drop_hold(mut ctl: Control, seq: u64) { ctl.holds = ctl.holds.filter { held => held.seq != seq } }
+
+fn drop_old(mut ctl: Control, now: u64) { ctl.holds = ctl.holds.filter { held => held.end.is_empty() || held.ended + KEEP_ENDED_MS >= now } }
+
+/// The step a change would take when only the person may approve it. A selector is read here, since the
+/// page is never trusted to say.
+fn step_of(ctl: Control, route: str, tab: str, input: std.json.Value) -> str {
+    let kind = text_at(input, "kind")
+    if route != "browser.act" || kind == "scroll" { return "" }
+    let ref = text_at(input, "ref")
+    if !ref.is_empty() {
+        for gate in ctl.gates.get_cloned(tab) ?? [] { if gate.0 == ref { return gate.1.clone() } }
+        return ""
+    }
+    let selector = text_at(input, "selector")
+    if selector.is_empty() || !is_sensitive_selector(selector) { return "" }
+    if kind == "type" { "type into $selector" } else { "$kind $selector" }
+}
+
+/// What one look says: go on, refuse, or wait on a hold.
+enum Look { Go, Refused { why: intra.Refusal }, Wait { state: str, step: str } }
+
+/// `mine` is the gate this call made, 0 for none: only its answer lets the step run. `asks` is a step the
+/// person is always asked about; "" when the page says whether they are.
+fn look(mut ctl: Control, asked: Asked, tab: str, asks: str, mut mine: u64) -> Look {
+    let route = asked.route
+    if mine > 0 && ctl.holds.find_index({ held => held.seq == mine && !held.end.is_empty() }) is .Some(i) {
+        let ended = ctl.holds[i].clone()
+        drop_hold(mut ctl, mine)
+        mine = 0
+        if ended.end == "approved" { return .Go }
+        if !asks.is_empty() { return .Refused { why: refuse(-32003, "the person said no: $asks was not done") } }
+        return .Refused { why: refuse(-32003, "$route: the person took over this tab at the gate (${ended.step}) and does that step themselves; wait for the hand back, then snapshot again") }
+    }
+    if now_held(ctl, tab) is .Some(i) { return .Wait { state: ctl.holds[i].state.clone(), step: plain_step(ctl.holds[i]) } }
+    mine = 0
+    let step = or_else(asks, step_of(ctl, route, tab, asked.input))
+    if step.is_empty() { return .Go }
+    mine = start_hold(mut ctl, tab, holder_of(asked.call), "gate", step, "")
+    .Wait { state: "gate", step }
+}
+
+fn too_late(route: str, state: str, step: str, own: bool) -> intra.Refusal {
+    if own { return refuse(-32003, "$route: the person did not approve $step; the step was not run") }
+    if state == "prompt" { return refuse(-32003, "$route: this site is asking for $step and the person has not answered yet; the step was not run — answer the prompt, then hand back") }
+    refuse(-32003, "$route: the person still has this tab; the step was not run")
+}
+
+/// Holds one change until the person lets it go on. Five minutes at most, and a caller that is gone
+/// frees the tab. The answer is whether it waited.
+fn hold(kept: Kept, asked: Asked, tab: str, asks: str, mut out: intra.Stream) -> bool needs { std.sys.Clock, std.sys.Net } fails { intra.Refusal } {
+    let route = asked.route
+    let started = tick()
+    let mine: u64 = 0
+    let said = ""
+    let next_beat: u64 = 0
+    while true {
+        let heard = kept.news.count()
+        let now = tick()
+        let seen = kept.control.with_mutex { mut ctl => {
+            drop_old(mut ctl, now)
+            look(mut ctl, asked, tab, asks, mut mine)
+        } }
+        let (state, step) = match seen {
+            .Go => { return !said.is_empty() },
+            .Refused { why } => { fail why.clone() },
+            .Wait { state, step } => (state.clone(), step.clone()),
+        }
+        if now >= next_beat || said != "$state $step" {
+            if said != "$state $step" { kept.news.tell() }
+            said = "$state $step"
+            next_beat = now + BEAT_MS
+            let beat = object([("tab", js(tab)), ("state", js(state)), ("step", if step.is_empty() { .Null } else { js(step) }), ("heldMs", jn((now - started).to_i64()))])
+            if !out.tell("control.holding", beat.encode()) {
+                kept.control.with_mutex { mut ctl => drop_hold(mut ctl, mine) }
+                fail refuse(-32004, "$route: the call ended while the person had the tab")
+            }
+        }
+        if now - started >= HOLD_MS {
+            kept.control.with_mutex { mut ctl => drop_hold(mut ctl, mine) }
+            fail too_late(route, state, step, mine > 0)
+        }
+        let _ = kept.news.wait(heard, (std.num.min<u64>(next_beat, started + HOLD_MS) - now) * 1_000_000)
+        if kept.news.is_over() {
+            kept.control.with_mutex { mut ctl => drop_hold(mut ctl, mine) }
+            fail stopped()
+        }
+    }
+    false
+}
+
+/// Asks the person before a step in no tab of theirs: what it would do, in their words. It waits where a
+/// page's step does, under the caller's name. Returns only when they said yes.
+fn ask_person(kept: Kept, mut steps: Steps, asks: str, mut out: intra.Stream) needs { intra.Own, std.sys.Clock, std.sys.Net } fails { intra.Refusal } {
+    let holder = holder_of(steps.asked.call)
+    if holder.is_empty() { fail no_owner(steps.asked.route) }
+    let from = tick()
+    let answered = try hold(kept, steps.asked, holder, asks, mut out)
+    steps.waited += tick() - from
+    answered?
+    if !out.alive() { fail stopped() }
+}
+
+/// Whether a hold is of a caller, not of a tab: holder_of's names have a colon, a tab's id never has.
+fn is_callers(tab: str) -> bool { tab.contains(":") }
+
+/// Keeps which controls of a page only the person may use. A tree that can't be read refuses the
+/// snapshot, rather than let those go unknown.
+fn keep_gates(kept: Kept, tab: str, answer: std.json.Value) fails { intra.Refusal } {
+    let nodes = at(answer, "nodes")
+    if !answer.is_object() || (nodes is .Some(list) && !list.is_array()) {
+        fail refuse(-32004, "browser.control-snapshot: the answer is not an accessibility tree to read, so its refs are not kept")
+    }
+    let gates: Vec<(str, str)> = []
+    for node in items_at(answer, "nodes") {
+        let step = gated_step(node)
+        if !step.is_empty() { gates.push((text_at(node, "ref"), step)) }
+    }
+    kept.control.with_mutex { mut ctl => { ctl.gates.insert(tab.clone(), gates.clone()) } }
+}
+
+// --- browser.agent-activity ----------------------------------------------------------------------------
+
+/// How often it has the browser asked for the sites' questions.
+const PROMPTS_MS: u64 = 800
+
+fn mark_active(kept: Kept, asked: Asked, tab: str) needs { Place, std.sys.Clock } {
+    if tab.is_empty() { return }
+    let (by, now) = (holder_of(asked.call), tick())
+    kept.control.with_mutex { mut ctl => {
+        // A call that comes after its turn ended, however late, shows for a while like any other's and holds nothing.
+        let late = ctl.resting.get_cloned(by).is_some()
+        if by.starts_with("chat:") { let_go(mut ctl, by) }
+        ctl.active.insert(tab.clone(), Worked { by: by.clone(), at: now, holds: by.starts_with("chat:") && !late })
+    } }
+    kept.news.tell()
+}
+
+/// How long a tab shows that an agent did something in it.
+fn shown_for() -> u64 needs { Place } { std.num.max<i64>(Place.activity_ms(), 0).to_u64() }
+
+/// The one tab `by` controlled is a tab it worked in, no more.
+fn let_go(mut ctl: Control, by: str) {
+    for tab in ctl.active.keys() {
+        if ctl.active.get_cloned(tab) is .Some(worked) && worked.by == by && worked.holds { ctl.active.insert(tab.clone(), Worked { holds: false, ..worked }) }
+    }
+}
+
+/// The tab closed, so no agent works in it.
+fn nobody_in(kept: Kept, tab: str) {
+    kept.control.with_mutex { mut ctl => { let _ = ctl.active.remove(tab) } }
+    kept.news.tell()
+}
+
+/// The hub's word that a chat's turn began or ended. At its end its agent has no tab any more, not even for the while it would still show.
+fn turn_changed(kept: Kept, input: std.json.Value) -> std.json.Value fails { intra.Refusal } {
+    let thread = text_at(input, "threadId")
+    if thread.is_empty() { fail intra.bad_input("browser.turn-changed: threadId is empty") }
+    let by = "chat:$thread"
+    let running = bool_at(input, "running")
+    kept.control.with_mutex { mut ctl =>
+        if running { let _ = ctl.resting.remove(by) } else {
+            ctl.active.retain { _tab, worked => worked.by != by }
+            ctl.resting.insert(by.clone(), true)
+        }
+    }
+    object([])
+}
+
+fn worker(ctl: Control, tab: str) -> str { if ctl.active.get_cloned(tab) is .Some(worked) { worked.by } else { "" } }
+
+/// Where an act of an agent's landed: what the browser says, else the place the agent gave itself. An act on a
+/// control the browser gives no place for leaves the pointer where it was.
+fn mark_pointer(kept: Kept, tab: str, input: std.json.Value, answer: std.json.Value) {
+    if !bool_at(answer, "done") { return }
+    let at_point: std.json.Value = if at(answer, "at") is .Some(told) { told.to_owned() } else { input.clone() }
+    let (x, y) = (number_at(at_point, "x"), number_at(at_point, "y"))
+    if x is .Some(left) && y is .Some(top) {
+        let presses: i64 = match text_at(input, "kind") {
+            "click" => std.num.max<i64>(int_at(input, "count"), 1),
+            "check" | "uncheck" => 1,
+            _ => 0,
+        }
+        kept.control.with_mutex { mut ctl => {
+            let before = if ctl.pointers.get_cloned(tab) is .Some(last) { last.presses } else { 0 }
+            ctl.pointers.insert(tab.clone(), Pointer { x: left, y: top, presses: before + presses })
+        } }
+        kept.news.tell()
+    }
+}
+
+/// The tabs agents worked in lately, and those the person holds; to a watcher again at every change.
+fn agent_activity(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { Place, intra.Own, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    if !given_bool(asked.input, "watch")? {
+        let (now, held) = activity_doc(kept, asked.person, asked.sees)
+        ask_prompts(kept, held)
+        return now
+    }
+    let said = ""
+    let prompts_at: u64 = 0
+    while out.alive() && !kept.news.is_over() {
+        let seen = kept.news.count()
+        let (now, tabs) = activity_doc(kept, asked.person, asked.sees)
+        let text = now.encode()
+        if text != said {
+            if !out.tell(if said.is_empty() { "snapshot" } else { "activity.changed" }, text) { return .Null }
+            said = text
+        }
+        if !tabs.is_empty() && tick() >= prompts_at {
+            prompts_at = tick() + PROMPTS_MS
+            ask_prompts(kept, tabs)
+        }
+        if tabs.is_empty() {
+            if !kept.news.wait_for(seen, out.listener()) { return .Null }
+            continue
+        }
+        // Time alone changes it too: a tab stops showing, and a site may ask something.
+        let until = std.num.min<u64>(prompts_at, shows_until(kept))
+        let left = until - std.num.min<u64>(until, tick())
+        let _ = kept.news.wait(seen, std.num.max<u64>(left, 1) * 1_000_000)
+    }
+    .Null
+}
+
+/// When the first of the tabs that only show for a while stops.
+fn shows_until(kept: Kept) -> u64 needs { Place } {
+    let shown = shown_for()
+    kept.control.with_mutex { mut ctl => {
+        let first = std.u64.MAX
+        for tab in ctl.active.keys() { if ctl.active.get_cloned(tab) is .Some(worked) && !worked.holds { first = std.num.min<u64>(first, worked.at + shown + 1) } }
+        first
+    } }
+}
+
+/// Has the browser asked for the sites' questions, one asking at a time; the next look has them.
+fn ask_prompts(kept: Kept, active: Vec<str>) {
+    let free = kept.control.with_mutex { mut ctl => {
+        let free = !ctl.reading
+        ctl.reading = true
+        free
+    } }
+    if free { let _ = kept.jobs.send(.ReadPrompts { active: active.clone() }) }
+}
+
+/// What is so now, and the tabs in it. Who works where, and where they point, is for the person alone.
+fn activity_doc(kept: Kept, person: bool, sees: bool) -> (std.json.Value, Vec<str>) needs { Place, std.sys.Clock } {
+    let undos = if person { undo_list(kept) } else { [] }
+    let deleted = if person { deleted_list(kept, sees) } else { [] }
+    let now = tick()
+    kept.control.with_mutex { mut ctl => {
+        ctl.active.retain { _tab, worked => worked.holds || worked.at + shown_for() >= now }
+        drop_old(mut ctl, now)
+        // A tab whose movie is taken is an agent's all that time, also between two steps.
+        for tab in ctl.recordings.keys() {
+            if ctl.recordings.get_cloned(tab) is .Some(one) && is_running(one, now) {
+                let holds = if ctl.active.get_cloned(tab) is .Some(worked) { worked.holds && worked.by == one.holder } else { false }
+                ctl.active.insert(tab.clone(), Worked { by: one.holder.clone(), at: now, holds })
+            }
+        }
+        let holds = ctl.holds.filter { held => held.end.is_empty() }
+        holds.sort_by { a, b => std.text.cmp(a.tab, b.tab) }
+        let tabs = ctl.active.keys()
+        for held in holds { if !tabs.contains(held.tab) && !is_callers(held.tab) { tabs.push(held.tab.clone()) } }
+        tabs.sort_by { a, b => std.text.cmp(a, b) }
+        let control: Vec<std.json.Value> = []
+        for held in holds {
+            let step = if person { held.step.clone() } else { plain_step(held) }
+            let one = object([("tab", js(held.tab)), ("state", js(held.state)), ("step", if step.is_empty() { .Null } else { js(step) })])
+            control.push(if person { with(with(one, "by", js(held.by)), "hold", jn(held.seq.to_i64())) } else { one })
+        }
+        let doc = object([("tabs", texts(tabs)), ("control", list_of(control))])
+        if person {
+            let work: Vec<std.json.Value> = []
+            for tab in tabs {
+                let by = worker(ctl, tab)
+                for held in holds { if held.tab == tab { by = held.by.clone() } }
+                work.push(object([("tab", js(tab)), ("by", js(by)), ("pointer", pointer_doc(ctl, tab))]))
+            }
+            doc = with(with(doc, "work", list_of(work)), "undo", list_of(undos))
+            if !deleted.is_empty() { doc = with(doc, "deleted", list_of(deleted)) }
+        }
+        (doc, tabs)
+    } }
+}
+
+fn pointer_doc(ctl: Control, tab: str) -> std.json.Value {
+    let .Some(point) = ctl.pointers.get_cloned(tab) else { return .Null }
+    object([("x", std.json.Value.from_f64(point.x)), ("y", std.json.Value.from_f64(point.y)), ("presses", jn(point.presses))])
+}
+
+fn prompt_step(kind: str, url: str) -> str {
+    let asks = match kind {
+        "location" => "your location",
+        "camera" => "the camera",
+        "microphone" => "the microphone",
+        "notifications" => "notifications",
+        "clipboard" => "the clipboard",
+        _ => "a permission",
+    }
+    let host = address_host(url)
+    if host.is_empty() { asks } else { "$asks on $host" }
+}
+
+/// The step as an agent hears it. What a site asks for is told without the site: the person may have gone anywhere in the tab.
+fn plain_step(held: Held) -> str { if held.state == "prompt" { prompt_step(held.prompt, "") } else { held.step.clone() } }
+
+/// A question waiting on a tab an agent works in holds the tab, unless the person already does; one
+/// that went away hands it back.
+fn read_prompts(kept: Kept, active: Vec<str>) needs { intra.Hub } {
+    let answer = read_tabs(kept, 5_000) ?? .Null
+    let known = at(answer, "tabs").is_some()
+    kept.control.with_mutex { mut ctl => {
+        ctl.reading = false
+        if known { settle_prompts(mut ctl, pages(answer).filter { page => !text_at(page, "prompt").is_empty() }, active) }
+    } }
+}
+
+fn settle_prompts(mut ctl: Control, asking: Vec<std.json.Value>, active: Vec<str>) {
+    for held in ctl.holds.clone() {
+        if held.end.is_empty() && held.state == "prompt" && with_id(asking, held.tab).is_none() {
+            drop_hold(mut ctl, held.seq)
+            let _ = ctl.dismissed.remove(held.tab)
+        }
+    }
+    for page in asking {
+        let tab = text_at(page, "id")
+        let kind = text_at(page, "prompt")
+        let step = prompt_step(kind, text_at(page, "url"))
+        if now_held(ctl, tab) is .Some(i) {
+            if ctl.holds[i].state == "prompt" {
+                ctl.holds[i].step = step
+                ctl.holds[i].prompt = kind
+            }
+        } else if (ctl.dismissed.get_cloned(tab) ?? "") != kind && active.contains(tab) {
+            let _ = start_hold(mut ctl, tab, worker(ctl, tab), "prompt", step, kind)
+            let _ = ctl.dismissed.remove(tab)
+        }
+    }
+}
+
+// --- browser.agent-control -------------------------------------------------------------------------------
+
+/// The person approves the step at the gate, takes the tab over, hands it back, or undoes what a caller changed. The hub lets only
+/// them call it.
+fn agent_control(kept: Kept, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let tab = tab_in(input)
+    if tab.is_empty() { fail intra.bad_input("browser.agent-control: tab is empty") }
+    let now = tick()
+    let action = text_at(input, "action").trim()
+    if action == "undo" {
+        let undone = try take_back(kept, tab, text_at(input, "undo"))
+        kept.news.tell()
+        let back = undone?
+        return object([("tab", js(tab)), ("state", js("running")), ("back", list_of(back))])
+    }
+    let theirs = is_taken_over(kept, tab)
+    let owner = kept.spaces.with_mutex { mut spaces => if holder_at(spaces, tab) is .Some(i) { spaces.all[i].owner.clone() } else { "" } }
+    let state = kept.control.with_mutex { mut ctl => {
+        drop_old(mut ctl, now)
+        control_action(mut ctl, tab, owner, action, now)?
+    } }
+    // What the person does in it is no agent's movie.
+    if state == "takeover" { let _ = kept.jobs.send(.EndRecordings { tab: tab.clone(), why: "The person took the tab." }) }
+    // What the person makes it ask for is no agent's. The program forgets now, the browser right after.
+    if theirs != (state == "takeover") {
+        let left = now_ms()
+        change_page(kept, tab, { mut page => { leave_page(mut page, left) } })
+        let _ = kept.jobs.send(.StopListening { tab: tab.clone() })
+    }
+    object([("tab", js(tab)), ("state", js(state))])
+}
+
+fn is_taken_over(kept: Kept, tab: str) -> bool {
+    kept.control.with_mutex { mut ctl => if now_held(ctl, tab) is .Some(i) { ctl.holds[i].state == "takeover" } else { false } }
+}
+
+fn control_action(mut ctl: Control, tab: str, owner: str, action: str, now: u64) -> str fails { intra.Refusal } {
+    let i = now_held(ctl, tab)
+    let state = if i is .Some(held) { ctl.holds[held].state.clone() } else { "" }
+    match action {
+        "approve" => {
+            let .Some(held) = i else { fail intra.bad_input("browser.agent-control: no step waits at a gate on that tab") }
+            if state != "gate" { fail intra.bad_input("browser.agent-control: no step waits at a gate on that tab") }
+            end_hold(mut ctl, held, "approved", now)
+            "running"
+        },
+        "takeOver" => {
+            // There is no tab to take: the person says no, and nothing waits after it.
+            if is_callers(tab) {
+                if i is .Some(held) { end_hold(mut ctl, held, "taken", now) }
+                return "running"
+            }
+            if state != "takeover" {
+                let by = if i is .Some(held) { ctl.holds[held].by.clone() } else { or_else(worker(ctl, tab), owner) }
+                if i is .Some(held) { end_hold(mut ctl, held, "taken", now) }
+                let _ = start_hold(mut ctl, tab, by, "takeover", "", "")
+                // It is the person's now; the agent controls it again once it does something in it.
+                if ctl.active.get_cloned(tab) is .Some(worked) { ctl.active.insert(tab.clone(), Worked { holds: false, ..worked }) }
+                // Where the agent pointed is no longer so once the person moves the page.
+                let _ = ctl.pointers.remove(tab)
+                let _ = ctl.dismissed.remove(tab)
+            }
+            "takeover"
+        },
+        "handBack" => {
+            let .Some(held) = i else { return "running" }
+            if state == "gate" { return "gate" }
+            if state == "prompt" { ctl.dismissed.insert(tab.clone(), ctl.holds[held].prompt.clone()) }
+            drop_hold(mut ctl, ctl.holds[held].seq)
+            "running"
+        },
+        _ => fail intra.bad_input("browser.agent-control: action is approve, takeOver, handBack or undo"),
+    }
+}
+
+fn end_hold(mut ctl: Control, i: u64, end: str, now: u64) {
+    ctl.holds[i].end = end.clone()
+    ctl.holds[i].ended = now
+}

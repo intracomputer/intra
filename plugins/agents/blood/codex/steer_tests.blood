@@ -1,0 +1,77 @@
+/// A message sent into a turn, whatever order Codex says things in. One it took is never left waiting,
+/// for the core sends what still waits after the turn again.
+namespace codex
+
+/// Up to a turn begun and the steer read, then these lines.
+fn steered(folder: str, after: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    scripted(folder, """
+        answer() { read -r line; echo "{\\"id\\":$1,\\"result\\":$2}"; }
+        answer 1 '{"userAgent":"intra/0.179.0 x"}'
+        read -r line
+        answer 2 '{"config":{}}'
+        answer 3 '{"thread":{"id":"T","createdAt":1,"updatedAt":1}}'
+        answer 4 '{}'
+        answer 5 '{"config":{}}'
+        answer 6 '{"turn":{"id":"U","startedAt":1}}'
+        read -r line
+        $after
+        """)?
+}
+
+const TAKEN: str = "echo '{\"id\":7,\"result\":{\"turnId\":\"U\"}}'"
+const REFUSED: str = "echo '{\"id\":7,\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}}'"
+const OVER: str = "echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"completed\",\"completedAt\":2}}}'"
+const CUT: str = "echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"T\",\"turn\":{\"id\":\"U\",\"status\":\"interrupted\",\"completedAt\":2}}}'"
+const RECORDED_STEER: str = "echo '{\"method\":\"item/started\",\"params\":{\"threadId\":\"T\",\"turnId\":\"U\",\"item\":{\"type\":\"userMessage\",\"id\":\"p\",\"clientId\":\"message:2\"}}}'"
+const STAY: str = "read -r line"
+
+/// What is told of the turn, and whether the message was taken.
+fn steer_told(after: Vec<str>) -> (Vec<str>, bool) needs { std.sys.Host, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, intra.Processes } fails { contracts.AdapterError, std.sys.IoError, std.Malformed } {
+    let folder = std.r#test.TempDir.with_prefix("codex")?
+    defer drop_folder(move folder)
+    provide { contracts.Environment.At(steered(folder.path(), std.text.join(after, "\n"))?), Told, Servers, Files, NoNews, contracts.Folders.At("/tmp") } {
+        provide { contracts.Homes.Kept([(DRIVER, "Codex")]), AppServers.Kept, Catalog.Kept, SignIn.One } {
+            provide { CodexDriver } {
+                scope {
+                    let work = fork { run() }
+                    let told = try {
+                        let thread = begin(.FullAccess)?
+                        let _ = contracts.CodexDriver.call("s", .StartTurn { input: turn(thread, 1, .FullAccess)? })?
+                        let steer = contracts.AdapterSteerInput { thread_id: "thread:1", run_id: "run:1", provider_thread: thread.clone(), provider_turn_id: first_turn() ?? "", message: message("message:2", "And this"), model_selection: .None, app_context: .None }
+                        let taken = (try contracts.CodexDriver.call("s", .SteerTurn { input: steer })).is_ok()
+                        (follow(.Accept, .None)?, taken)
+                    }
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                    told?
+                }
+            }
+        }
+    }
+}
+
+test "a message Codex took is read by the turn's end, though Codex never recorded it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let orders: Vec<Vec<str>> = [[TAKEN, OVER, STAY], [OVER, TAKEN, STAY], [TAKEN, RECORDED_STEER, OVER, STAY], [RECORDED_STEER, TAKEN, OVER, STAY], [RECORDED_STEER, OVER, STAY], [TAKEN, CUT, STAY]]
+        for order in orders {
+            let (told, taken) = steer_told(order)?
+            assert taken && told.len() == 3
+            assert told[0..2].to_vec() == ["steer \"pending\"", "steer \"completed\""] && told[2].starts_with("over ")
+        }
+    }
+}
+
+test "a message Codex refused after the turn ended is told as refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let (told, taken) = steer_told([OVER, REFUSED, STAY])?
+        assert !taken && told == ["steer \"pending\"", "steer \"completed\"", "over \"completed\""]
+    }
+}
+
+test "a message Codex took is not left waiting when its process dies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        // One it never answered it may have too, so nobody is to send it again.
+        assert steer_told([])?.0 == ["steer \"pending\"", "steer \"cancelled\"", "broke: Codex App Server process exited.", "ended"]
+        assert steer_told([TAKEN])?.0 == ["steer \"pending\"", "steer \"completed\"", "broke: Codex App Server process exited.", "ended"]
+    }
+}

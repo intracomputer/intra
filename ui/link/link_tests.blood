@@ -1,0 +1,261 @@
+namespace link
+
+test "a call goes out with the hub's token and comes back as its answer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        l.ask(call(7, false))
+        let h = f.next(mut l)
+        assert h.asked.starts_with("POST /rpc HTTP/1.0\r\n") && h.asked.contains("\r\nAuthorization: Bearer tok\r\n")
+        assert h.asked.ends_with("\"method\":\"threads.list\",\"params\":{\"q\":1}}")
+        h.say("$HEAD{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":[1, 2]}}\n")
+        assert settle(mut l, 1) == "7 ok {\"a\":[1, 2]}"
+        h.end()
+        assert l.wait() == .None
+        l.close()
+        f.gone()
+    }
+}
+
+test "once no hub can be started, all that is asked is told so, also what knew only that the hub was away" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        f.gone()
+        l.ask(follow(3))
+        let away = ""
+        for _ in 0..30 {
+            if away.is_empty() { away = settle(mut l, 1) }
+            later(40)
+        }
+        assert away == "3 failed unreachable"
+        l.lose()
+        l.ask(call(7, false))
+        let both = settle(mut l, 2)
+        assert both.contains("3 failed gone") && both.contains("7 failed gone")
+        later(60_000)
+        assert settle(mut l, 1) == ""
+        l.close()
+    }
+}
+
+test "a refusal says its code and the field it is about, once" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        l.ask(call(7, true))
+        let h = f.next(mut l)
+        // The last line may come without its end.
+        h.say("$HEAD{\"error\":{\"code\":-32602,\"message\":\"no\",\"data\":{\"code\":\"invalid\",\"field\":\"title\"}}}")
+        h.end()
+        assert settle(mut l, 9) == "7 failed invalid title"
+        assert l.wait() == .None
+        l.close()
+        f.gone()
+    }
+}
+
+test "a stream is read in whatever pieces it comes, and asked again when it ends" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        l.ask(follow(3))
+        let h = f.next(mut l)
+        assert h.asked.ends_with("\"params\":{\"watch\":true,\"id\":\"a\"}}")
+        h.say("HTTP/1.0 200 OK\r\n\r")
+        assert settle(mut l, 1) == ""
+        h.say("\n{\"method\":\"event\",\"params\":{\"event\":\"snapshot\",\"da")
+        assert settle(mut l, 1) == ""
+        h.say("ta\":\"é\"}}\n{\"method\":\"event\",\"params\":{\"event\":\"row\",\"data\":2}}\n{\"met")
+        assert settle(mut l, 2) == "3 snapshot \"é\" | 3 row 2"
+        h.end()
+        // It said something before it ended, so the screen need not know.
+        assert settle(mut l, 1) == ""
+        later(250)
+        let again = f.next(mut l)
+        again.say("$HEAD{\"method\":\"event\",\"params\":{\"event\":\"snapshot\",\"data\":4}}\n")
+        assert settle(mut l, 1) == "3 snapshot 4"
+        l.ask(kit.Ask { id: 3, what: .Stop })
+        again.say("{\"method\":\"event\",\"params\":{\"event\":\"row\",\"data\":5}}\n")
+        assert settle(mut l, 1) == "" && l.wait() == .None
+        again.end()
+        l.close()
+        f.gone()
+    }
+}
+
+test "a hub that comes back within the moment is not missed, and a longer outage is told once" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let first = Fake.new(0)?
+        let hub = first.hub()?
+        first.gone()
+        let l = Link.new()
+        l.aim(move hub)
+        l.ask(call(1, false))
+        l.ask(follow(2))
+        for _ in 0..5 { assert settle(mut l, 1) == ""; later(40) }
+        let f = Fake.new(first.port)?
+        for _ in 0..2 {
+            let h = f.next(mut l)
+            if h.asked.contains("threads.list") { h.say("$HEAD{\"result\":1}\n") } else { h.say("$HEAD{\"method\":\"event\",\"params\":{\"event\":\"snapshot\",\"data\":1}}\n") }
+            let s = settle(mut l, 1)
+            assert s == "1 ok 1" || s == "2 snapshot 1"
+            h.end()
+        }
+        f.gone()
+        // The follow heard something, then lost its hub for good; so does a new call.
+        l.ask(call(5, false))
+        let said: Vec<str> = []
+        for _ in 0..30 {
+            let s = settle(mut l, 1)
+            if !s.is_empty() { said.push(s) }
+            later(40)
+        }
+        assert said.contains("5 failed unreachable") && said.contains("2 failed unreachable") && said.len() == 2
+        l.close()
+    }
+}
+
+test "a write whose answer was lost is told, never sent again" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        l.ask(call(1, false))
+        f.next(mut l).end()
+        assert settle(mut l, 1).starts_with("1 failed ")
+        assert l.wait() == .None
+        l.close()
+        f.gone()
+    }
+}
+
+test "a standing read waits for the application to say where the hub is, and is asked again when it is refused" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.ask(call(1, true))
+        l.ask(kit.Ask { id: 2, what: .Every { ms: 1000 } })
+        assert settle(mut l, 9).starts_with("2 ok {\"now\":0,\"zone\":")
+        l.ask(kit.Ask { id: 2, what: .Stop })
+        l.aim(f.hub()?)
+        // It is told once that it is refused.
+        for told in ["1 failed -32004", "", ""] {
+            let h = f.next(mut l)
+            h.say("$HEAD{\"error\":{\"code\":-32004,\"message\":\"not attached\"}}\n")
+            h.end()
+            assert settle(mut l, 1) == told
+            later(1000)
+        }
+        // The hub moved while the read rested: the next try goes to the new place.
+        let to = Fake.new(0)?
+        l.aim(to.hub()?)
+        let h = to.next(mut l)
+        h.say("$HEAD{\"result\":[]}\n")
+        assert settle(mut l, 1) == "1 ok []"
+        h.end()
+        l.close()
+        f.gone()
+        to.gone()
+    }
+}
+
+test "a call that is made again and again tells only what is new, and is over when it is stopped" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        l.ask(kit.Ask { every: 800, ..call(7, true) })
+        let heard: Vec<str> = []
+        for result in ["1", "1", "2", "2", "1"] {
+            let h = f.next(mut l)
+            h.say("$HEAD{\"result\":$result}\n")
+            heard.push(settle(mut l, 1))
+            h.end()
+            // Not before its time.
+            later(799)
+            assert settle(mut l, 1) == "" && l.lines.is_empty()
+            later(1)
+        }
+        assert heard == ["7 ok 1", "", "7 ok 2", "", "7 ok 1"]
+        l.ask(kit.Ask { id: 7, what: .Stop })
+        assert settle(mut l, 1) == "" && l.wait() == .None
+        l.close()
+        f.gone()
+    }
+}
+
+test "what is asked again and again rests while nobody sees the window, and is asked at once when it shows" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.aim(f.hub()?)
+        l.ask(kit.Ask { every: 800, ..call(7, true) })
+        let first = f.next(mut l)
+        first.say("$HEAD{\"result\":1}\n")
+        assert settle(mut l, 1) == "7 ok 1"
+        first.end()
+        l.hide(true)
+        later(5_000)
+        assert settle(mut l, 1) == "" && l.lines.is_empty() && l.wait() == .None
+        l.hide(false)
+        let again = f.next(mut l)
+        assert again.asked.contains("threads.list")
+        again.say("$HEAD{\"result\":2}\n")
+        assert settle(mut l, 1) == "7 ok 2"
+        again.end()
+        later(799)
+        assert settle(mut l, 1) == "" && l.lines.is_empty()
+        l.close()
+        f.gone()
+    }
+}
+
+test "only this Mac may be the hub, and nothing given may end a header" {
+    for url in ["http://example.com:80", "https://127.0.0.1:80", "http://127.0.0.1", "http://127.0.0.1:0"] { assert !takes(url, "t") }
+    assert !takes("http://127.0.0.1:80", "a\r\nb") && takes("http://localhost:80/", "t")
+}
+
+fn takes(url: str, token: str) -> bool { (try Hub.new(url, token)).is_ok() }
+
+fn moment(d: i64, h: u8, m: u8) -> std.time.DateTime { std.time.DateTime { date: std.time.civil_from_days(d), time: std.time.TimeOfDay { hour: std.time.Hour(h), minute: std.time.Minute(m), second: 0, nano: 0 } } }
+
+test "the clock says how far the Mac is from UTC, over midnight too" {
+    assert seconds_of(moment(10, 1, 30)) - seconds_of(moment(9, 22, 0)) == 12_600
+    assert seconds_of(moment(9, 21, 0)) - seconds_of(moment(10, 0, 0)) == 0 - 10_800
+}
+
+fn write(id: u64) -> kit.Ask { kit.Ask { id, what: .Call { route: "data.set", input: "{\"q\":1}" } } }
+
+test "a window that closes waits for every write to be answered and every call to go out, and no longer than it may" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.KqueueSys } {
+        let f = Fake.new(0)?
+        let l = Link.new()
+        l.ask(follow(3))
+        l.ask(write(7))
+        let start = std.sys.Clock.now()
+        // No hub was ever there to take it.
+        assert l.finish(60_000).is_empty()
+        l.aim(f.hub()?)
+        // It was asked before the window closed, and nobody answers.
+        assert l.finish(60).is_empty()
+        let took = std.sys.Clock.now() - start
+        assert took >= 60 * MS && took < 5000 * MS
+        for _ in 0..2 {
+            let h = f.next(mut l)
+            if h.asked.contains("data.set") { h.say("$HEAD{\"result\":{}}"); h.end() }
+        }
+        let came = l.finish(60_000)
+        assert !l.lines.any({ x => x.id == 7 }) && (came.len() == 0 || came[0].id == 7)
+        // What is no write goes out whole, and its answer is not waited for.
+        l.ask(call(8, false))
+        let _ = l.finish(60_000)
+        assert l.lines.any({ x => x.id == 8 && x.step == .Read }) && std.sys.Clock.now() - start < 20_000 * MS
+        l.close()
+        f.gone()
+    }
+}

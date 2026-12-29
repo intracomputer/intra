@@ -1,0 +1,87 @@
+/// What a turn spent. Codex counts for the whole thread, so a turn's part is what the count grew by.
+namespace codex
+
+@derive(std.Eq, Copy)
+struct Tokens { input: u64, cached: u64, written: Option<u64>, output: u64, reasoning: u64 }
+
+struct TurnUsage { seen: bool = false, spent: Tokens = Tokens { input: 0, cached: 0, written: .Some(0), output: 0, reasoning: 0 } }
+
+fn tokens_of(counts: std.json.Value) -> Tokens {
+    Tokens {
+        input: count_in(counts, "inputTokens") ?? 0,
+        cached: count_in(counts, "cachedInputTokens") ?? 0,
+        written: count_in(counts, "cacheWriteInputTokens"),
+        output: count_in(counts, "outputTokens") ?? 0,
+        reasoning: count_in(counts, "reasoningOutputTokens") ?? 0,
+    }
+}
+
+fn is_less(a: Tokens, b: Tokens) -> bool { a.input < b.input || a.cached < b.cached || a.output < b.output || a.reasoning < b.reasoning }
+
+/// What the thread's count grew by, or the last answer's own count when it can't be told.
+fn grown(before: Option<Tokens>, total: Tokens, last: Tokens) -> Tokens {
+    let .Some(before) = before else { return last }
+    if is_less(total, before) { return last }
+    let written: Option<u64> = .None
+    if total.written is .Some(now) && before.written is .Some(then) && now >= then { written = .Some(now - then) }
+    Tokens {
+        input: total.input - before.input, cached: total.cached - before.cached, written,
+        output: total.output - before.output, reasoning: total.reasoning - before.reasoning,
+    }
+}
+
+fn Session.tokens_counted(mut s: Session, said: std.json.Value) {
+    let thread = s.thread_at(text_in(said, "threadId") ?? "")
+    let usage = in_it(said, "tokenUsage")
+    let total = tokens_of(in_it(usage, "total"))
+    let last = in_it(usage, "last")
+    let .Some(t) = s.live_turn(said) else {
+        // A thread just loaded counts from an earlier turn. Once this turn counted, less is old news.
+        let counting = false
+        for turn in s.turns { if turn.thread == s.threads[thread].native && !turn.settled && turn.usage.seen { counting = true } }
+        let old = match s.threads[thread].counted { .Some(before) => is_less(total, before), .None => false }
+        if !(counting && old) { s.threads[thread].counted = .Some(total) }
+        return
+    }
+    let step = grown(s.threads[thread].counted, total, tokens_of(last))
+    s.threads[thread].counted = .Some(total)
+    let spent = s.turns[t].usage.spent
+    let written: Option<u64> = .None
+    if spent.written is .Some(so_far) && step.written is .Some(more) { written = .Some(so_far + more) }
+    s.turns[t].usage = TurnUsage {
+        seen: s.turns[t].usage.seen || step.input > 0 || step.cached > 0 || step.output > 0 || step.reasoning > 0,
+        spent: Tokens { input: spent.input + step.input, cached: spent.cached + step.cached, written, output: spent.output + step.output, reasoning: spent.reasoning + step.reasoning },
+    }
+    let turn = s.provider_turn(t, .Running, .None)
+    turn.token_usage = .Some(contracts.ProviderTurnTokenUsage {
+        used_tokens: count_in(last, "totalTokens") ?? 0,
+        max_tokens: .Some(count_in(usage, "modelContextWindow")),
+        input_tokens: .Some(count_in(last, "inputTokens") ?? 0),
+        cached_input_tokens: .Some(count_in(last, "cachedInputTokens") ?? 0),
+        output_tokens: .Some(count_in(last, "outputTokens") ?? 0),
+        reasoning_output_tokens: .Some(count_in(last, "reasoningOutputTokens") ?? 0),
+        prompt_cache_ttl_ms: .None, auto_compact_threshold: .None, prompt_cache_expires_at: .None,
+        updated_at: s.now.clone(),
+    })
+    s.tell_turn(t, move turn)
+}
+
+fn Turn.spent(turn: Turn, completed: bool, model: Option<str>) -> contracts.TurnTokenUsage {
+    let seen = turn.usage.seen
+    let spent = turn.usage.spent
+    contracts.TurnTokenUsage {
+        usage_status: if !seen { .Unavailable } else if completed { .Complete } else { .Partial },
+        // Codex counts what the cache gave and took inside the input.
+        common: contracts.TurnTokenUsageCommon {
+            usage_scope: .MainAgent,
+            cached_input_tokens: if seen { .Some(std.num.min(spent.input, spent.cached)) } else { .None },
+            cache_creation_tokens: match spent.written { .Some(n) => if seen { .Some(std.num.min(spent.input, n)) } else { .None }, .None => .None },
+            reasoning_tokens: if seen { .Some(std.num.min(spent.output, spent.reasoning)) } else { .None },
+            has_subagents: turn.has_agents,
+            models: match model { .Some(name) => .Some([name.clone()]), .None => .None },
+            local_command: .None, other_usage: .None,
+        },
+        input_tokens: if seen { .Some(spent.input) } else { .None },
+        output_tokens: if seen { .Some(spent.output) } else { .None },
+    }
+}

@@ -1,0 +1,149 @@
+/// What a write changes in its events before they are stored, and what must hold for it to happen.
+namespace store
+
+priv fn holds(db: native.Db, guard: contracts.WriteGuard) -> bool needs { native.Sqlite } fails { Broken } {
+    match guard {
+        .RunCurrent { thread_id, run_id, attempt_id, status, unless_interrupted } => {
+            let current = number(db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE run_id = ? AND thread_id = ? AND status = ? AND json_extract(payload_json, '$.activeAttemptId') = ?", [text(run_id), text(thread_id), wire(status)?, text(attempt_id)])? == 1
+            current && !(unless_interrupted && is_stopping(db, thread_id, run_id)?)
+        },
+        .ProviderThreadOwner { provider_thread_id, run_id, attempt_id, last_run_ordinal } => number(db, r"SELECT COUNT(*) FROM orchestration_v2_projection_provider_threads p
+            JOIN orchestration_v2_projection_runs r ON r.run_id = ? AND r.thread_id = p.thread_id
+            WHERE p.provider_thread_id = ? AND json_extract(r.payload_json, '$.activeAttemptId') = ? AND p.last_run_ordinal = ?", [text(run_id), text(provider_thread_id), text(attempt_id), count(last_run_ordinal)])? == 1,
+        .ProviderThreadUnchanged { expected } => is_stored(db, PROVIDER_THREADS, expected.id, expected)?,
+        .TurnItemUnchanged { expected } => is_stored(db, TURN_ITEMS, expected.base.id, expected)?,
+        .SubagentUnchanged { expected } => is_stored(db, SUBAGENTS, expected.id, expected)?,
+        .NativeThreadFree { thread_id, driver, native_thread_id } => number(db, r"SELECT COUNT(*) FROM orchestration_v2_projection_provider_threads
+            WHERE driver = ? AND thread_id IS NOT ? AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?", [text(driver), text(thread_id), text(native_thread_id)])? == 0,
+    }
+}
+
+/// A run asked to stop, whose stop has not been recorded as done.
+priv fn is_stopping(db: native.Db, thread_id: str, run_id: str) -> bool needs { native.Sqlite } fails { Broken } {
+    number(db, r"SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?2)
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?3)", [
+        text(thread_id), text(contracts.run_signal_turn_item_id(run_id, "interrupt-request")), text(contracts.run_signal_turn_item_id(run_id, "interrupt-result")),
+    ])? == 1
+}
+
+/// One stored record, by its id. The rows are compared as values: two programs write the same
+/// record with its keys in another order.
+priv fn row<T: std.Json>(db: native.Db, table: Table, id: str) -> Option<T> needs { native.Sqlite } fails { Broken } {
+    match word(db, "SELECT payload_json FROM ${table.name} WHERE ${id_column(table)} = ?", [text(id)])? {
+        .Some(json) => .Some(decoded<T>(json)?),
+        .None => .None,
+    }
+}
+
+priv fn is_stored<T: std.Json + std.Eq>(db: native.Db, table: Table, id: str, expected: T) -> bool needs { native.Sqlite } fails { Broken } {
+    match row<T>(db, table, id)? { .Some(found) => found == expected, .None => false }
+}
+
+/// Whether it is a node that is stored just so.
+priv fn is_same_node(db: native.Db, event: contracts.DomainEventKind) -> bool needs { native.Sqlite } fails { Broken } {
+    match event { .NodeUpdated(node) => is_stored(db, NODES, node.id, node)?, _ => false }
+}
+
+/// The write's events as they are stored.
+priv fn normalized(db: native.Db, write: contracts.Write) -> Vec<contracts.DomainEvent> needs { contracts.CommandOutput, native.Sqlite } fails { Broken } {
+    let stale = if write.guard_pending_request_cancellations { answered_meanwhile(db, write.events)? } else { Stale { requests: [], nodes: [] } }
+    let ordinals: Map<str, u64> = Map.new()
+    for event in write.events {
+        match event.event { .RunCreated(run) | .RunUpdated(run) => ordinals.insert(run.id.clone(), run.ordinal), _ => {} }
+    }
+    let out: Vec<contracts.DomainEvent> = []
+    for event in write.events {
+        if cancels_stale(event.event, stale) { continue }
+        let kind: contracts.DomainEventKind = match event.event {
+            .RunUpdated(run) if write.delegated_completion_only => match row<contracts.Run>(db, RUNS, run.id)? {
+                // Another writer may have moved the run on since this one read it.
+                .Some(current) if current.thread_id == event.base.thread_id => .RunUpdated(contracts.Run { delegated_completion: run.delegated_completion.clone(), ..current }),
+                _ => .RunUpdated(run.clone()),
+            },
+            .RuntimeRequestUpdated(request) => .RuntimeRequestUpdated(with_answers(db, request)?),
+            .ProviderThreadUpdated(thread) => .ProviderThreadUpdated(with_newest_usage(db, thread, event.base.run_id.is_some(), write.keep_stored_context_usage)?),
+            .TurnItemUpdated(item) => .TurnItemUpdated(placed(db, with_output(with_question_answer(db, item)?), ordinals, write.move_turn_item_to_end)?),
+            other => other.clone(),
+        }
+        if write.skip_unchanged_nodes && is_same_node(db, kind)? { continue }
+        out.push(contracts.DomainEvent { base: event.base.clone(), event: move kind })
+    }
+    out
+}
+
+priv fn placed(db: native.Db, item: contracts.TurnItem, ordinals: Map<str, u64>, to_end: Option<str>) -> contracts.TurnItem needs { native.Sqlite } fails { Broken } {
+    let base = item.base.clone()
+    let run_ordinal: Option<u64> = match base.run_id { .Some(id) => ordinals.lookup(id), .None => .None }
+    // A waiting steer keeps the order it was sent in until its run starts.
+    base.ordinal = position(db, base.thread_id, base.id, base.run_id, run_ordinal, base.status == .Pending, to_end == .Some(base.id.clone()), false)?
+    contracts.TurnItem { base, kind: item.kind.clone() }
+}
+
+/// A driver reports a question resolved from its own copy, which never has the person's answer.
+priv fn with_answers(db: native.Db, request: contracts.RuntimeRequest) -> contracts.RuntimeRequest needs { native.Sqlite } fails { Broken } {
+    let next = request.clone()
+    if request.kind == .UserInput && request.answers.is_none() {
+        if row<contracts.RuntimeRequest>(db, RUNTIME_REQUESTS, request.id)? is .Some(current) { next.answers = current.answers.clone() }
+    }
+    next
+}
+
+priv fn with_question_answer(db: native.Db, item: contracts.TurnItem) -> contracts.TurnItem needs { native.Sqlite } fails { Broken } {
+    let .UserInputRequest(question) = item.kind else { return item.clone() }
+    if question.question_answer.is_some() { return item.clone() }
+    let .Some(current) = row<contracts.TurnItem>(db, TURN_ITEMS, item.base.id)? else { return item.clone() }
+    let .UserInputRequest(before) = current.kind else { return item.clone() }
+    let next = question.clone()
+    if before.question_answer is .Some(recorded) && recorded.request_id == question.request_id { next.question_answer = .Some(recorded.clone()) }
+    contracts.TurnItem { base: item.base.clone(), kind: .UserInputRequest(next) }
+}
+
+/// An agent may report its use after the turn settled, while the run's older reports still wait to
+/// be written. An older report never replaces a newer one.
+priv fn with_newest_usage(db: native.Db, thread: contracts.ProviderThread, of_run: bool, keep_stored: bool) -> contracts.ProviderThread needs { native.Sqlite } fails { Broken } {
+    if !keep_stored && !of_run { return thread.clone() }
+    let .Some(before) = row<contracts.ProviderThread>(db, PROVIDER_THREADS, thread.id)? else { return thread.clone() }
+    let is_older = before.updated_at > thread.updated_at
+    if !keep_stored && !is_older { return thread.clone() }
+    let next = thread.clone()
+    next.context_usage = before.context_usage.clone()
+    // The stored report keeps its time, or the next older one would look newer.
+    if is_older { next.updated_at = before.updated_at.clone() }
+    next
+}
+
+/// Requests a write wants to cancel that were answered, or changed, since it read them.
+priv struct Stale { requests: Vec<str>, nodes: Vec<str> }
+
+priv fn answered_meanwhile(db: native.Db, events: Vec<contracts.DomainEvent>) -> Stale needs { native.Sqlite } fails { Broken } {
+    let stale = Stale { requests: [], nodes: [] }
+    for event in events {
+        let .RuntimeRequestUpdated(request) = event.event else { continue }
+        if request.status != .Cancelled { continue }
+        let still_waits = match row<contracts.RuntimeRequest>(db, RUNTIME_REQUESTS, request.id)? {
+            .Some(current) => current.status == .Pending && current.kind == request.kind && current.provider_turn_id == request.provider_turn_id && !(current.response_capability is .Message),
+            .None => false,
+        }
+        if !still_waits {
+            stale.requests.push(request.id.clone())
+            stale.nodes.push(request.node_id.clone())
+        }
+    }
+    stale
+}
+
+priv fn cancels_stale(event: contracts.DomainEventKind, stale: Stale) -> bool {
+    match event {
+        .RuntimeRequestUpdated(request) => request.status == .Cancelled && stale.requests.contains(request.id),
+        .NodeUpdated(node) => node.status == .Cancelled && stale.nodes.contains(node.id),
+        .TurnItemUpdated(item) => item.base.status == .Cancelled && match item.kind {
+            .UserInputRequest(question) => stale.requests.contains(question.request_id),
+            .ApprovalRequest(approval) => stale.requests.contains(approval.request_id),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// An enum's word on the wire, which its column holds.
+priv fn wire<T: std.Json>(value: T) -> native.Sql fails { Broken } { .Text(decoded<str>(std.json.encode(value))?) }

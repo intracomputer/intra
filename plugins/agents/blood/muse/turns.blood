@@ -1,0 +1,396 @@
+/// A turn from its start to its end, and what Muse says in between.
+namespace muse
+
+struct Trouble { words: str }
+
+fn Session.owns(s: Session, t: u64, id: str) -> bool { s.turns[t].native == id || s.turns[t].joined.contains(id) }
+
+fn Session.command(mut s: Session, method: str, params: Obj) -> u64 {
+    let all = params.clone()
+    all.put("commandId", new_command(s.now_ms, s.asked))
+    s.ask(method, all)
+}
+
+/// A UUIDv7 for a command: its time, and where the Mac's randomness can't be asked from a step, a
+/// count. Muse only tells commands of one session apart by it.
+fn new_command(now_ms: i64, count: u64) -> str {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(now_ms.to_u64(), 12, .Lower)
+    hex.push_str("7")
+    hex.push_hex(count % 4096, 3, .Lower)
+    hex.push_str("8000")
+    hex.push_hex(now_ms.to_u64() * 1000 + count, 12, .Lower)
+    let text = hex.to_str() ?? ""
+    "${text[0..8]}-${text[8..12]}-${text[12..16]}-${text[16..20]}-${text[20..32]}"
+}
+
+fn Session.provider_turn(s: Session, t: u64) -> contracts.ProviderTurn { s.turns[t].row.clone() }
+
+fn Session.tell_turn(mut s: Session, t: u64) {
+    let thread_id = s.turns[t].input.thread_id.clone()
+    let provider_turn = s.turns[t].row.clone()
+    s.tell(.ProviderTurnUpdated { driver: DRIVER, thread_id: .Some(thread_id), provider_turn, retained_runtime_request_ids: .None })
+}
+
+/// Makes a turn the run's: `native` is the id it will have at Muse.
+fn Session.begin(mut s: Session, input: contracts.AdapterTurnInput, native: str, compact: bool) {
+    let row = contracts.ProviderTurn {
+        id: contracts.provider_turn_id(DRIVER, "${s.instance_id}:${s.native}:$native"),
+        provider_thread_id: input.provider_thread.id.clone(), node_id: input.root_node_id.clone(), run_attempt_id: .Some(input.attempt_id.clone()),
+        native_turn_ref: .Some(contracts.ProviderRef { driver: DRIVER, native_id: .Some(native.clone()), strength: if compact { .Weak } else { .Strong }, fingerprint: .None, ordinal: .None }),
+        native_thread_ref: .None, ordinal: input.provider_turn_ordinal, status: .Running, started_at: .Some(s.now.clone()), completed_at: .None,
+        token_usage: .None, turn_token_usage: .None, model: s.row.model.clone(), prompt_dropped: .None,
+    }
+    // Turns whose background work ended are no longer looked after.
+    let kept: Vec<Turn> = []
+    for turn in s.turns.clone() { if s.watched.find_index({ one => one.1 == turn.native }) is .Some(_) { kept.push(turn.clone()) } }
+    s.turns = kept
+    s.turns.push(Turn { native: native.clone(), input: input.clone(), row, next_ordinal: input.provider_turn_ordinal * 100 + 1, compact })
+    s.active = native.clone()
+    s.last_run = .Some((input.run_id.clone(), input.root_node_id.clone()))
+    let t = s.turns.len() - 1
+    s.tell_turn(t)
+    if s.thread is .Some(_) {
+        let thread = input.provider_thread.clone()
+        thread.status = .Active
+        thread.first_run_ordinal = .Some(thread.first_run_ordinal ?? input.run_ordinal)
+        thread.last_run_ordinal = .Some(input.run_ordinal)
+        if s.thread is .Some(old) { thread.pending_background_tasks = old.pending_background_tasks.clone() }
+        s.thread = .Some(thread)
+        s.tell_thread()
+    }
+    s.set_status(.Running, .None)
+}
+
+/// A turn to run: the person's, a compaction, or the one Muse began by itself. Its id at Muse, and
+/// whether it must still be asked for.
+fn Session.start(mut s: Session, input: contracts.AdapterTurnInput, compact: bool, fresh: str) -> (str, bool) fails { Trouble } {
+    if s.closing || s.thread is .None { fail Trouble { words: "Muse thread is not attached to this host" } }
+    if !s.active.is_empty() { fail Trouble { words: "Muse already has an active turn; queue through the orchestrator" } }
+    if input.runtime_policy.runtime_mode != s.mode { fail Trouble { words: "Runtime policy changes require a fresh Muse host" } }
+    let continuation = input.message.created_by == .Agent && input.message.creation_source == .Provider
+    // Compaction cannot join a running wake, so that one stays held for its continuation.
+    let held: Option<Wake> = if compact { .None } else { s.wake.clone() }
+    let native: str = match held { .Some(wake) => if continuation { wake.native.clone() } else { fresh.clone() }, .None => fresh.clone() }
+    s.begin(input, native, compact)
+    let t = s.turns.len() - 1
+    if held is .Some(wake) {
+        s.wake = .None
+        if !continuation { s.turns[t].joined.push(wake.native.clone()) }
+        for frame in wake.events { s.notified(text_in(frame, "method") ?? "", in_it(frame, "params"), frame) }
+    } else if continuation {
+        s.finish(t, .Completed, .None, false, .None)
+    }
+    (native, !continuation)
+}
+
+fn Session.notified(mut s: Session, method: str, said: std.json.Value, frame: std.json.Value) {
+    if text_in(said, "sessionId") != .Some(s.native.clone()) || s.closing { return }
+    if method == "view/gap" { s.fail("Muse delivery gap requires session recovery"); return }
+    if method == "session/contextUsage" { s.context_said(said); return }
+    let is_item = method == "item/started" || method == "item/updated" || method == "item/completed"
+    let item = in_it(said, "item")
+    let item_turn: Option<str> = if is_item { text_in(item, "turnId") } else { .None }
+    if is_item && s.later_item(item, item_turn) { return }
+    // A child's approvals carry run ids of its own and can outlive every turn.
+    if in_it(said, "subagentOrigin").is_object() && method.starts_with("approval/") { s.request_said(method, said); return }
+    if method == "turn/started" && text_in(said, "turnId") is .Some(id) && id != s.active && !(s.wake is .Some(wake) && wake.native == id) {
+        if s.live() is .Some(t) { if !s.turns[t].compact { s.turns[t].joined.push(id.clone()) } }
+        else if s.wake is .None { s.woke(id) }
+    }
+    // What a turn Muse began says is kept for its run. Muse compacts the latest run, which may be it.
+    if s.wake is .Some(wake) && s.active != wake.native && !(is_item && text_in(item, "kind") == .Some("compaction") && s.compacting()) {
+        if one_of(text_in(said, "turnId"), item_turn) == .Some(wake.native.clone()) {
+            let next = wake.clone()
+            next.events.push(frame.clone())
+            s.wake = .Some(next)
+            return
+        }
+    }
+    let .Some(t) = s.live() else { return }
+    if text_in(said, "turnId") is .Some(id) && !s.owns(t, id) && !s.turns[t].compact { return }
+    match method {
+        "item/started" | "item/updated" | "item/completed" => {
+            let compaction = s.turns[t].compact && text_in(item, "kind") == .Some("compaction")
+            if item_turn is .Some(id) && !s.owns(t, id) && !compaction { return }
+            s.item_said(t, method, item)
+            if compaction && text_in(item, "status") != .Some("inProgress") { s.compacted(t, item) }
+        },
+        "item/delta" => s.delta_said(t, said),
+        "turn/completed" => s.turn_completed(t, said),
+        "approval/requested" | "approval/updated" | "approval/resolved" | "userInput/requested" | "userInput/settled" => s.request_said(method, said),
+        "session/tokenUsage" => s.tokens_said(t, said),
+        "session/todoListChanged" => s.todo_said(t, said),
+        "turn/retryScheduled" | "turn/modelRetryScheduled" => s.retry_said(t, method, said),
+        _ => {},
+    }
+}
+
+fn Session.compacting(s: Session) -> bool { match s.live() { .Some(t) => s.turns[t].compact, .None => false } }
+
+/// An item of a turn that ended, which still runs.
+fn Session.later_item(mut s: Session, item: std.json.Value, turn: Option<str>) -> bool {
+    let id = text_in(item, "itemId") ?? ""
+    let .Some(at) = s.watched.find_index({ one => one.0 == id }) else { return false }
+    let owner = s.watched[at].1.clone()
+    if owner == s.active || turn != .Some(owner.clone()) { return false }
+    if s.turn_at(owner) is .Some(t) { s.item_said(t, "item/updated", item) }
+    true
+}
+
+fn Session.request_said(mut s: Session, method: str, said: std.json.Value) {
+    match method {
+        "approval/requested" => s.ask_person(said, true),
+        "approval/updated" => if s.pending_at(text_in(said, "approvalId") ?? "") is .Some(_) { s.ask_person(said, true) },
+        "userInput/requested" => s.ask_person(said, false),
+        "approval/resolved" => s.request_settled(said, true),
+        _ => s.request_settled(said, false),
+    }
+}
+
+/// Muse began a turn of its own: the app is asked for a run.
+fn Session.woke(mut s: Session, native: str) {
+    let .Some(thread) = s.thread.clone() else { return }
+    s.wake = .Some(Wake { native: native.clone(), events: [] })
+    let reports = std.mem.replace(mut s.finished, [])
+    s.told.push(.Wake { thread_id: thread.app_thread_id.clone() ?? s.thread_id.clone(), provider_thread_id: thread.id.clone(), reports, detail: .None })
+}
+
+fn Session.turn_completed(mut s: Session, t: u64, said: std.json.Value) {
+    // A joined turn ending does not end the run; its own does.
+    if s.turns[t].compact || text_in(said, "turnId") != .Some(s.turns[t].native.clone()) { return }
+    let usage = in_it(said, "usage")
+    if usage.is_object() {
+        let input: Option<u64> = match s.turns[t].row.turn_token_usage { .Some(old) => old.input_tokens, .None => .None }
+        s.turns[t].row.turn_token_usage = .Some(contracts.TurnTokenUsage {
+            usage_status: .Complete,
+            common: contracts.TurnTokenUsageCommon {
+                usage_scope: .MainAgent, cached_input_tokens: either(count_in(usage, "cacheReadTokens"), count_in(usage, "cachedTokens")),
+                cache_creation_tokens: count_in(usage, "cacheWriteTokens"), reasoning_tokens: count_in(usage, "reasoningTokens"),
+                has_subagents: s.turns[t].items.find_index({ one => one.kind == "subagent" }) is .Some(_), models: .None, local_command: .None, other_usage: .None,
+            },
+            input_tokens: either(input, count_in(usage, "inputTokens")), output_tokens: count_in(usage, "outputTokens"),
+        })
+    }
+    let status: contracts.ProviderTurnStatus = match text_in(said, "terminal") ?? "" {
+        "completed" => .Completed,
+        "cancelled" => if s.turns[t].interrupting { .Interrupted } else { .Cancelled },
+        _ => .Failed,
+    }
+    let error = in_it(said, "error")
+    let reset = whole_in(in_it(error, "quota"), "resetsAtMs")
+    s.finish(t, status, one_of(text_in(error, "message"), text_in(said, "reason")), false, reset)
+}
+
+fn Session.compacted(mut s: Session, t: u64, item: std.json.Value) {
+    let outcome = text_in(item, "outcome")
+    let status: contracts.ProviderTurnStatus = match text_in(item, "status") ?? "" {
+        "completed" => if outcome is .None || outcome == .Some("compacted") { .Completed } else { .Failed },
+        "cancelled" => .Cancelled,
+        _ => .Failed,
+    }
+    s.finish(t, status, one_of(text_in(item, "failureReason"), text_in(item, "reason")), false, .None)
+}
+
+/// Closes what is open in the turn and says it is over.
+fn Session.finish(mut s: Session, t: u64, status: contracts.ProviderTurnStatus, detail: Option<str>, broken: bool, reset_ms: Option<i64>) {
+    if s.turns[t].over || s.active != s.turns[t].native { return }
+    s.turns[t].over = true
+    let end: contracts.TurnItemStatus = match status { .Completed => .Completed, .Interrupted => .Interrupted, .Cancelled => .Cancelled, _ => .Failed }
+    for i in 0..s.turns[t].items.len() {
+        let item = s.turns[t].items[i].clone()
+        let running = status_of(item) == .Running
+        // A subagent that never got a session of its own never started: nothing will end it.
+        let launched = item.kind == "workflow" || (item.kind == "subagent" && item.text_of("childSessionId") is .Some(_))
+        if launched && running && status == .Completed && !broken { continue }
+        if !item.dirty && !running { continue }
+        s.turns[t].items[i].dirty = false
+        s.publish(t, i, if !running { .None } else if item.kind == "subagent" && status == .Completed { .Some(.Failed) } else { .Some(end) })
+    }
+    s.settle_retries(t, if status == .Completed { .Completed } else { .Interrupted })
+    let i: u64 = 0
+    while i < s.pending.len() { if s.pending[i].turn.is_empty() { i += 1 } else { s.resolve(i, .Cancelled) } }
+    s.turns[t].row.status = status
+    s.turns[t].row.completed_at = .Some(s.now.clone())
+    s.last = .Some(s.turns[t].row.clone())
+    s.tell_turn(t)
+    if s.thread is .Some(thread) {
+        let next = thread.clone()
+        next.status = if broken { .Error } else { .Idle }
+        if !s.turns[t].compact && status == .Completed { next.native_conversation_head_ref = .Some(native_ref(s.turns[t].native)) }
+        s.thread = .Some(next)
+        s.tell_thread()
+    }
+    s.set_status(if broken { .Error } else { .Ready }, detail)
+    s.active = ""
+    let provider_thread_id = s.turns[t].row.provider_thread_id.clone()
+    let provider_turn_id = s.turns[t].row.id.clone()
+    let run_ordinal = s.turns[t].input.run_ordinal
+    let disposition: contracts.AdapterThreadDisposition = if broken { .Broken } else { .Reusable }
+    if status == .Failed {
+        let words: str = match detail { .Some(said) => said.clone(), .None => "Muse turn failed." }
+        let limited = !broken && (reset_ms is .Some(_) || is_usage_limit(words))
+        let class: contracts.ProviderFailureClass = if broken { .TransportError } else if limited { .UsageLimit } else { .ProviderError }
+        let reset: Option<str> = match reset_ms { .Some(ms) => .Some(contracts.stored_time(std.time.Timestamp { ns: ms * 1_000_000 })), .None => .None }
+        let failure = contracts.provider_failure(.Some(words), .None, class, .None, reset)
+        let base = s.base(t, "failure:${s.turns[t].native}", .Failed)
+        let ordinal = base.ordinal
+        if limited { base.title = .Some("Usage limit reached") }
+        s.tell_item(move base, .Error(contracts.ErrorItem { failure: failure.clone(), retry: .None }))
+        s.tell(.TurnTerminalFailed {
+            driver: DRIVER, provider_thread_id, provider_turn_id, run_ordinal, failure_item_ordinal: ordinal, failure_item_id: .None, failure,
+            rate_limited: .None, model_cooldown: .None, retry: .None, retry_started_at: .None, thread_disposition: disposition, prompt_dropped: .None,
+            child_turns_continue: .None, retained_runtime_request_ids: .None,
+        })
+    } else {
+        let over: contracts.AdapterTerminalStatus = match status { .Completed => .Completed, .Cancelled => .Cancelled, _ => .Interrupted }
+        s.tell(.TurnTerminalCompleted {
+            driver: DRIVER, provider_thread_id, provider_turn_id, run_ordinal, status: over, failure: .None, reason: .None, thread_disposition: disposition,
+            permission_denied: .None, prompt_dropped: .None, retained_runtime_request_ids: .None,
+        })
+    }
+    s.over.push("turn:${s.turns[t].native}")
+}
+
+/// A credential proxy may leave the quota off a 429, so the words are read too.
+fn is_usage_limit(words: str) -> bool {
+    let low = std.text.lower(words)
+    low.contains("429") && (low.contains("quota") || low.contains("usage limit"))
+}
+
+fn Session.context_said(mut s: Session, said: std.json.Value) {
+    let .Some(used) = count_in(said, "usedTokens") else { return }
+    let at = s.live()
+    let before: Option<contracts.ProviderTurnTokenUsage> = match at { .Some(t) => s.turns[t].row.token_usage.clone(), .None => match s.last { .Some(row) => row.token_usage.clone(), .None => .None } }
+    let window = count_in(said, "windowTokens")
+    let max: Option<Option<u64>> = match window { .Some(n) => .Some(.Some(n)), .None => match before { .Some(old) => old.max_tokens, .None => .None } }
+    let usage = match before {
+        .Some(old) => old.clone(),
+        .None => contracts.ProviderTurnTokenUsage {
+            used_tokens: used, max_tokens: .None, input_tokens: .None, cached_input_tokens: .None, output_tokens: .None, reasoning_output_tokens: .None,
+            prompt_cache_ttl_ms: .None, auto_compact_threshold: .None, prompt_cache_expires_at: .None, updated_at: s.now.clone(),
+        },
+    }
+    usage.used_tokens = used
+    usage.max_tokens = max
+    usage.updated_at = s.now.clone()
+    if s.thread is .Some(thread) {
+        let next = thread.clone()
+        next.context_usage = .Some(contracts.ThreadTokenUsageSnapshot {
+            used_tokens: used, total_processed_tokens: .None, max_tokens: window, input_tokens: .None, cached_input_tokens: .None, output_tokens: .None,
+            reasoning_output_tokens: .None, last_used_tokens: .None, last_input_tokens: .None, last_cached_input_tokens: .None, last_output_tokens: .None,
+            last_reasoning_output_tokens: .None, tool_uses: .None, duration_ms: .None, compacts_automatically: .None, auto_compact_threshold: .None, cost: .None,
+        })
+        s.thread = .Some(next)
+        s.tell_thread()
+    }
+    if at is .Some(t) {
+        s.turns[t].row.token_usage = .Some(usage)
+        s.tell_turn(t)
+    } else if s.last is .Some(row) {
+        let next = row.clone()
+        next.token_usage = .Some(usage)
+        s.last = .Some(next.clone())
+        s.tell(.ProviderTurnUpdated { driver: DRIVER, thread_id: .None, provider_turn: next, retained_runtime_request_ids: .None })
+    }
+}
+
+fn Session.tokens_said(mut s: Session, t: u64, said: std.json.Value) {
+    let usage = in_it(said, "usage")
+    let .Some(prompt) = count_in(said, "promptTokens") else { return }
+    s.settle_retries(t, .Completed)
+    let out = count_in(usage, "outputTokens") ?? 0
+    let cached = count_in(usage, "cacheReadTokens") ?? count_in(usage, "cachedTokens") ?? 0
+    let reasoning = count_in(usage, "reasoningTokens") ?? 0
+    let written = count_in(usage, "cacheWriteTokens")
+    let before = s.turns[t].row.turn_token_usage.clone()
+    let (input0, out0, cached0, reasoning0, written0): (u64, u64, u64, u64, Option<u64>) = match before {
+        .Some(old) => (old.input_tokens ?? 0, old.output_tokens ?? 0, old.common.cached_input_tokens ?? 0, old.common.reasoning_tokens ?? 0, old.common.cache_creation_tokens),
+        .None => (0, 0, 0, 0, .None),
+    }
+    s.turns[t].row.turn_token_usage = .Some(contracts.TurnTokenUsage {
+        usage_status: .Partial,
+        common: contracts.TurnTokenUsageCommon {
+            usage_scope: .MainAgent, cached_input_tokens: .Some(cached0 + cached),
+            cache_creation_tokens: if written is .None && written0 is .None { .None } else { .Some((written0 ?? 0) + (written ?? 0)) },
+            reasoning_tokens: .Some(reasoning0 + reasoning), has_subagents: s.turns[t].items.find_index({ one => one.kind == "subagent" }) is .Some(_),
+            models: .None, local_command: .None, other_usage: .None,
+        },
+        input_tokens: .Some(input0 + prompt), output_tokens: .Some(out0 + out),
+    })
+    if s.turns[t].row.token_usage is .Some(tokens) {
+        let next = tokens.clone()
+        next.input_tokens = count_in(usage, "inputTokens")
+        next.output_tokens = .Some(out)
+        next.cached_input_tokens = .Some(cached)
+        next.reasoning_output_tokens = .Some(reasoning)
+        next.updated_at = s.now.clone()
+        s.turns[t].row.token_usage = .Some(next)
+    }
+    s.tell_turn(t)
+}
+
+fn Session.todo_said(mut s: Session, t: u64, said: std.json.Value) {
+    let steps: Vec<contracts.PlanStep> = []
+    for item in items_in(said, "items") {
+        let text = (text_in(item, "text") ?? "").trim().clone()
+        let status = text_in(item, "status") ?? ""
+        if text.is_empty() || status == "cancelled" { continue }
+        steps.push(contracts.PlanStep {
+            id: "${s.turns[t].native}:todo:${steps.len()}", text, status: match status { "completed" => .Completed, "inProgress" => .Running, _ => .Pending },
+            duration_anchor_at: .None, duration_ms: .None,
+        })
+    }
+    let base = s.base(t, "todo", .Completed)
+    let plan_id: str = match s.turns[t].todo_plan { .Some(kept) => kept.clone(), .None => contracts.provider_item_id("plan", DRIVER, s.identity(t, "todo")) }
+    s.turns[t].todo_plan = .Some(plan_id.clone())
+    let done = steps.find_index({ one => one.status != .Completed }) is .None
+    let node = base.clone()
+    s.tell(.PlanUpdated { driver: DRIVER, plan: .TodoList {
+        base: contracts.PlanArtifactBase { id: plan_id.clone(), thread_id: base.thread_id.clone(), run_id: base.run_id.clone(), node_id: base.node_id.clone() ?? "", status: if done { .Completed } else { .Active }, detail_in_turn_item: .None },
+        steps: steps.clone(), explanation: .None, reported_by_run_id: .None,
+    } })
+    s.tell_node_of(t, node, .TodoList)
+    s.tell_item(move base, .TodoList(contracts.TodoListItem { plan_id, steps, explanation: .None }))
+}
+
+fn Session.retry_said(mut s: Session, t: u64, method: str, said: std.json.Value) {
+    let .Some(attempt) = count_in(said, "attempt") else { return }
+    let kind = text_in(said, "errorKind") ?? ""
+    let cause = match whole_in(said, "httpStatus") { .Some(status) => "HTTP $status", .None => kind.clone() }
+    // A chain's first retry opens a row; its later attempts update it.
+    let at: Option<u64> = .None
+    if attempt > 1 { for i in 0..s.turns[t].retries.len() { if s.turns[t].retries[i].method == method { at = .Some(i) } } }
+    let first = text_in(in_it(in_it(said, "sourceRange"), "first"), "id") ?? ""
+    let native = match at { .Some(i) => s.turns[t].retries[i].native.clone(), .None => "retry:$first" }
+    let most = count_in(said, "maxAttempts") ?? 2
+    let row = Retry {
+        method: method.clone(), native, attempt, most: std.num.max(1, if most > 0 { most - 1 } else { 0 }), delay_ms: count_in(said, "retryDelayMs") ?? 0,
+        cause: text_in(said, "reason") ?? if cause.is_empty() { "Model request failed" } else { "Model request failed ($cause)" }, code: kind, running: true,
+    }
+    let i = match at {
+        .Some(i) => { s.turns[t].retries[i] = row.clone(); i },
+        .None => { s.turns[t].retries.push(row.clone()); s.turns[t].retries.len() - 1 },
+    }
+    s.tell_retry(t, i, .Running)
+}
+
+fn Session.tell_retry(mut s: Session, t: u64, i: u64, status: contracts.TurnItemStatus) {
+    let row = s.turns[t].retries[i].clone()
+    let base = s.base(t, row.native, status)
+    base.node_id = .Some(s.turns[t].input.root_node_id.clone())
+    base.title = .Some(contracts.retry_title(status, .ProviderError))
+    // The screen adds the wait after this sentence.
+    let words = if status == .Running { "${row.cause}." } else { row.cause.clone() }
+    let failure = contracts.provider_failure(.Some(words), .Some(row.code.clone()), .ProviderError, .Some(true), .None)
+    s.tell_item(move base, .Error(contracts.ErrorItem { failure, retry: .Some(contracts.ProviderRetry { attempt: row.attempt, max_attempts: .Some(row.most), retry_delay_ms: .Some(row.delay_ms) }) }))
+}
+
+/// Muse says nothing of a recovery, so its output or the turn's end closes the open rows.
+fn Session.settle_retries(mut s: Session, t: u64, status: contracts.TurnItemStatus) {
+    for i in 0..s.turns[t].retries.len() {
+        if !s.turns[t].retries[i].running { continue }
+        s.turns[t].retries[i].running = false
+        s.tell_retry(t, i, status)
+    }
+}

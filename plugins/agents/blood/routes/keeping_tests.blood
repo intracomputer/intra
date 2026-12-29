@@ -1,0 +1,202 @@
+/// Naming a chat again, going on from one, its worktrees, an image of it, and the accounts.
+namespace routes
+
+/// Chat t1 with this title; `naming` is its field about being named again, when it has one.
+fn put_naming(title: str, naming: str) needs { World } {
+    let json = thread_json("t1", "completed", "null", "full-access").replace("\"title\":\"A chat\"", "\"title\":${text_of(title)}").replace("\"deletedAt\":null", "$naming,\"deletedAt\":null")
+    World.put(decoded<contracts.ThreadShell>(json), records("t1", "completed", [reply_run("completed")], []))
+}
+
+fn last_naming(status: str, more: str) -> str { "\"lastTitleRegeneration\":{\"status\":\"$status\",\"requestId\":\"n1\",\"completedAt\":\"$AT\"$more}" }
+
+/// Ends the naming once it was asked for, as the core does some time later.
+fn end_naming(title: str, naming: str) needs { World, std.sys.Clock } {
+    for _ in 0..1_000 {
+        if !World.commands().is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.sys.Clock.sleep(std.time.millis(30))
+    put_naming(title, naming)
+    World.tell("t1", .ThreadMetadataUpdated(decoded<contracts.AppThread>(thread_json("t1", "completed", "null", "full-access"))))
+}
+
+fn retitled(title: str, naming: str) -> str needs { World, intra.Routes, std.tasks.Tasks, std.sys.Clock, std.sys.Unix, std.sys.Fs, std.sys.Net } {
+    let reply = ""
+    scope {
+        let naming_it = fork { end_naming(title, naming) }
+        reply = ask("threads.retitle", "{\"threadId\":\"t1\"}", PERSON) catch { std.sys.IoError { .. } => "no reply" }
+        std.tasks.Task.join_ok(move naming_it)
+    }
+    reply
+}
+
+test "a chat is named again, and the answer waits for the name" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        let reply = retitled("Better", last_naming("renamed", ""))
+        assert reply.contains("\"title\":\"Better\"") && reply.contains("\"changed\":true")
+        let .ThreadMetadataUpdate(asked) = World.commands()[0] else { return broken("not asked") }
+        assert asked.regenerate_title == Option<bool>.Some(true) && asked.title.is_none()
+    }
+}
+
+test "a chat that could not be named says why" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        assert retitled("A chat", last_naming("failed", ",\"message\":\"No words came.\"")).contains("No words came.")
+    }
+}
+
+test "a chat keeps its name when its provider is signed out" {
+    provide { Outside, FakeProviders(false) } {
+        put_idle([])
+        assert ask("threads.retitle", "{\"threadId\":\"t1\"}", PERSON)?.contains("isn't signed in")
+        assert World.commands().is_empty()
+    }
+}
+
+test "a fork goes on from a finished reply, and the same one is made once" {
+    provide { Outside, FakeProviders(true) } {
+        let words = "{\"threadId\":\"t1\",\"id\":\"f1\"}"
+        put_running([])
+        assert ask("threads.fork", words, PERSON)?.contains("This chat has no finished reply to fork from yet.")
+        assert World.commands().is_empty()
+        put_idle([])
+        let made = ask("threads.fork", words, PERSON)?
+        assert made.contains("\"id\":\"f1\"") && made.contains("\"parentId\":\"t1\"")
+        let .ThreadFork(fork_of) = World.commands()[0] else { return broken("no fork") }
+        assert fork_of.source_thread_id == "t1" && fork_of.title == Option<str>.Some("A chat") && fork_of.source_point is .LatestStable
+        assert ask("threads.fork", words, PERSON)?.contains("\"id\":\"f1\"")
+        assert World.commands().len() == 1
+        let _ = ask("threads.fork", "{\"threadId\":\"t1\",\"id\":\"f2\",\"title\":\"  \"}", PERSON)?
+        let .ThreadFork(unnamed) = World.commands()[1] else { return broken("no fork") }
+        assert unnamed.title == Option<str>.Some("A chat")
+    }
+}
+
+test "a fork is merged back by its id alone, and what is no fork is not" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        assert ask("threads.merge-back", "{\"threadId\":\"t1\"}", PERSON)?.contains("This chat is no fork")
+        assert World.commands().is_empty()
+    }
+}
+
+/// A project in `root` with one repository the person chose, and a task folder of a chat there.
+fn put_project(root: str) needs { World, std.sys.Fs } fails { std.sys.IoError } {
+    let one = project("p1", "Work", root)
+    one.tracked_folders = [decoded<contracts.ProjectTrackedFolder>("{\"name\":\"api\",\"path\":${text_of("$root/api")}}")]
+    World.keep(one)
+    std.sys.Fs.make_dir_all("$root/task")?
+    std.sys.write_text("$root/task/.intra-task.json", "{}")?
+}
+
+fn add_call(folder: str, repository: str) -> str { "{\"cwd\":${text_of(folder)},\"repository\":\"$repository\"}" }
+
+test "a task folder gets one more repository, only one the person chose" {
+    provide { Outside, FakeProviders(true) } {
+        let folder = std.r#test.TempDir.with_prefix("routes")?
+        defer { let _ = try std.r#test.TempDir.close(move folder) }
+        let root = folder.path().clone()
+        put_project(root)?
+        assert ask("threads.worktree-add", add_call("$root/task", "secret"), PERSON)?.contains("secret is not one of the project's repositories")
+        assert ask("threads.worktree-add", add_call(root, "api"), PERSON)?.contains("is not a thread's folder of worktrees")
+        assert World.calls().is_empty()
+        assert ask("threads.worktree-add", add_call("$root/task", "api"), PERSON)?.contains("{\"path\":\"/tmp/api\",\"branch\":\"b\"}")
+        let calls = World.calls()
+        assert calls.len() == 1 && calls[0].starts_with("git.worktree-add ")
+        assert calls[0].contains("\"branch\":\"feature\"") && calls[0].contains("\"repositories\":[\"api\"]")
+    }
+}
+
+test "an agent adds no repository to a chat that may do more than it" {
+    provide { Outside, FakeProviders(true) } {
+        let folder = std.r#test.TempDir.with_prefix("routes")?
+        defer { let _ = try std.r#test.TempDir.close(move folder) }
+        let root = folder.path().clone()
+        put_project(root)?
+        put_asker("approval-required")
+        let json = thread_json("t1", "idle", "null", "full-access").replace("\"worktreePath\":null", "\"worktreePath\":${text_of("$root/task")}")
+        World.put(decoded<contracts.ThreadShell>(json), records("t1", "idle", [], []))
+        assert ask("threads.worktree-add", add_call("$root/task", "api"), AGENT)?.contains("-32003")
+        assert World.calls().is_empty()
+    }
+}
+
+test "a start in a worktree that moved to another branch is refused" {
+    provide { Outside, FakeProviders(true) } {
+        let reply = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"expectBranch\":\"mine\",\"text\":\"Go\"}", PERSON)?
+        assert reply.contains("threads.start: worktree_moved: other")
+        assert World.commands().is_empty()
+    }
+}
+
+const SENT: str = "\"type\":\"user_message\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m1\",\"inputIntent\":\"turn_start\",\"text\":\"Look\",\"attachments\":[{\"type\":\"image\",\"id\":\"a\",\"name\":PATH,\"mimeType\":\"image/png\",\"sizeBytes\":8}]"
+
+test "an image the chat names is read whole, whatever it is called" {
+    provide { Outside, FakeProviders(true) } {
+        let folder = std.r#test.TempDir.with_prefix("routes")?
+        defer { let _ = try std.r#test.TempDir.close(move folder) }
+        let (image, words) = ("${folder.path()}/shot.txt", "${folder.path()}/words.png")
+        std.sys.Fs.write(image, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])?
+        std.sys.write_text(words, "only words")?
+        put_idle([item("u1", 1, SENT.replace("PATH", text_of(image))), item("u2", 2, SENT.replace("PATH", text_of(words)))])
+        assert ask("threads.image", "{\"threadId\":\"t1\",\"path\":${text_of(image)}}", PERSON)?.contains("{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\",\"bytes\":8}")
+        assert ask("threads.image", "{\"threadId\":\"t1\",\"path\":${text_of(words)}}", PERSON)?.contains("words.png is not a png, jpeg, gif or webp")
+    }
+}
+
+test "an account is added, signed in, and its code is never told back" {
+    provide { Outside, FakeProviders(true) } {
+        assert ask("providers.sign-in", "{\"provider\":\"claude-code\"}", PERSON)?.contains("{\"url\":\"https://sign.in/page\"}")
+        assert ask("providers.add", "{\"provider\":\"claude-code\",\"name\":\"Work\",\"color\":\"prism.2\"}", PERSON)?.contains("\"provider\":{\"id\":\"claude-code\"")
+        assert ask("providers.add", "{\"provider\":\"claude-code\"}", PERSON)?.contains("name")
+        let wrong = ask("providers.sign-in-code", "{\"code\":\"hush-hush\"}", PERSON)?
+        assert wrong.contains("That code did not work.") && !wrong.contains("hush-hush")
+        assert ask("providers.sign-in-code", "{\"code\":\"right\"}", PERSON)?.contains("\"result\":{}")
+        assert ask("providers.sign-in-cancel", "{}", PERSON)?.contains("\"result\":{}")
+        assert ask("providers.check", "{\"provider\":\"claude-code\"}", PERSON)?.contains("\"provider\":{\"id\":\"claude-code\"")
+        assert World.calls() == ["sign in claude-code", "add Work prism.2", "sign in cancel"]
+    }
+}
+
+test "an agent is installed on the person's press alone, and once" {
+    let pressed = "{\"provider\":\"codex\",\"confirmed\":true}"
+    provide { Outside, FakeProviders(true) } {
+        put_asker("full-access")
+        for caller in [AGENT, "{\"kind\":\"plugin\",\"id\":\"notes\"}", "{\"kind\":\"device\",\"id\":\"phone\"}"] { assert ask("providers.install", pressed, caller)?.contains("Only the person may install an agent.") }
+        assert ask("providers.install", "{\"provider\":\"codex\"}", PERSON)?.contains("only on the person's press")
+        let claude = pressed.replace("codex", "claude-code")
+        assert ask("providers.install", claude, PERSON)?.contains("Claude is already on this Mac.")
+        assert World.calls().is_empty() && !ask("providers.list", "{}", PERSON)?.contains("latest")
+        assert ask("providers.install", pressed, PERSON)?.contains("\"result\":{}")
+        // Now there is a newer Claude.
+        assert ask("providers.list", "{}", PERSON)?.contains("\"latest\":\"9.9.9\"")
+        assert ask("providers.install", "{\"provider\":\"claude-code\"}", PERSON)?.contains("only on the person's press")
+        assert ask("providers.install", claude, PERSON)?.contains("\"result\":{}")
+        assert World.calls() == ["install codex", "install claude-code"]
+    }
+}
+
+test "an account's color is one of the six or its own hex, and nothing else" {
+    provide { Outside, FakeProviders(true) } {
+        for color in ["prism.0", "prism.5", "#3b82f6", "#3B82F6"] {
+            assert ask("providers.update", "{\"provider\":\"claude-code\",\"name\":\"Home\",\"color\":\"$color\"}", PERSON)?.contains("\"provider\":{")
+        }
+        for color in ["prism.6", "prism.10", "#3b82f", "#3b82fg", "3b82f6", "red", ""] {
+            assert ask("providers.update", "{\"provider\":\"claude-code\",\"name\":\"Home\",\"color\":\"$color\"}", PERSON)?.contains("The color must be prism.0 to prism.5, or #rrggbb.")
+        }
+        assert World.calls().len() == 4
+    }
+}
+
+test "an account is renamed, and removed only when no chat runs on it" {
+    provide { Outside, FakeProviders(true) } {
+        assert ask("providers.update", "{\"provider\":\"claude-code\",\"name\":\"Home\"}", PERSON)?.contains("\"provider\":{\"id\":\"claude-code\"")
+        put_running([])
+        assert ask("providers.remove", "{\"provider\":\"claude-code\"}", PERSON)?.contains("A chat is running on this account. Stop it first.")
+        put_idle([])
+        assert ask("providers.remove", "{\"provider\":\"claude-code\"}", PERSON)?.contains("\"result\":{}")
+        assert World.calls() == ["update claude-code Home", "remove claude-code"]
+    }
+}

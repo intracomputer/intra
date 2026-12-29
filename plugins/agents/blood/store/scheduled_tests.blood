@@ -1,0 +1,55 @@
+/// What waits in the outbox for a schedule.
+namespace store
+
+const FAR: str = "2199-01-01T00:00:00.000Z"
+const PAST: str = "2026-01-01T00:01:00.000Z"
+
+fn planned(id: str, at: str) -> contracts.ScheduledTask {
+    contracts.ScheduledTask {
+        id: id.clone(), title: "Look", prompt: "Look at it", schedule: .Interval { every_ms: 60_000 }, project_id: "p1", thread_id: "t1", in_new_chat: true,
+        limit: contracts.DispatchLimit { runtime_mode: .Auto, interaction_mode: .Plan }, model_selection: contracts.ModelSelection { instance_id: "fake", model: "m", options: .None },
+        created_at: "2026-01-01T00:00:00.000Z", next_run_at: .Some(at.clone()),
+    }
+}
+
+/// The times the outbox waits for, of one schedule.
+fn waits_for(id: str) -> Vec<str> needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    reading("look at the outbox") { db => try words(db, "SELECT available_at FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status = 'pending' ORDER BY available_at", [text(id)]) }?.clone()
+}
+
+test "one time of a schedule waits in the outbox, and moves and goes with it" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Bells.Kept, Outbox, ScheduledTasks } {
+            let task = contracts.ScheduledTasks.keep(planned("s1", FAR))?
+            assert task == planned("s1", FAR) && contracts.ScheduledTasks.of_project("p1")? == [task.clone()] && contracts.ScheduledTasks.of_project("p2")?.is_empty()
+            // Kept twice it is the one there was, and waits once.
+            assert contracts.ScheduledTasks.keep(planned("s1", "2199-02-01T00:00:00.000Z"))? == task
+            assert waits_for("s1")? == [FAR] && contracts.Outbox.claim(.Turns, "w")? is .None
+
+            // A due one is claimed; what comes next waits, also while its worker still has this one.
+            let _ = contracts.ScheduledTasks.keep(planned("s2", PAST))?
+            assert contracts.Outbox.claim(.Housekeeping, "w")? is .None
+            let .Some(due) = contracts.Outbox.claim(.Turns, "w")? else { assert false; return }
+            assert due.thread_id == "s2" && due.request is .ScheduledTaskRun { due_at } && due_at == PAST
+            contracts.ScheduledTasks.ran(contracts.ScheduledRun { task_id: "s2", due_at: .Some(PAST), next_run_at: .Some(FAR), error: .None })?
+            contracts.Outbox.succeed(due.id, "w")?
+            assert waits_for("s2")? == [FAR] && contracts.ScheduledTasks.task("s2")?.map({ move t => t.last_run_status is .Succeeded }) == Option.Some(true)
+            // A run that is no longer the next one changes nothing.
+            contracts.ScheduledTasks.ran(contracts.ScheduledRun { task_id: "s2", due_at: .Some(PAST), next_run_at: .None, error: .Some("late") })?
+            assert waits_for("s2")? == [FAR]
+
+            // What is lost from the outbox is put back at a start, once.
+            writing("lose it") { db => try tell(db, "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = 's1'", []) }?
+            contracts.ScheduledTasks.rearm()?
+            contracts.ScheduledTasks.rearm()?
+            assert waits_for("s1")? == [FAR] && waits_for("s2")? == [FAR]
+
+            assert contracts.ScheduledTasks.remove("s1")? && !contracts.ScheduledTasks.remove("s1")?
+            assert waits_for("s1")?.is_empty() && waits_for("s2")? == [FAR]
+            contracts.ScheduledTasks.remove_of("t1")?
+            assert waits_for("s2")?.is_empty() && contracts.ScheduledTasks.of_project("p1")?.is_empty()
+        }
+    }
+}

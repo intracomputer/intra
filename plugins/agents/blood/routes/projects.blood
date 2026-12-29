@@ -1,0 +1,206 @@
+/// The projects threads are listed under.
+namespace routes
+
+/// T3's `Project`. A field that isn't set is left out, but the ones T3 writes as null.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ShownProject {
+    id: str,
+    title: str,
+    workspace_root: str,
+    @std.Json(omit_empty: true)
+    favicon_path: Option<str>,
+    @std.Json(omit_empty: true)
+    project_icon: Option<contracts.ProjectIconOverride>,
+    default_model_selection: Option<contracts.ModelSelection>,
+    @std.Json(omit_empty: true)
+    default_thread_env_mode: Option<contracts.ThreadEnvMode>,
+    auto_pull: bool,
+    scripts: Vec<contracts.ProjectScript>,
+    tracked_folders: Vec<contracts.ProjectTrackedFolder>,
+    pinned_at: Option<str>,
+    archived_at: Option<str>,
+    created_at: str,
+    updated_at: str,
+    deleted_at: Option<str>,
+}
+
+fn shown_project(project: contracts.Project) -> ShownProject {
+    ShownProject {
+        id: project.id.clone(), title: project.title.clone(), workspace_root: project.workspace_root.clone(),
+        favicon_path: project.favicon_path.clone(), project_icon: project.project_icon.clone(),
+        default_model_selection: project.default_model_selection.clone(), default_thread_env_mode: project.default_thread_env_mode,
+        auto_pull: project.auto_pull, scripts: project.scripts.clone(), tracked_folders: project.tracked_folders.clone(),
+        pinned_at: project.pinned_at.clone(), archived_at: project.archived_at.clone(),
+        created_at: project.created_at.clone(), updated_at: project.updated_at.clone(), deleted_at: project.deleted_at.clone(),
+    }
+}
+
+fn project_words(error: contracts.ProjectError) -> str {
+    match error {
+        .NotFound { project_id } => "Project $project_id was not found.",
+        .Conflict { workspace_root, conflicting_project_id, .. } => "Workspace $workspace_root already belongs to project $conflicting_project_id.",
+        .Invalid { detail, .. } => detail.clone(),
+        .Failed { operation, .. } => "Project operation '$operation' failed.",
+    }
+}
+
+/// The folder with its links resolved, or as it is when it cannot be.
+fn canonical(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn make_folder(path: str) needs { std.sys.Fs } fails { intra.Refusal } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => fail broke("could not create $path") }
+}
+
+fn known_projects() -> Vec<contracts.Project> needs { contracts.Projects } fails { intra.Refusal } {
+    try { contracts.Projects.list()? } catch { error => fail no_store(error) }
+}
+
+struct Opened { project: contracts.Project, created: bool }
+
+/// One that was removed is there again, with all it had, once its folder is opened again.
+fn brought_back(project: contracts.Project) -> contracts.Project needs { contracts.Projects, std.sys.Random } fails { intra.Refusal } {
+    if project.archived_at.is_none() { return project.clone() }
+    let change: contracts.ProjectChange = .Update { title: .None, workspace_root: .None, tracked_folders: .None, pinned: .None, archived: .Some(false) }
+    let now = try { contracts.Projects.change("command:project:${key_of(.None)?}", project.id, change)? } catch {
+        intra.Refusal { code, message, .. } => fail intra.Refusal { code, message: message.clone() },
+        error => fail broke(project_words(error)),
+    }
+    now ?? project.clone()
+}
+
+/// The project at a folder, opened by any spelling of its path or made the first time.
+fn open_project(folder: str, id: Option<str>, title: Option<str>) -> Opened needs { contracts.Projects, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    let wanted = canonical(folder)
+    for project in known_projects()? { if canonical(project.workspace_root) == wanted { return Opened { project: brought_back(project)?, created: false } } }
+    let fresh = key_of(.None)?
+    let project_id = or_else(id, "project-$fresh")
+    let change: contracts.ProjectChange = .Create { title: or_else(title, or_else(.Some(file_name(folder)), folder)), workspace_root: folder.clone(), create_folder: false, tracked_folders: [] }
+    let failure = try {
+        let made = contracts.Projects.change("command:project:${key_of(.None)?}", project_id, change)?
+        if made is .Some(project) { return Opened { project: project.clone(), created: true } }
+        "The new project is gone."
+    } catch {
+        intra.Refusal { code, message, .. } => fail intra.Refusal { code, message: message.clone() },
+        error => project_words(error),
+    }
+    // Another call made it first.
+    let there = try { contracts.Projects.at(folder)? } catch { error => fail no_store(error) }
+    let .Some(project) = there else { fail broke(failure) }
+    Opened { project: project.clone(), created: false }
+}
+
+fn project_at(folder: str) -> contracts.Project needs { contracts.Projects, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    open_project(folder, .None, .None)?.project.clone()
+}
+
+@derive(std.Json)
+struct ProjectList {
+    projects: Vec<ShownProject>,
+    /// Those that were removed: a chat may still be of one.
+    @std.Json(omit_empty: true)
+    removed: Vec<ShownProject>,
+}
+
+fn list_projects() -> str needs { contracts.Projects, contracts.Folders } fails { intra.Refusal } {
+    let own = contracts.Folders.scratch()
+    let shown = ProjectList { projects: [], removed: [] }
+    for project in known_projects()? {
+        if project.workspace_root == own { continue }
+        if project.archived_at.is_some() { shown.removed.push(shown_project(project)) } else { shown.projects.push(shown_project(project)) }
+    }
+    std.json.encode(shown)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ProjectInput {
+    command_id: Option<str>,
+    project_id: Option<str>,
+    title: Option<str>,
+    workspace_root: Option<str>,
+    create_workspace_root_if_missing: Option<bool>,
+    tracked_folders: Option<Vec<contracts.ProjectTrackedFolder>>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+}
+
+/// What T3's project mutations can set and nothing in the app does.
+const NOT_SET_HERE: [str; 8] = ["defaultModelSelection", "autoPull", "projectIcon", "faviconPath", "defaultThreadEnvMode", "scripts", "trackFolders", "untrackFolders"]
+
+/// One that is asked for is refused, not dropped in silence.
+fn only_served(call: intra.Call) fails { intra.Refusal } {
+    let whole = std.json.Cursor.new(std.bytes.of_str(call.params))
+    for key in NOT_SET_HERE {
+        let there = try { whole.get_field(key)?.is_some() } catch { _ => false }
+        if there { fail refuse(UNAVAILABLE, "$key can't be set yet.") }
+    }
+}
+
+@derive(std.Json)
+struct ProjectOpened { project: ShownProject, created: bool }
+
+@derive(std.Json)
+struct ProjectAnswer { project: Option<ShownProject> }
+
+fn open_folder(call: intra.Call) -> str needs { contracts.Projects, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    let input = read<ProjectInput>(call)?
+    let root = need(input.workspace_root, "workspaceRoot")?
+    if input.create_workspace_root_if_missing ?? false { make_folder(root)? }
+    let opened = open_project(root, input.project_id, input.title)?
+    std.json.encode(ProjectOpened { project: shown_project(opened.project), created: opened.created })
+}
+
+/// A create or an update, named by the route.
+fn change_project(call: intra.Call) -> str needs { contracts.Projects } fails { intra.Refusal } {
+    let input = read<ProjectInput>(call)?
+    only_served(call)?
+    let command = need(input.command_id, "commandId")?
+    let id = need(input.project_id, "projectId")?
+    let folders: Vec<contracts.ProjectTrackedFolder> = if input.tracked_folders is .Some(given) { given.clone() } else { [] }
+    let change: contracts.ProjectChange = if call.method == "projects.create" {
+        .Create { title: need(input.title, "title")?, workspace_root: need(input.workspace_root, "workspaceRoot")?, create_folder: input.create_workspace_root_if_missing ?? false, tracked_folders: folders }
+    } else {
+        .Update { title: input.title.clone(), workspace_root: input.workspace_root.clone(), tracked_folders: input.tracked_folders.clone(), pinned: input.pinned, archived: input.archived }
+    }
+    let after = try { contracts.Projects.change(command, id, change)? } catch { error => fail invalid(project_words(error)) }
+    let project: Option<ShownProject> = if after is .Some(one) { .Some(shown_project(one)) } else { .None }
+    std.json.encode(ProjectAnswer { project })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RemovalInput { command_id: Option<str>, project_id: Option<str>, thread_ids: Option<Vec<str>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ProjectRemoved { project: ShownProject, thread_ids: Vec<str> }
+
+/// Takes a project out of the list, and archives the chats that are named, all of them or none. Nothing is
+/// deleted, no worktree goes, and opening the folder again brings the project back. The answer names the chats that went.
+fn remove_project(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<RemovalInput>(call)?
+    let command = need(input.command_id, "commandId")?
+    let id = need(input.project_id, "projectId")?
+    let named: Vec<str> = if input.thread_ids is .Some(given) { given.clone() } else { [] }
+    let going: Vec<str> = []
+    for shell in every_shell()? {
+        // One that was archived or deleted meanwhile is out of the list already.
+        if !named.contains(shell.id) || shell.archived_at.is_some() { continue }
+        who.allow(modes_of(shell))?
+        going.push(shell.id.clone())
+    }
+    if going.is_empty() {
+        let change: contracts.ProjectChange = .Update { title: .None, workspace_root: .None, tracked_folders: .None, pinned: .None, archived: .Some(true) }
+        try { let _ = contracts.Projects.change(command, id, change)? } catch { error => fail invalid(project_words(error)) }
+    } else {
+        run(.ProjectArchive(contracts.ProjectArchiveCommand { command_id: command, project_id: id.clone(), thread_ids: going.clone() }), who)?
+    }
+    let after = try { contracts.Projects.project(id, false)? } catch { error => fail no_store(error) }
+    let .Some(project) = after else { fail invalid("Project $id was not found.") }
+    std.json.encode(ProjectRemoved { project: shown_project(project), thread_ids: going })
+}

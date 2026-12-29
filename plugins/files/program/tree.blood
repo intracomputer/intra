@@ -1,0 +1,302 @@
+/// The files and folders under a folder, walked on several threads: what git does not ignore, or
+/// everything, or the names under home.
+namespace program
+
+/// Whose Mac it is.
+pub shareable service Person {
+    /// The file with what the person has git ignore everywhere.
+    fn global_ignore() -> Option<str>;
+}
+
+pub layer Person.At(home: str, config: str): Person needs { std.sys.Fs } {
+    fn global_ignore() -> Option<str> { walk.resolve_global_ignore(home, config) }
+}
+
+/// One entry, by its path from the thread's folder.
+pub struct Found {
+    pub path: str,
+    /// The folder's inode, so one swapped for another of the same name is noticed; 0: not a folder.
+    pub id: u64,
+}
+
+@derive(Copy)
+pub enum Look { Shown, Everything, Home { protected: bool } }
+
+/// What a walk and those who hold its listing tell each other.
+pub struct Signs { stop: std.sync.Atomic<bool>, done: std.sync.WaitFlag }
+
+/// Where a walk puts what it finds, as it finds it; whoever holds it can read it or stop the walk.
+pub linear struct Listing { pub found: std.sync.Shared<Mutex<Vec<Found>>>, signs: std.sync.Shared<Signs> }
+
+pub struct Order {
+    pub root: str,
+    /// The folder to walk, from the root.
+    pub from: str = "",
+    pub look: Look = Look.Shown,
+    pub most: u64,
+    /// Stops at this time on the clock; 0: runs to its end.
+    pub until: u64 = 0,
+    /// Only what changed on disk since then, in nanoseconds since 1970; 0: everything.
+    pub since: i64 = 0,
+}
+
+priv struct Visit { path: std.bytes.Bytes, depth: u64, dig: u64 }
+
+priv linear struct Pool {
+    top: std.os.DirFd,
+    visits: std.sync.Channel<Visit>,
+    left: std.sync.Atomic<u64>,
+    idle: std.sync.Atomic<u32>,
+    full: std.sync.Atomic<bool>,
+    digs: Mutex<walk.DigBank>,
+}
+
+priv struct Scratch {
+    dent: std.bytes.Bytes = std.bytes.Bytes.new(),
+    names: std.bytes.Bytes = std.bytes.Bytes.new(),
+    items: Vec<walk.RawDirItem> = [],
+    entry: walk.EntryScratch = walk.EntryScratch.new(),
+    found: Vec<Found> = [],
+}
+
+pub fn Listing.new() -> Listing {
+    let signs = Signs { stop: std.sync.Atomic.new<bool>(false), done: std.sync.WaitFlag.new() }
+    Listing { found: std.sync.Shared.new_mutex([]), signs: std.sync.Shared.new(move signs) }
+}
+
+pub fn Listing.share(listing: Listing) -> Listing { Listing { found: listing.found.share(), signs: listing.signs.share() } }
+
+pub fn Listing.drop(move listing: Listing) {
+    let Listing { found, signs } = move listing
+    found.release_mutex()
+    signs.release()
+}
+
+pub fn Listing.halt(listing: Listing) { listing.signs.with { signs => signs.stop.store(true, .Release) } }
+
+pub fn Listing.halted(listing: Listing) -> bool { listing.signs.with { signs => signs.stop.load(.Acquire) } }
+
+/// The first walk into it ended.
+pub fn Listing.finish(listing: Listing) { listing.signs.with { signs => signs.done.notify_all() } }
+
+pub fn Listing.done(listing: Listing) -> bool { listing.signs.with { signs => signs.done.is_set() } }
+
+pub fn Listing.wait(listing: Listing, limit_ns: u64) -> bool { listing.signs.with { signs => signs.done.wait_timeout(limit_ns) } }
+
+pub fn workers() -> u64 needs { std.os.Libc } { std.num.min<u64>(std.os.cpu_count(), 8) }
+
+priv fn full_path(visit: Visit) -> [u8] from { visit } { visit.path.view_of()[0..visit.path.len() - 1] }
+
+priv fn name_in(names: std.bytes.Bytes, item: walk.RawDirItem) -> [u8] from { names } {
+    names.view_of()[item.off.to_u64()..item.off.to_u64() + item.len.to_u64()]
+}
+
+priv fn policy(look: Look) -> walk.GitIgnorePolicy {
+    match look {
+        .Shown => .Always,
+        .Home { .. } => .RepoOnly,
+        .Everything => .Never,
+    }
+}
+
+/// `.git` and a save in flight are never told of.
+priv fn hidden(name: [u8]) -> bool {
+    if name.len == 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, ".git") { return true }
+    name.len > 12 && is_temp(std.text.from_utf8_slice(name) ?? "")
+}
+
+/// The `.ignore` files over `folder` and its own. The package reads them only together with
+/// ripgrep's `.rgignore`, which is not ours to follow.
+priv fn dot_ignores(folder: str, own_only: bool, mut into: walk.Ignore) needs { std.os.Libc } {
+    let bytes: Vec<u8> = std.bytes.of_str(folder)
+    for at in 0..=bytes.len() {
+        let own = at == bytes.len()
+        if !own && (own_only || bytes[at] != '/') { continue }
+        let rules = try { walk.read_ignore_path_bytes("${folder[0..at]}/.ignore")? } catch { _ => .None }
+        let .Some(text) = rules else { continue }
+        if own {
+            into.add_bytes_tiered_raw(b"", walk.BaseKind.UnderRoot, text.view_of(), walk.Tier.Ignore)
+        } else {
+            into.add_bytes_tiered_raw(bytes.view_of()[at + 1..bytes.len()], walk.BaseKind.Ancestor, text.view_of(), walk.Tier.Ignore)
+        }
+    }
+}
+
+priv fn rules_of(folder: str, dir: std.os.DirFd, dots: walk.DirMeta, look: Look) -> walk.RootIgnore needs { std.sys.Fs, Person, std.os.Libc } {
+    let home = look is .Home { .. }
+    let errors: Vec<str> = []
+    let options = walk.IgnoreOptions { no_ignore_dot: true, no_ignore_parent: home }
+    let rules = walk.build_root_ignore_options(std.bytes.of_str(folder), dir, dots, policy(look), Person.global_ignore(), options, mut errors)
+    if !(look is .Everything) { dot_ignores(folder, home, mut rules.root) }
+    rules
+}
+
+priv fn read_level(dir: std.os.DirFd, mut scratch: Scratch) -> walk.DirMeta needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let dots = walk.list_dir_raw(dir, walk.RawListConfig { sort_entries: false }, { _ => true }, mut scratch.dent, mut scratch.names, mut scratch.items)?
+    dots.has_rgignore = false
+    dots
+}
+
+/// One name of a folder, as `files.list` shows it.
+pub struct Seen { pub name: str, pub folder: bool, pub ignored: bool }
+
+/// One folder and nothing under it.
+pub fn level(folder: str) -> Vec<Seen> needs { std.sys.Fs, Person, std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_path_bytes(std.bytes.of_str(folder), true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let scratch = Scratch {}
+    let dots = read_level(dir, mut scratch)?
+    let rules = rules_of(folder, dir, dots, .Shown)
+    let dig = walk.DirIgnore.root(true)
+    let seen: Vec<Seen> = []
+    for item in scratch.items {
+        let name = name_in(scratch.names, item)
+        if hidden(name) { continue }
+        let text = try { std.text.from_utf8_slice(name)?.clone() } catch { _ => continue }
+        let folder = item.kind is .Dir
+        scratch.entry.reset()
+        let ignored = rules.is_ignored_entry(dig, "", name, if folder { .Dir } else { .File }, mut scratch.entry)
+        seen.push(Seen { name: text, folder, ignored })
+    }
+    seen
+}
+
+fn Order.add(order: Order, move one: Found, mut found: Vec<Found>) needs { std.sys.Fs } {
+    if order.since > 0 {
+        let stat = std.sys.Fs.lstat(under(order.root, one.path)) catch { _ => return }
+        if stat.changed.ns < order.since { return }
+    }
+    found.push(move one)
+}
+
+/// Lists one folder: what stays goes in `scratch.found`, its folders in `next`.
+priv fn list(rules: walk.RootIgnore, order: Order, top_len: u64, pool: Pool, visit: Visit, mut scratch: Scratch, mut next: Vec<Visit>) needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let path = full_path(visit)
+    let rel = if path.len > top_len { path[top_len + 1..path.len] } else { path[0..0] }
+    let before = if order.from.is_empty() { "" } else { "${order.from}/" }
+    let dir = try { walk.open_dir_under(pool.top, visit.path, std.num.min<u64>(top_len + 1, path.len).to_u32())? } catch {
+        e => {
+            // A folder that may not be opened is still there.
+            if visit.depth > 0 {
+                let text = "$before${std.text.from_utf8_lossy(rel)}"
+                let stat = try { std.sys.Fs.lstat("${order.root}/$text")? } catch { _ => return }
+                scratch.found.push(Found { path: text, id: stat.inode })
+            }
+            fail e
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    if visit.depth > 0 {
+        let text = try { std.text.from_utf8_slice(rel)?.clone() } catch { _ => return }
+        let stat = dir.borrow().fstat()?
+        // Reading what the cloud keeps would download it.
+        if order.look is .Home { .. } && (stat.words[14] >> 32) & 0x4000_0000 != 0 { return }
+        order.add(Found { path: "$before$text", id: std.sys.stat_ino(stat) }, mut scratch.found)
+    }
+    let dots = read_level(dir, mut scratch)?
+    let every = order.look is .Everything
+    let dig = walk.resolve_dig(pool.digs, visit.dig)
+    if visit.depth > 0 && !every {
+        let errors: Vec<str> = []
+        let _ = dig.extend_in_dir_options(dir, path, rel, dots, policy(order.look), walk.IgnoreOptions.default(), mut errors)
+    }
+    let folders: Vec<walk.RawDirItem> = []
+    for item in scratch.items {
+        let name = name_in(scratch.names, item)
+        if hidden(name) { continue }
+        let folder = item.kind is .Dir
+        if order.look is .Home { protected } {
+            if name[0] == '.' || (folder && skipped(std.text.from_utf8_lossy(name), visit.depth == 0, protected)) { continue }
+        }
+        if !every {
+            scratch.entry.reset()
+            if rules.is_ignored_entry(dig, rel, name, if folder { .Dir } else { .File }, mut scratch.entry) { continue }
+        }
+        if folder { folders.push(item); continue }
+        let whole = std.bytes.Bytes.with_capacity(before.len() + rel.len + name.len + 1)
+        whole.push_str(before)
+        if rel.len > 0 { whole.push_bytes(rel); whole.push_byte('/') }
+        whole.push_bytes(name)
+        let text = try { whole.to_str()? } catch { _ => continue }
+        order.add(Found { path: text, id: 0 }, mut scratch.found)
+    }
+    if folders.is_empty() { return }
+    let id = walk.publish_dig(pool.digs, move dig, folders.len())
+    for item in folders {
+        next.push(Visit { path: walk.join_path_cstr(visit.path, name_in(scratch.names, item)), depth: visit.depth + 1, dig: id })
+    }
+}
+
+/// Hands over what a worker found. False: there is room for no more.
+priv fn hand_over(into: Listing, most: u64, mut found: Vec<Found>) -> bool {
+    let some: Vec<Found> = []
+    std.mem.swap(mut some, mut found)
+    into.found.with_mutex { mut all =>
+        let room = most.saturating_sub(all.len())
+        some.truncate(room)
+        all.append_move(move some)
+        all.len() < most
+    }
+}
+
+priv const HANDFUL: u64 = 512
+
+priv fn work(rules: walk.RootIgnore, order: Order, top_len: u64, pool: Pool, into: Listing) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys } {
+    let scratch = Scratch {}
+    let mine: Vec<Visit> = []
+    loop {
+        let visit = if mine.len() > 0 {
+            mine.pop() catch { _ => break }
+        } else {
+            if !hand_over(into, order.most, mut scratch.found) { pool.full.store(true, .Release) }
+            let _ = pool.idle.fetch_add(1u32, .AcqRel)
+            let got: Option<Visit> = try { .Some(pool.visits.recv()?) } catch { _ => .None }
+            let _ = pool.idle.fetch_sub(1u32, .AcqRel)
+            match move got { .Some(visit) => move visit, .None => break }
+        }
+        let next: Vec<Visit> = []
+        let over = into.halted() || pool.full.load(.Acquire) || (order.until > 0 && std.sys.Clock.now() > order.until)
+        if !over {
+            try { list(rules, order, top_len, pool, visit, mut scratch, mut next)? } catch { _ => {} }
+        }
+        if scratch.found.len() >= HANDFUL && !hand_over(into, order.most, mut scratch.found) { pool.full.store(true, .Release) }
+        let _ = pool.left.fetch_add(next.len(), .AcqRel)
+        let share = visit.depth < 2 || pool.idle.load(.Acquire) > 0u32
+        while (try next.pop()).ok() is .Some(visit) {
+            if share { let _ = pool.visits.send(move visit) } else { mine.push(move visit) }
+        }
+        if pool.left.fetch_sub(1, .AcqRel) == 1 { pool.visits.close() }
+    }
+}
+
+/// Walks `order.from` and everything under it into `into`, in no order.
+pub fn walk_tree(order: Order, into: Listing) needs { std.sys.Fs, Person, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let folder = under(order.root, order.from)
+    let top = try { std.os.DirFd.open_path_bytes(std.bytes.of_str(folder), true)? } catch { _ => return }
+    let scratch = Scratch {}
+    let dots = try { read_level(top, mut scratch)? } catch {
+        _ => {
+            std.os.DirFd.close_quiet(move top)
+            return
+        },
+    }
+    let rules = rules_of(folder, top, dots, order.look)
+    let digs = Mutex.new(walk.DigBank.new())
+    let first = walk.publish_dig(digs, walk.DirIgnore.root(order.look is .Shown || dots.local_git.is_some()), 1)
+    let pool = Pool { top: move top, visits: std.sync.Channel.unbounded<Visit>(), left: std.sync.Atomic.new<u64>(1), idle: std.sync.Atomic.new<u32>(0u32), full: std.sync.Atomic.new<bool>(false), digs: move digs }
+    let _ = pool.visits.send(Visit { path: walk.new_cstr(folder), depth: 0, dig: first })
+    std.tasks.parallel_for(workers()) { _n => work(rules, order, folder.len(), pool, into) }
+    let Pool { top, visits, digs, .. } = move pool
+    std.os.DirFd.close_quiet(move top)
+    std.sync.Channel.release(move visits)
+    let _ = Mutex.into_inner(move digs)
+}
+
+/// `walk_tree`, waited for.
+pub fn tree(order: Order) -> Vec<Found> needs { std.sys.Fs, Person, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let into = Listing.new()
+    walk_tree(order, into)
+    let found = into.found.with_mutex { mut all => std.mem.take(mut all) }
+    into.drop()
+    found
+}

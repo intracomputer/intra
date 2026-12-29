@@ -1,0 +1,283 @@
+/// How the person sets a chat while it works, while a message waits, and across a restart.
+namespace core
+
+fn pick_mode(command_id: str, thread_id: str, mode: contracts.RuntimeMode) -> contracts.Command {
+    .ThreadPick(contracts.ThreadPickCommand {
+        command_id: command_id.clone(), thread_id: thread_id.clone(), selection: .None,
+        modes: .Some(contracts.RunAttemptStartedModes { runtime_mode: mode, interaction_mode: .Default }),
+    })
+}
+
+/// What the run at this place went out with; empty when it hasn't.
+fn went_with(p: contracts.ThreadProjection, run: u64) -> str {
+    for a in p.attempts { if a.run_id == p.runs[run].id && a.started_modes is .Some(m) { return "${std.json.encode(m.runtime_mode)}" } }
+    ""
+}
+
+const ASKS: str = "\"approval-required\""
+const FULL: str = "\"full-access\""
+
+test "what is set in one chat reaches no other, and not the answer that runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        // "fixed" is as Claude is: a session keeps the permission it was opened with.
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fixed"), .None)?
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "hello", "fixed"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let _ = once("t2", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(pick_mode("c3", "t1", .ApprovalRequired), .None)?
+        let p = once("t1", { p => p.thread.next_modes is .Some(_) })?
+        assert p.runs[0].status is .Running && !Script.calls().contains("close")
+        assert p.thread.runtime_mode is .FullAccess
+        let other = once("t2", { p => over(p, 0) })?.thread
+        assert other.runtime_mode is .FullAccess && other.next_modes is .None
+        let _ = contracts.Orchestrator.dispatch(stop_and_hold("c4", "t1", p.runs[0].id), .None)?
+        let _ = once("t1", { p => over(p, 0) && p.thread.next_modes is .None })?
+        let _ = contracts.Orchestrator.dispatch(message("c5", "t1", "hello"), .None)?
+        let _ = contracts.Orchestrator.dispatch(message("c6", "t2", "hello"), .None)?
+        assert went_with(once("t1", { p => over(p, 1) })?, 1) == ASKS
+        assert went_with(once("t2", { p => over(p, 1) })?, 1) == FULL
+        // Nobody who is held to a limit sets a chat, not even to less.
+        assert refusal(pick_mode("c7", "t2", .ApprovalRequired), .Some(HOLD)) == "above the limit"
+        assert once("t2", { p => over(p, 1) })?.thread.runtime_mode is .FullAccess
+    } } }
+}
+
+test "a message that waits goes out as it was sent when more is set after it, and stricter when less is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        for id in ["wider", "stricter"] {
+            let _ = contracts.Orchestrator.dispatch(create("$id-1", id, "hello", "fake"), .None)?
+            let _ = once(id, { p => over(p, 0) })?
+            if id == "wider" { let _ = contracts.Orchestrator.dispatch(pick_mode("$id-2", id, .ApprovalRequired), .None)? }
+            let _ = contracts.Orchestrator.dispatch(message("$id-3", id, "work"), .None)?
+            let _ = once(id, { p => has_command(p) })?
+            let _ = contracts.Orchestrator.dispatch(message("$id-4", id, "hello"), .None)?
+            let _ = contracts.Orchestrator.dispatch(pick_mode("$id-5", id, if id == "wider" { .FullAccess } else { .ApprovalRequired }), .None)?
+            // Sent after it was set, so it has it.
+            let _ = contracts.Orchestrator.dispatch(message("$id-6", id, "hello"), .None)?
+            let p = once(id, { p => p.runs.len() == 4 })?
+            let _ = contracts.Orchestrator.dispatch(stop_and_hold("$id-7", id, p.runs[1].id), .None)?
+            let _ = contracts.Orchestrator.dispatch(resume("$id-8", id), .None)?
+            let q = once(id, { p => over(p, 3) && p.thread.next_modes is .None })?
+            assert went_with(q, 1) == if id == "wider" { ASKS } else { FULL }
+            assert went_with(q, 2) == ASKS
+            assert went_with(q, 3) == if id == "wider" { FULL } else { ASKS }
+            assert q.thread.runtime_mode is .ApprovalRequired == (id == "stricter")
+        }
+    } } }
+}
+
+test "a restart in the middle keeps what was set, and what waits stays as strict as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let make = create("c1", "t1", "hello", "fake")
+        if make is .ThreadCreate(c) { make = .ThreadCreate(contracts.ThreadCreateCommand { runtime_mode: .ApprovalRequired, ..c.clone() }) }
+        let _ = contracts.Orchestrator.dispatch(make, .None)?
+        let _ = contracts.Orchestrator.dispatch(message("c2", "t1", "hello"), .None)?
+        let _ = contracts.Orchestrator.dispatch(pick_mode("c3", "t1", .FullAccess), .None)?
+        provide { At(LONG_AGO) } { recover() }
+        let p = once("t1", { p => true })?
+        assert p.thread.runtime_mode is .ApprovalRequired && p.thread.next_modes is .Some(m) && m.runtime_mode is .FullAccess
+        for r in p.runs { if r.status is .Queued { assert r.queue_held == Option<bool>.Some(true) && r.modes is .Some(m) && m.runtime_mode is .ApprovalRequired } }
+        assert p.runs.any({ r => r.status is .Queued })
+    } }
+}
+
+fn modes_at(mode: contracts.RuntimeMode) -> contracts.RunAttemptStartedModes { contracts.RunAttemptStartedModes { runtime_mode: mode, interaction_mode: .Default } }
+
+/// What a chat is left with when something was set and nothing gave it to the chat yet.
+fn leave_set(thread_id: str, mode: contracts.RuntimeMode) needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { Missing, contracts.StoreError, std.os.Errno } {
+    let .Some(p) = thread_now(thread_id)? else { fail Missing { what: "no thread $thread_id" } }
+    let plan = Plan.new()
+    plan.add(thread_id, about_instance(p.thread.provider_instance_id), contracts.now(), .ThreadMetadataUpdated(contracts.AppThread { next_modes: .Some(modes_at(mode)), ..p.thread.clone() }))?
+    let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+}
+
+/// The message of somebody else, as this mode when one is given.
+fn from_agent(command: contracts.Command, mode: Option<contracts.RuntimeMode>) -> contracts.Command {
+    let .MessageDispatch(c) = command else { return command.clone() }
+    .MessageDispatch(contracts.MessageDispatchCommand { by_person: false, created_by: .Agent, creation_source: .Mcp, modes: mode.map({ move m => modes_at(m) }), ..c.clone() })
+}
+
+fn asking_chat(command_id: str, thread_id: str, text: str) -> contracts.Command {
+    let .ThreadCreate(c) = create(command_id, thread_id, text, "fake") else { return create(command_id, thread_id, text, "fake") }
+    .ThreadCreate(contracts.ThreadCreateCommand { runtime_mode: .ApprovalRequired, ..c.clone() })
+}
+
+/// Nobody is above this one, and still it isn't the person.
+const ANY: contracts.DispatchLimit = contracts.DispatchLimit { runtime_mode: .FullAccess, interaction_mode: .Default }
+
+test "nothing starts with more than was set while work that can't change goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "busy", "fixed"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let session = session_of(p)
+        finish_turn(session, turn_of("t1")?)
+        let _ = once("t1", { p => over(p, 0) })?
+        // Its work goes on after the reply, and would end with the session.
+        let _ = contracts.Orchestrator.dispatch(pick_mode("c2", "t1", .ApprovalRequired), .None)?
+        assert refusal(message("c3", "t1", "hello"), .None) == STILL_WORKING
+        assert refusal(from_agent(message("c4", "t1", "hello"), .None), .Some(ANY)) == STILL_WORKING
+        assert once("t1", { p => true })?.runs.len() == 1
+        // One that nobody sends waits, for the person to let it go.
+        let told = from_agent(message("c5", "t1", "hello"), .None)
+        if told is .MessageDispatch(c) { told = .MessageDispatch(contracts.MessageDispatchCommand { notification: .Some(contracts.work_notice([])), dispatch_mode: .QueueAfterActive, ..c.clone() }) }
+        assert refusal(told, .None) == ""
+        let waits = once("t1", { p => p.runs.len() == 2 })?
+        assert waits.runs[1].status is .Queued && waits.runs[1].queue_held == Option<bool>.Some(true)
+        assert !Script.calls().contains("close") && !Script.calls().contains("start hello")
+        Script.began(session, contracts.AdapterTurnInput { message: contracts.AdapterTurnMessage { text: "hello", ..turn_of("t1")?.message.clone() }, ..turn_of("t1")?.clone() })
+        let _ = contracts.Orchestrator.dispatch(resume("c6", "t1"), .None)?
+        assert went_with(once("t1", { p => over(p, 1) })?, 1) == ASKS
+    } } }
+}
+
+test "an agent is held to what the chat has once what was set reaches it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(asking_chat("c1", "t1", "hello"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        leave_set("t1", .FullAccess)?
+        assert refusal(from_agent(message("c2", "t1", "hello"), .None), .Some(HOLD)) == "above the limit"
+        assert refusal(from_agent(message("c3", "t1", "hello"), .Some(.ApprovalRequired)), .Some(HOLD)) == "above the limit"
+        let p = once("t1", { p => true })?
+        assert p.runs.len() == 1 && p.thread.runtime_mode is .FullAccess
+    } } }
+}
+
+test "nobody but the person gives a chat more, whether it works or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(asking_chat("c1", "t1", "hello"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(from_agent(message("c2", "t1", "hello"), .Some(.FullAccess)), .Some(ANY))?
+        assert went_with(once("t1", { p => over(p, 1) })?, 1) == ASKS
+        let _ = contracts.Orchestrator.dispatch(create("c3", "t2", "work", "fake"), .None)?
+        let p = once("t2", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(pick_mode("c4", "t2", .ApprovalRequired), .None)?
+        let later = from_agent(message("c5", "t2", "hello"), .Some(.FullAccess))
+        if later is .MessageDispatch(c) { later = .MessageDispatch(contracts.MessageDispatchCommand { dispatch_mode: .QueueAfterActive, ..c.clone() }) }
+        let _ = contracts.Orchestrator.dispatch(later, .Some(ANY))?
+        finish_turn(session_of(p), turn_of("t2")?)
+        let q = once("t2", { p => over(p, 1) && p.thread.next_modes is .None })?
+        assert went_with(q, 1) == ASKS && q.thread.runtime_mode is .ApprovalRequired
+    } } }
+}
+
+test "what the person's message says comes after what was set before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(asking_chat("c1", "t1", "hello"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        leave_set("t1", .FullAccess)?
+        let says = message("c2", "t1", "work")
+        if says is .MessageDispatch(c) { says = .MessageDispatch(contracts.MessageDispatchCommand { modes: .Some(modes_at(.ApprovalRequired)), ..c.clone() }) }
+        let _ = contracts.Orchestrator.dispatch(says, .None)?
+        let p = once("t1", { p => p.runs.len() == 2 && has_command(p) })?
+        assert went_with(p, 1) == ASKS && p.thread.runtime_mode is .ApprovalRequired && p.thread.next_modes is .None
+        // The same while a reply runs.
+        leave_set("t1", .FullAccess)?
+        let later = message("c3", "t1", "hello")
+        if later is .MessageDispatch(c) { later = .MessageDispatch(contracts.MessageDispatchCommand { modes: .Some(modes_at(.ApprovalRequired)), dispatch_mode: .QueueAfterActive, ..c.clone() }) }
+        let _ = contracts.Orchestrator.dispatch(later, .None)?
+        finish_turn(session_of(p), turn_of("t1")?)
+        let q = once("t1", { p => over(p, 2) && p.thread.next_modes is .None })?
+        assert went_with(q, 2) == ASKS && q.thread.runtime_mode is .ApprovalRequired
+    } } }
+}
+
+test "a task and an agent's fork have what the chat may do now, and never what was set for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(asking_chat("c1", "t1", "hello"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(message("c2", "t1", "work"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(pick_mode("c3", "t1", .FullAccess), .None)?
+        let child = contracts.DelegatedTasks.delegate(give("t1", "one", "hello", false), .Some(HOLD))?.child_thread_id
+        let p = once(child, { p => over(p, 0) })?
+        assert p.thread.next_modes is .None && p.thread.next_selection is .None
+        let _ = contracts.Orchestrator.dispatch(message("c4", child, "hello"), .None)?
+        assert went_with(once(child, { p => over(p, 1) })?, 1) == ASKS
+        let first = once("t1", { p => true })?.runs[0].id
+        let _ = contracts.Orchestrator.dispatch(fork_command("c5", "t1", "t2", "", .Run { run_id: first.clone() }), .Some(HOLD))?
+        let _ = contracts.Orchestrator.dispatch(message("c6", "t2", "hello"), .None)?
+        assert went_with(once("t2", { p => over(p, 0) })?, 0) == ASKS
+        // The person's own fork is set as its source is.
+        let _ = contracts.Orchestrator.dispatch(fork_command("c7", "t1", "t3", "", .Run { run_id: first.clone() }), .None)?
+        let _ = contracts.Orchestrator.dispatch(message("c8", "t3", "hello"), .None)?
+        assert went_with(once("t3", { p => over(p, 0) })?, 0) == FULL
+
+        // Set to less while it works, its agent may still give a plain task.
+        let _ = contracts.Orchestrator.dispatch(create("d1", "t4", "work", "fake"), .None)?
+        let _ = once("t4", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(pick_mode("d2", "t4", .ApprovalRequired), .None)?
+        let less = contracts.DelegatedTasks.delegate(give("t4", "one", "hello", false), .Some(HOLD))?.child_thread_id
+        assert went_with(once(less, { p => over(p, 0) })?, 0) == ASKS
+        assert (try { let _ = contracts.DelegatedTasks.delegate(contracts.TaskToDelegate { runtime_mode: .Some(.FullAccess), ..give("t4", "two", "hello", false) }, .Some(HOLD))?; "" } catch { contracts.CommandError.AboveLimit => "above", _ => "other" }) == "above"
+        // The caller looked before the person set it: it still asks for what the chat had then, and is thought to have it.
+        assert (try { let _ = contracts.DelegatedTasks.delegate(contracts.TaskToDelegate { runtime_mode: .Some(.FullAccess), interaction_mode: .Some(.Default), ..give("t4", "three", "hello", false) }, .Some(ANY))?; "" } catch { contracts.CommandError.AboveLimit => "above", _ => "other" }) == "above"
+    } } }
+}

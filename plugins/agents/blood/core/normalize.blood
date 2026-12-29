@@ -1,0 +1,132 @@
+namespace core
+
+/// What a driver's event changes in the store, for the run that takes it. Most are the driver's own
+/// row; a turn's end also ends what waited on it.
+fn normalized(live: LiveRun, event: contracts.AdapterEvent) -> Vec<contracts.DomainEvent> needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let now = contracts.now()
+    let own = live.run.thread_id
+    let plan = Plan.new()
+    match event {
+        .AppThreadCreated { driver, app_thread, create_only } => {
+            match contracts.Threads.thread(app_thread.id)? {
+                .None => plan.add(app_thread.id, live.about(driver), now, .ThreadCreated(app_thread.clone()))?,
+                .Some(stored) => {
+                    let same = stored.title == app_thread.title && same_selection(stored.model_selection, app_thread.model_selection)
+                    if !same && !(create_only ?? false) {
+                        plan.add(app_thread.id, live.about(driver), now, .ThreadMetadataUpdated(contracts.AppThread { title: app_thread.title.clone(), model_selection: app_thread.model_selection.clone(), updated_at: now.clone(), ..stored }))?
+                    }
+                },
+            }
+        },
+        .ProviderThreadUpdated { driver, provider_thread, .. } =>
+            plan.add(provider_thread.app_thread_id ?? own, live.about(driver), now, .ProviderThreadUpdated(provider_thread.clone()))?,
+        .ProviderTurnUpdated { driver, thread_id, provider_turn, retained_runtime_request_ids } => {
+            let thread = thread_id ?? own
+            if repeats_ended(thread, provider_turn)? { return plan.events }
+            if !is_turn_open(provider_turn.status) { dismiss_requests(live, driver, thread, provider_turn.id, retained_runtime_request_ids, now, mut plan)? }
+            plan.add(thread, About { node_id: .Some(provider_turn.node_id.clone()), ..live.about(driver) }, now, .ProviderTurnUpdated(provider_turn.clone()))?
+        },
+        .NodeUpdated { driver, node } =>
+            plan.add(node.thread_id, About { run_id: node.run_id.clone(), node_id: .Some(node.id.clone()), ..live.about(driver) }, now, .NodeUpdated(node.clone()))?,
+        .SubagentUpdated { driver, subagent, .. } =>
+            plan.add(subagent.thread_id, About { run_id: subagent.run_id.clone(), node_id: .Some(subagent.id.clone()), ..live.about(driver) }, now, .SubagentUpdated(subagent.clone()))?,
+        .MessageUpdated { driver, message } =>
+            plan.add(message.thread_id, About { run_id: message.run_id.clone(), node_id: message.node_id.clone(), ..live.about(driver) }, now, .MessageUpdated(message.clone()))?,
+        .TurnItemUpdated { driver, turn_item, .. } =>
+            plan.add(turn_item.base.thread_id, About { run_id: turn_item.base.run_id.clone(), node_id: turn_item.base.node_id.clone(), ..live.about(driver) }, now, .TurnItemUpdated(turn_item.clone()))?,
+        .RuntimeRequestUpdated { driver, thread_id, runtime_request } =>
+            plan.add(thread_id ?? own, About { node_id: .Some(runtime_request.node_id.clone()), ..live.about(driver) }, now, .RuntimeRequestUpdated(runtime_request.clone()))?,
+        .PlanUpdated { driver, plan: told } => {
+            let base = plan_base(told)
+            let told_by = match told {
+                .TodoList { base, steps, explanation, .. } => contracts.PlanArtifact.TodoList { base: base.clone(), steps: steps.clone(), explanation: explanation.clone(), reported_by_run_id: .Some(live.run.id.clone()) },
+                .ProposedPlan { .. } => told.clone(),
+            }
+            plan.add(base.thread_id, About { run_id: base.run_id.clone(), node_id: .Some(base.node_id.clone()), ..live.about(driver) }, now, .PlanUpdated(told_by))?
+        },
+        .TurnTerminalCompleted { driver, provider_turn_id, retained_runtime_request_ids, .. } =>
+            dismiss_requests(live, driver, own, provider_turn_id, retained_runtime_request_ids, now, mut plan)?,
+        .TurnTerminalFailed { driver, provider_turn_id, retained_runtime_request_ids, .. } =>
+            dismiss_requests(live, driver, own, provider_turn_id, retained_runtime_request_ids, now, mut plan)?,
+        .SteerUpdated { driver, message_id, status, .. } => {
+            let .Some(item) = contracts.Threads.turn_item(own, contracts.user_turn_item_id(message_id))? else { return plan.events }
+            let told: contracts.TurnItemStatus = match status { .Pending => .Pending, .Completed => .Completed, .Cancelled => .Cancelled }
+            let may = item.kind is .UserMessage(_) | .Notification(_) && item.base.status is .Pending | .Completed && live.owns_run(item.base.run_id)
+            if !may || item.base.status == told { return plan.events }
+            let base = contracts.TurnItemBase { status: told, completed_at: if told is .Pending { .None } else { .Some(now.clone()) }, updated_at: now.clone(), ..item.base.clone() }
+            plan.add(own, About { run_id: item.base.run_id.clone(), node_id: item.base.node_id.clone(), ..live.about(driver) }, now, .TurnItemUpdated(contracts.TurnItem { base, kind: item.kind.clone() }))?
+        },
+        // The rest changes no row: it is another slice's, or only what is on screen now.
+        _ => {},
+    }
+    if terminal_of(live, event) is .Some(terminal) { end_root_turn(live, terminal, now, mut plan)? }
+    plan.events
+}
+
+/// Whom the run's events are about when the event names nobody else.
+fn LiveRun.about(live: LiveRun, driver: str) -> About { About { driver: .Some(driver.clone()), ..about_run(live.run) } }
+
+/// How the root turn ended, from the event that says so.
+fn terminal_of(live: LiveRun, event: contracts.AdapterEvent) -> Option<Terminal> needs { std.sys.Clock } {
+    match event {
+        .TurnTerminalCompleted { status, reason, thread_disposition, prompt_dropped, permission_denied, .. } => .Some(Terminal {
+            ending: match status { .Completed => .Completed, .Interrupted => .Interrupted, .Cancelled => .Cancelled },
+            reason: reason.clone(), broken: thread_disposition is .Broken, prompt_dropped: prompt_dropped ?? false, permission_denied: permission_denied ?? false,
+        }),
+        .TurnTerminalFailed { provider_turn_id, failure_item_ordinal, failure_item_id, failure, retry, retry_started_at, thread_disposition, prompt_dropped, .. } => .Some(Terminal {
+            ending: .Failed, broken: thread_disposition is .Broken, prompt_dropped: prompt_dropped ?? false,
+            failure_item: .Some(failure_item(live, failure_item_id, provider_turn_id, failure_item_ordinal, failure.clone(), retry, retry_started_at, contracts.now())),
+        }),
+        _ => .None,
+    }
+}
+
+/// The root turn's end is said once; its stored row ends with it.
+fn end_root_turn(live: LiveRun, terminal: Terminal, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let .Some(turn) = live.root_turn else { return }
+    let dropped = terminal.prompt_dropped || (turn.prompt_dropped ?? false)
+    if !is_turn_open(turn.status) && turn.completed_at is .Some(_) && dropped == (turn.prompt_dropped ?? false) { return }
+    let ended = contracts.ProviderTurn {
+        status: terminal.ending.turn(), completed_at: .Some((turn.completed_at ?? now).clone()),
+        prompt_dropped: if dropped { .Some(true) } else { turn.prompt_dropped }, ..turn.clone()
+    }
+    plan.add(live.run.thread_id, About { node_id: .Some(turn.node_id.clone()), ..about_run(live.run) }, now, .ProviderTurnUpdated(ended))?
+}
+
+/// A root turn's update that only repeats how it ended.
+fn repeats_ended(thread_id: str, turn: contracts.ProviderTurn) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    if turn.run_attempt_id is .None || is_turn_open(turn.status) { return false }
+    let stored = contracts.Threads.records(thread_id, [.ProviderTurns], contracts.RecordFilter { provider_turn_ids: .Some([turn.id.clone()]) })?.provider_turns
+    if stored.is_empty() { return false }
+    let was = stored[0].clone()
+    let now = contracts.ProviderTurn { completed_at: was.completed_at.clone(), token_usage: if turn.token_usage is .None { was.token_usage.clone() } else { turn.token_usage.clone() }, ..turn.clone() }
+    was == now
+}
+
+/// What a turn still asked of the person is over with it: the request, its node and its row.
+fn dismiss_requests(live: LiveRun, driver: str, thread_id: str, turn_id: str, retained: Option<Vec<str>>, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let kept = retained ?? []
+    let asked: Vec<contracts.RuntimeRequest> = []
+    for r in contracts.Threads.records(thread_id, [.RuntimeRequests], contracts.RecordFilter { runtime_request_statuses: .Some([.Pending]) })?.runtime_requests {
+        // A question answered by a message outlives its turn.
+        if r.provider_turn_id is .Some(t) && t == turn_id && !kept.contains(r.id) && !(r.response_capability is .Message) { asked.push(r.clone()) }
+    }
+    if asked.is_empty() { return }
+    let node_ids = [r.node_id.clone() for r in asked]
+    let request_ids = [r.id.clone() for r in asked]
+    let rows = contracts.Threads.records(thread_id, [.Nodes, .TurnItems], contracts.RecordFilter { node_ids: .Some(node_ids), turn_item_request_ids: .Some(request_ids) })?
+    for r in asked {
+        plan.add(thread_id, About { node_id: .Some(r.node_id.clone()), ..live.about(driver) }, now, .RuntimeRequestUpdated(contracts.RuntimeRequest { status: .Cancelled, resolved_at: .Some(now.clone()), ..r.clone() }))?
+    }
+    for n in rows.nodes {
+        if n.status is .Pending | .Running | .Waiting {
+            plan.add(thread_id, About { run_id: n.run_id.clone(), node_id: .Some(n.id.clone()), ..live.about(driver) }, now, .NodeUpdated(contracts.ExecutionNode { status: .Cancelled, completed_at: .Some(now.clone()), ..n.clone() }))?
+        }
+    }
+    for item in rows.turn_items {
+        if item.base.status is .Pending | .Running | .Waiting {
+            let base = contracts.TurnItemBase { status: .Cancelled, completed_at: .Some(now.clone()), updated_at: now.clone(), ..item.base.clone() }
+            plan.add(thread_id, About { run_id: item.base.run_id.clone(), node_id: item.base.node_id.clone(), ..live.about(driver) }, now, .TurnItemUpdated(contracts.TurnItem { base, kind: item.kind.clone() }))?
+        }
+    }
+}

@@ -1,0 +1,256 @@
+/// Where each call goes: `trust` judges it before anything else, then the part of the hub or the program that answers
+/// its route takes it.
+namespace door
+
+pub shareable service Router {
+    fn route(name: str) -> Option<contracts.Route>;
+    /// What needs no waiting, so the loop asks it itself: most calls are decided here, without another task's turn.
+    fn at_once(job: Job) -> Decided;
+    /// Decides about one job. May wait.
+    fn take(job: Job) -> Taken;
+    /// A call of the hub's own, on its way to a program. Never waits.
+    fn send(route: str, params: str, by: contracts.Admitted) -> Taken;
+    /// What a follower missed. Never waits.
+    fn changes(number: u64) -> contracts.Changes;
+    /// The caller of a call that follows, or that is held, is gone. Never waits.
+    fn left(number: u64);
+}
+
+bundle RouterNeeds = { contracts.Fence, programs.Registry, programs.Programs, programs.Ask, contracts.Trust, contracts.TrustRoutes, contracts.State, contracts.Files, contracts.Forward, contracts.App, contracts.Kept, std.sys.Fs }
+
+pub layer Router.Live: Router needs { RouterNeeds } {
+    // The names are the hub's own.
+    let kept: Set<str> = state_names()
+    let trusted: Set<str> = trust_names()
+    let quick: Set<str> = quick_names()
+
+    fn route(name: str) -> Option<contracts.Route> { programs.Registry.route(name) }
+    fn at_once(job: Job) -> Decided {
+        let .Some(route) = job.route else { return page_at_once(job) }
+        let judged = as_judged(route)
+        match contracts.Trust.judge(job.by, judged) {
+            .Refused { refusal } => .Now { taken: .Refused { refusal } },
+            .Pass { admitted, takes_press } => {
+                if (takes_press || asks_private(judged, job.params, admitted)) && !job.pressed { return .Later { job: job.clone() } }
+                // Handing a call to a worker and its answer back costs more than such an answer does.
+                if quick.contains(route.name) { return .Now { taken: answered_by_state(job, route, admitted) } }
+                if is_early(route, job.number) { return .Now { taken: .Held { job: job.clone() } } }
+                if route.set == SWITCHED && route.name != SWITCH { if without_it(route.name) is .Some(taken) { return .Now { taken } } }
+                if route.name == SWITCH || kept.contains(route.name) || trusted.contains(route.name) || is_door_route(route.name) || needs_folder(route, admitted) {
+                    .Later { job: Job { admitted: .Some(admitted), ..job.clone() } }
+                } else { .Now { taken: to_program(route, job.id, job.params, job.traceparent, admitted, "") } }
+            },
+        }
+    }
+    fn take(job: Job) -> Taken {
+        if job.tool is .Some(tool) { return tool_answer(tool, job.said) }
+        let .Some(route) = job.route else { return page(job) }
+        // One nobody let in yet takes a press, or asks for the private window too: without its press that one is answered as if it had not.
+        let .Some(admitted) = job.admitted else {
+            contracts.Trust.press(job.by) catch {
+                refusal => {
+                    let .Some(params) = without_private(route, job.params) else { return .Refused { refusal } }
+                    return .Again { job: Job { params, ..job.clone() } }
+                }
+            }
+            return .Again { job: Job { pressed: true, ..job.clone() } }
+        }
+        if route.name == SWITCH { return switched(job.params) }
+        if needs_folder(route, admitted) { return to_program(route, job.id, job.params, job.traceparent, admitted, chat_folder(admitted.caller.thread)) }
+        if kept.contains(route.name) { return answered_by_state(job, route, admitted) }
+        let call = contracts.Call { number: job.number, route: route.name.clone(), params: job.params.clone(), by: admitted.clone(), traceparent: job.traceparent.clone() }
+        let answer = try {
+            if trusted.contains(route.name) { contracts.TrustRoutes.call(call)? } else { attaching(call)? }
+        } catch { refusal => return .Refused { refusal: refusal.clone() } }
+        match answer {
+            .Result { json } => .Result { json },
+            .Follow { first } => .Follow { first },
+        }
+    }
+    fn send(route: str, params: str, by: contracts.Admitted) -> Taken {
+        let .Some(known) = programs.Registry.route(route) else { return .Refused { refusal: contracts.unavailable(NOBODY) } }
+        to_program(known, "1", params, "", by, "")
+    }
+    fn changes(number: u64) -> contracts.Changes { contracts.State.changes(number) }
+    fn left(number: u64) {
+        contracts.State.left(number)
+        programs.Programs.forget(number)
+    }
+}
+
+const NOBODY: str = "no program serves it"
+
+priv fn state_names() -> Set<str> needs { contracts.State } { names_of(contracts.State.routes()) }
+priv fn quick_names() -> Set<str> needs { contracts.State } { names_of(contracts.State.quick()) }
+priv fn trust_names() -> Set<str> needs { contracts.TrustRoutes } { names_of(contracts.TrustRoutes.routes()) }
+
+priv fn names_of(all: Vec<str>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for one in all { let _ = names.insert(one.clone()) }
+    names
+}
+
+priv fn answered_by_state(job: Job, route: contracts.Route, admitted: contracts.Admitted) -> Taken needs { contracts.State } {
+    let call = contracts.Call { number: job.number, route: route.name.clone(), params: job.params.clone(), by: admitted.clone(), traceparent: job.traceparent.clone() }
+    let answer = contracts.State.call(call) catch { refusal => return .Refused { refusal: refusal.clone() } }
+    match answer {
+        .Result { json } => .Result { json },
+        .Follow { first } => .Follow { first },
+    }
+}
+
+/// What `trust` is asked about: of the browser's routes, also whether its own package would answer now, and of its
+/// native half's, whose program serves the browser.
+fn as_judged(route: contracts.Route) -> contracts.Route needs { programs.Programs } {
+    if route.set == "browser-native" { return contracts.Route { providers: programs.Programs.providers("browser"), ..route.clone() } }
+    if route.set != "browser" { return route.clone() }
+    let managed = programs.Programs.pick(route.name, route.set, "") is .One { managed: true, .. }
+    contracts.Route { attached_only: !managed, ..route.clone() }
+}
+
+/// Whether the person's own call asks for their private window too. Only their window may. So does each one that the browser's own
+/// half answers while Browser's program is not there, which alone keeps that window out of an answer.
+priv fn asks_private(route: contracts.Route, params: str, by: contracts.Admitted) -> bool {
+    route.set == "browser" && by.caller.kind == "person" && by.made_by.is_empty() && (route.attached_only || without_private(route, params).is_some())
+}
+
+/// The input without its `private`. None: it has none.
+priv fn without_private(route: contracts.Route, params: str) -> Option<str> {
+    if route.set != "browser" { return .None }
+    let all = contracts.members(contracts.compact(params) ?? "") ?? []
+    let rest = all.filter { it => it.name != "private" }
+    if rest.len() == all.len() { return .None }
+    .Some("{${std.text.join(["${contracts.quoted(it.name)}:${it.value}" for it in rest], ",")}}")
+}
+
+priv const NATIVE: str = "browser-native."
+
+/// Whoever asks the browser before its shell is there is answered once it is, and asks by no clock.
+priv fn is_early(route: contracts.Route, number: u64) -> bool needs { programs.Programs } { route.name.starts_with(NATIVE) && programs.Programs.awaits("browser", number) }
+
+/// The call as its program gets it. `folder`: the chat's, for the one route that is told it.
+priv fn to_program(route: contracts.Route, id: str, params: str, traceparent: str, by: contracts.Admitted, folder: str) -> Taken needs { programs.Programs, contracts.Trust } {
+    // The browser's native half is the shell's, under the names it serves.
+    let native = route.name.starts_with(NATIVE)
+    let method = if native { "browser.${route.name[NATIVE.len()..route.name.len()]}" } else { route.name.clone() }
+    let (key, plugin, uses) = match if native { programs.Programs.attached(method, "browser") } else { programs.Programs.pick(method, route.set, by.made_by) } {
+        .One { key, plugin, uses, .. } => (key, plugin, uses),
+        .Loop => return .Refused { refusal: contracts.unavailable("${route.set}: the only program that serves it is the program that made the call") },
+        .None => return .Refused { refusal: contracts.unavailable("${route.set}: $NOBODY") },
+    }
+    let handle = ""
+    if by.subject != 0 && !by.caller.kind.is_empty() && !uses.is_empty() {
+        handle = contracts.Trust.handle(by.subject, plugin, uses) catch { refusal => return .Refused { refusal: refusal.clone() } }
+    }
+    let message = envelope(id, method, params, traceparent, by.caller, folder, handle)
+    .Program { sending: Sending { key, plugin, set: route.set.clone(), streams: route.streams, budget_ms: route.budget_ms, message, traceparent: traceparent.clone(), handle } }
+}
+
+/// Written anew, so nothing a caller put beside its params reaches a program, a `caller` of its own least of all.
+fn envelope(id: str, method: str, params: str, traceparent: str, caller: contracts.Caller, folder: str, handle: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(params.len() + 256)
+    out.push_str("{\"jsonrpc\":\"2.0\"")
+    if !id.is_empty() { out.push_str(",\"id\":$id") }
+    out.push_str(",\"method\":${contracts.quoted(method)}")
+    if !traceparent.is_empty() { out.push_str(",\"traceparent\":${contracts.quoted(traceparent)}") }
+    if !caller.kind.is_empty() {
+        out.push_str(",\"caller\":{\"kind\":${contracts.quoted(caller.kind)}")
+        if !caller.id.is_empty() { out.push_str(",\"id\":${contracts.quoted(caller.id)}") }
+        if !caller.thread.is_empty() { out.push_str(",\"thread\":${contracts.quoted(caller.thread)}") }
+        if !folder.is_empty() { out.push_str(",\"folder\":${contracts.quoted(folder)}") }
+        out.push_byte('}')
+        if !handle.is_empty() { out.push_str(",\"delegate\":${contracts.quoted(handle)}") }
+    }
+    out.push_str(",\"params\":")
+    out.push_str(params)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// An agent's script may use files of its chat's folder, so the program that runs it is told which that is.
+priv fn needs_folder(route: contracts.Route, by: contracts.Admitted) -> bool { route.name == "browser.run" && by.caller.kind == "agent" && !by.caller.thread.is_empty() }
+
+priv const FOLDER_MS: u64 = 5_000
+
+/// The folder a chat works in, as the agents program has it. Asked by the hub, not for the caller. Empty: not known.
+priv fn chat_folder(thread: str) -> str needs { contracts.Forward } {
+    let nobody = contracts.Admitted { caller: contracts.Caller { kind: "" } }
+    let text = contracts.Forward.call_within("threads.list", "{}", nobody, FOLDER_MS) catch { _ => return "" }
+    let all = contracts.members(contracts.compact(text) ?? "{}") ?? []
+    let folder = ""
+    for one in contracts.items(contracts.member(all, "threads") ?? "[]") {
+        let it = contracts.members(one) ?? []
+        if (std.json.decode<str>(contracts.member(it, "id") ?? "\"\"") ?? "") == thread { folder = std.json.decode<str>(contracts.member(it, "cwd") ?? "\"\"") ?? "" }
+    }
+    folder
+}
+
+/// What the door answers itself.
+priv fn is_door_route(name: str) -> bool { name == "program.attach" || name == "program.detach" }
+
+@derive(std.Json)
+priv struct AttachInput { name: str = "", base: str = "", sets: Vec<str> = [] }
+@derive(std.Json)
+priv struct AttachOutput { refused: Vec<str> }
+@derive(std.Json)
+priv struct DetachInput { name: str = "" }
+
+priv fn attaching(call: contracts.Call) -> contracts.Answer needs { contracts.App, contracts.Trust, programs.Programs, programs.Registry, programs.Ask } fails { contracts.Refusal } {
+    if call.route == "program.detach" {
+        let it = try { std.json.decode<DetachInput>(call.params)? } catch { error => fail contracts.bad_input(error.format()) }
+        let at = programs.Programs.detach(it.name)
+        if at is .Some(.Local { port, .. }) { contracts.App.left(port) }
+        return .Result { json: "{\"detached\":${at.is_some()}}" }
+    }
+    let it = try { std.json.decode<AttachInput>(call.params)? } catch { error => fail contracts.bad_input(error.format()) }
+    if it.name.is_empty() { fail contracts.bad_input("name is empty") }
+    let .Some(at) = loopback(it.base) else { fail contracts.bad_input("${contracts.quoted(it.base)} is not an http URL on a loopback address") }
+    if at is .Local { port, .. } { contracts.Trust.attachable(port)? }
+    contracts.App.attached()
+    .Result { json: std.json.encode(AttachOutput { refused: programs.attach(it.name, at, it.sets)? }) }
+}
+
+/// The address of an http URL on this machine, so attaching never sends a call off it.
+fn loopback(base: str) -> Option<programs.Address> {
+    if !base.starts_with("http://") { return .None }
+    let after = base[7..base.len()].clone()
+    let (host, rest) = cut(after, "/")
+    if rest.contains("?") || rest.contains("#") || rest.contains(" ") || rest.contains("\r") || rest.contains("\n") { return .None }
+    let (name, digits) = cut(host, ":")
+    if name != "localhost" && name != "127.0.0.1" { return .None }
+    let port = if digits.is_empty() { 80 } else { std.num.parse_u64(digits) catch { _ => return .None } }
+    if port == 0 || port > 65_535 { return .None }
+    let path = if rest.is_empty() { "" } else { "/$rest" }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    .Some(.Local { port: port.to_u16(), path })
+}
+
+priv fn page_at_once(job: Job) -> Decided needs { programs.Registry, contracts.Trust } {
+    if job.page is .Some(get) && get.path == "/mcp" { return mcp_at_once(job, get) }
+    if job.page is .Some(get) && get.path == "/catalogue" && get.method == "GET" {
+        let header = contracts.Header { name: "Content-Type", value: "application/json" }
+        return .Now { taken: .Page { page: contracts.Page { headers: [header], body: .Bytes { bytes: std.bytes.of_str(programs.Registry.catalogue()) } } } }
+    }
+    .Later { job: job.clone() }
+}
+
+/// `trust` checks who asks for each of its own.
+priv fn page(job: Job) -> Taken needs { contracts.TrustRoutes, contracts.Files, McpNeeds, std.sys.Fs } {
+    let .Some(get) = job.page else { return .Page { page: contracts.Page.text(404, "404 page not found") } }
+    if get.path == "/mcp" {
+        let .Some(admitted) = job.admitted else { return .Refused { refusal: contracts.forbidden("mcp: nobody let it in") } }
+        return mcp(job, get, admitted)
+    }
+    if get.path.starts_with("/files/") { return sheet_for(contracts.Files.get(get, shelf_for(get)), get) }
+    let trusted = get.path == "/mcp/token" || get.path == "/mcp/oauth/callback" || get.path.starts_with("/remote/")
+    .Page { page: if trusted { contracts.TrustRoutes.page(get) } else { contracts.Page.text(404, "404 page not found") } }
+}
+
+/// Of the plug-in whose file is asked for. An address that is written oddly names none.
+priv fn shelf_for(get: contracts.Get) -> contracts.Shelf needs { programs.Registry } {
+    if !get.path.starts_with("/files/") { return contracts.Shelf {} }
+    let (plugin, path) = cut(get.path[7..get.path.len()].clone(), "/")
+    let version = ""
+    for one in get.query.split("&") { if one.starts_with("v=") { version = one[2..one.len()].clone() } }
+    programs.Registry.served(plugin, path, version)
+}

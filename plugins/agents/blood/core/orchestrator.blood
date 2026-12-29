@@ -1,0 +1,150 @@
+namespace core
+
+pub layer Orchestrator: contracts.Orchestrator needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    fn dispatch(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> contracts.Dispatched fails { contracts.CommandError } {
+        dispatch(command, limit)?
+    }
+    fn begin_edit(thread_id: str, run_id: str) {
+        // Under the thread's lock: a start that is under way ends first, and none that follows takes it.
+        ThreadLocks.enter(thread_id)
+        defer { ThreadLocks.leave(thread_id) }
+        LiveRuns.edit_begins(run_id)
+    }
+    fn end_edit(thread_id: str, run_id: str) { edit_over(thread_id, run_id) }
+    fn ask_for_app(session_id: str, input: contracts.AdapterAppInput) -> contracts.AdapterAnswer fails { contracts.AdapterError } {
+        LiveRuns.hold(session_id)
+        defer { LiveRuns.let_rest(session_id, std.sys.Clock.now()) }
+        contracts.Adapters.call(session_id, .App { input: input.clone() })?
+    }
+    fn await_work(thread_id: str, tasks: Vec<str>, waiting: bool) -> Vec<str> fails { contracts.CommandError } { await_work(thread_id, tasks, waiting)? }
+}
+
+/// Runs a command with its thread locked, then what follows from it: the door of the routes, and of
+/// the core's own workers.
+fn dispatch(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> contracts.Dispatched needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.CommandError } {
+    Lifetime.wait_recovered()
+    if command is .ThreadFork(c) { await_capture(c.source_thread_id)? }
+    let done = dispatch_alone(command, limit)?
+    // A run taken back into the turn ends too, but that turn goes on.
+    if !(command is .QueuedMessagePromoteToSteer(_)) {
+        for e in done.events { if ended_run(e.event.event) is .Some(run_id) { after_run_ended(e.event.base.thread_id, run_id) } }
+    }
+    // A task is over once its thread is put away, though a message may still wait there.
+    for e in done.events { if e.event.event is .ThreadArchived(thread) { after_run_ended(thread.id, "") } }
+    // The turn it was sent to may have ended before it was queued, and then nobody else starts it.
+    if follow_up_of(command) is .Some(run_id) { after_run_ended(command.thread(), run_id) }
+    // The person let the queue go, so no failure before it holds it.
+    if command is .QueueResume(_) | .QueuedRunStart(_) { go_on(command.thread(), .None) }
+    done
+}
+
+/// The run whose turn a message was meant for, when it is sent anew after it.
+fn follow_up_of(command: contracts.Command) -> Option<str> { if command is .MessageDispatch(c) { c.steer_follow_up_of_run_id.clone() } else { .None } }
+
+fn dispatch_alone(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> contracts.Dispatched needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.CommandError } {
+    for id in threads_held(command) { ThreadLocks.enter(id) }
+    defer { for id in threads_held(command) { ThreadLocks.leave(id) } }
+    dispatch_locked(command, limit)?
+}
+
+/// Runs a command on a thread the caller has locked.
+fn dispatch_locked(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> contracts.Dispatched needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError } {
+    try { dispatch_new(command, limit)? } catch {
+        // Above the limit isn't the command's end: it may be sent again once the caller may do more.
+        contracts.CommandError.AboveLimit => fail contracts.CommandError.AboveLimit,
+        contracts.CommandError.Failed { cause } => fail contracts.CommandError.Failed { cause },
+        contracts.CommandError.Refused { reason } => fail contracts.CommandError.Refused { reason },
+        contracts.StoreError.ThreadNotFound { thread_id } => fail refused("Thread $thread_id was not found."),
+        contracts.StoreError.Failed { operation, cause } => fail contracts.CommandError.Failed { cause: "Could not $operation: $cause" },
+    }
+}
+
+fn dispatch_new(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> contracts.Dispatched needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError } {
+    if contracts.Events.receipt(command.id())? is .Some(receipt) { return replayed(command, receipt)? }
+    // A task is given from the caller's own chat, which is no more than itself; what the child may do is checked below.
+    if !(command is .DelegatedTaskRequest(_)) { check_limit(limit, command.thread())? }
+    if command is .MessageDispatch(c) { make_ready(c, limit)? }
+    let plan = try { plan_command(command, limit)? } catch {
+        contracts.CommandError.Refused { reason } => {
+            // The steer was accepted once; a refusal on record would keep it from ever being sent.
+            if follow_up_of(command) is .Some(_) { fail refused(reason) }
+            let _ = contracts.Events.reject(command.id(), command.thread(), command.kind(), contracts.now(), reason)?
+            fail refused(reason)
+        },
+        _ => ?,
+    }
+    // Nothing was left to do. There is nothing to record either, and the store takes no empty command.
+    if plan.events.is_empty() && plan.effects.is_empty() { return contracts.Dispatched { sequence: contracts.Events.latest(.Some(command.thread()))?, events: [] } }
+    let accepted_at = if plan.events.is_empty() { contracts.now() } else { plan.events[plan.events.len() - 1].base.occurred_at.clone() }
+    let done = contracts.Events.commit(command.thread(), command.kind(), accepted_at, contracts.Write { events: plan.events, effects: plan.effects, cancel_effects: plan.cancel, archive_project: plan.project, command_id: .Some(command.id()) })?
+    if !done.committed { return replayed(command, done.receipt)? }
+    contracts.Dispatched { sequence: done.receipt.result_sequence, events: done.events }
+}
+
+/// The answer the command had the first time. A receipt proves it only for its own thread.
+fn replayed(command: contracts.Command, receipt: contracts.Receipt) -> contracts.Dispatched fails { contracts.CommandError } {
+    if receipt.status is .Rejected { fail refused(receipt.error ?? "Previously rejected.") }
+    if receipt.thread_id != command.thread() { fail refused("Command ${receipt.command_id} was already used on thread ${receipt.thread_id}.") }
+    contracts.Dispatched { sequence: receipt.result_sequence, events: [] }
+}
+
+fn plan_command(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> Plan needs { contracts.Threads, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError } {
+    let plan = Plan.new()
+    try {
+        match command {
+            .ThreadCreate(c) => {
+                let thread = plan_create(c, mut plan)?
+                if c.initial_message is .Some(m) { plan_message(initial_message(c, m)?, .Some(thread), limit, mut plan)? }
+            },
+            .ThreadFork(c) => plan_fork(c, limit, mut plan)?,
+            .ThreadMergeBack(c) => plan_merge_back(c, mut plan)?,
+            .DelegatedTaskRequest(c) => plan_task(c, limit, mut plan)?,
+            .MessageDispatch(c) => plan_message(c, .None, limit, mut plan)?,
+            .QueuedMessagePromoteToSteer(c) => plan_promote(c, limit, mut plan)?,
+            .RunInterrupt(c) => {
+                plan_interrupt(c, mut plan)?
+                if c.hold_queue ?? false { plan_hold_queue(c.thread_id, mut plan)? }
+            },
+            .QueueResume(c) => plan_resume(c.thread_id, .None, mut plan)?,
+            .QueuedRunStart(c) => plan_resume(c.thread_id, .Some(c.run_id.clone()), mut plan)?,
+            .QueuedRunCancel(c) => plan_cancel_queued(c, mut plan)?,
+            .QueuedRunEdit(c) => plan_edit_queued(c, mut plan)?,
+            .QueuedRunReorder(c) => plan_reorder(c, mut plan)?,
+            .ThreadMetadataUpdate(c) => plan_metadata(c, mut plan)?,
+            .RuntimeRequestRespond(c) => plan_respond(c, limit, mut plan)?,
+            .RuntimeRequestAsk(c) => plan_ask(c, mut plan)?,
+            .ThreadUserInputDismiss(c) => plan_skip(c, limit, mut plan)?,
+            .RuntimeRequestDeliveryFail(c) => plan_delivery_failed(c, mut plan)?,
+            .SubagentStop(c) => plan_stop_agent(c, mut plan)?,
+            .ThreadInterruptUnresponsive(c) => plan_unresponsive(c, mut plan)?,
+            .ThreadBackgroundWorkSettle(c) => plan_stop_settled(c, mut plan)?,
+            .ThreadTitleRegenerationComplete(c) => plan_title_complete(c, mut plan)?,
+            .ThreadPick(c) => plan_pick(c, limit, mut plan)?,
+            .ThreadArchive(c) => plan_archive(c, mut plan)?,
+            .ProjectArchive(c) => plan_project_archive(c, mut plan)?,
+            .ThreadUnarchive(c) => plan_unarchive(c, mut plan)?,
+            .ThreadSnooze(c) => plan_snooze(c, mut plan)?,
+            .ThreadUnsnooze(c) => plan_unsnooze(c, mut plan)?,
+            .ThreadSettle(c) => plan_settle(c, mut plan)?,
+            .ThreadUnsettle(c) => plan_unsettle(c, mut plan)?,
+            .ThreadDelete(c) => plan_delete(c, mut plan)?,
+            .PullRequestWatch(c) => plan_watch(c, mut plan)?,
+            .PullRequestUnwatch(c) => plan_unwatch(c, mut plan)?,
+            .PullRequestLooked(c) => plan_looked(c, mut plan)?,
+            _ => fail refused(contracts.NOT_YET),
+        }
+    } catch {
+        contracts.AdapterError { driver, fault, cause } => fail refused(contracts.AdapterError { driver, fault, cause }.message()),
+        std.os.Errno { .. } => fail contracts.CommandError.Failed { cause: "No id could be made." },
+        std.Malformed { .. } => fail contracts.CommandError.Failed { cause: "A stored time could not be read." },
+        std.Overflow { .. } => fail contracts.CommandError.Failed { cause: "A stored time could not be read." },
+        _ => ?,
+    }
+    check_planned_limit(limit, plan.events)?
+    // The follow-ups of a Stop may find nothing left to do, an agent may end before its own, a thread
+    // deleted only if unused may be in use, one to wake may be awake, and a look at a pull request finds
+    // no news most of the time.
+    let may_be_empty = command is .ThreadDelete(_) | .ThreadUnsnooze(_) | .ThreadSettle(_) | .ThreadUnsettle(_) || command is .SubagentStop(_) | .QueuedRunReorder(_) | .ThreadInterruptUnresponsive(_) | .ThreadBackgroundWorkSettle(_) | .RuntimeRequestDeliveryFail(_) | .ThreadTitleRegenerationComplete(_) | .PullRequestWatch(_) | .PullRequestUnwatch(_) | .PullRequestLooked(_)
+    if plan.events.is_empty() && !may_be_empty { fail refused("Command produced no domain events.") }
+    plan
+}

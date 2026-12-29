@@ -1,0 +1,232 @@
+/// The door as the other parts see it: calls of their own to a program, the plug-ins served, connections brought in.
+namespace door
+
+/// No answer takes longer: a program has two minutes, then its next run the same.
+priv const FORWARD_MS: u64 = 300_000
+
+pub layer Forward.Desk: contracts.Forward needs { Desk, programs.Registry, contracts.Log } {
+    fn call(route: str, params: str, by: contracts.Admitted) -> str fails { contracts.Failure } { result_of(Desk.ask([question(route, params, by, FORWARD_MS)])[0])? }
+    fn call_within(route: str, params: str, by: contracts.Admitted, limit_ms: u64) -> str fails { contracts.Failure } { result_of(Desk.ask([question(route, params, by, limit_ms)])[0])? }
+    fn tell(routes: Vec<str>, params: Vec<str>, by: contracts.Admitted) {
+        let known: Vec<str> = []
+        let all: Vec<Question> = []
+        for name in routes {
+            let .Some(route) = programs.Registry.route(name) else { continue }
+            for one in params {
+                known.push(name.clone())
+                all.push(question(name, one, by, route.budget_ms))
+            }
+        }
+        if all.is_empty() { return }
+        let said = Desk.ask(all)
+        for i in 0..known.len() {
+            let why = try { let _ = result_of(said[i])?; "" } catch {
+                contracts.Failure.Gone { cause } => if cause.ends_with(NOBODY) { "" } else { cause.clone() },
+                contracts.Failure.Dropped { cause } => cause.clone(),
+                contracts.Failure.Refused { refusal } => refusal.message.clone(),
+            }
+            if !why.is_empty() { contracts.Log.line("hub: ${known[i]}: $why") }
+        }
+    }
+}
+
+priv fn question(route: str, params: str, by: contracts.Admitted, limit_ms: u64) -> Question { .Route { route: route.clone(), params: params.clone(), by: by.clone(), limit_ns: limit_ms * 1_000_000 } }
+
+/// The result in a program's answer, as JSON text.
+priv fn result_of(said: Said) -> str fails { contracts.Failure } {
+    let text = match said {
+        .Answer { text } => text,
+        .Gone { cause } => fail .Gone { cause: cause.clone() },
+        .Dropped { cause } => fail .Dropped { cause: cause.clone() },
+        .Refused { refusal } => fail .Refused { refusal: refusal.clone() },
+        .Late => fail .Dropped { cause: "it did not answer in time" },
+    }
+    let all = contracts.members(contracts.compact(text) ?? "") ?? fail .Dropped { cause: "its answer is not JSON" }
+    if contracts.member(all, "error") is .Some(error) {
+        let it = contracts.members(error) ?? []
+        let data = contracts.members(contracts.member(it, "data") ?? "") ?? []
+        let field = std.json.decode<str>(contracts.member(data, "field") ?? "\"\"") ?? ""
+        let message = std.json.decode<str>(contracts.member(it, "message") ?? "\"\"") ?? "error"
+        let gone: Vec<str> = []
+        for one in contracts.items(contracts.member(data, "threadIds") ?? "[]") { if (try std.json.decode<str>(one)) is .Ok(id) { gone.push(id) } }
+        fail .Refused { refusal: contracts.Refusal { code: std.num.parse_i64(contracts.member(it, "code") ?? "") ?? contracts.INTERNAL, message, field, gone } }
+    }
+    contracts.member(all, "result") ?? "null"
+}
+
+pub layer Ask.Desk: programs.Ask needs { Desk } {
+    fn ask(at: programs.Address, message: str, within_ns: u64) -> programs.Asked {
+        match Desk.ask([.Program { at: at.clone(), message: message.clone(), limit_ns: within_ns }])[0] {
+            .Answer { text } => .Answer { text: text.clone() },
+            .Late => .Late,
+            _ => .Unreachable,
+        }
+    }
+}
+
+pub layer Sockets.Desk: contracts.Sockets needs { Desk } { fn adopt(move io: std.os.Fd, by: contracts.Presented) { Desk.adopt(move io, by) } }
+
+/// The plug-ins served now, and each one's token.
+priv struct Shown { plugins: Vec<contracts.Plugin> = [], digests: Vec<contracts.Offered> = [], tokens: Vec<contracts.Offered> = [] }
+
+/// For whoever serves a delivery: one at a time, and the door's own `serve` does each.
+pub shareable service Deliveries {
+    fn apply(delivery: contracts.Delivery) fails { contracts.Refusal };
+    /// The next to serve; none at the end.
+    fn next() -> Option<contracts.Delivery>;
+    fn served(why: Option<contracts.Refusal>);
+    /// The end: whoever waits for one is told so.
+    fn end();
+}
+
+pub layer Deliveries.Kept: Deliveries {
+    let turn: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    let line: std.sync.Channel<contracts.Delivery> = std.sync.Channel.unbounded()
+    defer drop_deliveries(move line)
+    let results: std.sync.Channel<Option<contracts.Refusal>> = std.sync.Channel.unbounded()
+    defer drop_results(move results)
+
+    fn apply(delivery: contracts.Delivery) fails { contracts.Refusal } {
+        let why = turn.with_mutex { mut n =>
+            n += 1
+            let over: Option<contracts.Refusal> = .Some(contracts.unavailable("the hub ends"))
+            if line.send(delivery.clone()) is .Err(_) { over } else { results.recv() ?? over }
+        }
+        if why is .Some(refusal) { fail refusal }
+    }
+    fn next() -> Option<contracts.Delivery> { (try line.recv()).ok() }
+    fn served(why: Option<contracts.Refusal>) { let _ = results.send(why.clone()) }
+    fn end() {
+        line.close()
+        results.close()
+    }
+}
+
+priv fn drop_deliveries(move line: std.sync.Channel<contracts.Delivery>) { std.sync.Channel.release(move line) }
+priv fn drop_results(move line: std.sync.Channel<Option<contracts.Refusal>>) { std.sync.Channel.release(move line) }
+
+pub layer Serving.Live: contracts.Serving needs { contracts.Forward, Deliveries, programs.Registry, programs.Programs, std.sys.Clock } {
+    fn contract() -> Vec<contracts.RouteSet> { programs.Registry.own() }
+    fn apply(delivery: contracts.Delivery) fails { contracts.Refusal } { Deliveries.apply(delivery)? }
+    fn running_threads() -> u64 { chats_running() }
+    fn folders() -> Vec<str> { programs.Programs.folders() }
+    fn stats() -> str { stats_text(programs.Programs.stats()) }
+}
+
+priv const CHATS_MS: u64 = 5_000
+
+/// The chats whose reply is running. A program that doesn't answer runs none.
+priv fn chats_running() -> u64 needs { contracts.Forward } {
+    let nobody = contracts.Admitted { caller: contracts.Caller { kind: "" } }
+    let text = contracts.Forward.call_within("threads.list", "{}", nobody, CHATS_MS) catch { _ => return 0 }
+    let all = contracts.members(contracts.compact(text) ?? "{}") ?? []
+    let running: u64 = 0
+    for one in contracts.items(contracts.member(all, "threads") ?? "[]") { if contracts.member(contracts.members(one) ?? [], "status") == .Some("\"running\"") { running += 1 } }
+    running
+}
+
+pub bundle ServingNeeds = { Deliveries, programs.Registry, programs.Programs, contracts.Admission, contracts.Tokens, contracts.Notes, contracts.Kept, contracts.Here, contracts.Log, std.sys.Fs }
+
+/// Serves each delivery, until `Deliveries.end`. In a task of its own.
+pub fn serve() needs { ServingNeeds } {
+    let shown = Shown {}
+    while Deliveries.next() is .Some(delivery) {
+        let why: Option<contracts.Refusal> = .None
+        try { shown = swapped(shown, delivery)? } catch { refusal => why = .Some(refusal.clone()) }
+        Deliveries.served(why)
+    }
+}
+
+priv fn swapped(before: Shown, delivery: contracts.Delivery) -> Shown needs { ServingNeeds } fails { contracts.Refusal } {
+    let next = accepted(delivery)
+    let modules = programs.load_modules(next.plugins)?
+    try { contracts.Notes.back_up(next)? } catch { error => fail contracts.unavailable("its data was not backed up: ${error.cause}") }
+    // Nobody is sent to a program that goes, and its token ends with it.
+    for plugin in before.plugins {
+        let kept = holds(next.plugins, plugin.id)
+        if kept && !is_changed(before, next, plugin.id) { continue }
+        programs.Programs.remove(plugin.id)
+        for token in before.tokens { if token.name == plugin.id { contracts.Tokens.withdraw(token.file) } }
+        if !kept { contracts.Admission.dropped(plugin.id)? }
+    }
+    programs.Registry.serve(next.plugins, modules)
+    for plugin in next.plugins { contracts.Admission.settle(plugin.id, sets_of(plugin), plugin.manifest.permissions)? }
+    let tokens: Vec<contracts.Offered> = []
+    for plugin in next.plugins {
+        if !is_changed(before, next, plugin.id) {
+            for token in before.tokens { if token.name == plugin.id { tokens.push(token.clone()) } }
+            continue
+        }
+        if plugin.manifest.programs.is_empty() { continue }
+        let token = contracts.Tokens.issue(plugin.id)?
+        tokens.push(contracts.Offered { name: plugin.id.clone(), file: token.clone() })
+        programs.Programs.serve(spec_of(plugin, delivery.bundle, token)?)
+    }
+    contracts.Notes.served(next.version, next.engine, next.digests)
+    Shown { plugins: next.plugins.clone(), digests: next.digests.clone(), tokens }
+}
+
+/// Without the plug-ins whose uses nobody meets.
+priv fn accepted(delivery: contracts.Delivery) -> contracts.Delivery needs { programs.Registry, contracts.Notes, contracts.Log } {
+    let next = delivery.clone()
+    for one in programs.unmet_uses(delivery.plugins, programs.Registry.own()) {
+        let line = "plug-in ${one.name} is refused: ${one.file}"
+        contracts.Log.line("hub: $line")
+        contracts.Notes.plugin_refused(line)
+        next.plugins.retain { plugin => plugin.id != one.name }
+    }
+    next
+}
+
+priv fn holds(all: Vec<contracts.Plugin>, id: str) -> bool {
+    for one in all { if one.id == id { return true } }
+    false
+}
+
+priv fn digest_of(all: Vec<contracts.Offered>, id: str) -> str {
+    for one in all { if one.name == id { return one.file.clone() } }
+    ""
+}
+
+/// It is new here, or its files are not the ones before. One without a digest always is.
+priv fn is_changed(before: Shown, next: contracts.Delivery, id: str) -> bool {
+    let digest = digest_of(next.digests, id)
+    !holds(before.plugins, id) || digest.is_empty() || digest != digest_of(before.digests, id)
+}
+
+/// The sets a plug-in answers: what it provides, and its own routes.
+priv fn sets_of(plugin: contracts.Plugin) -> Vec<str> {
+    let all = names_before_at(plugin.manifest.provides)
+    if plugin.routes is .Some(set) && !all.contains(set.name) { all.push(set.name.clone()) }
+    all
+}
+
+priv fn names_before_at(entries: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for entry in entries {
+        let (name, _) = cut(entry, "@")
+        if !name.is_empty() && !all.contains(name) { all.push(name) }
+    }
+    all
+}
+
+priv fn spec_of(plugin: contracts.Plugin, bundle: str, token: str) -> programs.Spec needs { contracts.Kept, contracts.Here } fails { contracts.Refusal } {
+    let setup = contracts.Here.setup()
+    let data = contracts.Kept.data_folder(plugin.id) catch { error => fail contracts.unavailable("plug-in ${plugin.id}: ${error.cause}") }
+    let program = plugin.manifest.programs[0]
+    programs.Spec {
+        plugin: plugin.id.clone(), folder: plugin.folder.clone(), command: program.command.clone(), warm: program.warm, held: starts_held(plugin.id),
+        sets: names_before_at(plugin.manifest.provides), uses: names_before_at(plugin.manifest.uses_routes),
+        token: token.clone(),
+        env: ["INTRA_HUB_URL=${setup.url}", "INTRA_DATA=$data", "INTRA_ROOT=${setup.root}", "INTRA_CLI=${std.path.join(bundle, "intra")}"],
+    }
+}
+
+priv fn stats_text(all: Vec<programs.Stat>) -> str needs { std.sys.Clock } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let each: Vec<str> = []
+    for one in all {
+        each.push("{\"plugin\":${contracts.quoted(one.plugin)},\"kind\":\"routes\",\"attached\":${one.attached},\"up\":${one.up},\"pid\":${one.pid},\"restarts\":${one.restarts},\"cpuSeconds\":${one.cpu_ns.to_f64() / 1e9},\"memoryBytes\":${one.memory},\"coldStartMs\":${one.cold_ns.to_f64() / 1e6},\"sampledAt\":${if one.pid == 0 { "null" } else { contracts.quoted(now) }}}")
+    }
+    "{\"programs\":[${std.text.join(each, ",")}]}"
+}

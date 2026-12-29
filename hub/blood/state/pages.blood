@@ -1,0 +1,155 @@
+/// GET /files. A path is refused, never cleaned into its folder. The door writes the HTTP.
+namespace state
+
+const FOREVER: str = "public, max-age=31536000, immutable"
+
+/// Before any style or script loads, paints the page in the tone the last page here had (the SDK keeps it as
+/// intra.tone), or in Intra's own ground, so no page flashes. It steps aside once the theme sets data-mode.
+const TONE: str = "<script>(()=>{let t;try{t=JSON.parse(localStorage.getItem(\"intra.tone\"))}catch{}if(!t||!/^(dark|light)$$/.test(t.scheme)||!/^[\\w#(),.%/ -]+$$/.test(t.ground)){const d=matchMedia(\"(prefers-color-scheme: dark)\").matches;t={scheme:d?\"dark\":\"light\",ground:d?\"#101012\":\"#ffffff\"}}const s=document.createElement(\"style\");s.textContent=\"html:not([data-mode]),html:not([data-mode]) body{color-scheme:\"+t.scheme+\";background-color:\"+t.ground+\"}\";document.currentScript.after(s)})()</script>"
+
+layer Pages: contracts.Files needs { std.sys.Fs } {
+    fn get(get: contracts.Get, shelf: contracts.Shelf) -> contracts.Page {
+        if get.method != "GET" && get.method != "HEAD" {
+            let page = contracts.Page.text(405, "method not allowed")
+            page.headers.push(contracts.Header { name: "Allow", value: "GET, HEAD" })
+            return page
+        }
+        let path = std.text.from_utf8(std.enc.percent_decode_bytes(get.path) ?? []) ?? ""
+        if path.starts_with("/files/") { return plugin_page(path[7..path.len()], shelf) }
+        missing()
+    }
+}
+
+priv fn missing() -> contracts.Page { contracts.Page.text(404, "404 page not found") }
+
+priv fn header(mut page: contracts.Page, name: str, value: str) { page.headers.push(contracts.Header { name: name.clone(), value: value.clone() }) }
+
+/// `text` before and after its first `/`.
+priv fn cut(text: str) -> Option<(str, str)> {
+    let at = text.find("/") catch { _ => return .None }
+    .Some((text[0..at].clone(), text[at + 1..text.len()].clone()))
+}
+
+/// The plain file `rel` is inside `folder`, whatever links lead there. Or how it is refused.
+priv fn file_inside(folder: str, rel: str, outside: str) -> Result<(str, std.sys.Stat), contracts.Page> needs { std.sys.Fs } {
+    let whole = std.sys.Fs.resolve(folder) catch { _ => return .Err(missing()) }
+    let path = std.sys.Fs.resolve(std.path.join(whole, rel)) catch { _ => return .Err(missing()) }
+    if path != whole && !path.starts_with("$whole/") { return .Err(contracts.Page.text(403, outside)) }
+    let stat = std.sys.Fs.stat(path) catch { _ => return .Err(missing()) }
+    if stat.kind != .File { return .Err(missing()) }
+    .Ok((path, stat))
+}
+
+priv fn plugin_page(path: str, shelf: contracts.Shelf) -> contracts.Page needs { std.sys.Fs } {
+    let .Some((_, rel)) = cut(path) else { return missing() }
+    if rel == "" || shelf.root == "" { return missing() }
+    if rel.contains("\\") || rel.contains("\0") { return contracts.Page.text(400, "bad path") }
+    for part in rel.split("/") { if part == ".." { return contracts.Page.text(403, "path escapes the plug-in folder") } }
+    // Its first slash is kept off: an absolute path would be joined to nothing.
+    match file_inside(shelf.root, std.path.normalize("./$rel"), "path escapes the plug-in folder") {
+        .Err(page) => page.clone(),
+        .Ok(found) => served_file(shelf, found.0, found.1),
+    }
+}
+
+priv fn served_file(shelf: contracts.Shelf, path: str, stat: std.sys.Stat) -> contracts.Page needs { std.sys.Fs } {
+    let kind = extension(path)
+    let html = kind == "html" || kind == "htm"
+    let tag = "${stat.len}-${stat.modified.ns}"
+    let page = contracts.Page { body: .File { path: path.clone(), size: stat.len } }
+    if html {
+        let bytes = std.sys.Fs.read(path) catch { _ => return contracts.Page.text(500, "unreadable") }
+        // Before a doctype it would put the page in quirks mode, so a page without a head goes without the tone.
+        let head = head_end(bytes)
+        let element = if head.is_some() { "$TONE${shelf.element}" } else { shelf.element.clone() }
+        if !element.is_empty() {
+            tag = "$tag-${hex_of(std.crypto.sha256(element)[0..4])}"
+            page.body = .Bytes { bytes: with_element(bytes, head ?? 0, element) }
+        }
+    }
+    header(mut page, "Cache-Control", if html { "no-cache" } else if hashed(leaf(path)) || shelf.pinned { FOREVER } else { "public, max-age=0, must-revalidate" })
+    header(mut page, "ETag", "\"$tag\"")
+    header(mut page, "Content-Type", content_type(path))
+    header(mut page, "X-Content-Type-Options", "nosniff")
+    page
+}
+
+/// Where the inside of the page's `<head…>` starts.
+priv fn head_end(bytes: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 5 <= bytes.len {
+        if bytes[i] == '<' && small(bytes[i + 1]) == 'h' && small(bytes[i + 2]) == 'e' && small(bytes[i + 3]) == 'a' && small(bytes[i + 4]) == 'd' {
+            while i < bytes.len && bytes[i] != '>' { i += 1 }
+            return if i < bytes.len { .Some(i + 1) } else { .Some(0) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn with_element(bytes: [u8], at: u64, element: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len + element.len())
+    out.push_bytes(bytes[0..at])
+    out.push_str(element)
+    out.push_bytes(bytes[at..bytes.len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn leaf(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// In small letters, without its dot; empty with none.
+fn extension(path: str) -> str {
+    let name = leaf(path)
+    let at = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { at = i + 1 } }
+    folded(name[at..name.len()].clone())
+}
+
+/// Whether a build renames this file when its bytes change: some part of the name is eight letters or digits.
+fn hashed(name: str) -> bool {
+    let end = name.len() - extension(name).len()
+    let run: u64 = 0
+    let plain = true
+    for i in 0..end {
+        let c = name.byte(i)
+        if c == '-' || c == '.' || c == '_' {
+            if plain && run >= 8 { return true }
+            run = 0
+            plain = true
+        } else {
+            run += 1
+            if !letter(c) && !digit(c) { plain = false }
+        }
+    }
+    plain && run >= 8
+}
+
+fn content_type(path: str) -> str needs { std.sys.Fs } {
+    match extension(path) {
+        "avif" => "image/avif", "css" => "text/css; charset=utf-8", "gif" => "image/gif", "htm" | "html" => "text/html; charset=utf-8",
+        "ico" => "image/x-icon", "jpeg" | "jpg" => "image/jpeg", "js" | "mjs" => "text/javascript; charset=utf-8", "json" | "map" => "application/json",
+        "md" => "text/markdown; charset=utf-8", "mp3" => "audio/mpeg", "mp4" => "video/mp4", "otf" => "font/otf", "png" => "image/png",
+        "svg" => "image/svg+xml", "ttf" => "font/ttf", "txt" => "text/plain; charset=utf-8", "wasm" => "application/wasm", "webp" => "image/webp",
+        "woff" => "font/woff", "woff2" => "font/woff2", "xml" => "text/xml; charset=utf-8", "pdf" => "application/pdf", "webm" => "video/webm",
+        "wav" => "audio/wav", "ogg" => "audio/ogg", "mov" => "video/quicktime", "m4a" => "audio/mp4", "csv" => "text/csv; charset=utf-8",
+        _ => sniffed(path),
+    }
+}
+
+/// A file whose name says nothing: a picture, text, or bytes.
+priv fn sniffed(path: str) -> str needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let _ = try std.sys.Fs.read_at(fd, 0, 512, mut head)
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => return "application/octet-stream" }
+    let picture = contracts.picture_type(head.view_of())
+    if picture != "" { return picture }
+    for c in head.view_of() { if c < 32 && c != '\t' && c != '\n' && c != '\r' && c != 12 && c != 27 { return "application/octet-stream" } }
+    "text/plain; charset=utf-8"
+}

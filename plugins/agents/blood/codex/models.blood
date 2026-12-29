@@ -1,0 +1,121 @@
+/// What Codex's answers about models, the plan and skills mean to the app.
+namespace codex
+
+fn family_of(slug: str) -> str { if slug.starts_with("openai.gpt-") { slug[7..slug.len()].clone() } else { slug.clone() } }
+
+/// Codex's own default for this family is higher than it should be.
+fn better_effort(slug: str) -> Option<str> { if family_of(slug) == "gpt-6-astra" { .Some("medium") } else { .None } }
+
+fn model_of(said: std.json.Value) -> Option<KnownModel> {
+    let .Some(slug) = text_in(said, "model") else { return .None }
+    let efforts: Vec<str> = []
+    for one in items_in(said, "supportedReasoningEfforts") { if text_in(one, "reasoningEffort") is .Some(name) { efforts.push(name) } }
+    let tiers: Vec<str> = []
+    for one in items_in(said, "serviceTiers") { if text_in(one, "id") is .Some(id) { tiers.push(id) } }
+    if tiers.is_empty() { tiers = texts_in(said, "additionalSpeedTiers") }
+    let effort: Option<str> = if efforts.is_empty() { .None } else { match better_effort(slug) { .Some(name) => .Some(name.clone()), .None => text_in(said, "defaultReasoningEffort") } }
+    .Some(KnownModel { name: text_in(said, "displayName") ?? slug.clone(), slug, is_default: is_true(said, "isDefault"), efforts, effort, tiers })
+}
+
+/// The default first: the best one the login has, or else Codex's own. `planned`: the models the plan is known to
+/// have; one it lacks is refused at the first message, so it is no default.
+fn default_first(models: Vec<KnownModel>, planned: Vec<str>) -> Vec<KnownModel> {
+    if models.is_empty() { return [] }
+    let fit = [model.clone() for model in models if planned.contains(model.slug)]
+    if fit.is_empty() { fit = [model.clone() for model in models] }
+    let best: Option<str> = .None
+    for name in ["gpt-6.3-astra", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"] {
+        for model in fit { if best is .None && family_of(model.slug) == name { best = .Some(model.slug.clone()) } }
+    }
+    for model in fit { if best is .None && model.is_default { best = .Some(model.slug.clone()) } }
+    let leader = best ?? fit[0].slug.clone()
+    let first: Vec<KnownModel> = []
+    let rest: Vec<KnownModel> = []
+    for model in models {
+        let leads = model.slug == leader
+        let one = KnownModel { is_default: leads, ..model.clone() }
+        if leads { first.push(one) } else { rest.push(one) }
+    }
+    for model in rest { first.push(model.clone()) }
+    first
+}
+
+fn plan_name(account: std.json.Value) -> Option<str> {
+    match text_in(account, "type") ?? "" {
+        "apiKey" => .Some("OpenAI API Key"),
+        "amazonBedrock" => .Some("Amazon Bedrock"),
+        "gcp" => .Some("Google Cloud Vertex AI"),
+        "chatgpt" => {
+            let .Some(plan) = text_in(account, "planType") else { return .None }
+            .Some(match plan {
+                "free" => "ChatGPT Free",
+                "go" => "ChatGPT Go",
+                "plus" => "ChatGPT Plus",
+                "pro" => "ChatGPT Pro 200",
+                "prolite" => "ChatGPT Pro 100",
+                "promax" => "ChatGPT Pro 500",
+                "self_serve_business_prolite" => "ChatGPT Business Premium",
+                "team" | "self_serve_business_usage_based" | "business" => "ChatGPT Business",
+                "ent26" | "enterprise_cbp_automation" | "enterprise_cbp_usage_based" | "enterprise" => "ChatGPT Enterprise",
+                "edu" | "edu_plus" | "edu_pro" => "ChatGPT Edu",
+                _ => "ChatGPT",
+            })
+        },
+        _ => .None,
+    }
+}
+
+fn number_in(value: std.json.Value, key: str) -> Option<f64> {
+    match value.get_view(key) { .Some(found) => found.as_f64(), .None => .None }
+}
+
+fn window_json(label: str, used: f64, window: std.json.Value) -> str {
+    let resets = match whole_in(window, "resetsAt") { .Some(at) => std.json.encode(moment(at * 1000)), .None => "null" }
+    "{\"label\":\"$label\",\"usedFraction\":${std.num.clamp(used, 0.0, 100.0) / 100.0},\"resetsAt\":$resets}"
+}
+
+/// The account and what is left of its plan, as the route answers them. The limits of one model alone
+/// are not the plan's.
+fn limits_of(home: contracts.Home, account: std.json.Value, answer: std.json.Value, now_ms: i64) -> contracts.Any needs { contracts.Environment } {
+    let limits = in_it(answer, "rateLimits")
+    let windows: Vec<str> = []
+    if (text_in(limits, "limitId") ?? "codex") == "codex" {
+        let plan = text_in(limits, "planType") ?? ""
+        let first: i64 = if plan == "free" || plan == "go" { 43_200 } else { 300 }
+        let places: Vec<(str, i64)> = [("primary", first), ("secondary", 10_080)]
+        for one in places {
+            let window = in_it(limits, one.0)
+            let .Some(used) = number_in(window, "usedPercent") else { continue }
+            let minutes = whole_in(window, "windowDurationMins") ?? one.1
+            windows.push(window_json(if minutes < 10_080 { "Session" } else if minutes < 43_200 { "Weekly" } else { "Monthly" }, used, window))
+        }
+        let own = in_it(limits, "individualLimit")
+        if number_in(own, "remainingPercent") is .Some(left) { windows.push(window_json("Monthly credit limit", 100.0 - left, own)) }
+    }
+    let whole = Obj {}
+    whole.put("id", if home.folder is .None && own_folder() == std.path.join(home_folder(), ".codex") { "~/.codex" } else { path_of(home) })
+    whole.raw("active", "true")
+    whole.raw("usage", json_list(windows))
+    whole.raw("usageFetchedAt", "$now_ms")
+    whole.put_some("email", text_in(account, "email"))
+    whole.put_some("plan", plan_name(account))
+    contracts.Any { text: whole.done() }
+}
+
+/// What `/` and `$` offer: Codex's command that works here, and the folder's skills.
+fn rows_of(answer: std.json.Value, cwd: str) -> Vec<contracts.Invocation> {
+    let rows = Vec.new<contracts.Invocation>()
+    rows.push(contracts.Invocation { kind: "command", name: "compact", label: "/compact", detail: "Summarize the conversation and reduce context usage", link: "" })
+    let entries = items_in(answer, "data")
+    let own = [entry.clone() for entry in entries if text_in(entry, "cwd") == .Some(cwd.clone())]
+    // The folder's own list, or every one when none is the folder's.
+    if !own.is_empty() { entries = [own[0].clone()] }
+    for entry in entries {
+        for skill in items_in(entry, "skills") {
+            let .Some(name) = text_in(skill, "name") else { continue }
+            if !is_true(skill, "enabled") { continue }
+            rows.push(contracts.Invocation { kind: "skill", name: name.clone(), label: name, detail: text_in(skill, "description") ?? "", link: text_in(skill, "path") ?? "" })
+        }
+    }
+    rows
+}

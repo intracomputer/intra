@@ -1,0 +1,198 @@
+/// What a child of an agent's chat can run on: the short list an agent reads, and the check of what
+/// it asks for. T3's OrchestratorMcpService.ts.
+namespace routes
+
+/// A catalogue can list hundreds of models: an agent gets a short list, and searches for the rest.
+const LISTED_MODELS: u64 = 8
+
+@derive(std.Json)
+struct CapabilitiesInput { search: Option<str> }
+
+/// A model option and the values it takes.
+@derive(std.Json)
+struct Settable { id: str, values: Vec<contracts.OptionValue> }
+
+@derive(std.Json)
+struct ChildModel {
+    id: str,
+    @std.Json(omit_empty: true)
+    label: Option<str>,
+    @std.Json(omit_empty: true)
+    options: Option<Vec<Settable>>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Capability {
+    provider_instance_id: str,
+    display_name: str,
+    models: Vec<ChildModel>,
+    @std.Json(omit_empty: true)
+    omitted_models: Option<u64>,
+    can_run_child_task: bool,
+    constraints: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Capabilities {
+    parent_thread_id: str,
+    inherited_provider_instance_id: str,
+    inherited_model: str,
+    inherited_options: Vec<contracts.OptionSelection>,
+    runtime_mode: contracts.RuntimeMode,
+    interaction_mode: contracts.ProviderInteractionMode,
+    providers: Vec<Capability>,
+}
+
+/// The chat whose agent calls: a task belongs to one.
+fn calling_chat(who: Who) -> contracts.ThreadShell needs { contracts.Threads } fails { intra.Refusal } {
+    if who.thread.is_empty() { fail invalid("Only the agent of a chat can delegate a task.") }
+    shell_of(who.thread)?
+}
+
+fn options_set(selection: contracts.ModelSelection) -> Vec<contracts.OptionSelection> {
+    if selection.options is .Some(options) { options.clone() } else { [] }
+}
+
+/// What can be set on a model.
+fn settable(provider: contracts.Provider, model: contracts.Model) -> Vec<Settable> {
+    let options: Vec<Settable> = []
+    if !model.levels.is_empty() {
+        let values: Vec<contracts.OptionValue> = []
+        for level in model.levels { values.push(.Text(level.clone())) }
+        options.push(Settable { id: provider.effort_option.clone(), values })
+    }
+    if model.fast { options.push(Settable { id: "fastMode", values: [.Flag(false), .Flag(true)] }) }
+    options
+}
+
+/// Why a child cannot run on a provider now.
+fn constraints(provider: contracts.Provider) -> Vec<str> {
+    if !provider.installed { return ["Provider executable is not installed."] }
+    if provider.signed_in == Option<bool>.Some(false) { return ["Provider is not authenticated."] }
+    []
+}
+
+fn child_model(provider: contracts.Provider, model: contracts.Model) -> ChildModel {
+    let options = settable(provider, model)
+    ChildModel {
+        id: model.id.clone(),
+        label: if std.text.eq_ignore_ascii_case(model.name, model.id) { .None } else { .Some(model.name.clone()) },
+        options: if options.is_empty() { .None } else { .Some(options) },
+    }
+}
+
+fn has_all(words: str, terms: Vec<str>) -> bool {
+    for term in terms { if !words.contains(term) { return false } }
+    true
+}
+
+fn capability(provider: contracts.Provider, chat: contracts.ThreadShell, searched: Vec<str>) -> Capability {
+    let named = std.text.lower("${provider.id} ${provider.name}")
+    // A word that names the provider does not also have to name its models.
+    let terms: Vec<str> = []
+    for term in searched { if !named.contains(term) { terms.push(term.clone()) } }
+    let runs_here = chat.provider_instance_id == provider.instance_id
+    let models: Vec<ChildModel> = []
+    let found: u64 = 0
+    for model in provider.models {
+        let own = runs_here && chat.model_selection.model == model.id
+        let fits = if terms.is_empty() { !model.legacy || own } else { has_all(std.text.lower("${model.id} ${model.name}"), terms) }
+        if !fits { continue }
+        if found < LISTED_MODELS || own { models.push(child_model(provider, model)) }
+        found += 1
+    }
+    let all = if terms.is_empty() { provider.models.len() } else { found }
+    let why = constraints(provider)
+    Capability {
+        provider_instance_id: provider.id.clone(), display_name: provider.name.clone(),
+        omitted_models: if all > models.len() { .Some(all - models.len()) } else { .None },
+        models, can_run_child_task: why.is_empty(), constraints: why,
+    }
+}
+
+fn capabilities(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Providers } fails { intra.Refusal } {
+    let chat = calling_chat(who)?
+    let searched: Vec<str> = []
+    for word in std.text.lower(or_else(read<CapabilitiesInput>(call)?.search, "")).split(" ") { if !word.trim().is_empty() { searched.push(word.trim()) } }
+    let providers: Vec<Capability> = []
+    for provider in contracts.Providers.listed() { providers.push(capability(provider, chat, searched)) }
+    std.json.encode(Capabilities {
+        parent_thread_id: chat.id.clone(),
+        inherited_provider_instance_id: provider_id(contracts.Providers.all(), chat.provider_instance_id),
+        inherited_model: chat.model_selection.model.clone(),
+        inherited_options: options_set(chat.model_selection),
+        runtime_mode: least_of(chat).runtime_mode, interaction_mode: least_of(chat).interaction_mode, providers,
+    })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Target { provider_instance_id: Option<str> = .None, model: Option<str> = .None, options: Option<contracts.Any> = .None }
+
+/// Some providers send a whole object as JSON text.
+fn target_of(given: Option<contracts.Any>) -> Target fails { intra.Refusal } {
+    let .Some(any) = given else { return Target {} }
+    if any.text == "null" { return Target {} }
+    let text = std.json.decode<str>(any.text) catch { _ => any.text.clone() }
+    std.json.decode<Target>(text) catch { _ => fail invalid("target must be an object") }
+}
+
+/// Options as a list of `{id, value}`, or as an object of values by id. None: not given.
+fn options_given(given: Option<contracts.Any>) -> Option<Vec<contracts.OptionSelection>> fails { intra.Refusal } {
+    let .Some(any) = given else { return .None }
+    if any.text == "null" { return .None }
+    try {
+        if !any.text.trim().starts_with("{") { return .Some(std.json.decode<Vec<contracts.OptionSelection>>(any.text)?) }
+        let options: Vec<contracts.OptionSelection> = []
+        let whole = std.json.Cursor.new(std.bytes.of_str(any.text))
+        while whole.next_field()? is .Some(field) {
+            options.push(contracts.OptionSelection { id: field.key_str()?, value: std.json.decode_bytes<contracts.OptionValue>(field.value.raw()?)? })
+        }
+        .Some(options)
+    } catch { _ => fail invalid("target.options must be a list of {id, value}") }
+}
+
+/// Refuses an option the model doesn't have, or a value it doesn't take.
+fn known_option(option: contracts.OptionSelection, known: Vec<Settable>) fails { intra.Refusal } {
+    let names: Vec<str> = []
+    for one in known {
+        if one.id == option.id {
+            if one.values.contains(option.value) { return }
+            fail invalid("Option ${option.id} must be one of: ${std.json.encode(one.values)}.")
+        }
+        names.push(one.id.clone())
+    }
+    fail invalid("Unknown option ${option.id}; supported options: ${std.text.join(names, ", ")}.")
+}
+
+/// What the child runs on: this chat's own provider, model and options where `target` names none.
+fn child_selection(chat: contracts.ThreadShell, target: Target) -> contracts.ModelSelection needs { contracts.Providers } fails { intra.Refusal } {
+    let provider = runs_on(chat, target.provider_instance_id)?
+    signed_in(provider)?
+    let why = constraints(provider)
+    if !why.is_empty() { fail invalid("Provider ${provider.id} cannot run a child task: ${std.text.join(why, " ")}") }
+    let same = provider.instance_id == chat.provider_instance_id
+    let had = chat.model_selection
+    let asked: Option<str> = if target.model.is_none() && same { .Some(had.model.clone()) } else { target.model.clone() }
+    let chosen = selection(provider, Wanted { model: asked, reasoning: .None, fast: .None }, [])?
+    let known: Option<Vec<Settable>> = .None
+    for model in provider.models { if model.id == chosen.model { known = .Some(settable(provider, model)) } }
+    if known.is_none() && target.model.is_some() && !provider.models.is_empty() {
+        let some: Vec<str> = []
+        for model in provider.models { if some.len() < LISTED_MODELS { some.push(model.id.clone()) } }
+        fail invalid("Model ${chosen.model} is not advertised by provider ${provider.id}. Advertised models: ${std.text.join(some, ", ")}; orchestrator_capabilities with search finds more.")
+    }
+    let given = options_given(target.options)?
+    let options: Vec<contracts.OptionSelection> = if same && had.model == chosen.model { options_set(had) } else { [] }
+    if given is .Some(asked_for) {
+        // An empty list clears what would be inherited.
+        if asked_for.is_empty() { options.clear() }
+        for option in asked_for {
+            if known is .Some(all) { known_option(option, all)? }
+            set_option(mut options, option.id, option.value.clone())
+        }
+    }
+    contracts.ModelSelection { instance_id: provider.instance_id.clone(), model: chosen.model.clone(), options: .Some(options) }
+}

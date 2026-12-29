@@ -1,0 +1,215 @@
+/// The person's tab groups and the names they gave tabs. Both are the plug-in's own data, one entry for a profile,
+/// in the shape the sidebar keeps them (ui/screens/browser/groups.blood, on_marks.blood); it follows every change.
+namespace program
+
+const GROUPS: str = "tab-groups/"
+const NAMES: str = "tab-titles/"
+const GROUP_COLORS: i64 = 6
+
+/// `anchor` is where the sidebar last saw it, to find it again after a restart; null when it has not yet.
+struct GroupTab { id: str, anchor: std.json.Value }
+
+/// `doc` is the group as it is kept, its tabs left out of account.
+struct TabGroup { id: str, name: str, doc: std.json.Value, tabs: Vec<GroupTab> }
+
+struct TabGroups { profile: str, seq: i64, all: Vec<TabGroup> }
+
+fn kept_value(key: str) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let found = hub("data.list", object([("prefix", js(key))])) catch { why => fail named("browser.run", why) }
+    for entry in items_at(found, "entries") { if text_at(entry, "key") == key { return under(entry, "value") } }
+    nothing()
+}
+
+fn keep_value(key: str, value: std.json.Value) needs { intra.Hub } fails { intra.Refusal } {
+    let _ = hub("data.set", object([("key", js(key)), ("value", value.clone())])) catch { why => fail named("browser.run", why) }
+}
+
+fn group_in(doc: std.json.Value, anchors: Vec<std.json.Value>) -> TabGroup {
+    let tabs: Vec<GroupTab> = []
+    let ids = items_at(doc, "tabs")
+    for i in 0..ids.len() { tabs.push(GroupTab { id: ids[i].as_str() ?? "", anchor: if i < anchors.len() { anchors[i].clone() } else { .Null } }) }
+    TabGroup { id: text_at(doc, "id"), name: or_else(text_at(doc, "name").trim(), "New group"), doc: doc.clone(), tabs }
+}
+
+fn read_groups(profile: str) -> TabGroups needs { intra.Hub } fails { intra.Refusal } {
+    let value = kept_value("$GROUPS$profile")?
+    let anchors = under(value, "anchors")
+    TabGroups { profile: profile.clone(), seq: int_at(value, "seq"), all: items_at(value, "groups").map { doc => group_in(doc, items_at(anchors, text_at(doc, "id"))) } }
+}
+
+fn group_doc(one: TabGroup) -> std.json.Value { with(one.doc, "tabs", texts(one.tabs.map { tab => tab.id.clone() })) }
+
+fn keep_groups(held: TabGroups) needs { intra.Hub } fails { intra.Refusal } {
+    let anchors = nothing()
+    for one in held.all { if (one.tabs.any { tab => !(tab.anchor is .Null) }) { anchors = with(anchors, one.id, list_of(one.tabs.map { tab => tab.anchor.clone() })) } }
+    keep_value("$GROUPS${held.profile}", object([("seq", jn(held.seq)), ("groups", list_of(held.all.map { one => group_doc(one) })), ("anchors", anchors)]))?
+}
+
+fn group_of(held: TabGroups, tab: str) -> Option<u64> { held.all.find_index { one => one.tabs.any { member => member.id == tab } } }
+
+/// Out of the groups they are in; one that has none left goes, as in the sidebar.
+fn take_out(mut held: TabGroups, ids: Vec<str>, stays: str) {
+    let left: Vec<TabGroup> = []
+    for one in held.all {
+        let next = one.clone()
+        next.tabs = one.tabs.filter { tab => !ids.contains(tab.id) }
+        if one.tabs.is_empty() || !next.tabs.is_empty() || one.id == stays { left.push(next) }
+    }
+    held.all = left
+}
+
+/// A group by its id or name, only when the caller can see a tab in it.
+fn seen_group(held: TabGroups, seen: Vec<std.json.Value>, name: str) -> Option<u64> fails { intra.Refusal } {
+    let visible = held.all.filter { one => one.tabs.any { tab => with_id(seen, tab.id).is_some() } }
+    let found = visible.filter { one => one.id == name }
+    if found.is_empty() { found = visible.filter { one => one.name == name } }
+    if found.is_empty() { return .None }
+    if found.len() > 1 { fail intra.bad_input("${found.len()} groups are called ${std.json.encode(name)}: give the id") }
+    held.all.find_index { one => one.id == found[0].id }
+}
+
+/// Into the group of that id or name, made when there is none; or out of the ones they are in.
+fn group_tabs(kept: Kept, mut steps: Steps, input: std.json.Value, join: bool) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let seen = seen_tabs(kept)?
+    let going = tabs_named(seen, input)?
+    let profile = profile_of(going[0])
+    if (going.any { tab => profile_of(tab) != profile }) { fail intra.bad_input("those tabs are of two profiles, which share no group") }
+    let ids = going.map { tab => text_at(tab, "id") }
+    let was = read_groups(profile)?
+    let held = was.clone()
+    let into = ""
+    if join {
+        if (going.any { tab => bool_at(tab, "pinned") }) { fail intra.bad_input("a pinned tab is in no group: unpin it first") }
+        let name = cap_text(flat_line(text_at(input, "group")), LONGEST)
+        if name.is_empty() { fail intra.bad_input("which group? Give its name") }
+        if seen_group(held, seen, name)? is .Some(i) { into = held.all[i].id.clone() } else {
+            held.seq += 1
+            into = "tg${held.seq}"
+            held.all.push(group_in(object([("id", js(into)), ("name", js(name)), ("color", jn((held.seq - 1) % GROUP_COLORS)), ("open", jb(true))]), []))
+        }
+    }
+    take_out(mut held, ids, into)
+    let name = ""
+    for i in 0..held.all.len() {
+        if held.all[i].id != into { continue }
+        for tab in going { held.all[i].tabs.push(GroupTab { id: text_at(tab, "id"), anchor: object([("url", js(text_at(tab, "url"))), ("index", jn(int_at(tab, "index"))), ("window", js(text_at(tab, "window")))]) }) }
+        name = held.all[i].name.clone()
+    }
+    change_groups(mut steps, was, held)?
+    object([("count", jn(ids.len().to_i64())), ("group", js(name)), ("id", js(into))])
+}
+
+fn name_group(kept: Kept, mut steps: Steps, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let name = cap_text(flat_line(text_at(input, "name")), LONGEST)
+    if name.is_empty() { fail intra.bad_input("a group needs a name") }
+    let seen = seen_tabs(kept)?
+    for profile in profiles_in(seen) {
+        let was = read_groups(profile)?
+        let .Some(i) = seen_group(was, seen, text_at(input, "group"))? else { continue }
+        let held = was.clone()
+        held.all[i].doc = with(held.all[i].doc, "name", js(name))
+        change_groups(mut steps, was, held)?
+        return object([("id", js(was.all[i].id)), ("name", js(name)), ("was", js(was.all[i].name))])
+    }
+    fail intra.bad_input("no group ${std.json.encode(text_at(input, "group"))}: browser.tabs.groups() lists them")
+}
+
+// --- the way back of a change to groups --------------------------------------------------------------------
+
+/// Keeps `held`, and notes each group that is another than in `was`: how it was, and who was in it after.
+fn change_groups(mut steps: Steps, was: TabGroups, held: TabGroups) needs { intra.Hub } fails { intra.Refusal } {
+    let changed: Vec<std.json.Value> = []
+    for i in 0..was.all.len() {
+        let one = was.all[i].clone()
+        let now = held.all.filter { other => other.id == one.id }
+        if !now.is_empty() && group_doc(now[0]).encode() == group_doc(one).encode() { continue }
+        let after = if now.is_empty() { [] } else { now[0].tabs.map { tab => tab.id.clone() } }
+        changed.push(object([("id", js(one.id)), ("at", jn(i.to_i64())), ("was", group_doc(one)), ("anchors", list_of(one.tabs.map { tab => tab.anchor.clone() })), ("after", texts(after))]))
+    }
+    for one in held.all {
+        if (was.all.any { other => other.id == one.id }) { continue }
+        changed.push(object([("id", js(one.id)), ("after", texts(one.tabs.map { tab => tab.id.clone() }))]))
+    }
+    if changed.is_empty() { return }
+    keep_groups(held)?
+    note_back(mut steps, "groups", object([("profile", js(held.profile)), ("changed", list_of(changed))]))
+}
+
+/// Tabs the person put in a group since stay in it.
+fn groups_back(input: std.json.Value) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    let held = read_groups(text_at(input, "profile"))?
+    for one in items_at(input, "changed") {
+        let id = text_at(one, "id")
+        let after = items_at(one, "after").map { tab => tab.as_str() ?? "" }
+        let here = held.all.find_index { group => group.id == id }
+        let theirs: Vec<GroupTab> = []
+        if here is .Some(i) { theirs = held.all[i].tabs.filter { tab => !after.contains(tab.id) } }
+        if at(one, "was") is .Some(doc) {
+            let back = group_in(doc.to_owned(), items_at(one, "anchors"))
+            take_out(mut held, back.tabs.map({ tab => tab.id.clone() }), id)
+            for tab in theirs { if !back.tabs.any({ member => member.id == tab.id }) { back.tabs.push(tab.clone()) } }
+            if held.all.find_index({ group => group.id == id }) is .Some(i) { held.all[i] = back } else {
+                let place = std.num.min(int_at(one, "at").to_u64(), held.all.len())
+                let next = held.all.slice(0, place)
+                next.push(back)
+                for group in held.all.slice(place, held.all.len()) { next.push(group.clone()) }
+                held.all = next
+            }
+        } else if here is .Some(i) {
+            if theirs.is_empty() { held.all = held.all.filter { group => group.id != id } } else { held.all[i].tabs = theirs }
+        }
+    }
+    keep_groups(held)?
+    true
+}
+
+// --- the names of tabs ---------------------------------------------------------------------------------------
+
+fn read_names(profile: str) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } { under(kept_value("$NAMES$profile")?, "titles") }
+
+/// A pinned tab's name is its site's, any other's its own. Only the sidebar knows which bookmark a tab came from: a
+/// name given there goes before these.
+fn name_key(tab: std.json.Value) -> str {
+    let host = host_key(text_at(tab, "url"))
+    if bool_at(tab, "pinned") && !host.is_empty() { "pin:${profile_of(tab)}:$host" } else { "tab:${text_at(tab, "id")}" }
+}
+
+fn own_name(names: std.json.Value, tab: std.json.Value) -> str { or_else(text_at(names, name_key(tab)), text_at(names, "tab:${text_at(tab, "id")}")) }
+
+fn keep_name(profile: str, key: str, name: str) needs { intra.Hub } fails { intra.Refusal } {
+    let names = read_names(profile)?
+    if names is .Null { names = nothing() }
+    keep_value("$NAMES$profile", object([("titles", if name.is_empty() { without(names, key) } else { with(names, key, js(name)) })]))?
+}
+
+/// "" gives the tab its page's name again.
+fn name_tab(kept: Kept, mut steps: Steps, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let tab = tab_named(seen_tabs(kept)?, text_at(input, "id"))?
+    let name = cap_text(flat_line(text_at(input, "name")), LONGEST)
+    let profile = profile_of(tab)
+    let key = name_key(tab)
+    let was = text_at(read_names(profile)?, key)
+    keep_name(profile, key, name)?
+    note_back(mut steps, "name", object([("profile", js(profile)), ("key", js(key)), ("was", js(was)), ("now", js(name))]))
+    object([("title", js(tab_title(tab))), ("name", js(name))])
+}
+
+/// A bookmark that was made again has a new id: the name the person gave it for while its page is open goes with it.
+fn move_names(now_called: std.SecureMap<str, str>) needs { intra.Hub } {
+    let .Ok(names) = try read_names(WORK) else { return }
+    let out = names.clone()
+    for old in now_called.keys() {
+        let name = text_at(names, "bm:$old")
+        if !name.is_empty() { out = with(without(out, "bm:$old"), "bm:${now_called.get_cloned(old) ?? ""}", js(name)) }
+    }
+    if out.encode() != names.encode() { let _ = try keep_value("$NAMES$WORK", object([("titles", out)])) }
+}
+
+/// A name the person gave since stays.
+fn name_back(input: std.json.Value) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    let profile = text_at(input, "profile")
+    let key = text_at(input, "key")
+    if text_at(read_names(profile)?, key) != text_at(input, "now") { return false }
+    keep_name(profile, key, text_at(input, "was"))?
+    true
+}

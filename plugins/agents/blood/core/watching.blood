@@ -1,0 +1,214 @@
+/// Watching pull requests: an agent ends its turn, and its chat wakes when one has news. The outbox holds
+/// one look at all of them, every two minutes, and none while nothing is watched. T3's
+/// `PullRequestWatchReactor.ts`.
+namespace core
+
+priv const LOOK_EVERY_MS: i64 = 120_000
+
+/// How many a look asks about at once.
+priv const ASKED_AT_ONCE: u64 = 50
+
+/// How many times in a row one can't be read before it is given up.
+const UNREAD_LIMIT: u64 = 8
+
+priv const CHILD_WATCHES: str = "A sub-agent can't watch a pull request. End your turn with its URL and state, and the chat that gave you the work watches it."
+priv const NOT_WATCHED: str = "This chat doesn't watch that pull request."
+
+/// What watching needs: that of a command, and the pull requests.
+bundle Watched = { contracts.PullRequests, contracts.WatchedPullRequests, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+
+pub layer Watching: contracts.Watching needs { Watched } {
+    fn watch(thread_id: str, asked: contracts.PullRequestAsked) -> contracts.PullRequestNow fails { contracts.CommandError } {
+        try { begin_watch(thread_id, asked)? } catch { contracts.StoreError.ThreadNotFound { thread_id } => fail refused("Thread $thread_id was not found."), contracts.StoreError.Failed { operation, cause } => fail store_failed(operation, cause), std.os.Errno { .. } => fail contracts.CommandError.Failed { cause: "No id could be made." }, _ => ? }
+    }
+    fn unwatch(thread_id: str, asked: contracts.PullRequestAsked) -> contracts.ThreadPullRequestLink fails { contracts.CommandError } {
+        try { end_watch(thread_id, asked)? } catch { contracts.StoreError.ThreadNotFound { thread_id } => fail refused("Thread $thread_id was not found."), contracts.StoreError.Failed { operation, cause } => fail store_failed(operation, cause), std.os.Errno { .. } => fail contracts.CommandError.Failed { cause: "No id could be made." }, _ => ? }
+    }
+}
+
+fn begin_watch(thread_id: str, asked: contracts.PullRequestAsked) -> contracts.PullRequestNow needs { Watched } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let thread = watching_chat(thread_id)?
+    let .Some(project) = contracts.Projects.project(thread.project_id, false)? else { fail refused("This chat's project no longer exists.") }
+    let cwd = (thread.worktree_path ?? project.workspace_root).clone()
+    // The folder goes along, so only a pull request of its own repository is read.
+    let read = contracts.PullRequests.read([contracts.PullRequestAsked { cwd: .Some(cwd), ..asked.clone() }]) catch { contracts.PullRequestsUnread { reason } => fail refused("The pull request could not be read: $reason") }
+    if read.is_empty() { fail refused("The pull request could not be read.") }
+    let .Some(pull) = read[0].pr else { fail refused(read[0].error ?? "The pull request could not be read.") }
+    if !(pull.state is .Open) { fail refused("Pull request #${pull.number} is already ${if pull.state is .Merged { "merged" } else { "closed" }}, so there is nothing to wait for.") }
+    let _ = dispatch(.PullRequestWatch(contracts.PullRequestWatchCommand { command_id: contracts.new_id("command", ["watch", thread_id.clone()])?, thread_id: thread_id.clone(), pull: pull.clone() }), .None)?
+    wait_for_look()?
+    pull.clone()
+}
+
+/// The chat, if it may watch: one the person sees, that can still be woken.
+fn watching_chat(thread_id: str) -> contracts.AppThread needs { contracts.Threads } fails { contracts.CommandError, contracts.StoreError } {
+    let .Some(thread) = contracts.Threads.thread(thread_id)? else { fail refused("Thread $thread_id was not found.") }
+    if thread.deleted_at is .Some(_) { fail refused("Thread $thread_id is deleted.") }
+    if thread.archived_at is .Some(_) { fail refused("Thread $thread_id is archived.") }
+    if thread.lineage.relationship_to_parent is .Some(.Subagent) { fail refused(CHILD_WATCHES) }
+    thread.clone()
+}
+
+fn end_watch(thread_id: str, asked: contracts.PullRequestAsked) -> contracts.ThreadPullRequestLink needs { Watched } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let .Some(thread) = contracts.Threads.thread(thread_id)? else { fail refused("Thread $thread_id was not found.") }
+    let named = contracts.watched_in(thread).filter({ link => if asked.url is .Some(url) { is_same_pull(link.url, url) } else { asked.number == Option<u64>.Some(link.number) } })
+    if named.is_empty() { fail refused(NOT_WATCHED) }
+    if named.len() > 1 { fail refused("This chat watches more than one #${named[0].number}. Name it by its url.") }
+    let _ = dispatch(.PullRequestUnwatch(contracts.PullRequestUnwatchCommand { command_id: contracts.new_id("command", ["unwatch", thread_id.clone()])?, thread_id: thread_id.clone(), url: named[0].url.clone() }), .None)?
+    named[0].clone()
+}
+
+/// GitHub's names know no case, and an address may go on past the number.
+fn is_same_pull(a: str, b: str) -> bool { pull_address(a) == pull_address(b) }
+
+fn pull_address(url: str) -> str {
+    let low = std.text.lower(url.trim())
+    let at = low.find("/pull/") catch { NotFound => return low }
+    let end = at + 6
+    while end < low.len() && low.byte(end) >= '0' && low.byte(end) <= '9' { end += 1 }
+    low[0..end].clone()
+}
+
+fn plan_watch(c: contracts.PullRequestWatchCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let thread = watching_chat(c.thread_id)?
+    let now = contracts.now()
+    let links = thread.pull_requests ?? []
+    let old = links.find({ link => is_same_pull(link.url, c.pull.url) })
+    // Asked for again: what it has not told yet stays news.
+    if old is .Some(link) && link.watch is .Some(_) { return }
+    links = links.filter({ link => !is_same_pull(link.url, c.pull.url) })
+    links.push(contracts.ThreadPullRequestLink {
+        host: "github.com", repository: c.pull.repository.clone(), number: c.pull.number, url: c.pull.url.clone(), repository_web_url: .None,
+        source: if old is .Some(link) { link.source } else { .Agent }, linked_at: if old is .Some(link) { link.linked_at.clone() } else { now.clone() },
+        snapshot: .Some(snapshot_of(c.pull, now)), stack: if old is .Some(link) { link.stack.clone() } else { .None }, watch: .Some(new_watch(c.pull, now)), ended_watch: .None,
+    })
+    plan.keep_links(thread, links, now)?
+}
+
+fn plan_unwatch(c: contracts.PullRequestUnwatchCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let .Some(thread) = contracts.Threads.thread(c.thread_id)? else { fail refused("Thread ${c.thread_id} was not found.") }
+    if !contracts.watched_in(thread).any({ link => link.url == c.url }) { return }
+    plan.keep_links(thread, [if link.url == c.url { unwatched(link) } else { link.clone() } for link in thread.pull_requests ?? []], contracts.now())?
+}
+
+/// The chat's own time of change stays: a look is nobody's work.
+fn Plan.keep_links(mut plan: Plan, thread: contracts.AppThread, move links: Vec<contracts.ThreadPullRequestLink>, now: str) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    plan.add(thread.id, about_instance(thread.provider_instance_id), now, .ThreadPullRequestSynced(contracts.AppThread { pull_requests: .Some(links), ..thread.clone() }))?
+}
+
+fn snapshot_of(pull: contracts.PullRequestNow, now: str) -> contracts.ThreadPullRequestSnapshot {
+    contracts.ThreadPullRequestSnapshot {
+        state: pull.state, title: pull.title.clone(), head_branch: pull.head.clone(), base_branch: pull.base.clone(), is_draft: pull.draft, updated_at: .None, synced_at: now.clone(),
+        closed_at: .None, merged_at: .None, author: .None, additions: .None, deletions: .None, changed_files: .None, review_decision: .None, checks_state: .None, mergeability: .None, rebase_required: .None,
+    }
+}
+
+/// What a look found, told to one chat: how each watch goes on and the wake for its news are one write.
+/// Judged under the chat's lock, against the watch as it is by then.
+fn plan_looked(c: contracts.PullRequestLookedCommand, mut plan: Plan) needs { contracts.Threads, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno, std.Malformed, std.Overflow } {
+    let thread = watching_chat(c.thread_id)?
+    if waits_to_be_told(c.thread_id)? { return }
+    let now = contracts.now()
+    let told: Vec<Update> = []
+    let links: Vec<contracts.ThreadPullRequestLink> = []
+    for link in thread.pull_requests ?? [] {
+        let found = c.found.find({ f => f.url == link.url })
+        if link.watch is .Some(watch) && found is .Some(one) { links.push(looked_at(link, watch, one.read, now, mut told)) } else { links.push(link.clone()) }
+    }
+    if links == (thread.pull_requests ?? []) { return }
+    if !told.is_empty() { plan_message(wake_for(c, told)?, .None, .None, mut plan)? }
+    // The wake may have changed the chat's row, and this one is written after it.
+    let row = thread.clone()
+    for e in plan.events {
+        match e.event {
+            .ThreadMetadataUpdated(t) | .ThreadUnsettled(t) | .ThreadUnsnoozed(t) | .ThreadProviderSwitched(t) | .ThreadModelSelectionUpdated(t) => if t.id == thread.id { row = t.clone() },
+            _ => {},
+        }
+    }
+    plan.keep_links(row, links, now)?
+}
+
+/// Whether the last wake still waits for its turn. What is new since is told by the next one.
+fn waits_to_be_told(thread_id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    let queued = contracts.Threads.records(thread_id, [.Runs], contracts.RecordFilter { run_statuses: .Some([.Queued]) })?.runs.clone()
+    if queued.is_empty() { return false }
+    contracts.Threads.records(thread_id, [.Messages], contracts.RecordFilter { message_ids: .Some([r.user_message_id.clone() for r in queued]) })?.messages.any({ m => m.creation_source is .Server && m.notification is .Some(n) && n.source.kind == "monitor" })
+}
+
+fn looked_at(link: contracts.ThreadPullRequestLink, watch: contracts.ThreadPullRequestWatch, read: contracts.PullRequestRead, now: str, mut told: Vec<Update>) -> contracts.ThreadPullRequestLink {
+    let .Some(pull) = read.pr else {
+        let count = (watch.unread ?? 0) + 1
+        if count < UNREAD_LIMIT { return contracts.ThreadPullRequestLink { watch: .Some(contracts.ThreadPullRequestWatch { unread: .Some(count), ..watch.clone() }), ..link.clone() } }
+        told.push(told_unread(link, read.error ?? ""))
+        return unwatched(link)
+    }
+    let seen = if link.snapshot is .Some(had) && had.title == pull.title && had.state == pull.state { link.clone() } else { contracts.ThreadPullRequestLink { snapshot: .Some(snapshot_of(pull, now)), ..link.clone() } }
+    if !(pull.state is .Open) {
+        told.push(told_end(pull, judge(watch, pull, now).outside))
+        return unwatched(seen)
+    }
+    let verdict = judge(watch, pull, now)
+    if !verdict.news.is_empty() { told.push(told_news(pull, verdict)) }
+    let on = contracts.ThreadPullRequestLink { watch: .Some(verdict.next.clone()), ..seen.clone() }
+    if verdict.is_spent { unwatched(on) } else { on }
+}
+
+/// A message like any other, with what the chat may do by itself: it joins no turn and waits for one.
+fn wake_for(c: contracts.PullRequestLookedCommand, told: Vec<Update>) -> contracts.MessageDispatchCommand needs { std.sys.Random } fails { std.os.Errno } {
+    let outcome = contracts.outcome_of_all([t.outcome for t in told])
+    contracts.MessageDispatchCommand {
+        notification: .Some(contracts.Notification {
+            source: contracts.NotificationSource { kind: "monitor", work: .None, task_ids: .None, child_thread_id: .None, pull_request: .None, other_pull_requests: .None },
+            source_run_id: .None, outcome, summary: std.text.join([t.summary.clone() for t in told], "; "), detail: .None,
+        }),
+        guest_message_id: .None, created_by: .Agent, creation_source: .Server, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None, idle_compaction: .None, fresh_context: .None, output_schema: .None,
+        command_id: c.command_id.clone(), thread_id: c.thread_id.clone(), message_id: c.message_id.clone(), text: wake_words(told)?, context: .None, attachments: [], title_seed: .None, model_selection: .None,
+        source_plan_ref: .None, restart_continuation_of_run_id: .None, usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None,
+        steer_follow_up_after_run_ordinal: .None, usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None, dispatch_mode: .QueueAfterActive,
+    }
+}
+
+/// Makes the outbox wait for the next look, if a chat watches anything. Looks come at whole steps of the
+/// clock, so whoever asks for the next one asks for the same.
+fn wait_for_look() needs { contracts.WatchedPullRequests, std.sys.Clock } fails { contracts.StoreError } {
+    if contracts.WatchedPullRequests.chats()?.is_empty() { return }
+    let step = LOOK_EVERY_MS * 1_000_000
+    contracts.WatchedPullRequests.look_at(contracts.stored_time(std.time.Timestamp { ns: (std.sys.Clock.wall().ns / step + 1) * step }))?
+}
+
+/// `pull-request-watch.look`. Whatever goes wrong with it, the next one comes.
+fn look_at_watched() needs { Watched } {
+    try { look_once()? } catch {
+        contracts.PullRequestsUnread { reason } => std.sys.Stdio.eprintln("agents: the watched pull requests could not be read: $reason"),
+        contracts.StoreError.Failed { operation, cause } => report("the watched pull requests were not looked at", contracts.StoreError.Failed { operation, cause }),
+        contracts.StoreError.ThreadNotFound { thread_id } => report("the watched pull requests were not looked at", contracts.StoreError.ThreadNotFound { thread_id }),
+    }
+    try { wait_for_look()? } catch { failure => report("no next look at the watched pull requests was set", failure) }
+}
+
+fn look_once() needs { Watched } fails { contracts.PullRequestsUnread, contracts.StoreError } {
+    let chats: Vec<contracts.AppThread> = []
+    let urls: Vec<str> = []
+    for chat in contracts.WatchedPullRequests.chats()? {
+        if waits_to_be_told(chat.id)? { continue }
+        for link in contracts.watched_in(chat) { if !urls.contains(link.url) { urls.push(link.url.clone()) } }
+        chats.push(chat.clone())
+    }
+    let found: Vec<contracts.PullRequestFound> = []
+    let from: u64 = 0
+    while from < urls.len() {
+        let some = urls.slice(from, std.num.min(from + ASKED_AT_ONCE, urls.len()))
+        let read = contracts.PullRequests.read([contracts.PullRequestAsked { cwd: .None, url: .Some(url.clone()), number: .None } for url in some])?
+        for at in 0..std.num.min(some.len(), read.len()) { found.push(contracts.PullRequestFound { url: some[at].clone(), read: read[at].clone() }) }
+        from += some.len()
+    }
+    for chat in chats { tell_chat(chat.id, found) }
+}
+
+/// One chat that can't be told keeps no other from it, and is told by the next look.
+fn tell_chat(thread_id: str, found: Vec<contracts.PullRequestFound>) needs { Watched } {
+    try {
+        let id = contracts.new_id("message", ["thread", thread_id.clone(), "pull-requests"])?
+        let _ = dispatch(.PullRequestLooked(contracts.PullRequestLookedCommand { command_id: "command:$id", thread_id: thread_id.clone(), message_id: id, found: found.clone() }), .None)?
+    } catch { _ => std.sys.Stdio.eprintln("agents: chat $thread_id was not told of its pull requests") }
+}

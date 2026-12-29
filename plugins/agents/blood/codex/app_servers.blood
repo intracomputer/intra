@@ -1,0 +1,273 @@
+/// The app-servers themselves: started, read, written to and ended.
+namespace codex
+
+pub shareable service AppServers {
+    fn start(session: str, instance_id: str, start: intra.Start, apart: bool) fails { intra.SpawnError, std.sys.IoError, std.os.Errno };
+    fn ask(session: str, method: str, params: str, timeout_ms: u64) -> Reply;
+    /// Asks for a turn, which is the run's from the first word Codex says of it.
+    fn begin(session: str, input: contracts.AdapterTurnInput, method: str, params: str, has_prompt: Option<bool>, again: str, timeout_ms: u64) -> Reply;
+    /// Asks for a message to go into a turn, and marks it as Codex's once Codex answers.
+    fn steer(session: str, message_id: str, params: str, timeout_ms: u64) -> Reply;
+    fn say(session: str, method: str);
+    /// Changes what is known. None: there is no such session.
+    fn step(session: str, step: Step) -> Option<Stepped>;
+    /// Waits until what a key names is over. False: it still isn't.
+    fn wait(session: str, key: str, timeout_ms: u64) -> bool;
+    /// Ends one. `why`: it broke, and the core is told.
+    fn end(session: str, why: Option<str>);
+
+    /// The slice's own tasks: false when the program is stopping already.
+    fn open() -> bool;
+    /// Waits for an app-server to serve. False: no more come.
+    fn waiting() -> bool;
+    fn serve();
+    /// Hands on what the sessions said, until all is handed on.
+    fn tell();
+    /// Does what is due by itself: text to tell, a retry to give up, a process to kill.
+    fn tick();
+    /// Every app-server ended: the other tasks may end.
+    fn quiet();
+    fn closed();
+    /// Ends every app-server and returns once the tasks are over.
+    fn stop();
+}
+
+pub layer AppServers.Kept: AppServers needs { intra.Processes, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, contracts.AdapterEvents, contracts.AgentTools, std.sys.Fs } {
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    defer drop_news(move news)
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let hub: std.sync.Shared<std.sync.Mutex<Hub>> = new_hub(news, bell)
+    defer drop_hub(move hub)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_jobs(move jobs)
+    let knock: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move knock)
+    let over: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move over)
+
+    fn start(session: str, instance_id: str, start: intra.Start, apart: bool) fails { intra.SpawnError, std.sys.IoError, std.os.Errno } {
+        let key = std.crypto.SipKey.random()?
+        let child = intra.Processes.start(start)?
+        let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        hub.with_mutex { mut h =>
+            h.sessions.push(Session { id: session.clone(), instance_id: instance_id.clone(), key, apart })
+            h.wires.push_linear(Wire { session: session.clone(), pid: child.pid, sink: lines.sink() })
+        }
+        give(jobs, Job { session: session.clone(), child, lines })
+        // The program stops: nothing serves it any more, so it is ended where it waits.
+        if knock.send(true).is_err() { drop_queued(jobs); hub.with_mutex { mut h => h.gone(session) } }
+    }
+
+    fn ask(session: str, method: str, params: str, timeout_ms: u64) -> Reply { ask_and_wait(hub, session, method, params, .None, timeout_ms) }
+
+    fn begin(session: str, input: contracts.AdapterTurnInput, method: str, params: str, has_prompt: Option<bool>, again: str, timeout_ms: u64) -> Reply {
+        ask_and_wait(hub, session, method, params, .Some(.Turn { start: Start { request: 0, thread: native_thread(input.provider_thread) ?? "", input: input.clone(), has_prompt, again: again.clone() } }), timeout_ms)
+    }
+    fn steer(session: str, message_id: str, params: str, timeout_ms: u64) -> Reply { ask_and_wait(hub, session, "turn/steer", params, .Some(.Steer { message_id: message_id.clone() }), timeout_ms) }
+
+    fn say(session: str, method: str) {
+        hub.with_mutex { mut h => if h.find(session) is .Some(at) { h.sessions[at].say(method); h.settle(at) } }
+    }
+
+    fn step(session: str, step: Step) -> Option<Stepped> {
+        let now_ms = wall_ms()
+        hub.with_mutex { mut h =>
+            match h.at_now(session, now_ms) {
+                .Some(at) => {
+                    let done = h.sessions[at].step(step)
+                    h.settle(at)
+                    .Some(done)
+                },
+                .None => .None,
+            }
+        }
+    }
+
+    fn wait(session: str, key: str, timeout_ms: u64) -> bool {
+        let mine: std.sync.Channel<Reply> = std.sync.Channel.unbounded()
+        let over = hub.with_mutex { mut h =>
+            let over = match h.find(session) { .Some(at) => h.sessions[at].is_over(key), .None => true }
+            if !over { h.waiters.push_linear(Waiter { session: session.clone(), key: key.clone(), sink: mine.sink() }) }
+            over
+        }
+        let ended = over || mine.recv_timeout(timeout_ms * 1_000_000).ok() is .Some(_)
+        std.sync.Channel.release(move mine)
+        ended
+    }
+
+    fn end(session: str, why: Option<str>) {
+        let now_ms = wall_ms()
+        let pid = hub.with_mutex { mut h => h.end(session, why, now_ms) }
+        let _ = intra.Processes.signal(pid, 15)
+    }
+
+    fn open() -> bool {
+        hub.with_mutex { mut h =>
+            if !h.stopping { h.open = true }
+            h.open
+        }
+    }
+
+    fn waiting() -> bool { knock.recv() catch { _ => false } }
+
+    fn serve() {
+        let .Ok(job) = jobs.try_recv() else { return }
+        let Job { session, child, lines } = move job
+        converse(child.io, child.pid, lines, hub, session)
+        // Forgotten first, so that nobody signals a process that is no longer ours.
+        hub.with_mutex { mut h => h.gone(session) }
+        let _ = intra.Processes.reap(move child)
+        std.sync.Channel.release(move lines)
+    }
+
+    fn tell() {
+        loop {
+            let next = try { news.recv()? } catch { _ => return }
+            match next {
+                .Said { session, said } => contracts.AdapterEvents.tell(session, said.clone()),
+                .Server { start } => contracts.AgentTools.started(start.thread_id, start.name, start.how),
+            }
+        }
+    }
+
+    fn tick() {
+        loop {
+            let now_ms = wall_ms()
+            let late: Vec<i32> = []
+            let next = hub.with_mutex { mut h => h.tick(now_ms, mut late) }
+            for pid in late { let _ = intra.Processes.signal(pid, 9) }
+            if next == NEVER {
+                let _ = try { bell.recv()? } catch { _ => return }
+            } else if next > now_ms {
+                let _ = bell.recv_timeout((next - now_ms).to_u64() * 1_000_000).ok()
+            }
+        }
+    }
+
+    fn quiet() { news.close(); bell.close() }
+
+    fn closed() { let _ = over.send(true) }
+
+    fn stop() {
+        let now_ms = wall_ms()
+        let sessions: Vec<str> = []
+        let served = hub.with_mutex { mut h =>
+            h.stopping = true
+            for session in h.sessions { sessions.push(session.id.clone()) }
+            h.open
+        }
+        knock.close()
+        for session in sessions {
+            let pid = hub.with_mutex { mut h => h.end(session, .None, now_ms) }
+            let _ = intra.Processes.signal(pid, 15)
+        }
+        if served { let _ = over.recv() catch { _ => false } }
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The session's place, with the moment its next step happens at.
+fn Hub.at_now(mut h: Hub, session: str, now_ms: i64) -> Option<u64> {
+    let .Some(at) = h.find(session) else { return .None }
+    h.sessions[at].now_ms = now_ms
+    h.sessions[at].now = moment(now_ms)
+    .Some(at)
+}
+
+/// Marks a session as ending and answers its process.
+fn Hub.end(mut h: Hub, session: str, why: Option<str>, now_ms: i64) -> i32 {
+    let .Some(at) = h.at_now(session, now_ms) else { return 0 }
+    if why is .Some(words) && !h.sessions[at].closing { h.sessions[at].fail(words) }
+    h.sessions[at].close()
+    h.settle(at)
+    h.pid(session)
+}
+
+fn Hub.pid(h: Hub, session: str) -> i32 {
+    for wire in h.wires.view_linear() { if wire.session == session { return wire.pid } }
+    0
+}
+
+/// Does what is due, and answers when something is next.
+fn Hub.tick(mut h: Hub, now_ms: i64, mut late: Vec<i32>) -> i64 {
+    let next = NEVER
+    // Nothing told while this runs needs to ring.
+    h.armed = 0
+    for i in 0..h.sessions.len() {
+        if h.sessions[i].due() <= now_ms {
+            h.sessions[i].now_ms = now_ms
+            h.sessions[i].now = moment(now_ms)
+            if h.sessions[i].kill_at is .Some(at) && at <= now_ms {
+                h.sessions[i].kill_at = .None
+                late.push(h.pid(h.sessions[i].id.clone()))
+            }
+            h.sessions[i].wake()
+            h.settle(i)
+        }
+        let due = h.sessions[i].due()
+        if due < next { next = due }
+    }
+    h.armed = next
+    next
+}
+
+/// What a request carries that its answer decides, even when nobody waits for it any more.
+enum Carried { Turn { start: Start }, Steer { message_id: str } }
+
+fn ask_and_wait(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, method: str, params: str, carried: Option<Carried>, timeout_ms: u64) -> Reply needs { std.sys.Clock } {
+    let mine: std.sync.Channel<Reply> = std.sync.Channel.unbounded()
+    let key = hub.with_mutex { mut h =>
+        match h.find(session) {
+            .Some(at) => {
+                let id = h.sessions[at].ask(method, params)
+                match carried {
+                    .Some(.Turn { start }) => {
+                        let mine = start.clone()
+                        mine.request = id
+                        h.sessions[at].starts.push(mine)
+                    },
+                    .Some(.Steer { message_id }) => h.sessions[at].steer_asked(message_id, id),
+                    .None => {},
+                }
+                h.waiters.push_linear(Waiter { session: session.clone(), key: "request:$id", sink: mine.sink() })
+                h.settle(at)
+                "request:$id"
+            },
+            .None => "",
+        }
+    }
+    if key.is_empty() { std.sync.Channel.release(move mine); return .Gone }
+    let reply = mine.recv_timeout(timeout_ms * 1_000_000).ok() ?? Reply.Silent
+    // Nobody waits any more, and a turn that starts now is not the run's.
+    if reply is .Silent { hub.with_mutex { mut h => h.forget(session, key) } }
+    std.sync.Channel.release(move mine)
+    reply
+}
+
+fn Hub.forget(mut h: Hub, session: str, key: str) {
+    h.answer(session, key, .Silent)
+    let .Some(at) = h.find(session) else { return }
+    for i in 0..h.sessions[at].starts.len() {
+        if "request:${h.sessions[at].starts[i].request}" == key { let _ = h.sessions[at].starts.try_remove(i); return }
+    }
+}
+
+fn new_hub(news: std.sync.Channel<News>, bell: std.sync.Channel<bool>) -> std.sync.Shared<std.sync.Mutex<Hub>> {
+    std.sync.Shared.new_mutex(Hub { sessions: [], wires: Vec.new_linear(), waiters: Vec.new_linear(), armed: NEVER, news: news.sink(), bell: bell.sink(), open: false, stopping: false })
+}
+
+fn give(jobs: std.sync.Channel<Job>, move job: Job) needs { intra.Processes } {
+    match move jobs.send(move job) {
+        .Ok(_) => {},
+        .Err(refused) => match move refused { .Closed { item } => drop_job(move item), .Full { item } => drop_job(move item) },
+    }
+}
+
+fn drop_queued(jobs: std.sync.Channel<Job>) needs { intra.Processes } {
+    loop {
+        let .Ok(job) = jobs.try_recv() else { return }
+        drop_job(move job)
+    }
+}

@@ -1,0 +1,147 @@
+/// Signing in from the app, one at a time and only when a person asks, as T3 Code does it: an app-server of its own is
+/// asked for the page, Codex hears from that page by itself, and there is no code to paste.
+namespace codex
+
+const LASTS_MS: i64 = 600_000
+const PAGE_MS: u64 = 30_000
+/// How often a wait here looks whether the person left; nothing waits like this but while a sign-in is under way.
+const LOOKS_MS: u64 = 250
+const UNFINISHED: str = "Codex could not finish sign-in. Start again."
+
+struct Place { login: contracts.Login = contracts.Login {}, target: Option<contracts.Home> = .None }
+
+pub shareable service SignIn {
+    priv fn now() -> contracts.Login;
+    /// What the last one is to.
+    priv fn target() -> Option<contracts.Home>;
+    /// Begins one; none while another is under way.
+    priv fn enter(target: contracts.Home) -> Option<u64>;
+    priv fn step(step: contracts.LoginStep);
+    /// Asks the one under way to end, and forgets how the last one went.
+    priv fn leave();
+    priv fn end(why: Option<str>);
+    /// Waits for the next one to run. False once the program stops.
+    priv fn next() -> bool;
+    priv fn close();
+}
+
+pub layer SignIn.One: SignIn {
+    let state: std.sync.Shared<std.sync.Mutex<Place>> = std.sync.Shared.new_mutex(Place {})
+    defer drop_login(move state)
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+
+    fn now() -> contracts.Login { state.with_mutex { mut now => now.login.clone() } }
+    fn target() -> Option<contracts.Home> { state.with_mutex { mut now => now.target.clone() } }
+    fn enter(target: contracts.Home) -> Option<u64> {
+        let number = state.with_mutex { mut now =>
+            let number = now.login.enter()
+            if number.is_some() { now.target = .Some(target.clone()) }
+            number
+        }
+        if number.is_some() { let _ = bell.send(true) }
+        number
+    }
+    fn step(step: contracts.LoginStep) { state.with_mutex { mut now => now.login.go(step) } }
+    fn leave() { state.with_mutex { mut now => now.login.leave() } }
+    fn end(why: Option<str>) { state.with_mutex { mut now => now.login.end(why) } }
+    fn next() -> bool { bell.recv() catch { _ => false } }
+    fn close() {
+        state.with_mutex { mut now => now.login.close() }
+        bell.close()
+    }
+}
+
+fn drop_login(move state: std.sync.Shared<std.sync.Mutex<Place>>) { std.sync.Shared.release_mutex(move state) }
+
+fn no(reason: str) -> contracts.ProviderError { contracts.ProviderError { reason: reason.clone() } }
+
+/// Starts one and answers its page. Asked again while it waits, the same page.
+fn start_sign_in(id: str) -> str needs { SignIn, contracts.Homes, contracts.ProviderNews, std.sys.Clock } fails { contracts.ProviderError } {
+    let now = SignIn.now()
+    if now.running {
+        let same = if SignIn.target() is .Some(at) { at.id == id } else { false }
+        if same && now.step is .Waiting { url } { return url.clone() }
+        fail no(contracts.ANOTHER_LOGIN)
+    }
+    let .Some(number) = SignIn.enter(contracts.home_of(DRIVER, id)?) else { fail no(contracts.ANOTHER_LOGIN) }
+    contracts.ProviderNews.changed()
+    loop {
+        let now = SignIn.now()
+        if now.number != number || now.left { fail no(contracts.LEFT_LOGIN) }
+        if !now.page.is_empty() { return now.page.clone() }
+        match now.step {
+            .Failed { why } => fail no(why),
+            .Idle => fail no(contracts.LEFT_LOGIN),
+            _ => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+}
+
+/// Returns once its app-server was told.
+fn cancel_sign_in() needs { SignIn, contracts.ProviderNews, std.sys.Clock } {
+    let before = SignIn.now()
+    if !before.running && before.step is .Idle { return }
+    SignIn.leave()
+    loop {
+        let now = SignIn.now()
+        if !now.running || now.number != before.number { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    contracts.ProviderNews.changed()
+}
+
+/// Runs each sign-in that is asked for, to its end.
+fn keep_signing_in() needs { AppServers, Catalog, SignIn, contracts.Environment, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    while SignIn.next() {
+        let .Some(home) = SignIn.target() else { continue }
+        let why: Option<str> = try { log_in(home)?; joined(home)?; .None } catch {
+            contracts.ProviderError { reason } => .Some(reason),
+            Trouble { words, .. } => .Some("Codex could not start sign-in: ${contracts.without_secrets(words)}"),
+        }
+        SignIn.end(why)
+        contracts.ProviderNews.changed()
+    }
+}
+
+/// Codex says when the page is done; its word that it went well proves nothing yet.
+fn log_in(home: contracts.Home) needs { AppServers, SignIn, contracts.Environment, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Trouble, contracts.ProviderError } {
+    let session = question_id()
+    defer end_question(session)
+    let _ = launch(session, home, home_folder(), true)?
+    let page = match AppServers.ask(session, "account/login/start", "{\"type\":\"chatgpt\"}", PAGE_MS) {
+        .Result { value } => value.clone(),
+        .Refused { message, .. } => fail Trouble { words: message.clone() },
+        .Gone | .Silent => fail no("Codex could not reach OpenAI. Check this Mac's network connection, then start again."),
+    }
+    let (url, id) = (text_in(page, "authUrl") ?? "", text_in(page, "loginId") ?? "")
+    if id.is_empty() || !contracts.is_page(url) { fail no("Codex returned an invalid sign-in link.") }
+    SignIn.step(.Waiting { url })
+    contracts.ProviderNews.changed()
+    let until = wall_ms() + LASTS_MS
+    while !AppServers.wait(session, "login:$id", LOOKS_MS) {
+        let left = SignIn.now().left
+        if !left && wall_ms() < until { continue }
+        let _ = AppServers.ask(session, "account/login/cancel", "{\"loginId\":${std.json.encode(id)}}", 5_000)
+        fail no(if left { contracts.LEFT_LOGIN } else { contracts.EXPIRED_LOGIN })
+    }
+}
+
+fn joined(home: contracts.Home) needs { AppServers, Catalog, SignIn, contracts.Environment, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    SignIn.step(.Checking)
+    contracts.ProviderNews.changed()
+    Catalog.look_again(home)
+    if Catalog.seen(home.instance).message is .Some(why) { fail no(if why == SIGNED_OUT { UNFINISHED } else { why }) }
+}
+
+fn sign_out(home: contracts.Home) needs { AppServers, contracts.Environment, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } { let _ = question(home, "account/logout", "null", "Codex did not sign out.")? }
+
+/// Removes an account. One made here is signed out and its folder deleted; the person's own folder keeps its sign-in. Its chats keep it as theirs.
+fn take_out(id: str) needs { AppServers, Catalog, SignIn, contracts.Homes, contracts.Environment, contracts.Folders, contracts.ProviderNews, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    let home = contracts.home_of(DRIVER, id)?
+    if home.folder is .None { fail no("This is the Codex CLI's own account. Sign out of it there.") }
+    if home.removed { return }
+    if SignIn.now().running { fail no("A sign-in is under way. Finish or cancel it first.") }
+    if !home.theirs && Catalog.seen(home.instance).message != .Some(SIGNED_OUT) && find_codex().is_some() { sign_out(home)? }
+    contracts.drop_home(home)?
+}

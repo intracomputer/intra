@@ -1,0 +1,146 @@
+/// A helper's transcript as the entries of a chat: what it was told, thought, said and did.
+namespace antigravity
+
+const MOST_SAID: u64 = 32_000
+const MOST_THOUGHT: u64 = 16_000
+const MOST_TROUBLE: u64 = 4_000
+
+/// These are no result of a tool.
+fn is_word(type: str) -> bool { match type { "PLANNER_RESPONSE" | "SYSTEM_MESSAGE" | "USER_INPUT" | "CHECKPOINT" | "ERROR_MESSAGE" => true, _ => false } }
+
+fn is_going(status: str) -> bool { status == "RUNNING" || status == "PENDING" || status == "IN_PROGRESS" }
+
+/// What a message from another chat says, without what it is wrapped in.
+fn delivered(content: str) -> Option<str> {
+    let start = try { content.find("[Message]")? } catch { _ => return .None }
+    let end = content.find_from("</SYSTEM_MESSAGE>", start) ?? content.len()
+    let whole = content[start..end].clone()
+    let at = try { whole.find(" content=")? } catch { _ => return .None }
+    contracts.unless_blank(.Some(whole[at + 9..whole.len()].trim()))
+}
+
+/// The first step after the messages that only repeat what it was asked.
+fn end_of_opening(steps: Vec<Step>, prompt: str) -> u64 {
+    if steps.is_empty() || steps[0].index != 0 { return 0 }
+    let parts = [part.trim().clone() for part in prompt.split("\n\n") if !part.trim().is_empty()]
+    for i in 0..steps.len() {
+        if steps[i].type == "CHECKPOINT" { continue }
+        if steps[i].type != "SYSTEM_MESSAGE" { return 0 }
+        let content = acp.text_in(steps[i].value, "content") ?? ""
+        if parts.all({ part => content.contains(part) }) { return i + 1 }
+    }
+    0
+}
+
+/// A result without the times `agy` puts over it.
+fn plain_result(step: Step) -> str {
+    let lines = [line.clone() for line in (acp.text_in(step.value, "content") ?? "").split("\n")]
+    let from: u64 = 0
+    while from < lines.len() && (lines[from].starts_with("Created At:") || lines[from].starts_with("Completed At:")) { from += 1 }
+    std.text.join(lines.slice(from, lines.len()), "\n").trim()
+}
+
+/// `cut`: earlier steps were left out. `works`: what isn't over may still end.
+fn entries_of(steps: Vec<Step>, cut: bool, prefix: str, label: str, prompt: str, works: bool) -> Vec<acp.HelperEntry> {
+    let all: Vec<acp.HelperEntry> = []
+    let i = end_of_opening(steps, prompt)
+    // Results at the start are of a call that was left out.
+    if cut { while i < steps.len() && !is_word(steps[i].type) { i += 1 } }
+    while i < steps.len() {
+        let step = steps[i].clone()
+        i += 1
+        let id = "${prefix}step:${step.index}"
+        let at = stored(step.at)
+        let content = (acp.text_in(step.value, "content") ?? "").trim().clone()
+        let error = (acp.text_in(step.value, "error") ?? "").trim().clone()
+        match step.type {
+            "CHECKPOINT" => {},
+            "SYSTEM_MESSAGE" => if delivered(content) is .Some(words) { all.push(acp.HelperEntry { id: "$id:user", at, kind: .Asked { text: acp.cut_short(words, MOST_SAID) } }) },
+            "USER_INPUT" => if !content.is_empty() { all.push(acp.HelperEntry { id: "$id:user", at, kind: .Asked { text: acp.cut_short(content, MOST_SAID) } }) },
+            "PLANNER_RESPONSE" => {
+                if acp.said_in(step.value, "thinking") is .Some(thought) {
+                    all.push(acp.HelperEntry { id: "$id:thinking", at: at.clone(), kind: .Thought { text: acp.cut_short(thought, MOST_THOUGHT), over: !works || !is_going(step.status) } })
+                }
+                if !content.is_empty() {
+                    let words = acp.cut_short(content, MOST_SAID)
+                    all.push(acp.HelperEntry { id: "$id:assistant", at: at.clone(), kind: .Said { text: if label.is_empty() { words } else { "**$label**\n\n$words" } } })
+                }
+                // The results of its calls follow in their order, up to the next word.
+                let calls = acp.items_in(step.value, "tool_calls")
+                for n in 0..calls.len() {
+                    while i < steps.len() && steps[i].type == "CHECKPOINT" { i += 1 }
+                    let result: Option<Step> = .None
+                    if i < steps.len() && !is_word(steps[i].type) { result = .Some(steps[i].clone()); i += 1 }
+                    all.push(did("$id:tool:$n", at, calls[n], result, works))
+                }
+            },
+            _ => {
+                let words = if !error.is_empty() { error } else if step.type == "ERROR_MESSAGE" { content } else { plain_result(step) }
+                if (step.type == "ERROR_MESSAGE" || step.status == "ERROR") && !words.is_empty() { all.push(acp.HelperEntry { id: "$id:error", at, kind: .Trouble { text: acp.cut_short(words, MOST_TROUBLE) } }) }
+            },
+        }
+    }
+    all
+}
+
+fn stored(at: Option<i64>) -> str { match at { .Some(ms) => contracts.stored_time(std.time.Timestamp { ns: ms * 1_000_000 }), .None => "" } }
+
+/// Its arguments. `agy` keeps each as JSON text.
+fn arguments_of(call: std.json.Value) -> str {
+    let whole = acp.Obj {}
+    for one in acp.entries_in(call, "args") {
+        let value = one.value.clone()
+        if value.as_str() is .Some(words) { value = std.json.Value.parse(words) catch { _ => one.value.clone() } }
+        whole.raw(one.key, value.encode())
+    }
+    whole.done()
+}
+
+fn did(id: str, at: str, call: std.json.Value, result: Option<Step>, works: bool) -> acp.HelperEntry {
+    let name = (acp.text_in(call, "name") ?? "").trim().clone()
+    let given = arguments_of(call)
+    let input = std.json.Value.parse(given) catch { _ => std.json.Value.Null }
+    let summary = acp.said_in(input, "toolSummary") ?? name
+    let update = acp.Obj {}
+    update.put("sessionUpdate", "tool_call")
+    update.put("toolCallId", id)
+    update.raw("rawInput", given)
+    let place = acp.first_text(input, ["TargetFile", "AbsolutePath", "Path", "File", "SearchPath", "SearchDirectory", "DirectoryPath", "path", "file_path", "filePath", "Url", "url", "URL"])
+    let (kind, title) = match std.text.lower(name) {
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "list_dir" => ("read", summary),
+        "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => ("edit", summary),
+        "run_command" | "bash" | "shell" => ("execute", acp.said_in(input, "toolSummary") ?? acp.first_text(input, command_keys()) ?? name),
+        "grep_search" | "find_by_name" | "glob" | "ripgrep" => ("search", summary),
+        "search_web" | "web_search" => ("search", "Web search"),
+        "read_url_content" | "fetch_url" => ("fetch", summary),
+        _ => ("other", if name.starts_with("mcp_") { "Run $name" } else { summary }),
+    }
+    update.put("kind", kind)
+    update.put("title", title)
+    if place is .Some(path) && kind != "other" && kind != "execute" && title != "Web search" { update.raw("locations", "[{\"path\":${text(path)}}]") }
+    if kind == "edit" && place is .Some(path) && acp.first_text(input, ["ReplacementContent", "Replacement", "CodeContent", "Content", "new_str", "newText"]) is .Some(after) {
+        let diff = acp.Obj {}
+        diff.put("type", "diff")
+        diff.put("path", path)
+        if acp.first_text(input, ["TargetContent", "Target", "old_str", "oldText"]) is .Some(before) { diff.put("oldText", acp.kept_end(before)) }
+        diff.put("newText", acp.kept_end(after))
+        update.raw("content", "[${diff.done()}]")
+    }
+    let stopped = false
+    let status = "completed"
+    match result {
+        .None => { if works { status = "in_progress" } else { status = "failed"; stopped = true } },
+        .Some(step) => {
+            if is_going(step.status) { if works { status = "in_progress" } else { status = "failed"; stopped = true } } else {
+                match step.status { "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" => { status = "failed" }, _ => {} }
+            }
+            let words = plain_result(step)
+            let error = acp.said_in(step.value, "error") ?? ""
+            let shown = if (status == "failed" && !error.is_empty()) || words.is_empty() { error } else { words }
+            if !shown.is_empty() { update.put("rawOutput", acp.kept_end(shown)) }
+        },
+    }
+    update.put("status", status)
+    let whole = std.json.Value.parse(update.done()) catch { _ => std.json.Value.Null }
+    acp.HelperEntry { id: id.clone(), at: at.clone(), kind: .Did { update: plain_tool(whole), stopped } }
+}

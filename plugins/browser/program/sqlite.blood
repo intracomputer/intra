@@ -1,0 +1,281 @@
+/// Reads one table of another browser's SQLite file and its -wal, from memory: the source is never
+/// opened as a database, so it is never locked or written.
+namespace program
+
+/// Not a readable database, or not the table asked for.
+struct Unreadable { why: str }
+
+enum Cell { Null, Int { value: i64 }, Real { value: f64 }, Text { value: str }, Blob { value: Vec<u8> } }
+
+/// The rows with only the columns asked for, in that order; `has` says which of them the table has.
+struct TableRows { has: Vec<bool>, rows: Vec<Vec<Cell>> }
+
+struct Database { data: std.bytes.Bytes, wal: std.bytes.Bytes, logged: Map<u64, u64>, page: u64, usable: u64, encoding: u64 }
+
+fn damaged() -> Unreadable { Unreadable { why: "not a readable sqlite database" } }
+
+/// A cell as text: a number spells itself, one that is missing is empty.
+fn cell_text(cell: Cell) -> str {
+    match cell {
+        .Text { value } => value.clone(),
+        .Blob { value } => std.text.from_utf8_lossy(value.view_of()),
+        .Int { value } => "$value",
+        _ => "",
+    }
+}
+
+fn cell_int(cell: Cell) -> i64 {
+    match cell {
+        .Int { value } => value,
+        .Real { value } => if value > -9.0e18 && value < 9.0e18 { value.to_i64() } else { 0 },
+        .Text { value } => std.text.parse_i64(value.trim()) ?? 0,
+        _ => 0,
+    }
+}
+
+fn big(bytes: [u8], at: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..count { out = (out << 8) | bytes[at + i].to_u64() }
+    out
+}
+
+fn little(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24) }
+
+/// A number of one to nine bytes and how many it took.
+fn varint(bytes: [u8], at: u64) -> (u64, u64) fails { Unreadable } {
+    let out: u64 = 0
+    for i in 0..9 {
+        if at + i >= bytes.len() { fail damaged() }
+        let byte = bytes[at + i]
+        if i == 8 { return ((out << 8) | byte.to_u64(), 9) }
+        out = (out << 7) | (byte & 0x7F).to_u64()
+        if byte & 0x80 == 0 { return (out, i + 1) }
+    }
+    fail damaged()
+}
+
+fn open_database(move data: std.bytes.Bytes, move wal: std.bytes.Bytes) -> Database fails { Unreadable } {
+    let head = data.view_of()
+    if head.len() < 100 || find_bytes(head[0..15], 0, "SQLite format 3").is_none() || head[15] != 0 { fail damaged() }
+    let page = big(head, 16, 2)
+    if page == 1 { page = 65_536 }
+    let reserved = head[20].to_u64()
+    if page < 512 || page & (page - 1) != 0 || page - reserved < 480 { fail damaged() }
+    let encoding = big(head, 56, 4)
+    let logged = pages_in_log(wal.view_of(), page)
+    if logged.get_cloned(1) is .Some(at) { encoding = big(wal.view_of(), at + 56, 4) }
+    Database { data: move data, wal: move wal, logged, page, usable: page - reserved, encoding }
+}
+
+fn log_sum(bytes: [u8], from: u64, to: u64, sums: (u64, u64), is_big: bool) -> (u64, u64) {
+    let (a, b) = sums
+    let i = from
+    while i + 8 <= to {
+        let x = if is_big { big(bytes, i, 4) } else { little(bytes, i) }
+        let y = if is_big { big(bytes, i + 4, 4) } else { little(bytes, i + 4) }
+        a = (a + x + b) & 0xFFFF_FFFF
+        b = (b + y + a) & 0xFFFF_FFFF
+        i += 8
+    }
+    (a, b)
+}
+
+/// Where the log holds a page, by its number. What follows the last whole commit, or a torn write, is
+/// not there yet.
+fn pages_in_log(wal: [u8], page: u64) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    if wal.len() < 32 { return out }
+    let magic = big(wal, 0, 4)
+    if magic != 0x377F_0682 && magic != 0x377F_0683 { return out }
+    let is_big = magic == 0x377F_0683
+    let sums = log_sum(wal, 0, 24, (0, 0), is_big)
+    if sums.0 != big(wal, 24, 4) || sums.1 != big(wal, 28, 4) { return out }
+    let waiting: Vec<(u64, u64)> = []
+    let at: u64 = 32
+    while at + 24 + page <= wal.len() {
+        if big(wal, at + 8, 8) != big(wal, 16, 8) { break }
+        sums = log_sum(wal, at, at + 8, sums, is_big)
+        sums = log_sum(wal, at + 24, at + 24 + page, sums, is_big)
+        if sums.0 != big(wal, at + 16, 4) || sums.1 != big(wal, at + 20, 4) { break }
+        let number = big(wal, at, 4)
+        let commit = big(wal, at + 4, 4)
+        if number != 0 && (commit == 0 || number <= commit) { waiting.push((number, at + 24)) }
+        if commit != 0 {
+            for one in waiting { out.insert(one.0, one.1) }
+            waiting.clear()
+        }
+        at += 24 + page
+    }
+    out
+}
+
+fn page_at(db: Database, number: u64) -> [u8] fails { Unreadable } {
+    if db.logged.get_cloned(number) is .Some(at) { return db.wal.view_range(at, at + db.page) }
+    if number == 0 || number * db.page > db.data.len() { fail damaged() }
+    db.data.view_range((number - 1) * db.page, number * db.page)
+}
+
+/// Walks a table's tree from a page down. `picks` are the columns to keep.
+fn walk_table(db: Database, number: u64, picks: Vec<Option<u64>>, mut rows: Vec<Vec<Cell>>, mut seen: Set<u64>) fails { Unreadable } {
+    // A page met twice is a damaged file that would never end.
+    if !seen.insert(number) { fail damaged() }
+    let page = page_at(db, number)?
+    let head: u64 = if number == 1 { 100 } else { 0 }
+    let kind = page[head]
+    if kind != 0x05 && kind != 0x0D { fail damaged() }
+    let cells = big(page, head + 3, 2)
+    let table = head + (if kind == 0x05 { 12 } else { 8 })
+    if table + 2 * cells > page.len() { fail damaged() }
+    for i in 0..cells {
+        let at = big(page, table + 2 * i, 2)
+        if kind == 0x0D { rows.push(read_row(db, page, at, picks)?) } else {
+            if at + 4 > page.len() { fail damaged() }
+            walk_table(db, big(page, at, 4), picks, mut rows, mut seen)?
+        }
+    }
+    if kind == 0x05 { walk_table(db, big(page, head + 8, 4), picks, mut rows, mut seen)? }
+}
+
+/// One row: what is on the page, then the pages it spills to.
+fn read_row(db: Database, page: [u8], cell: u64, picks: Vec<Option<u64>>) -> Vec<Cell> fails { Unreadable } {
+    let (whole, first) = varint(page, cell)?
+    // No row is larger than its files; a chain of pages that loops ends here too.
+    if whole > db.data.len() + db.wal.len() { fail damaged() }
+    let (_, second) = varint(page, cell + first)?
+    let at = cell + first + second
+    let here = whole
+    if whole > db.usable - 35 {
+        let least = (db.usable - 12) * 32 / 255 - 23
+        let filled = least + (whole - least) % (db.usable - 4)
+        here = if filled <= db.usable - 35 { filled } else { least }
+    }
+    if at + here > page.len() { fail damaged() }
+    if here == whole { return read_cells(db, page[at..at + here], picks)? }
+    if at + here + 4 > page.len() { fail damaged() }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(page[at..at + here])
+    let next = big(page, at + here, 4)
+    while out.len() < whole {
+        let more = page_at(db, next)?
+        next = big(more, 0, 4)
+        out.push_bytes(more[4..4 + std.num.min<u64>(db.usable - 4, whole - out.len())])
+    }
+    read_cells(db, out.view_of(), picks)?
+}
+
+fn read_cells(db: Database, row: [u8], picks: Vec<Option<u64>>) -> Vec<Cell> fails { Unreadable } {
+    let (head, at) = varint(row, 0)?
+    if head > row.len() || head < at { fail damaged() }
+    // Where each column starts, with its kind.
+    let columns: Vec<(u64, u64)> = []
+    let from = head
+    while at < head {
+        let (kind, took) = varint(row, at)?
+        at += took
+        columns.push((kind, from))
+        from += match kind {
+            0 | 8 | 9 => 0,
+            1 | 2 | 3 | 4 => kind,
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => { fail damaged() },
+            _ => (kind - 12) / 2,
+        }
+        if from > row.len() { fail damaged() }
+    }
+    let out: Vec<Cell> = []
+    for pick in picks {
+        if pick is .Some(i) && i < columns.len() {
+            let end = if i + 1 < columns.len() { columns[i + 1].1 } else { from }
+            out.push(read_cell(db, columns[i].0, row[columns[i].1..end]))
+        } else { out.push(.Null) }
+    }
+    out
+}
+
+fn read_cell(db: Database, kind: u64, bytes: [u8]) -> Cell {
+    match kind {
+        0 => .Null,
+        8 => .Int { value: 0 },
+        9 => .Int { value: 1 },
+        7 => .Real { value: std.f64.from_bits(big(bytes, 0, 8)) },
+        1 | 2 | 3 | 4 | 5 | 6 => {
+            let value: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 }
+            for i in 0..bytes.len() { value = value * 256 + bytes[i].to_i64() }
+            .Int { value }
+        },
+        _ => if kind % 2 == 0 { .Blob { value: bytes.to_vec() } } else { .Text { value: text_in(db, bytes) } },
+    }
+}
+
+fn text_in(db: Database, bytes: [u8]) -> str {
+    if db.encoding != 2 && db.encoding != 3 { return std.text.from_utf8_lossy(bytes) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 2 <= bytes.len() {
+        let unit = unit_at(db, bytes, i)
+        i += 2
+        if unit >= 0xD800 && unit < 0xDC00 && i + 2 <= bytes.len() {
+            let low = unit_at(db, bytes, i)
+            if low >= 0xDC00 && low < 0xE000 {
+                unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        if unit >= 0xD800 && unit < 0xE000 { unit = 0xFFFD }
+        let _ = out.push_scalar(unit)
+    }
+    out.into_str_lossy()
+}
+
+fn unit_at(db: Database, bytes: [u8], i: u64) -> u32 {
+    if db.encoding == 3 { (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32() } else { bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8) }
+}
+
+/// The columns named in `wanted`, of every row of the table.
+fn read_table(move data: std.bytes.Bytes, move wal: std.bytes.Bytes, table: str, wanted: Vec<str>) -> TableRows fails { Unreadable } {
+    let db = open_database(move data, move wal)?
+    let tables: Vec<Vec<Cell>> = []
+    let seen: Set<u64> = Set.new()
+    // Of the schema: type, name, rootpage, sql.
+    walk_table(db, 1, [.Some(0), .Some(1), .Some(3), .Some(4)], mut tables, mut seen)?
+    for one in tables {
+        if cell_text(one[0]) != "table" || !std.text.eq_ignore_ascii_case(cell_text(one[1]), table) { continue }
+        let root = cell_int(one[2])
+        if root <= 0 { fail damaged() }
+        let columns = columns_of(cell_text(one[3]))
+        let picks = wanted.map { name => columns.find_index { column => std.text.eq_ignore_ascii_case(column, name) } }
+        let rows: Vec<Vec<Cell>> = []
+        seen.clear()
+        walk_table(db, root.to_u64(), picks, mut rows, mut seen)?
+        return TableRows { has: picks.map { pick => pick.is_some() }, rows }
+    }
+    fail Unreadable { why: "not a readable sqlite database: no table $table" }
+}
+
+/// The names of the columns, in order, from the table's CREATE TABLE.
+fn columns_of(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(from) = try sql.find("(") else { return out }
+    let .Ok(to) = try std.text.rfind(sql, ")") else { return out }
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let start = from + 1
+    for i in from + 1..to + 1 {
+        let byte = sql.byte(i)
+        if quote != 0 {
+            if byte == quote { quote = 0 }
+            continue
+        }
+        if byte == '\'' || byte == '"' || byte == '`' { quote = byte }
+        if byte == '(' { depth += 1 }
+        if (byte == ',' && depth == 0) || i == to {
+            let words = std.text.split_whitespace(sql[start..i])
+            start = i + 1
+            if words.is_empty() { continue }
+            let name = words[0].replace("\"", "").replace("`", "").replace("[", "").replace("]", "")
+            if !" constraint primary foreign unique check key ".contains(" ${name.lower()} ") { out.push(name) }
+        } else if byte == ')' { depth -= 1 }
+    }
+    out
+}

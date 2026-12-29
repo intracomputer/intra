@@ -1,0 +1,98 @@
+/// What must hold whatever is recorded: no approval the person did not give is sent, and a turn
+/// whose host is gone or is stopped ends.
+namespace muse
+
+fn attached(mode: contracts.RuntimeMode) -> Session needs { std.sys.Clock } {
+    let now = contracts.now()
+    let row = contracts.ProviderSession {
+        id: "s", driver: DRIVER, provider_instance_id: DRIVER, status: .Ready, cwd: "/tmp", model: .None, capabilities: capabilities_of_muse(),
+        extension_statuses: [], startup_phase: .None, startup_phase_thread_id: .None, created_at: now.clone(), updated_at: now.clone(), last_error: .None,
+    }
+    let thread = contracts.ProviderThread {
+        id: "thread", driver: DRIVER, provider_instance_id: DRIVER, provider_session_id: .Some("s"), app_thread_id: .Some("thread:1"), owner_node_id: .None,
+        native_thread_ref: .Some(native_ref("n")), native_conversation_head_ref: .None, status: .Idle, first_run_ordinal: .None, last_run_ordinal: .None,
+        handoff_ids: [], forked_from: .None, pending_background_tasks: [], context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now.clone(),
+    }
+    Session { id: "s", instance_id: DRIVER, thread_id: "thread:1", native: "n", thread: .Some(thread), row, mode, apart: false, now }
+}
+
+/// What a workflow's agent asks leave for, which needs no turn.
+fn asks(mut s: Session, guarded: bool) needs { std.sys.Clock } {
+    let said = "{\"sessionId\":\"n\",\"approvalId\":\"a\",\"turnId\":\"child\",\"currentRequirementId\":{\"sourceIndex\":0},\"protectedWrite\":$guarded,\"judgeEscalated\":false,\"subagentOrigin\":{\"subagentId\":\"one\"},\"subject\":{\"kind\":\"shell\",\"command\":\"touch x\"},\"availableChoices\":[{\"choiceId\":\"allow_once\",\"label\":\"Allow once\",\"decision\":\"approved\",\"scope\":\"once\"},{\"choiceId\":\"abort\",\"label\":\"Reject\",\"decision\":\"abort\",\"scope\":\"once\"}]}"
+    let value = std.json.Value.parse(said) catch { _ => std.json.Value.Null }
+    s.notified("approval/requested", value, value)
+}
+
+fn sent(s: Session, words: str) -> bool { s.lines.find_index({ line => line.contains(words) }) is .Some(_) }
+
+test "an approval waits for the person, and no is Muse's reject" {
+    provide { std.sys.Host } {
+        let s = attached(.ApprovalRequired)
+        asks(mut s, false)
+        assert s.lines.is_empty()
+        let answer = contracts.AdapterRuntimeRequestResponseInput { request_id: s.pending[0].request.id.clone(), decision: .Some(.Decline), answers: .None, feedback: .None }
+        let _ = s.respond(answer) catch { _ => 0 }
+        assert sent(s, "\"choiceId\":\"abort\"")
+        assert !sent(s, "allow_once")
+    }
+}
+
+test "an agent's plain write is allowed once only where all is allowed" {
+    provide { std.sys.Host } {
+        let free = attached(.FullAccess)
+        asks(mut free, false)
+        assert sent(free, "\"choiceId\":\"allow_once\"")
+        let guarded = attached(.FullAccess)
+        asks(mut guarded, true)
+        assert guarded.lines.is_empty()
+        let edits = attached(.AutoAcceptEdits)
+        asks(mut edits, false)
+        assert edits.lines.is_empty()
+    }
+}
+
+test "a host that is gone leaves nothing waiting and sends no answer" {
+    provide { std.sys.Host } {
+        let s = attached(.ApprovalRequired)
+        asks(mut s, false)
+        s.fail("Muse exited unexpectedly")
+        assert s.pending.is_empty()
+        assert s.lines.is_empty()
+    }
+}
+
+fn turn_of(thread: contracts.ProviderThread) -> contracts.AdapterTurnInput needs { std.sys.Clock } fails { std.json.Bad } {
+    let app = std.json.decode<contracts.AppThread>("""
+        {"createdBy":"user","creationSource":"web","id":"thread:1","projectId":"p","title":"A chat","providerInstanceId":"muse",
+        "modelSelection":{"instanceId":"muse","model":"m"},"runtimeMode":"approval-required","interactionMode":"default","branch":null,"worktreePath":null,
+        "activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":"thread:1"},"forkedFrom":null,
+        "createdAt":"2026-12-22T00:00:00.000Z","updatedAt":"2026-12-22T00:00:00.000Z","archivedAt":null,"settledOverride":null,"settledAt":null,"lastVisitedAt":null,"deletedAt":null}
+        """)?
+    contracts.AdapterTurnInput {
+        app_thread: app, thread_id: "thread:1", run_id: "run:1", run_ordinal: 1, native_thread_has_turns: .Some(false), provider_turn_ordinal: 1,
+        restart_continuation_of_run_id: .None, resume: false, attempt_id: "attempt:1", root_node_id: "node:1", provider_thread: thread.clone(),
+        message: contracts.AdapterTurnMessage { message_id: "message:1", text: "Go", attachments: [], created_by: .User, creation_source: .Web, scheduled_task_id: .None, sender_thread_id: .None, carried_steer_message_ids: .None },
+        inline_context_length: .None, model_selection: contracts.ModelSelection { instance_id: DRIVER, model: "m", options: .None },
+        runtime_policy: contracts.AdapterRuntimePolicy { runtime_mode: .ApprovalRequired, interaction_mode: .Default, cwd: .Some("/tmp"), approval_policy: .None, sandbox_policy: .None, max_runtime_mode: .None, workspace: .None }, app_context: .None,
+    }
+}
+
+fn ended_as(s: Session, status: contracts.ProviderTurnStatus) -> bool {
+    s.told.find_index({ said => said is .Event { event } && event is .ProviderTurnUpdated { provider_turn, .. } && provider_turn.status == status }) is .Some(_)
+}
+
+test "a host that dies fails the turn, and a stopped compaction ends it" {
+    provide { std.sys.Host } {
+        let dead = attached(.ApprovalRequired)
+        let .Some(thread) = dead.thread.clone() else { assert false; return }
+        dead.begin(turn_of(thread)?, "t", false)
+        dead.fail("Muse exited unexpectedly")
+        assert ended_as(dead, .Failed)
+        assert dead.active.is_empty()
+        let stopped = attached(.ApprovalRequired)
+        stopped.begin(turn_of(thread)?, "t", true)
+        let id = stopped.turns[0].row.id.clone()
+        let _ = stopped.step(.StopCompaction { provider_turn_id: id })
+        assert ended_as(stopped, .Interrupted)
+    }
+}

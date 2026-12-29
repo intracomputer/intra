@@ -1,0 +1,216 @@
+/// The hub: one process on one socket for one folder, with every part alive inside it (`parts`).
+namespace main
+
+/// What a hub hands the one that takes its place: its listening socket as descriptor 3 and the person's token, so the
+/// address, the app's session and the pages stay as they were.
+const LISTENER: str = "INTRA_HUB_LISTENER"
+const PERSON: str = "INTRA_HUB_PERSON"
+
+shareable extern service Environment { fn unset(name: std.ffi.CStr) -> i32 = "unsetenv"; }
+
+layer Log.Err: contracts.Log needs { std.sys.Stdio } { fn line(text: str) { std.sys.Stdio.eprintln(text) } }
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The layers of a hub are provided here and nowhere else, so its life is written out in one place.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, parts.Libraries, Environment, Asker } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == STARTER { return starter(args.slice(1, args.len())) }
+        if args.len() == 3 && args[0] == "share" { return shared(args[1], args[2]) }
+        let began = std.sys.Clock.now()
+        let handed = handed_over()
+        let (asked, setup) = prepared(args, handed.person) catch { Wrong { cause } => return wrong(cause) }
+        if other_hub(setup.deliveries) is .Some(next) {
+            let why = try { provide { contracts.Here.At(setup), Log.Err } { provide { state.Files } { provide { trust.Clearing } { become(next, args)? } } } } catch {
+                Wrong { cause } => cause.clone(),
+                std.sys.IoError { .. } => "no random bytes",
+            }
+            return wrong(why)
+        }
+        // No program is given what one hub tells the next.
+        let _ = Environment.unset(c"INTRA_HUB_LISTENER")
+        let _ = Environment.unset(c"INTRA_HUB_PERSON")
+        provide { std.tasks.PoolTasks } {
+            let watcher = std.sys.Signals.open([.Term, .Int]) catch { _ => return wrong("it can't wait for a signal") }
+            let socket: Option<std.os.Fd> = if handed.socket { .Some(std.os.from_raw(3)) } else { .None }
+            let made = try parts.ready(setup, asked.listen, move socket)
+            let code = match move made {
+                .Ok((setup, sets, lock, listener)) => {
+                    let ended = try {
+                        provide { contracts.Here.At(setup), Log.Err, App.Kept, deliver.Watching.Kept(setup.deliveries), programs.Registry.Kept(sets), parts.Base, trust.Presses.Mac,programs.Programs.Kept(programs.Limits {}), parts.Parts } {
+                            serve(listener, watcher, attach_within(std.sys.Env.var("INTRA_ATTACH_WITHIN") ?? ""), began)
+                        }
+                    } catch { _ => Ended.Failed { cause: "a part of the hub did not start" } }
+                    parts.freed(move lock, setup)
+                    let code = last_words(ended, listener, args, setup.environment)
+                    std.sys.Net.close_quiet(move listener)
+                    code
+                },
+                .Err(why) => if why.running {
+                    say("hub: ${why.cause}")
+                    0
+                } else { wrong(why.cause) },
+            }
+            let _ = try std.sys.Signals.close(move watcher)
+            code
+        }
+    }
+}
+
+priv fn wrong(cause: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hub: $cause")
+    1
+}
+
+/// `hub share <served version> <new version>`: what scripts/share-guard.sh runs before a version is delivered.
+priv fn shared(served: str, next: str) -> u8 needs { deliver.Placing, std.sys.Stdio } {
+    let before = std.sys.Fs.resolve(served) catch { _ => return 0 }
+    let left = deliver.share(before, next) catch { deliver.Trouble { cause } => {
+        std.sys.Stdio.eprintln("hub: share: $cause")
+        return 1
+    } }
+    say("hub: shared $next with $before; new: ${left.files} files, ${left.bytes / 1_000_000}.${left.bytes / 100_000 % 10} MB")
+    0
+}
+
+/// The person's token of the hub before, and that this process has its socket.
+struct Handed { socket: bool = false, person: str = "" }
+
+priv fn handed_over() -> Handed needs { std.sys.Env } {
+    let socket = (std.sys.Env.var(LISTENER) ?? "") == "3"
+    if socket { Handed { socket, person: std.sys.Env.var(PERSON) ?? "" } } else { Handed {} }
+}
+
+/// What it is started with, and the folder ready: the app's bundle is in it when nothing newer was delivered.
+priv fn prepared(args: Vec<str>, person: str) -> (Asked, contracts.Setup) needs { trust.Kernel, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, deliver.Links } fails { Wrong } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let asked = asked_in(args, home)?
+    let own = own_root(home)
+    let walk = (std.sys.Env.var("INTRA_WALK") ?? "") == "1"
+    provide { Browsers.Mac } { check_root(asked, own, walk, "/Applications")? }
+    // By its own name whatever it was called: that name is how `trust` knows it is his.
+    let named = own_named(asked.root, own)
+    let root = if named.is_empty() { asked.root.clone() } else { named }
+    let deliveries = std.path.join(root, "plugins")
+    let new = is_new(root)
+    deliver.seed(deliveries, asked.seed) catch { deliver.Trouble { cause } => fail Wrong { cause } }
+    let environment = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != LISTENER && name != PERSON]
+    let setup = contracts.Setup {
+        root: root.clone(), is_new: new, url: "", port: 0, handed_person: person.clone(), deliveries, seed: asked.seed.clone(),
+        backups: backups_of(root, own),
+        remote_asked: !asked.remote.is_empty(), walk, path: login_path(environment), environment: environment.clone(),
+    }
+    if !asked.remote.is_empty() { setup.remote_listen = asked.remote.clone() }
+    (asked, setup)
+}
+
+/// What the app and a hub that never got to serve leave in the root. Anything else there is the person's.
+const NOT_THEIRS: [str; 7] = ["plugins", "bin", "hub", "hub.lock", "hub.log", "hub.launched", "trusted"]
+
+fn is_new(root: str) -> bool needs { std.sys.Fs } {
+    for one in std.sys.Fs.list(root) catch { _ => return !(std.sys.Fs.exists(root) ?? true) } {
+        let ours = false
+        for name in NOT_THEIRS { if name == one.name { ours = true } }
+        if !ours { return false }
+    }
+    true
+}
+
+/// Says how it ended, and starts the hub this one gives way to.
+priv fn last_words(ended: Ended, listener: std.os.Fd, args: Vec<str>, environment: Vec<str>) -> u8 needs { intra.Spawn, std.sys.Stdio } {
+    match ended {
+        .Asked => 0,
+        .Quit => {
+            say("hub: Intra has quit")
+            0
+        },
+        .HandOver { hub, person } => {
+            let env = environment.clone()
+            env.push("$LISTENER=3")
+            env.push("$PERSON=$person")
+            let pid = intra.succeed(hub, args, env, listener) catch { intra.SpawnError { code, .. } => return wrong("hand over to $hub: it did not start (error $code)") }
+            say("hub: handed over to $hub (pid $pid)")
+            0
+        },
+        .Failed { cause } => wrong(cause),
+    }
+}
+
+/// How this hub's life came to its end.
+enum Ended { Asked, Quit, HandOver { hub: str, person: str }, Failed { cause: str } }
+
+priv fn serve(listener: std.os.Fd, watcher: std.sys.SignalWatcher, attach_ns: u64, began: u64) -> Ended needs { parts.Everything, parts.Opens, deliver.Watches, Life, std.sys.Signals, std.sys.Stdio, std.sys.Poll } {
+    let failed: Option<str> = .None
+    scope {
+        let work = fork {
+            parts.run(listener)
+            // Without its parts it serves nobody.
+            Life.end(.Asked)
+        }
+        failed = try { parts.opened()?; .None } catch { parts.NoStart { cause, .. } => .Some(cause.clone()) }
+        if failed.is_none() {
+            let setup = contracts.Here.setup()
+            say("hub: listening on ${setup.url} (ready in ${(std.sys.Clock.now() - began) / 1_000_000}ms)")
+            let watching = fork { if deliver.watch(std.path.parent(setup.plugins) ?? "") is .Some(hub) { Life.end(.HandOver { hub }) } }
+            let app = fork { follow(attach_ns) }
+            while (std.sys.Signals.wait(watcher, .None) ?? .Some(.Term)) is .None {}
+            deliver.Watching.end()
+            Life.close()
+            std.tasks.Task.join_ok(move watching)
+            std.tasks.Task.join_ok(move app)
+        }
+        parts.closing()
+        std.tasks.Task.join_ok(move work)
+    }
+    if failed is .Some(cause) { return .Failed { cause: cause.clone() } }
+    match Life.why() {
+        .Asked => .Asked,
+        .Quit => .Quit,
+        .HandOver { hub } => .HandOver { hub, person: contracts.Tokens.person() },
+    }
+}
+
+/// The hub of the current version, when this is another one: the app starts its own, and a newer one was delivered.
+priv fn other_hub(deliveries: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let want = std.sys.Fs.resolve(std.path.join(deliveries, "${deliver.CURRENT}/hub")) catch { _ => return .None }
+    let mine = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") catch { _ => return .None }
+    if !deliver.is_file(want) || want == mine { .None } else { .Some(want) }
+}
+
+priv bundle Becomes = { trust.Checks, contracts.Here, contracts.Log, deliver.Placing, std.sys.Env, std.sys.ProcSys }
+
+/// This process becomes that hub, once it is let in; when it isn't, the app's own bundle serves again. Why it didn't.
+priv fn become(next: str, args: Vec<str>) -> str needs { Becomes } fails { Wrong } {
+    let setup = contracts.Here.setup()
+    let hub = next.clone()
+    let refused = try trust.admit_alone(hub)
+    if refused is .Err(why) {
+        contracts.Log.line("hub: the delivered hub is not started, the app's bundle serves: ${why.message}")
+        deliver.restore(setup.deliveries, setup.seed) catch { deliver.Trouble { cause } => fail Wrong { cause } }
+        hub = std.sys.Fs.resolve(std.path.join(setup.deliveries, "${deliver.CURRENT}/hub")) catch { _ => fail Wrong { cause: "the app's bundle has no hub" } }
+        trust.admit_alone(hub) catch { contracts.Refusal { message, .. } => fail Wrong { cause: "the app's bundle does not verify: $message" } }
+    }
+    let argv: Vec<str> = [hub.clone()]
+    for one in args { argv.push(one.clone()) }
+    std.sys.exec_replace(hub, argv, std.sys.Env.snapshot()) catch { std.os.Errno { code } => fail Wrong { cause: "start $hub: error $code" } }
+    ""
+}
+
+priv const SHELL_NS: u64 = 3_000_000_000
+
+/// The login shell's PATH, so programs find claude, codex and git however bare the PATH the app started this with is.
+priv fn login_path(environment: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } {
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    let ask = std.sys.Command { program: if shell.is_empty() { "/bin/zsh" } else { shell }, args: ["-l", "-c", "printf %s \"$$PATH\""], cwd: "/", env: .Some(environment.clone()), stdout: .Capture, stderr: .Null, timeout_ns: SHELL_NS }
+    let said = try std.sys.run_bytes(ask, 65_536)
+    let path = if said is .Ok(it) && it.status is .Code { code: 0 } { (std.text.from_utf8(it.stdout) ?? "").trim() } else { "" }
+    with_agents(if path.is_empty() { std.sys.Env.var("PATH") ?? "" } else { path }, std.sys.Env.var("HOME") ?? "")
+}
+
+/// The PATH, with the places the agents' own installers use behind the person's: a new Mac's shell doesn't know them.
+priv fn with_agents(path: str, home: str) -> str {
+    let all = path.split(":").filter { folder => !folder.is_empty() }
+    if home.starts_with("/") { for place in ["$home/.local/bin", "$home/.opencode/bin"] { if !all.contains(place) { all.push(place.clone()) } } }
+    std.text.join(all, ":")
+}

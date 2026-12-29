@@ -1,0 +1,75 @@
+namespace core
+
+fn LiveRun.owns_run(live: LiveRun, run_id: Option<str>) -> bool { run_id is .Some(id) && id == live.run.id }
+
+/// The same, or a run before it: only for the rows of an agent and what it asks, which can outlive the run that started it.
+fn LiveRun.owns_agent_of(live: LiveRun, run_id: Option<str>) -> bool { live.owns_run(run_id) || (run_id is .Some(id) && live.earlier.contains(id)) }
+
+/// A thread of the run that isn't its own thread: a subagent's.
+fn LiveRun.owns_child(live: LiveRun, thread_id: str) -> bool { thread_id != live.run.thread_id && live.threads.contains(thread_id) }
+
+/// A todo list or plan outlives the turn that made it, and a later turn of the thread goes on with it.
+fn LiveRun.adopts_plan(live: LiveRun, thread_id: str) -> bool { thread_id == live.run.thread_id && !live.ended }
+
+/// Whether an event of the session is this run's, with what it makes the run own. An event no run
+/// takes is dropped: a late one of a turn that is over, or one of a thread that left.
+fn LiveRun.takes(mut live: LiveRun, event: contracts.AdapterEvent) -> bool {
+    match event {
+        .AppThreadCreated { app_thread, .. } => {
+            if live.threads.contains(app_thread.id) { return true }
+            let is_child = app_thread.lineage.relationship_to_parent is .Some(r) && r is .Subagent
+            let ours = app_thread.lineage.parent_thread_id is .Some(p) && live.threads.contains(p)
+            if !is_child || !ours || live.ended { return false }
+            live.threads.insert(app_thread.id.clone())
+            true
+        },
+        .ThreadModelSelectionUpdated { thread_id, .. } => thread_id == live.run.thread_id,
+        .ProviderThreadUpdated { provider_thread, .. } => {
+            let ours = live.provider_threads.contains(provider_thread.id) || (provider_thread.app_thread_id is .Some(t) && live.threads.contains(t))
+            if ours { live.provider_threads.insert(provider_thread.id.clone()) }
+            ours
+        },
+        .ProviderTurnUpdated { thread_id, provider_turn, .. } => {
+            let is_root = live.is_root_turn(provider_turn)
+            let is_child_turn = provider_turn.provider_thread_id != live.provider_thread.id && live.provider_threads.contains(provider_turn.provider_thread_id)
+            if !is_root && !is_child_turn && !live.provider_turns.contains(provider_turn.id) && !(thread_id is .Some(t) && live.owns_child(t)) { return false }
+            live.provider_turns.insert(provider_turn.id.clone())
+            if is_root { live.root_turn = .Some(provider_turn.clone()) }
+            true
+        },
+        .NodeUpdated { node, .. } => {
+            let ours = live.owns_run(node.run_id) || (node.kind is .Subagent | .ApprovalRequest && live.owns_agent_of(node.run_id)) || live.owns_child(node.thread_id) || (node.kind is .TodoList | .Plan && live.adopts_plan(node.thread_id))
+            if ours && node.provider_thread_id is .Some(id) { live.provider_threads.insert(id.clone()) }
+            ours
+        },
+        .SubagentUpdated { subagent, .. } => {
+            let ours = live.owns_agent_of(subagent.run_id)
+            // A subagent taken up again belongs to the run that took it up, which may not have seen
+            // its thread made.
+            let works = subagent.status is .Pending | .Running | .Waiting
+            if ours && !live.ended && works && subagent.origin is .ProviderNative && subagent.child_thread_id is .Some(child) { live.threads.insert(child.clone()) }
+            ours || live.owns_child(subagent.thread_id)
+        },
+        .MessageUpdated { message, .. } => live.owns_run(message.run_id) || live.owns_child(message.thread_id),
+        .TurnItemUpdated { turn_item, .. } =>
+            live.owns_run(turn_item.base.run_id) || (turn_item.kind is .Subagent(_) | .ApprovalRequest(_) && live.owns_agent_of(turn_item.base.run_id)) || live.owns_child(turn_item.base.thread_id) || (turn_item.kind is .TodoList(_) | .ProposedPlan(_) && live.adopts_plan(turn_item.base.thread_id)),
+        .SteerUpdated { run_id, .. } => run_id == live.run.id,
+        .PlanUpdated { plan, .. } => {
+            let base = plan_base(plan)
+            live.owns_run(base.run_id) || live.owns_child(base.thread_id) || live.adopts_plan(base.thread_id)
+        },
+        .RuntimeRequestUpdated { thread_id, runtime_request, .. } =>
+            (thread_id is .Some(t) && live.threads.contains(t)) || (runtime_request.provider_turn_id is .Some(turn) && live.provider_turns.contains(turn)),
+        .TurnTerminalCompleted { provider_turn_id, .. } => live.is_root_id(provider_turn_id),
+        .TurnTerminalFailed { provider_turn_id, .. } => live.is_root_id(provider_turn_id),
+        .ProviderSessionUpdated { .. } | .BackgroundWorkUpdated { .. } | .BackgroundWorkLost { .. } | .CommandOutputDelta { .. } | .PromptSuggestionUpdated { .. } => false,
+    }
+}
+
+fn LiveRun.is_root_turn(live: LiveRun, turn: contracts.ProviderTurn) -> bool { turn.run_attempt_id is .Some(id) && id == live.attempt.id }
+
+fn LiveRun.is_root_id(live: LiveRun, turn_id: str) -> bool { live.root_turn is .Some(turn) && turn.id == turn_id }
+
+fn plan_base(plan: contracts.PlanArtifact) -> contracts.PlanArtifactBase {
+    match plan { .ProposedPlan { base, .. } => base.clone(), .TodoList { base, .. } => base.clone() }
+}

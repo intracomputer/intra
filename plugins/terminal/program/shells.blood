@@ -1,0 +1,254 @@
+/// The person's open shells, by the id their tab chose, and the one task that listens to them all.
+namespace program
+
+@derive(std.Json)
+struct Seen {
+    id: str,
+    text: str,
+    offset: u64,
+    alive: bool,
+    @std.Json(raw: true)
+    screen: str,
+}
+
+/// `None` and `false` answers: no shell has that id.
+shareable service Shells {
+    /// Starts the person's shell in `cwd`; one that had this id ends first.
+    fn start(id: str, cwd: str) fails { std.sys.IoError };
+    /// `Some(false)`: the shell has ended.
+    fn write(id: str, text: str, paste: bool) -> Option<bool>;
+    /// Types `command` and Enter in the first of `ids` that is free in `cwd`, and names it; "" when none is.
+    fn run(ids: Vec<str>, cwd: str, command: str) -> str;
+    fn read(id: str, after: Option<i64>) -> Option<Seen>;
+    fn resize(id: str, cols: i64, rows: i64) -> bool;
+    fn scroll(id: str, delta: i64) -> bool;
+    fn close(id: str) -> bool;
+    /// Ends those whose id starts so, and answers how many.
+    fn close_all(prefix: str) -> u64;
+    /// Listens to every shell until `stop`.
+    fn watch();
+    /// Ends them all; none starts after it.
+    fn stop();
+}
+
+linear struct Room { id: str, key: u64, shell: Shell, watched: Watched }
+
+@derive(Copy, Eq)
+enum Watched { Not, Reading, Both }
+
+linear struct Floor { rooms: Vec<Room>, next: u64, waker: Option<std.sys.Waker>, stopped: bool }
+
+fn Floor.new() -> Floor { Floor { rooms: Vec.new_linear(), next: 1, waker: .None, stopped: false } }
+
+fn Floor.at(floor: Floor, id: str) -> Option<u64> {
+    for i in 0..floor.rooms.len_linear() { if floor.rooms[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes the first shell whose id starts with `prefix` (or is it, when `whole`) off the floor.
+fn Floor.leave(mut floor: Floor, prefix: str, whole: bool) -> Option<Shell> {
+    for i in 0..floor.rooms.len_linear() {
+        let is_it = if whole { floor.rooms[i].id == prefix } else { floor.rooms[i].id.starts_with(prefix) }
+        if !is_it { continue }
+        let room = floor.rooms.swap_remove(i) catch { _ => return .None }
+        let Room { shell, .. } = move room
+        return .Some(move shell)
+    }
+    .None
+}
+
+/// Has the poller watch what each shell needs now. A closed pty leaves the queue by itself, and its
+/// number may come back as a new shell's, so a new one is forgotten first.
+fn Floor.watch(mut floor: Floor, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    for i in 0..floor.rooms.len_linear() {
+        let shell_over = floor.rooms[i].shell.over
+        let wanted: Watched = if shell_over { .Not } else if floor.rooms[i].shell.is_waiting() { .Both } else { .Reading }
+        if wanted == floor.rooms[i].watched { continue }
+        let fd = floor.rooms[i].shell.fd
+        let _ = try std.sys.Poll.deregister(mut poller, fd)
+        if wanted != .Not {
+            let reading = std.sys.Interest.of(.Readable)
+            let interest = if wanted == .Both { reading.with(.Writable) } else { reading }
+            let _ = try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: floor.rooms[i].key }, interest)
+        }
+        floor.rooms[i].watched = wanted
+    }
+}
+
+fn Floor.hear(mut floor: Floor, key: u64, now: u64) needs { pty.PtySys, std.os.Libc } {
+    for i in 0..floor.rooms.len_linear() {
+        if floor.rooms[i].key != key { continue }
+        floor.rooms[i].shell.flush()
+        floor.rooms[i].shell.hear(now)
+        return
+    }
+}
+
+/// Puts a new shell on the floor and answers the one to end for it: a second start of its id may have
+/// come in between, and after `stop` none stays.
+fn Floor.enter(mut floor: Floor, id: str, move shell: Shell) -> Option<Shell> {
+    if floor.stopped { return .Some(move shell) }
+    let old = floor.leave(id, true)
+    floor.rooms.push_linear(Room { id: id.clone(), key: floor.next, shell: move shell, watched: .Not })
+    floor.next += 1
+    move old
+}
+
+fn Floor.write(mut floor: Floor, id: str, text: str, paste: bool, now: u64) -> Option<bool> needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = floor.at(id) else { return .None }
+    if !floor.rooms[i].shell.is_alive(now) { return .Some(false) }
+    // Enter alone leaves an empty line behind it, and so does Control-C.
+    floor.rooms[i].shell.typed_on = paste || !(text.ends_with("\r") || text.ends_with("\u{3}"))
+    if paste { floor.rooms[i].shell.tell(floor.rooms[i].shell.screen.pasted(text).view_of()) } else { floor.rooms[i].shell.tell(text) }
+    .Some(true)
+}
+
+fn Floor.run(mut floor: Floor, ids: Vec<str>, cwd: str, command: str, now: u64) -> str needs { Kernel, pty.PtySys, std.os.Libc } {
+    for id in ids {
+        let .Some(i) = floor.at(id) else { continue }
+        if !floor.rooms[i].shell.is_free(cwd, now) { continue }
+        floor.rooms[i].shell.tell(command)
+        floor.rooms[i].shell.tell("\r")
+        return id.clone()
+    }
+    ""
+}
+
+fn Floor.read(mut floor: Floor, id: str, after: Option<i64>, now: u64) -> Option<Seen> needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = floor.at(id) else { return .None }
+    let alive = floor.rooms[i].shell.is_alive(now)
+    .Some(Seen {
+        id: id.clone(),
+        text: floor.rooms[i].shell.said.since(after),
+        offset: floor.rooms[i].shell.said.end,
+        alive,
+        screen: floor.rooms[i].shell.screen.frame(now),
+    })
+}
+
+fn Floor.resize(mut floor: Floor, id: str, cols: u64, rows: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = floor.at(id) else { return false }
+    floor.rooms[i].shell.resize(cols, rows)
+    true
+}
+
+fn Floor.scroll(mut floor: Floor, id: str, delta: i64) -> bool {
+    let .Some(i) = floor.at(id) else { return false }
+    floor.rooms[i].shell.screen.scroll(delta)
+    true
+}
+
+/// Whether a shell has bytes its pty had no room for: the watching task must hear of it.
+fn Floor.is_waiting(floor: Floor) -> bool {
+    for i in 0..floor.rooms.len_linear() { if floor.rooms[i].shell.is_waiting() { return true } }
+    false
+}
+
+fn Floor.waker(floor: Floor) -> Option<std.sys.Waker> {
+    if floor.waker is .Some(one) { return .Some(one.share()) }
+    .None
+}
+
+fn drop_floor(move floor: std.sync.Shared<std.sync.Mutex<Floor>>) needs { pty.PtySys, std.os.Libc } {
+    std.sync.Shared.release_mutex_with(move floor) { move last =>
+        let Floor { rooms, waker, .. } = move last
+        rooms.drain_with { move room =>
+            let Room { shell, .. } = move room
+            let Shell { pty: line, .. } = move shell
+            let _ = pty.Pty.kill_and_close(move line)
+        }
+        if move waker is .Some(one) { std.sys.Waker.release(move one) }
+    }
+}
+
+/// Tells the watching task to look at the floor again.
+priv fn nudge(floor: std.sync.Shared<std.sync.Mutex<Floor>>) {
+    let waker = floor.with_mutex { mut all => all.waker() }
+    if move waker is .Some(one) {
+        one.wake()
+        std.sys.Waker.release(move one)
+    }
+}
+
+layer Shells.Live(command: str, env: Vec<(str, str)>): Shells needs { Kernel, pty.PtySys, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Poll } {
+    let floor: std.sync.Shared<std.sync.Mutex<Floor>> = std.sync.Shared.new_mutex(Floor.new())
+    defer drop_floor(move floor)
+
+    fn start(id: str, cwd: str) fails { std.sys.IoError } {
+        let _ = close_one(floor, id, true)
+        let shell = Shell.open(command, cwd, env)?
+        let old = floor.with_mutex { mut all => all.enter(id, move shell) }
+        if move old is .Some(one) { Shell.close(move one) }
+        nudge(floor)
+    }
+
+    fn write(id: str, text: str, paste: bool) -> Option<bool> {
+        let now = std.sys.Clock.now()
+        let (answer, waits) = floor.with_mutex { mut all => (all.write(id, text, paste, now), all.is_waiting()) }
+        if waits { nudge(floor) }
+        answer
+    }
+
+    fn run(ids: Vec<str>, cwd: str, command: str) -> str {
+        let now = std.sys.Clock.now()
+        let (answer, waits) = floor.with_mutex { mut all => (all.run(ids, cwd, command, now), all.is_waiting()) }
+        if waits { nudge(floor) }
+        answer
+    }
+
+    fn read(id: str, after: Option<i64>) -> Option<Seen> {
+        let now = std.sys.Clock.now()
+        floor.with_mutex { mut all => all.read(id, after, now) }
+    }
+
+    fn resize(id: str, cols: i64, rows: i64) -> bool {
+        let wide: i64 = if cols < 0 { 80 } else { std.num.clamp(cols, 2, 500) }
+        let high: i64 = if rows < 0 { 24 } else { std.num.clamp(rows, 1, 300) }
+        floor.with_mutex { mut all => all.resize(id, wide.to_u64(), high.to_u64()) }
+    }
+
+    fn scroll(id: str, delta: i64) -> bool { floor.with_mutex { mut all => all.scroll(id, delta) } }
+
+    fn close(id: str) -> bool { close_one(floor, id, true) }
+
+    fn close_all(prefix: str) -> u64 {
+        let closed: u64 = 0
+        while close_one(floor, prefix, false) { closed += 1 }
+        closed
+    }
+
+    fn watch() {
+        let poller = try { std.sys.Poll.open()? } catch { _ => return }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch { _ => return }
+        let older = floor.with_mutex { mut all => std.mem.replace(mut all.waker, .Some(move waker)) }
+        if move older is .Some(one) { std.sys.Waker.release(move one) }
+        let ready: Vec<std.sys.PollEvent> = []
+        loop {
+            let stopped = floor.with_mutex { mut all =>
+                all.watch(mut poller)
+                all.stopped
+            }
+            if stopped { return }
+            let _ = try std.sys.Poll.wait(mut poller, mut ready, .None)
+            let now = std.sys.Clock.now()
+            // The lock is let go between two shells: a key typed in one waits for no other's flood.
+            for event in ready { floor.with_mutex { mut all => all.hear(event.token.raw, now) } }
+        }
+    }
+
+    fn stop() {
+        floor.with_mutex { mut all => all.stopped = true }
+        nudge(floor)
+        while close_one(floor, "", false) {}
+    }
+}
+
+priv fn close_one(floor: std.sync.Shared<std.sync.Mutex<Floor>>, id: str, whole: bool) -> bool needs { pty.PtySys, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    let shell = floor.with_mutex { mut all => all.leave(id, whole) }
+    if move shell is .Some(one) {
+        Shell.close(move one)
+        return true
+    }
+    false
+}

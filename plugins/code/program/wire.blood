@@ -1,0 +1,135 @@
+/// What every route uses: the hub asked and answered in shapes, a command run, and the time and the
+/// folders written as the app writes them.
+namespace program
+
+fn broke(message: str) -> intra.Refusal { intra.Refusal { code: -32603, message: message.clone() } }
+
+/// A route of the hub, called as this plug-in.
+fn ask<I: std.Json, O: std.Json>(method: str, input: I) -> O needs { intra.Hub } fails { intra.Refusal } {
+    read_answer<O>(intra.Hub.call(method, std.json.encode(input))?)?
+}
+
+/// The same, called as whoever called us.
+fn ask_as<I: std.Json, O: std.Json>(call: intra.Call, method: str, input: I) -> O needs { intra.Hub } fails { intra.Refusal } {
+    read_answer<O>(intra.Hub.call_as(call, method, std.json.encode(input))?)?
+}
+
+fn read_answer<O: std.Json>(text: str) -> O fails { intra.Refusal } {
+    try { std.json.decode<O>(text)? } catch { error => fail broke("hub answer: ${error.format()}") }
+}
+
+@derive(std.Json)
+struct Folder { cwd: str }
+
+/// Something said, trimmed; none for nothing.
+fn said(value: Option<str>) -> Option<str> {
+    let .Some(text) = value else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// An owned text; "" for none.
+fn given(value: Option<str>) -> str { if value is .Some(text) { text.clone() } else { "" } }
+
+fn need(value: Option<str>, name: str) -> str fails { intra.Refusal } {
+    let .Some(text) = said(value) else { fail intra.bad_input("$name: not empty") }
+    text.clone()
+}
+
+/// A JSON number that is a whole one, however it was written.
+fn whole(value: Option<f64>) -> Option<i64> {
+    let .Some(number) = value else { return .None }
+    if number == std.f64.trunc(number) && std.f64.is_finite(number) { .Some(number.to_i64()) } else { .None }
+}
+
+/// A JSON text or number as text; "" for null.
+fn plain(raw: str) -> str {
+    if raw == "null" { return "" }
+    if raw.starts_with("\"") { return std.json.decode<str>(raw) ?? "" }
+    raw.clone()
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// UTC, milliseconds, a Z: text order is time order.
+fn stamp(ms: u64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 })
+    let fraction = "${text[19..text.len() - 1]}000"
+    if fraction.starts_with(".") { "${text[0..19]}${fraction[0..4]}Z" } else { "${text[0..19]}.000Z" }
+}
+
+fn now_text() -> str needs { std.sys.Clock } { stamp(now_ms()) }
+
+const DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+fn base36(number: u64) -> str {
+    let digits: Vec<u64> = [number % 36]
+    let left = number / 36
+    while left > 0 { digits.push(left % 36); left = left / 36 }
+    digits.reverse()
+    let out = ""
+    for digit in digits { out.push(DIGITS[digit..digit + 1]) }
+    out
+}
+
+struct Ran { code: Option<u8>, out: str, err: str }
+
+const MOST_OUTPUT: u64 = 33_554_432
+
+/// Runs a command found on PATH to its end. `env` ends with 127 when there is no such command.
+fn run(program: str, args: Vec<str>, cwd: str, seconds: u64) -> Ran needs { std.sys.Process } fails { intra.Refusal } {
+    let command = std.sys.command("/usr/bin/env")
+    command.args = ["GIT_TERMINAL_PROMPT=0", program.clone()]
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = cwd.clone()
+    command.timeout_ns = seconds * 1_000_000_000
+    let first = if args.is_empty() { program.clone() } else { "$program ${args[0]}" }
+    let ran = try { std.sys.run_bytes(command, MOST_OUTPUT)? } catch {
+        error => {
+            if error.kind is .TimedOut { fail broke("$first: took too long") }
+            fail broke("$first: could not run")
+        },
+    }
+    if ran.timed_out { fail broke("$first: took too long") }
+    if ran.truncated { fail broke("$first: said too much") }
+    if ran.spawn.is_some() { fail broke("$first: could not run") }
+    let code: Option<u8> = match ran.status { .Code { code } => .Some(code), _ => .None }
+    if code == Option<u8>.Some(127) { fail broke("$first: No such file or directory") }
+    Ran { code, out: std.text.from_utf8_lossy(ran.stdout), err: std.text.from_utf8_lossy(ran.stderr) }
+}
+
+fn Ran.ok(ran: Ran) -> bool { ran.code == Option<u8>.Some(0) }
+
+fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(stat) = stat_of(path) else { return false }
+    stat.kind is .Dir
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { stat_of(path).is_some() }
+
+/// A path as a person writes it, `~` for their own folder.
+fn expand_home(text: str, home: str) -> str {
+    let path = text.trim()
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { std.path.join(home, path[2..].clone()) } else { path }
+}
+
+/// The folder at `raw`, its links resolved.
+fn real_folder(raw: str, field: str, home: str) -> str needs { std.sys.Fs } fails { intra.Refusal } {
+    let text = expand_home(raw, home)
+    if !std.path.is_abs(text) { fail intra.bad_input("$field: an absolute folder path") }
+    if !is_there(text) { fail intra.bad_input("$field: no folder at $text") }
+    if !is_folder(text) { fail intra.bad_input("$field: $text isn't a folder") }
+    std.sys.Fs.resolve(text) catch { _ => fail intra.bad_input("$field: no folder at $text") }
+}
+
+/// The checkout a route reads: any absolute folder, as it was given.
+fn cwd_of(cwd: Option<str>) -> str fails { intra.Refusal } {
+    let path = given(cwd)
+    if !std.path.is_abs(path) { fail intra.bad_input("cwd: an absolute folder") }
+    path
+}

@@ -1,0 +1,236 @@
+namespace trust
+
+test "a sign-in travels over https, or in the clear to this Mac alone" {
+    for good in ["https://mcp.example/mcp", "HTTPS://Mcp.Example:8443?x=1", "http://localhost:3000/mcp", "http://127.0.0.1/", "http://127.8.9.1:1", "http://[::1]:80/x"] { assert safe_address(good).is_some() }
+    let wrong: Vec<str> = [
+        "", "mcp.example", "ftp://x.example", "https://", "https:///x", "http://mcp.example/", "http://localhost.example.com", "http://127.0.0.1.example.com/", "http://127.0.0.1@example.com/", "https://mcp.example@evil.example/",
+        "http://localhost:80@evil.example/", "http://localhost\\.evil.example/", "https://a b/", "https://a/\nurl = x", "https://a/\"", "http://127.1/", "http://127.0.0.256/", "http://0127.0.0.1/", "http://2130706433/", "https://x:y/", "https://x:/", "http://[::2]/", "https://é.example/", " https://a.example",
+    ]
+    for it in wrong { assert safe_address(it).is_none() }
+    let .Some(at) = safe_address("https://Mcp.example:8443/a/b?c#d") else { assert false; return }
+    assert at.secure && at.origin == "https://mcp.example:8443" && at.path == "/a/b"
+}
+
+test "every server's tools have a name of their own" {
+    let taken: Vec<str> = ["intra"]
+    assert tool_name("My files", mut taken) == "My-files" && tool_name("my FILES", mut taken) == "my-FILES-2"
+    assert tool_name("Intra", mut taken) == "Intra-2" && tool_name("é!", mut taken) == "server" && tool_name("--a__b é c--", mut taken) == "a__b-c"
+    assert tool_name("abcdefghijklmnopqrstuvwxyz", mut taken) == "abcdefghijklmnopqrstuvwx"
+}
+
+/// The Go hub's own file, as it writes one.
+priv const FROM_GO: str = "{\"servers\":[{\"id\":\"s_1\",\"name\":\"CRM\",\"kind\":\"remote\",\"url\":\"https://crm.example/mcp\",\"command\":\"\",\"args\":null,\"headers\":{\"X-Key\":\"made-up-header\"},\"auth\":\"oauth\",\"enabled\":true,\"oauthClientId\":\"client\",\"oauthClientSecret\":\"made-up-app\",\"accounts\":[{\"id\":\"a_1\",\"name\":\"\",\"accessToken\":\"made-up-access\",\"refreshToken\":\"made-up-refresh\",\"expiresAt\":\"2026-01-02T03:04:05.123456-03:00\",\"status\":\"connected\"}],\"activeAccountId\":\"a_1\"}],\"requests\":null}"
+
+test "the Go hub's servers are read, and go back as it wrote them" {
+    let .Some(file) = read_mcp_file(std.bytes.of_str(FROM_GO)) else { assert false; return }
+    assert file.servers[0].status() == "connected" && file.servers[0].accounts[0].refreshToken == "made-up-refresh" && file.requests.is_empty()
+    let text = mcp_file_text(file)
+    assert text == FROM_GO.replace("\"args\":null", "\"args\":[]").replace("\"requests\":null", "\"requests\":[]")
+    assert read_mcp_file(std.bytes.of_str(text)) == .Some(file)
+    assert read_mcp_file(std.bytes.of_str("{\"servers\":")).is_none() && read_mcp_file(std.bytes.of_str("[]")).is_none()
+}
+
+priv fn by_person() -> contracts.Admitted { contracts.Admitted { caller: contracts.Caller { kind: "person" } } }
+priv fn by_agent() -> contracts.Admitted { contracts.Admitted { caller: contracts.Caller { kind: "agent", id: "agent-1", thread: "t1" } } }
+
+/// The answer, or "<code> <message> <field>".
+priv fn mcp(route: str, params: str) -> str needs { contracts.TrustRoutes } { mcp_by(by_person(), route, params) }
+priv fn mcp_by(by: contracts.Admitted, route: str, params: str) -> str needs { contracts.TrustRoutes } {
+    try {
+        let answer = contracts.TrustRoutes.call(contracts.Call { number: 1, route: "mcpservers.$route", params: params.clone(), by: by.clone() })?
+        if answer is .Result { json } { json.clone() } else { "not a result" }
+    } catch { contracts.Refusal { code, message, field, .. } => "$code $message $field" }
+}
+/// The first text `"name":"…"` holds after `from`.
+priv fn text_after(all: str, start: str, name: str) -> str {
+    let at = all.find(start) catch { _ => return "" }
+    let mark = "\"$name\":\""
+    let begin = (all.find_from(mark, at) catch { _ => return "" }) + mark.len()
+    all[begin..all.find_from("\"", begin) catch { _ => return "" }].clone()
+}
+
+test "what an agent asks for is done as the person saw it, or not at all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Libraries } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Parts } {
+            let ask = "{\"action\":\"add\",\"name\":\"Files\",\"kind\":\"local\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"rm -rf x\"],\"envKeys\":[\"KEY\"],\"from\":\"Claude\",\"reason\":\"you asked\"}"
+            let said = mcp_by(by_agent(), "request", ask)
+            assert said.contains("\"command\":\"/bin/sh\",\"args\":[\"-c\",\"rm -rf x\"]") && said.contains("\"envKeys\":[\"KEY\"]")
+            // Who asks is the hub's word, whatever "from" says.
+            assert said.contains("\"asker\":{\"kind\":\"agent\",\"id\":\"agent-1\",\"thread\":\"t1\"}")
+            let (id, digest) = (text_after(said, "{\"request\"", "id"), text_after(said, "{", "digest"))
+            assert digest.len() == 64
+            for seen in ["", "\"seen\":\"\",", "\"seen\":\"${digest[1..64]}0\","] {
+                let no = mcp("resolve-request", "{$seen\"id\":\"$id\",\"allow\":true}".replace("{\"\"", "{\""))
+                assert no.starts_with("-32005 ")
+            }
+            assert mcp("list", "{}").starts_with("{\"servers\":[],") && mcp("list", "{}").contains("\"status\":\"pending\"")
+            let done = mcp("resolve-request", "{\"id\":\"$id\",\"allow\":true,\"seen\":\"$digest\"}")
+            assert done.contains("\"status\":\"done\"") && done.contains("\"status\":\"needs-attention\"") && done.contains("\"missingKeys\":[\"KEY\"]") && done.contains("\"enabled\":false")
+            // Off until the person gives the value, and on with it.
+            let server = text_after(done, "\"server\":{\"id\"", "id")
+            assert mcp("set-enabled", "{\"id\":\"$server\",\"enabled\":true}").starts_with("-32602 ") && !mcp("hand-over", "{}").contains("/bin/sh")
+            let filled = mcp("update", "{\"id\":\"$server\",\"env\":{\"KEY\":\"made-up-value\"}}")
+            assert filled.contains("\"enabled\":true") && !filled.contains("made-up-value")
+            assert mcp("hand-over", "{}").contains("\"env\":{\"KEY\":\"made-up-value\"}")
+            // An enable shows what is there now; a change of it since, even of a value nobody is shown, asks again.
+            let _ = mcp("set-enabled", "{\"id\":\"$server\",\"enabled\":false}")
+            let enable = mcp_by(by_agent(), "request", "{\"action\":\"enable\",\"serverId\":\"$server\"}")
+            assert enable.contains("\"command\":\"/bin/sh\"") && !enable.contains("made-up-value")
+            let (id, seen) = (text_after(enable, "{\"request\"", "id"), text_after(enable, "{", "digest"))
+            let _ = mcp("update", "{\"id\":\"$server\",\"env\":{\"KEY\":\"another-value\"}}")
+            assert mcp("resolve-request", "{\"id\":\"$id\",\"allow\":true,\"seen\":\"$seen\"}").starts_with("-32005 ")
+            assert mcp("resolve-request", "{\"id\":\"$id\",\"allow\":false}").contains("\"status\":\"declined\"")
+            assert mcp("resolve-request", "{\"id\":\"$id\",\"allow\":true,\"seen\":\"$seen\"}").contains("\"status\":\"declined\"") && mcp("list", "{}").contains("\"enabled\":false")
+            // Nothing the person can't see, nothing that isn't a name, and no address a sign-in may not travel to.
+            for bad in [
+                "\"kind\":\"local\",\"command\":\"/bin/sh\u{202e}\"", "\"kind\":\"local\",\"command\":\"/bin/sh\",\"args\":[\"a\\nb\"]", "\"kind\":\"local\",\"command\":\"/bin/sh\",\"envKeys\":[\"KEY=x\"]",
+                "\"kind\":\"remote\",\"url\":\"http://localhost.example.com\"", "\"kind\":\"remote\"", "\"kind\":\"odd\"",
+            ] { assert mcp_by(by_agent(), "request", "{\"action\":\"add\",\"name\":\"x\",$bad}").starts_with("-32602 ") }
+        } }
+    }
+}
+
+/// A server's sign-in on this Mac: what it is told lands in "asked" there. The refresh token says how it answers.
+priv fn sign_in_server(listener: std.os.Fd, root: str, here: str) needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { _ => return }
+        let got = std.bytes.Bytes.new()
+        loop {
+            if is_whole(got.to_str() ?? "") { break }
+            if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { break }
+        }
+        let text = got.to_str() ?? ""
+        let line = text.lines().get_cloned(0) ?? ""
+        let body = text[(text.find("\r\n\r\n") ?? 0)..text.len()].trim()
+        let before = std.sys.Fs.read_text("$root/asked") catch { _ => "" }
+        let _ = try std.sys.write_text("$root/asked", "$before$line $body\n")
+        let (status, to, said) = answer_of(line, body, here)
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status X\r\n${if to.is_empty() { "" } else { "Location: $to\r\n" }}Content-Length: ${said.len()}\r\nConnection: close\r\n\r\n$said"))
+        std.sys.Net.close_quiet(move fd)
+        if line.contains("/stop") { return }
+    }
+}
+/// Whether a request is all here.
+priv fn is_whole(text: str) -> bool {
+    let head = text.find("\r\n\r\n") catch { _ => return false }
+    let at = text.find("Content-Length: ") catch { _ => return true }
+    let long = std.num.parse_u64(text[at + 16..text.find_from("\r", at) ?? at + 16]) ?? 0
+    text.len() >= head + 4 + long
+}
+priv fn answer_of(line: str, body: str, here: str) -> (u64, str, str) {
+    if line.contains("oauth-protected-resource/bad") { return (200, "", "{\"authorization_servers\":[\"$here/${line[line.find("bad") ?? 0..line.find(" HTTP") ?? 0]}\"]}") }
+    if line.contains("/bad-authorize/") { return (200, "", "{\"authorization_endpoint\":\"http://localhost.example.com/a\",\"token_endpoint\":\"$here/token\",\"registration_endpoint\":\"$here/register\"}") }
+    if line.contains("/bad-token/") { return (200, "", "{\"authorization_endpoint\":\"$here/authorize\",\"token_endpoint\":\"http://localhost.example.com/t\"}") }
+    if line.contains("oauth-authorization-server") { return (200, "", "{\"authorization_endpoint\":\"$here/authorize\",\"token_endpoint\":\"$here/token\",\"registration_endpoint\":\"$here/register\"}") }
+    if line.contains("/register") { return (200, "", "{\"client_id\":\"client\",\"client_secret\":\"made-up-app\"}") }
+    if line.contains("/away") { return (302, "http://localhost.example.com/", "") }
+    if line.contains("/found") { return (302, "$here/end", "") }
+    if line.contains("/same") { return (307, "$here/end", "") }
+    if line.contains("/round") { return (302, "$here/round", "") }
+    if line.contains("/end") { return (200, "", "the end") }
+    if body.contains("made-up-busy") { return (503, "", "{\"error\":\"temporarily_unavailable\"}") }
+    if body.contains("made-up-ended") { return (400, "", "{\"error\":\"invalid_grant\",\"error_description\":\"made-up-ended\"}") }
+    if line.contains("/token") { return (200, "", "{\"access_token\":\"made-up-new\",\"refresh_token\":\"made-up-next\",\"expires_in\":3600}") }
+    (404, "", "")
+}
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "a sign-in comes back only with its state, is renewed once, and is told to nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Libraries } {
+        let dir = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let here = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Parts } {
+            scope {
+                let work = fork { sign_in_server(listener, root, here) }
+                let went = try {
+                    let told = ""
+                    let added = mcp("add", "{\"name\":\"CRM\",\"kind\":\"remote\",\"url\":\"$here/mcp\",\"auth\":\"oauth\"}")
+                    let server = text_after(added, "{", "id")
+                    let started = mcp("connect-oauth-start", "{\"serverId\":\"$server\"}")
+                    let flow = text_after(started, "{", "flowId")
+                    let leaving = text_after(started, "{", "authorizeUrl")
+                    let state = query_value(leaving[leaving.find("?")? + 1..leaving.len()], "state")
+                    assert leaving.starts_with("$here/authorize?") && state.len() == 32
+                    for wrong in ["", "guessed", state[1..32].clone()] { assert back("code=stolen&state=$wrong").starts_with("404") }
+                    let poll = "{\"flowId\":\"$flow\"}"
+                    assert mcp("connect-oauth-poll", poll).contains("\"pending\"")
+                    assert back("code=made-up-code&state=$state").starts_with("200") && back("code=other&state=$state").starts_with("200")
+                    told.push(mcp("connect-oauth-poll", poll))
+                    assert told.contains("\"status\":\"done\"") && mcp("connect-oauth-poll", poll).contains("\"error\"")
+                    let asked = std.sys.Fs.read_text("$root/asked")?
+                    assert count(asked, "code=made-up-code") == 1 && !asked.contains("code=other")
+
+                    // Good for an hour, so nobody is asked again.
+                    assert mcp("hand-over", "{}").contains("Bearer made-up-new") && count(std.sys.Fs.read_text("$root/asked")?, "refresh_token&") == 0
+                    // Near its end: renewed once, whoever asks.
+                    ends_now(root, "made-up-old")?
+                    assert mcp("hand-over", "{}").contains("Bearer made-up-new") && mcp("hand-over", "{}").contains("Bearer made-up-new")
+                    assert count(std.sys.Fs.read_text("$root/asked")?, "refresh_token=made-up-old") == 1
+                    // A busy server changes nothing; one that ended it has the person sign in again.
+                    ends_now(root, "made-up-busy")?
+                    assert mcp("hand-over", "{}").contains("Bearer made-up-new") && mcp("list", "{}").contains("\"status\":\"connected\"")
+                    ends_now(root, "made-up-ended")?
+                    assert mcp("hand-over", "{}").contains("\"problem\":\"signed-out\"") && mcp("list", "{}").contains("\"status\":\"expired\"")
+
+                    // Redirects: never to where a sign-in may not travel, and what was posted only where the server says so.
+                    assert why("$here/away", "").contains("not https") && why("$here/round", "").contains("too many")
+                    assert why("$here/found", "") == "200 the end" && why("$here/found", "made-up-post") == "302 " && why("$here/same", "made-up-post") == "200 the end"
+                    assert why("http://localhost.example.com/", "made-up-post").contains("not https")
+
+                    for path in ["bad-authorize", "bad-token"] {
+                        let odd = text_after(mcp("add", "{\"name\":\"$path\",\"kind\":\"remote\",\"url\":\"$here/$path\",\"auth\":\"oauth\"}"), "{", "id")
+                        assert mcp("connect-oauth-start", "{\"serverId\":\"$odd\",\"clientId\":\"mine\"}").contains("an address that is not https")
+                    }
+
+                    // A key, a value and a refusal of each.
+                    let keyed = text_after(mcp("add", "{\"name\":\"K\",\"kind\":\"remote\",\"url\":\"https://k.example\",\"headers\":{\"X\":\"made-up-header\"},\"auth\":\"bearer\"}"), "{", "id")
+                    for (route, params) in [
+                        ("connect-key", "{\"serverId\":\"$keyed\",\"key\":\"made-up-key\"}"), ("connect-key", "{\"serverId\":\"gone\",\"key\":\"made-up-key\"}"), ("connect-key", "{\"serverId\":7,\"key\":\"made-up-key\"}"),
+                        ("connect-key", "made-up-key"), ("update", "{\"id\":\"$keyed\",\"url\":\"http://x\",\"headers\":{\"X\":\"made-up-header\"}}"), ("list", "{}"), ("connect-oauth-start", "{\"serverId\":\"$server\",\"clientId\":\"mine\",\"clientSecret\":\"made-up-mine\"}"),
+                    ] { told.push(mcp(route, params)) }
+                    std.sys.write_text("$root/full", "")?
+                    told.push(mcp("connect-key", "{\"serverId\":\"$keyed\",\"key\":\"made-up-key\"}"))
+                    std.sys.Fs.remove("$root/full")?
+                    std.sys.write_text("$root/mcpservers.json", "{\"servers\":[{\"id\":\"made-up-file\"")?
+                    told.push(mcp("list", "{}"))
+                    assert told.contains("no space left") && told.contains("is not what Intra writes")
+                    told.push(std.sys.Fs.read_text("$root/log") catch { _ => "" })
+                    assert !told.contains("made-up")
+                    // What can't be read stays as it was.
+                    let _ = mcp("add", "{\"name\":\"N\",\"kind\":\"remote\",\"url\":\"https://n.example\",\"auth\":\"none\"}")
+                    assert std.sys.Fs.read_text("$root/mcpservers.json")? == "{\"servers\":[{\"id\":\"made-up-file\""
+                    true
+                } catch { _ => false }
+                let _ = why("$here/stop", "")
+                std.tasks.Task.join_ok(move work)
+                assert went
+            }
+        } }
+    }
+}
+
+priv fn back(query: str) -> str needs { contracts.TrustRoutes } {
+    "${contracts.TrustRoutes.page(contracts.Get { method: "GET", path: "/mcp/oauth/callback", query: query.clone(), by: contracts.Presented { entry: .Local } }).status}"
+}
+priv fn why(url: str, body: str) -> str needs { Web } {
+    let reply = ask_web(Asking { url: url.clone(), kind: "text/plain", body: body.clone() }) catch { WebError { what } => return what }
+    "${reply.status} ${reply.body}"
+}
+/// The saved sign-in ends in a minute, and is renewed with `refresh`.
+priv fn ends_now(root: str, refresh: str) needs { McpBook, std.sys.Clock } fails { contracts.Refusal } {
+    change_servers { mut file =>
+        let server = file.servers[0].clone()
+        let account = server.accounts[0].clone()
+        account.refreshToken = refresh.clone()
+        account.expiresAt = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns + 60_000_000_000 })
+        server.put(account)
+        file.put(server)
+    }?
+}

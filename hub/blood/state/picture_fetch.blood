@@ -1,0 +1,91 @@
+/// picture.fetch: a picture on the web, saved once in <root>/picture-cache as <hash of its address>-<hash of its
+/// bytes>.<type>. The Mac's own curl fetches it, over https at every step.
+namespace state
+
+const FETCH_MOST: u64 = 10_485_760
+
+@derive(std.Json)
+priv struct FetchInput { url: str = "" }
+
+@derive(std.Json)
+priv struct Fetched { path: str, cached: bool, @std.Json(rename: "contentType") content_type: str }
+
+fn fetch_picture(call: contracts.Call) -> contracts.Answer needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { contracts.Refusal } {
+    let url = input<FetchInput>(call)?.url.trim().clone()
+    let host = host_of(url)
+    if !folded(url[0..std.num.min(url.len(), 8)].clone()).starts_with("https://") || host == "" || named_user(url) {
+        fail contracts.bad_input("picture.fetch: ${contracts.quoted(url)} is not an https address")
+    }
+    let folder = std.path.join(contracts.Here.setup().root, "picture-cache")
+    let name = hex_of(std.crypto.sha256(url))
+    if cached_picture(folder, name) is .Some(path) { return result(Fetched { content_type: fetched_type(extension(path)), path, cached: true }) }
+    let bytes = curl(url)?
+    let kind = contracts.picture_type(bytes)
+    let ending = if kind == "" && is_svg(bytes) { "svg" } else { extension_of(kind) }
+    if ending == "" { fail contracts.bad_input("picture.fetch: $url is not a PNG, JPEG, GIF, WebP or SVG picture") }
+    let path = std.path.join(folder, "$name-${hex_of(std.crypto.sha256(bytes)[0..8])}.$ending")
+    let t = Tally {}
+    try {
+        make_folder(folder)?
+        write_file(mut t, path, bytes)?
+    } catch { Trouble { what } => fail contracts.unavailable("picture.fetch: $what") }
+    result(Fetched { path, cached: false, content_type: fetched_type(ending) })
+}
+
+/// Whether the address says who asks, as in `https://name@host`.
+priv fn named_user(url: str) -> bool {
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' || c == '#' { return false }
+        if c == '@' { return true }
+    }
+    false
+}
+
+priv fn fetched_type(ending: str) -> str { if ending == "svg" { "image/svg+xml" } else { type_of_picture(ending) } }
+
+priv fn cached_picture(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { _ => return .None }
+    for entry in entries {
+        if !entry.name.starts_with("$name-") || entry.kind != .File || fetched_type(extension(entry.name)) == "" { continue }
+        let path = std.path.join(folder, entry.name)
+        let stat = std.sys.Fs.stat(path) catch { _ => continue }
+        if stat.len > 0 { return .Some(path) }
+    }
+    .None
+}
+
+/// SVG is text, so it is told by its first element. Read as bytes: the first 1024 may end inside a letter.
+fn is_svg(bytes: [u8]) -> bool {
+    let end = std.num.min(bytes.len, 1024)
+    let at: u64 = 0
+    while at < end && (bytes[at] == ' ' || (bytes[at] >= 9 && bytes[at] <= 13)) { at += 1 }
+    if contracts.starts(bytes, at, [0xEF, 0xBB, 0xBF]) { at += 3 }
+    contracts.starts(bytes, at, "<svg") || ((contracts.starts(bytes, at, "<?xml") || contracts.starts(bytes, at, "<!")) && std.bytes.find(bytes, at, end, "<svg") < end)
+}
+
+priv fn curl(url: str) -> Vec<u8> needs { std.sys.Process } fails { contracts.Refusal } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    // -q: his own .curlrc says nothing here. The answer's status goes to stderr.
+    for arg in ["-q", "-sSLg", "--proto", "=https", "--proto-redir", "=https", "--max-time", "10", "--max-filesize", "$FETCH_MOST", "-H", "Accept: image/png, image/jpeg, image/gif, image/webp, image/svg+xml", "-w", "%{stderr}%{http_code}", "--url"] { cmd.args.push(arg.clone()) }
+    cmd.args.push(url.clone())
+    cmd.timeout_ns = 12_000_000_000
+    let out = std.sys.run_bytes(cmd, FETCH_MOST + 1) catch { _ => fail contracts.unavailable("picture.fetch: $url: it could not be fetched") }
+    let said = (std.text.from_utf8_slice(out.stderr) ?? "").trim()
+    // curl ends with 63 on a picture over --max-filesize.
+    let over = match out.status { .Code { code } => code == 63, _ => false }
+    if over || out.truncated || out.stdout.len() > FETCH_MOST { fail contracts.bad_input("picture.fetch: $url is over the $FETCH_MOST byte cap") }
+    if said != "200" { fail contracts.unavailable("picture.fetch: $url: $said") }
+    out.stdout.clone()
+}
+
+/// The host of an address, in small letters; empty with none.
+fn host_of(url: str) -> str {
+    let from = (url.find("://") catch { _ => return "" }) + 3
+    let end = from
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let host = url[from..end].clone()
+    for i in 0..host.len() { if host.byte(host.len() - 1 - i) == '@' { host = host[host.len() - i..host.len()].clone(); break } }
+    if host.starts_with("[") { return folded(host[1..host.find("]") ?? host.len()].clone()) }
+    folded(host[0..host.find(":") ?? host.len()].clone())
+}

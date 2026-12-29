@@ -1,0 +1,188 @@
+/// The outbox: the work committed commands left to do, one row each.
+namespace store
+
+pub layer Outbox: contracts.Outbox needs { Base, Bells, native.Sqlite, std.sys.Clock } {
+    fn effect(effect_id: str) -> Option<contracts.Effect> fails { contracts.StoreError } {
+        let found = reading("read effect $effect_id") { db => try effects_where(db, "effect_id = ?", [text(effect_id)]) }?
+        if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+    }
+    fn of_command(command_id: str) -> Vec<contracts.Effect> fails { contracts.StoreError } {
+        reading("read the effects of $command_id") { db => try effects_where(db, "command_id = ? ORDER BY created_at, effect_id", [text(command_id)]) }?.clone()
+    }
+    fn unsettled_steers(thread_id: str, message_id: Option<str>) -> Vec<str> fails { contracts.StoreError } {
+        reading("read the steers of $thread_id") { db => try words(db, r"SELECT effect_id FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ?1 AND status IN ('pending', 'running') AND effect_type = 'provider-turn.steer' AND (?2 IS NULL OR json_extract(payload_json, '$.messageId') = ?2)
+            ORDER BY created_at, effect_id", [text(thread_id), maybe(message_id)]) }?.clone()
+    }
+    fn first_steers(thread_id: str, message_ids: Vec<str>) -> Vec<contracts.Effect> fails { contracts.StoreError } {
+        reading("read the first steers of $thread_id") { db => try effects_where(db, r"rowid IN (
+              SELECT MIN(steer.rowid) FROM orchestration_v2_effect_outbox AS steer
+              WHERE steer.thread_id = ?1 AND steer.effect_type = 'provider-turn.steer'
+                AND json_extract(steer.payload_json, '$.messageId') IN (SELECT value FROM json_each(?2))
+              GROUP BY json_extract(steer.payload_json, '$.messageId'))
+            ORDER BY (SELECT key FROM json_each(?2) WHERE value = json_extract(payload_json, '$.messageId'))", [text(thread_id), list(message_ids)]) }?.clone()
+    }
+    fn cancel(cancellation: contracts.EffectCancellation) -> Vec<str> fails { contracts.StoreError } {
+        let now = contracts.now()
+        let ids = writing("cancel effects") { db => try cancel_in(db, cancellation, now) }?
+        if ids.len() > 0 { Bells.ring(settled_topics(ids)) }
+        ids.clone()
+    }
+    fn claim(lane: contracts.EffectLane, owner: str) -> Option<contracts.Effect> fails { contracts.StoreError } {
+        let now = contracts.now()
+        writing("claim an effect") { db => try claim_in(db, lane, owner, now) }?.clone()
+    }
+    fn wait(lane: contracts.EffectLane, timeout_ms: u64) {
+        let end = std.sys.Clock.now() + std.num.min(timeout_ms, 86400000) * 1000000
+        while !Bells.is_closed() {
+            let bell = Bells.listen(lane_topic(lane))
+            defer std.sync.Shared.release(move bell)
+            let now = std.sys.Clock.now()
+            if now >= end { return }
+            let left = (end - now) / 1000000 + 1
+            // By the same condition as `claim`: one behind another of its thread is not due.
+            let read = try reading("read when an effect is due") { db => try due_in(db, lane, contracts.now()) }
+            // The `claim` that follows tells why, a second apart, so a broken database is not asked at full speed.
+            let .Ok(due) = read else { let _ = heard(bell, .Some(std.num.min(left, 1000))); return }
+            if due == .Some(0) { return }
+            let pause = std.num.min(left, due ?? left)
+            // Nothing rang and the time is not over: the waiting task was cancelled.
+            if !heard(bell, .Some(pause)) && std.sys.Clock.now() < now + pause * 1000000 { return }
+        }
+    }
+    fn succeed(effect_id: str, owner: str) fails { contracts.StoreError } {
+        settle("succeed $effect_id", "status = 'succeeded', completed_at = ?3, last_error = NULL", [text(effect_id), text(owner), text(contracts.now())])?
+    }
+    fn retry(effect_id: str, owner: str, available_at: str, error: str) fails { contracts.StoreError } {
+        settle("retry $effect_id", "status = 'pending', last_error = ?4, available_at = ?5", [text(effect_id), text(owner), text(contracts.now()), text(error), text(available_at)])?
+    }
+    fn fail_effect(effect_id: str, owner: str, error: str) fails { contracts.StoreError } {
+        settle("fail $effect_id", "status = 'failed', completed_at = ?3, last_error = ?4", [text(effect_id), text(owner), text(contracts.now()), text(error)])?
+    }
+    fn await_settled(effect_id: str) fails { contracts.StoreError } {
+        while !Bells.is_closed() {
+            let bell = Bells.listen("effect:$effect_id")
+            defer std.sync.Shared.release(move bell)
+            let waiting = reading("read effect $effect_id") { db => try number(db, "SELECT COUNT(*) FROM orchestration_v2_effect_outbox WHERE effect_id = ? AND status IN ('pending', 'running')", [text(effect_id)]) }?
+            if waiting == 0 { return }
+            // Nothing rings only when the waiting task was cancelled.
+            if !heard(bell, .None) { return }
+        }
+    }
+    fn reconcile() -> contracts.Reconciled fails { contracts.StoreError } {
+        let now = contracts.now()
+        let done = writing("recover the outbox") { db => try reconcile_in(db, now) }?
+        Bells.ring(all_lanes())
+        done
+    }
+    fn close() { Bells.close() }
+}
+
+priv fn lane_topic(lane: contracts.EffectLane) -> str {
+    match lane { .Control => "lane:control", .Turns => "lane:turns", .Titles => "lane:titles", .Housekeeping => "lane:housekeeping" }
+}
+
+priv fn all_lanes() -> Vec<str> { ["lane:control", "lane:turns", "lane:titles", "lane:housekeeping"] }
+
+/// What settling effects rings: who waits for them, and every lane, as each may have held one back.
+priv fn settled_topics(ids: Vec<str>) -> Vec<str> {
+    let topics = all_lanes()
+    for id in ids { topics.push("effect:$id") }
+    topics
+}
+
+priv fn effects_where(db: native.Db, condition: str, args: Vec<native.Sql>) -> Vec<contracts.Effect> needs { native.Sqlite } fails { Broken } {
+    [effect_of(row)? for row in ask(db, "SELECT $EFFECT_COLUMNS FROM orchestration_v2_effect_outbox WHERE $condition", args)?]
+}
+
+priv const EFFECT_COLUMNS: str = "effect_id, command_id, thread_id, payload_json, status, attempt_count, available_at, lease_owner, created_at, updated_at, completed_at, last_error"
+
+priv fn effect_of(row: Vec<native.Sql>) -> contracts.Effect fails { Broken } {
+    contracts.Effect {
+        id: text_of(row[0]) ?? "", command_id: text_of(row[1]) ?? "", thread_id: text_of(row[2]) ?? "",
+        request: decoded<contracts.EffectRequest>(text_of(row[3]) ?? "")?,
+        status: decoded<contracts.EffectStatus>(std.json.encode(text_of(row[4]) ?? ""))?,
+        attempt_count: int_of(row[5]).to_u64(), available_at: text_of(row[6]) ?? "", lease_owner: text_of(row[7]),
+        created_at: text_of(row[8]) ?? "", updated_at: text_of(row[9]) ?? "", completed_at: text_of(row[10]), last_error: text_of(row[11]),
+    }
+}
+
+/// Adds the effects; one that is there already stays as it is.
+priv fn enqueue(db: native.Db, effects: Vec<contracts.PendingEffect>, now: str) needs { native.Sqlite } fails { Broken } {
+    for effect in effects {
+        tell(db, r"INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, COALESCE(?6, ?7), ?7, ?7) ON CONFLICT(effect_id) DO NOTHING", [
+            text(effect.id), text(effect.command_id), text(effect.thread_id), text(effect.request.name()), text(std.json.encode(effect.request)), maybe(effect.available_at), text(now),
+        ])?
+    }
+}
+
+priv fn cancel_in(db: native.Db, which: contracts.EffectCancellation, now: str) -> Vec<str> needs { native.Sqlite } fails { Broken } {
+    words(db, r"UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL, completed_at = ?1, updated_at = ?1, last_error = ?2
+        WHERE thread_id IN (SELECT value FROM json_each(?3)) AND status IN ('pending', 'running') AND effect_type IN (SELECT value FROM json_each(?4))
+        RETURNING effect_id", [text(now), text(which.reason), list(which.thread_ids), list(which.effect_types)])?
+}
+
+/// The effects a lane may run, all but whether their time has come. One waits for every earlier
+/// one of its thread, also for one that is being retried: a turn must not pass a pending rollback.
+priv const CLAIMABLE: str = r" candidate.status = 'pending'
+    AND (CASE WHEN ?1 = 'housekeeping'
+      -- Also types this build doesn't know, so they fail as unreadable instead of waiting for ever.
+      THEN candidate.effect_type NOT IN ('provider-turn.start', 'provider-turn.restart', 'provider-turn.steer', 'provider-runtime.continue', 'scheduled-task.run', 'thread-title.generate', 'provider-turn.interrupt', 'runtime-request.respond', 'provider-session.detach', 'provider-session.apply-model-selection', 'provider-session.apply-thread-title', 'delegated-tasks.stop')
+      WHEN ?1 = 'turns' THEN candidate.effect_type IN ('provider-turn.start', 'provider-turn.restart', 'provider-turn.steer', 'provider-runtime.continue', 'scheduled-task.run')
+      WHEN ?1 = 'titles' THEN candidate.effect_type = 'thread-title.generate'
+      ELSE candidate.effect_type IN ('provider-turn.interrupt', 'runtime-request.respond', 'provider-session.detach', 'provider-session.apply-model-selection', 'provider-session.apply-thread-title', 'delegated-tasks.stop') END)
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_effect_outbox AS active
+      WHERE active.thread_id = candidate.thread_id
+        AND (active.status = 'running' OR (active.status = 'pending' AND active.rowid < candidate.rowid))
+        AND (candidate.effect_type = 'thread-title.generate') = (active.effect_type = 'thread-title.generate')
+        -- A rewind of the chat alone touches no files; a capture after it finds its run gone.
+        AND NOT (candidate.effect_type = 'provider-thread.rollback' AND COALESCE(json_extract(candidate.payload_json, '$.restoreFiles'), 1) = 0 AND active.effect_type = 'checkpoint.capture')
+        -- A provider can hold a steer for minutes; Stop doesn't wait for it.
+        AND NOT (candidate.effect_type = 'provider-turn.interrupt' AND active.effect_type = 'provider-turn.steer'))
+  "
+
+priv const OLDEST: str = "ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1"
+
+/// What is left to clean of a deleted thread runs after the housekeeping of the others.
+priv const IS_PURGED: str = r"(candidate.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup', 'attachment.cleanup', 'thread-content.purge')
+    AND EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS purge WHERE purge.thread_id = candidate.thread_id AND purge.status IN ('pending', 'running') AND purge.effect_type = 'thread-content.purge'))"
+
+priv fn claim_in(db: native.Db, lane: contracts.EffectLane, owner: str, now: str) -> Option<contracts.Effect> needs { native.Sqlite } fails { Broken } {
+    let from = "FROM orchestration_v2_effect_outbox AS candidate WHERE candidate.available_at <= ?3 AND $CLAIMABLE"
+    let selected = if lane == .Housekeeping {
+        "SELECT COALESCE((SELECT candidate.effect_id $from AND oldest.purged AND NOT $IS_PURGED $OLDEST), oldest.effect_id) FROM (SELECT candidate.effect_id, $IS_PURGED AS purged $from $OLDEST) AS oldest"
+    } else { "SELECT candidate.effect_id $from $OLDEST" }
+    let take = "UPDATE orchestration_v2_effect_outbox SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?2, updated_at = ?3, last_error = NULL WHERE effect_id = ($selected) RETURNING $EFFECT_COLUMNS, effect_type"
+    loop {
+        let rows = ask(db, take, [lane_word(lane), text(owner), text(now)])?
+        if rows.len() == 0 { return .None }
+        if (try effect_of(rows[0])) is .Ok(effect) { return .Some(effect.clone()) }
+        // Left running, one nobody can read would hold back every later effect of its thread.
+        tell(db, "UPDATE orchestration_v2_effect_outbox SET status = 'failed', lease_owner = NULL, completed_at = ?2, updated_at = ?2, last_error = 'This server build cannot decode the ' || effect_type || ' effect.' WHERE effect_id = ?1", [rows[0][0].clone(), text(now)])?
+    }
+}
+
+/// Milliseconds until the lane's next effect is due; 0 when one is. None: there is none.
+priv fn due_in(db: native.Db, lane: contracts.EffectLane, now: str) -> Option<u64> needs { native.Sqlite } fails { Broken } {
+    let rows = ask(db, "SELECT CAST(MAX(0, ROUND((julianday(candidate.available_at) - julianday(?2)) * 86400000)) AS INTEGER) FROM orchestration_v2_effect_outbox AS candidate WHERE $CLAIMABLE $OLDEST", [lane_word(lane), text(now)])?
+    if rows.len() == 0 { .None } else { .Some(int_of(rows[0][0]).to_u64()) }
+}
+
+priv fn lane_word(lane: contracts.EffectLane) -> native.Sql { .Text(lane_topic(lane)["lane:".len()..].clone()) }
+
+/// Ends the worker's hold on an effect: `?1` is the effect, `?2` its worker, `?3` now. A row the
+/// worker no longer holds, because it was cancelled, stays as it is.
+priv fn settle(operation: str, sets: str, args: Vec<native.Sql>) needs { Base, Bells, native.Sqlite } fails { contracts.StoreError } {
+    let ids = writing(operation) { db => try words(db, "UPDATE orchestration_v2_effect_outbox SET lease_owner = NULL, updated_at = ?3, $sets WHERE effect_id = ?1 AND status = 'running' AND lease_owner = ?2 RETURNING effect_id", args) }?
+    if ids.len() > 0 { Bells.ring(settled_topics(ids)) }
+}
+
+priv const PROCESS_BOUND: str = "('provider-session.apply-model-selection', 'provider-session.apply-thread-title', 'provider-turn.start', 'provider-turn.interrupt', 'provider-turn.steer', 'provider-turn.restart', 'runtime-request.respond')"
+
+priv fn reconcile_in(db: native.Db, now: str) -> contracts.Reconciled needs { native.Sqlite } fails { Broken } {
+    let cancelled = words(db, "UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL, completed_at = ?1, updated_at = ?1, last_error = 'Cancelled because the server process ended before the effect completed.' WHERE status IN ('pending', 'running') AND effect_type IN $PROCESS_BOUND RETURNING effect_id", [text(now)])?
+    let requeued = words(db, "UPDATE orchestration_v2_effect_outbox SET status = 'pending', lease_owner = NULL, available_at = ?1, updated_at = ?1, last_error = 'Requeued after the previous server process ended.' WHERE status = 'running' AND effect_type NOT IN $PROCESS_BOUND RETURNING effect_id", [text(now)])?
+    contracts.Reconciled { requeued: requeued.len(), cancelled: cancelled.len() }
+}

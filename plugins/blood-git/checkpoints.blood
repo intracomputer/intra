@@ -1,0 +1,292 @@
+/// Checkpoints: a folder's files kept as a hidden ref. The person's own index, branch and stash are
+/// never touched by keeping one. T3's `GitVcsDriver.checkpoints`.
+namespace git
+
+/// A scratch index must not hide edits, expire the person's shared index or ask a file watcher.
+const INDEX: [str; 10] = ["-c", "core.fsmonitor=false", "-c", "sparse.expectFilesOutsideOfPatterns=false", "-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never", "-c", "core.ignorestat=false"]
+
+/// Flushed before the ref names them, so a crash leaves no empty ref. Batch is a full flush on macOS.
+const DURABLE: [str; 6] = ["-c", "core.fsync=objects,reference", "-c", "core.fsyncMethod=fsync", "-c", "core.fsyncMethod=batch"]
+
+const DIFF_BYTES: u64 = 10_000_000
+const LIST_BYTES: u64 = 67_108_864
+/// How many nested repositories a failed staging looks at.
+const NESTED: u64 = 64
+
+fn command_of(config: [str], args: Vec<str>) -> Vec<str> {
+    let whole: Vec<str> = []
+    for one in config { whole.push(one.clone()) }
+    for one in args { whole.push(one.clone()) }
+    whole
+}
+
+fn commit_of(cwd: str, reference: str) -> Option<str> needs { Command } fails { GitError } {
+    let ran = ask(cwd, ["rev-parse", "--verify", "--quiet", "$reference^{commit}"], [], OUTPUT_BYTES)
+    // An absent ref ends in 1 and says nothing; an object that can't be read says so.
+    if ran.code == Option<i64>.Some(1) && !ran.words().contains("error:") && !ran.words().contains("fatal:") { return .None }
+    if !ran.ok() { fail ran.error() }
+    .Some(ran.line())
+}
+
+/// HEAD's commit when nothing is staged, modified or untracked.
+fn clean_head(cwd: str) -> Option<str> needs { Command } fails { GitError } {
+    let status = ask(cwd, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none"], [], 4_096)
+    if status.cut { return .None }
+    if !status.ok() { fail status.error() }
+    let head: Option<str> = .None
+    for line in status.text().lines() {
+        if !line.starts_with("# ") { return .None }
+        if line.starts_with("# branch.oid ") && line != "# branch.oid (initial)" { head = .Some(line[13..].clone()) }
+    }
+    // Status hides edits to files marked assume-unchanged or skip-worktree; a capture reads them.
+    if head.is_some() && has_marked(cwd, [], false)? { return .None }
+    head
+}
+
+/// Whether the index has a file git was told not to look at. In a sparse checkout the ones left out
+/// are marked so, which is expected.
+fn has_marked(cwd: str, env: Vec<str>, sparse: bool) -> bool needs { Command } fails { GitError } {
+    let ran = ask(cwd, command_of(INDEX, ["ls-files", "-v", "-z"]), env, LIST_BYTES)
+    if ran.cut { return true }
+    if !ran.ok() { fail ran.error() }
+    let at: u64 = 0
+    while at < ran.out.len() {
+        let tag = ran.out.byte(at)
+        if (tag >= 'a' && tag <= 'z') || (tag == 'S' && !sparse) { return true }
+        at = std.bytes.find_byte(ran.out, at, ran.out.len(), 0) + 1
+    }
+    false
+}
+
+struct Repository { common: str, index: str, head: Option<str> }
+
+fn repository(cwd: str) -> Repository needs { Command } fails { GitError } {
+    let paths = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "index"])?.split("\n")
+    if paths.len() != 2 { fail GitError { command: "git rev-parse", cwd: cwd.clone(), exit_code: .Some(0), stderr: "The repository's path has a line break." } }
+    Repository { common: paths[0].clone(), index: paths[1].clone(), head: commit_of(cwd, "HEAD")? }
+}
+
+/// The folders to leave out. `git add` refuses to be told of an ignored one, and skips it anyway.
+fn exclusions(cwd: str, folders: Vec<str>) -> Vec<str> needs { Command } {
+    let out: Vec<str> = []
+    for folder in folders {
+        if asked(cwd, ["check-ignore", "--no-index", "-q", "--", "./$folder"]).is_none() { out.push(":(exclude,literal)$folder") }
+    }
+    out
+}
+
+/// Starts from a copy of the person's index, whose times let `git add` trust the files it already
+/// hashed. False when it can't: the caller starts from HEAD.
+fn reuse_index(cwd: str, from: str, scratch: str, head: str, env: Vec<str>, sparse: bool) -> bool needs { Command, std.sys.Fs } {
+    try {
+        let modified = std.sys.Fs.stat(from)?.modified.ns
+        // Below the source's own time, so an edit in that same moment is still looked at.
+        let at = (modified - 1) / 1_000_000_000 * 1_000_000_000
+        if at <= 0 { return false }
+        let _ = std.sys.Fs.copy_file(from, scratch)?
+        let _ = git_in(cwd, command_of(INDEX, ["read-tree", "--reset", head.clone()]), env)?
+        std.sys.Fs.set_times(scratch, .At(std.time.Timestamp { ns: at }), .At(std.time.Timestamp { ns: at }))?
+        !has_marked(cwd, env, sparse)?
+    } catch {
+        // Whatever the reason, HEAD's own tree is the slower and sure start.
+        _ => false,
+    }
+}
+
+fn start_index(cwd: str, found: Repository, head: str, scratch: str, env: Vec<str>, sparse: bool) needs { Command, std.sys.Fs } fails { GitError } {
+    if reuse_index(cwd, found.index, scratch, head, env, sparse) { return }
+    drop_scratch(scratch)
+    if !sparse {
+        let _ = git_in(cwd, command_of(INDEX, ["read-tree", head.clone()]), env)?
+        return
+    }
+    // A new index knows no exclusions unless they are whole folders: files left out would read as deleted.
+    if asked(cwd, ["config", "--bool", "core.sparseCheckoutCone"]) != Option<str>.Some("true") {
+        fail GitError { command: "git read-tree", cwd: cwd.clone(), exit_code: .Some(1), stderr: "Cannot rebuild a checkpoint index for non-cone sparse checkout." }
+    }
+    let _ = git_in(cwd, command_of(INDEX, ["-c", "index.sparse=true", "read-tree", "--reset", head.clone()]), env)?
+}
+
+fn stage(cwd: str, exclude: Vec<str>, env: Vec<str>, sparse: bool, skip_unreadable: bool) -> Ran needs { Command } {
+    // safecrlf=true refuses files that would be converted; keep them as git does by default.
+    let args: Vec<str> = ["-c", "core.safecrlf=false", "add"]
+    if skip_unreadable { args.push("--ignore-errors") }
+    if sparse { args.push("--sparse") }
+    for one in ["-A", "--", "."] { args.push(one.clone()) }
+    for one in exclude { args.push(one.clone()) }
+    let whole = command_of(DURABLE, args)
+    ask(cwd, command_of(INDEX, whole), env, OUTPUT_BYTES)
+}
+
+/// Stages the folder. Git refuses it whole over a nested repository with no commit, or a file it may
+/// not read; a second pass leaves those out.
+fn stage_all(cwd: str, exclude: Vec<str>, env: Vec<str>, sparse: bool) needs { Command, std.sys.Fs } fails { GitError } {
+    let first = stage(cwd, exclude, env, sparse, false)
+    if first.ok() { return }
+    if first.code.is_none() { fail first.error() }
+    let others = ask(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], env, OUTPUT_BYTES)
+    if others.cut || !others.ok() { fail first.error() }
+    let leave = exclude.clone()
+    let nested: u64 = 0
+    for path in others.text().split("\0") {
+        if !path.ends_with("/") { continue }
+        nested += 1
+        if nested > NESTED { fail first.error() }
+        let folder = std.path.join(cwd, path)
+        if (std.sys.Fs.exists(std.path.join(folder, ".git")) ?? false) && asked(folder, ["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+            leave.push(":(exclude,literal)$path")
+        }
+    }
+    let second = stage(cwd, leave, env, sparse, true)
+    // It ends in 1 to say that it left files out, which is what it was told.
+    if !second.ok() && second.code != Option<i64>.Some(1) { fail second.error() }
+}
+
+fn drop_scratch(scratch: str) needs { std.sys.Fs } {
+    // Gone already is as good.
+    let _ = try std.sys.Fs.remove(scratch)
+    let _ = try std.sys.Fs.remove("$scratch.lock")
+}
+
+const IDENTITY: [str; 4] = ["GIT_AUTHOR_NAME=T3 Code", "GIT_AUTHOR_EMAIL=t3code@users.noreply.github.com", "GIT_COMMITTER_NAME=T3 Code", "GIT_COMMITTER_EMAIL=t3code@users.noreply.github.com"]
+
+fn capture_once(cwd: str, reference: str, previous: Option<str>, exclude: Vec<str>) -> Option<CheckpointRange> needs { Command, std.sys.Fs, std.sys.Random } fails { GitError } {
+    let found = repository(cwd)?
+    let id = try { std.Uuid.text(std.Uuid.v4()?) } catch {
+        _ => fail GitError { command: "git add", cwd: cwd.clone(), exit_code: .None, stderr: "No randomness for a scratch index." },
+    }
+    let scratch = std.path.join(found.common, "t3-checkpoint-index-$id")
+    defer drop_scratch(scratch)
+    let env: Vec<str> = ["GIT_INDEX_FILE=$scratch"]
+    for one in IDENTITY { env.push(one.clone()) }
+    let sparse = asked(cwd, ["config", "--bool", "core.sparseCheckout"]) == Option<str>.Some("true")
+    if found.head is .Some(head) { start_index(cwd, found, head, scratch, env, sparse)? }
+    stage_all(cwd, exclusions(cwd, exclude), env, sparse)?
+    let tree = git_in(cwd, command_of(INDEX, command_of(DURABLE, ["write-tree"])), env)?
+    let commit: Vec<str> = ["commit-tree", tree]
+    if found.head is .Some(head) { commit.push("-p"); commit.push(head.clone()) }
+    commit.push("-m")
+    commit.push("t3 checkpoint ref=$reference")
+    let to = git_in(cwd, command_of(DURABLE, commit), env)?
+    // Read before the write: a capture may be compared with the ref it replaces.
+    let from = if previous is .Some(before) { commit_of(cwd, before) ?? Option<str>.None } else { Option<str>.None }
+    let _ = git(cwd, command_of(DURABLE, ["update-ref", reference.clone(), to.clone()]))?
+    if from is .Some(from) { .Some(CheckpointRange { from: from.clone(), to }) } else { .None }
+}
+
+/// Another git may hold a ref's lock, or a file may go while it is read: worth asking again.
+fn is_passing(error: GitError) -> bool {
+    let words = error.stderr
+    (words.contains("nable to create") && words.contains(".lock") && words.contains("File exists")) || words == LOCKED
+        || (words.contains("No such file or directory") && (words.contains("unable to stat") || words.contains("lstat(") || words.contains("error: open(")))
+}
+
+fn capture(cwd: str, reference: str, previous: Option<str>, exclude: Vec<str>) -> Option<CheckpointRange> needs { Command, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { GitError } {
+    loop (tried: u64 = 1) {
+        let error = try { return capture_once(cwd, reference, previous, exclude)? } catch { error => error }
+        if tried == 3 || !is_passing(error) { fail error }
+        std.sys.Clock.sleep(std.time.millis(75))
+        continue(tried + 1)
+    }
+}
+
+/// Puts the folder's files back as the ref has them, and takes away those it does not know.
+/// Ignored files stay. Nothing is left staged.
+fn restore(cwd: str, reference: str) -> bool needs { Command, std.sys.Fs } fails { GitError } {
+    let .Some(commit) = commit_of(cwd, reference)? else { return false }
+    let tracked = ask(cwd, ["ls-files", "--cached", "--with-tree=$commit", "-z", "--", "."], [], 1)
+    if !tracked.ok() && !tracked.cut { fail tracked.error() }
+    if tracked.out.len() > 0 || tracked.cut {
+        let sparse = asked(cwd, ["config", "--bool", "core.sparseCheckout"]) == Option<str>.Some("true")
+        let args: Vec<str> = ["restore", "--source", commit, "--worktree", "--staged"]
+        if !sparse { args.push("--ignore-skip-worktree-bits") }
+        args.push("--")
+        args.push(".")
+        let _ = git(cwd, args)?
+        keep_folder(cwd)?
+        // Where case is ignored, taking `components/a` away can take the `Components/a` just written.
+        let missing = ask(cwd, ["ls-files", "--deleted", "-z", "--", "."], [], OUTPUT_BYTES)
+        if missing.out.len() > 0 { let _ = git(cwd, args)? }
+    }
+    let cleaned = try { clean(cwd)?; Option<GitError>.None } catch { error => Option<GitError>.Some(error) }
+    keep_folder(cwd)?
+    let _ = git(cwd, ["reset", "--quiet", "--", "."])?
+    if cleaned is .Some(error) { fail error.clone() }
+    true
+}
+
+/// Restoring away the last file of a folder inside the repository removes the folder too.
+fn keep_folder(cwd: str) needs { std.sys.Fs } fails { GitError } {
+    try { std.sys.Fs.make_dir_all(cwd)? } catch {
+        _ => fail GitError { command: "git restore", cwd: cwd.clone(), exit_code: .Some(0), stderr: "Could not recreate the checkpoint workspace." },
+    }
+}
+
+/// Taking a new .gitignore away shows the files it hid, so it looks again until nothing is left.
+fn clean(cwd: str) needs { Command, std.sys.Fs } fails { GitError } {
+    for _ in 0..4 {
+        keep_folder(cwd)?
+        let left = git(cwd, ["clean", "-fd", "--", "."])?
+        if left.is_empty() { return }
+    }
+    if !git(cwd, ["clean", "-dn", "--", "."])?.is_empty() {
+        fail GitError { command: "git clean", cwd: cwd.clone(), exit_code: .Some(0), stderr: "Could not clean the checkpoint workspace: untracked files remain." }
+    }
+}
+
+fn delete_refs(cwd: str, references: Vec<str>) needs { Command } fails { GitError } {
+    if references.is_empty() { return }
+    let input = ""
+    let seen: Set<str> = Set.new()
+    for one in references { if seen.insert(one.clone()) { input.push("delete $one\0\0") } }
+    if Command.run(Ask { cwd: cwd.clone(), args: command_of(OURS, ["update-ref", "--stdin", "-z"]), input }).ok() { return }
+    // One that is locked or misnamed stops the whole batch; the rest still go.
+    for one in references { let _ = asked(cwd, ["update-ref", "-d", one.clone()]) }
+    // Gone with its repository is gone.
+    if asked(cwd, ["rev-parse", "--git-dir"]).is_none() { return }
+    for one in references {
+        if commit_of(cwd, one)?.is_some() {
+            fail GitError { command: "git update-ref -d $one", cwd: cwd.clone(), exit_code: .Some(1), stderr: "Could not delete $one." }
+        }
+    }
+}
+
+fn compared(cwd: str, from: str, to: str, how: [str], paths: [str], limit: u64) -> Ran needs { Command } {
+    let args: Vec<str> = ["-c", "core.quotePath=false", "-c", "diff.relative=false", "-c", "diff.suppressBlankEmpty=false", "diff"]
+    for one in how { args.push(one.clone()) }
+    for one in ["--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "$from^{commit}", "$to^{commit}", "--"] { args.push(one.clone()) }
+    for one in paths { args.push(":(top,literal)$one") }
+    ask(cwd, args, [], limit)
+}
+
+fn changed_files(cwd: str, from: str, to: str) -> Vec<ChangedFile> needs { Command } fails { GitError } {
+    let ran = compared(cwd, from, to, ["--numstat", "-z"], [], DIFF_BYTES)
+    // A list cut short would tell of fewer files than changed.
+    if ran.cut { fail GitError { command: "git diff --numstat", cwd: cwd.clone(), exit_code: ran.code, stderr: "Too many files changed to list." } }
+    if !ran.ok() { fail ran.error() }
+    let files = numstat(ran.text().split("\0"))
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    files
+}
+
+/// The records of `git diff --numstat -z`: `added⇥removed⇥path`, with dashes for a binary file's
+/// counts. A rename has an empty path there, then its old and its new name as records.
+pub fn numstat(records: Vec<str>) -> Vec<ChangedFile> {
+    let files: Vec<ChangedFile> = []
+    let at: u64 = 0
+    while at < records.len() {
+        let record = records[at].clone()
+        at += 1
+        let one = record.find("\t") catch { _ => continue }
+        let two = record.find_from("\t", one + 1) catch { _ => continue }
+        let additions = std.num.parse_u64(record[..one]) ?? 0
+        let deletions = std.num.parse_u64(record[one + 1..two]) ?? 0
+        if two + 1 < record.len() {
+            files.push(ChangedFile { path: record[two + 1..].clone(), additions, deletions })
+        } else if at + 1 < records.len() {
+            files.push(ChangedFile { path: records[at + 1].clone(), previous_path: .Some(records[at].clone()), additions, deletions })
+            at += 2
+        }
+    }
+    files
+}

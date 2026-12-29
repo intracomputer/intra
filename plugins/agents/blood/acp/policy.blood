@@ -1,0 +1,170 @@
+/// What an agent may do without asking the person. Ported whole from T3 Code's clientPolicy.ts, but for
+/// what it says of the terminals an app runs for its agent: this one runs none.
+namespace acp
+
+pub enum Disposition { Allow, Ask, Deny }
+
+/// The files a tool call changes, each as the agent named it. `Unknown` when any part of the change
+/// could not be read: such a change is never let through for being in the chat's folder.
+@derive(std.Eq)
+enum Changed { Unknown, Files { paths: Vec<str> } }
+
+const MOST_PATHS: u64 = 256
+
+/// A path that means the same file to us as to the agent. One that starts with `~`, has a scheme or a
+/// drive, or uses backslashes may not.
+fn checkable(value: std.json.Value) -> Option<str> {
+    let .Some(path) = value.as_str() else { return .None }
+    if contracts.is_blank(path) || std.bytes.of_str(path).contains(0) { return .None }
+    if is_absolute(path) { return .Some(path) }
+    if path.starts_with("~") || path.contains("\\") || has_scheme(path) { return .None }
+    .Some(path)
+}
+
+fn has_scheme(path: str) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if c == ':' { return i > 0 }
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-')) { return false }
+    }
+    false
+}
+
+fn Changed.add(mut all: Changed, value: std.json.Value) {
+    let found = checkable(value)
+    let known: Vec<str> = match all { .Unknown => return, .Files { paths } => paths.clone() }
+    match found {
+        .None => { all = .Unknown },
+        .Some(path) => { if !known.contains(path) { known.push(path); all = .Files { paths: known } } },
+    }
+}
+
+fn Changed.with(all: Changed, more: Changed) -> Changed {
+    match (all, more) {
+        (.Files { paths: mine }, .Files { paths: others }) => {
+            let whole = mine.clone()
+            for path in others { if !whole.contains(path) { whole.push(path.clone()) } }
+            if whole.len() > MOST_PATHS { .Unknown } else { .Files { paths: whole } }
+        },
+        _ => .Unknown,
+    }
+}
+
+/// The keys of a tool's input that name a file it changes.
+fn changed_keys() -> Vec<str> { ["path", "filePath", "file_path"] }
+
+/// The one reading of what a tool call changes, for a request and for every update of the call it
+/// names: its places, its differences and the paths in its input.
+fn changed_by(call: std.json.Value) -> Changed {
+    let all: Changed = .Files { paths: [] }
+    let places = in_it(call, "locations")
+    if places.is_array() { for place in items_in(call, "locations") { all.add(in_it(place, "path")) } } else if !places.is_null() { return .Unknown }
+    let content = in_it(call, "content")
+    if !content.is_array() && !content.is_null() { return .Unknown }
+    for one in items_in(call, "content") {
+        match text_in(one, "type") ?? "" {
+            "content" | "terminal" => {},
+            "diff" => all.add_diff(one),
+            _ => return .Unknown,
+        }
+    }
+    let input = in_it(call, "rawInput")
+    if input.is_object() { for key in changed_keys() { if !in_it(input, key).is_null() { all.add(in_it(input, key)) } } }
+    match all { .Files { paths } => if paths.len() > MOST_PATHS { .Unknown } else { .Files { paths: paths.clone() } }, .Unknown => .Unknown }
+}
+
+fn Changed.add_diff(mut all: Changed, diff: std.json.Value) {
+    let changes = in_it(diff, "changes")
+    if changes.is_null() { all.add(in_it(diff, "path")); return }
+    if !changes.is_array() { all = .Unknown; return }
+    if !in_it(diff, "path").is_null() { all.add(in_it(diff, "path")) }
+    for change in items_in(diff, "changes") {
+        match text_in(change, "operation") ?? "" {
+            "move" => { all.add(in_it(change, "oldPath")); all.add(in_it(change, "path")) },
+            // A copy only reads what it copies.
+            "add" | "delete" | "modify" | "copy" => all.add(in_it(change, "path")),
+            _ => { all = .Unknown },
+        }
+    }
+}
+
+/// What the chat's sandbox is. `Other`: one this program does not know, which lets nothing through.
+enum Sandbox { Absent, ReadOnly, Workspace { folders: Vec<str> }, Open, Other }
+
+fn sandbox_of(policy: contracts.AdapterRuntimePolicy) -> Sandbox {
+    let .Some(said) = policy.sandbox_policy else { return .Absent }
+    let value = try { std.json.Value.parse(said.text)? } catch { _ => return .Other }
+    let .Some(_) = value.get_view("type") else { return .Absent }
+    match text_in(value, "type") ?? "" {
+        "readOnly" => .ReadOnly,
+        "workspaceWrite" => .Workspace { folders: texts_in(value, "writableRoots") },
+        "dangerFullAccess" | "externalSandbox" => .Open,
+        _ => .Other,
+    }
+}
+
+fn asks_first(policy: contracts.AdapterRuntimePolicy) -> bool {
+    match policy.approval_policy { .Some(said) => said.text.trim() != "\"never\"", .None => policy.runtime_mode == .ApprovalRequired }
+}
+
+fn is_change(kind: str) -> bool { kind == "edit" || kind == "delete" || kind == "move" }
+
+/// What may be done of a kind of tool call: ACP's own word for it, or `other`.
+fn disposition_of(policy: contracts.AdapterRuntimePolicy, kind: str, changed: Changed) -> Disposition needs { std.sys.Fs } {
+    let sandbox = sandbox_of(policy)
+    // Reading never asks.
+    if kind == "read" || kind == "search" || kind == "think" { return if sandbox is .Other { .Deny } else { .Allow } }
+    if asks_first(policy) { return .Ask }
+    match sandbox {
+        .ReadOnly | .Other => .Deny,
+        .Workspace { folders } => if is_change(kind) && stays_within(policy, folders, changed) { .Allow } else { .Deny },
+        .Open => .Allow,
+        .Absent => match policy.runtime_mode {
+            .ApprovalRequired => .Deny,
+            // It covers changes in the chat's own folders; the person decides on the rest.
+            // So with Auto here: an agent with a reviewer of its own is set to it by its driver.
+            .AutoAcceptEdits | .Auto => if policy.approval_policy is .Some(_) || (is_change(kind) && stays_within(policy, [], changed)) { .Allow } else { .Ask },
+            .FullAccess => .Allow,
+        },
+    }
+}
+
+/// Whether a change names a file, and every one is in the chat's folder or another it may write in.
+fn stays_within(policy: contracts.AdapterRuntimePolicy, writable: Vec<str>, changed: Changed) -> bool needs { std.sys.Fs } {
+    let paths = match changed { .Files { paths } => paths.clone(), .Unknown => return false }
+    if paths.is_empty() { return false }
+    let cwd = match policy.cwd { .Some(path) => if is_absolute(path) { path.clone() } else { "" }, .None => "" }
+    let folders: Vec<str> = if cwd.is_empty() { [] } else { [cwd.clone()] }
+    for path in writable { folders.push(path.clone()) }
+    if policy.workspace is .Some(workspace) { for path in workspace.extra_roots { folders.push(path.clone()) } }
+    let roots: Vec<str> = []
+    for path in folders { if placed(path, cwd) is .Some(place) { roots.push(place.clone()) } }
+    for path in paths {
+        let .Some(place) = placed(path, cwd) else { return false }
+        if !roots.any({ root => is_within(place, root) }) { return false }
+    }
+    true
+}
+
+/// The real place of a path as it is written, joined to the chat's folder when it is not whole.
+fn placed(path: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if contracts.is_blank(path) { return .None }
+    if is_absolute(path) { return real_place(path) }
+    if cwd.is_empty() { .None } else { real_place(if cwd.ends_with("/") { "$cwd$path" } else { "$cwd/$path" }) }
+}
+
+/// What may be done of what a permission request asks for.
+pub fn disposition(policy: contracts.AdapterRuntimePolicy, request: std.json.Value) -> Disposition needs { std.sys.Fs } {
+    let call = in_it(request, "toolCall")
+    disposition_of(policy, if asks_for_command(request) { "execute" } else { text_in(call, "kind") ?? "other" }, changed_by(call))
+}
+
+fn asks_for_command(request: std.json.Value) -> bool { text_in(in_it(request, "subject"), "type") == .Some("command") }
+
+/// Leave to use a connected server's tool, asked as a form. None: this form is something else.
+fn server_tool_disposition(policy: contracts.AdapterRuntimePolicy, request: std.json.Value, id: str) -> Option<Disposition> {
+    let tagged = text_in(in_it(request, "_meta"), "codex_approval_kind") == .Some("mcp_tool_call") || id.starts_with("\"mcp_tool_call_approval_")
+    if text_in(request, "mode") != .Some("form") || !tagged { return .None }
+    .Some(if asks_first(policy) { .Ask } else { .Allow })
+}

@@ -1,0 +1,86 @@
+/// The checkout a folder belongs to, and the turns that make writes on one repository run one at a
+/// time. Worktrees share their repository's turn. Reads take none.
+namespace program
+
+shareable service Turns {
+    /// False: somebody has it.
+    fn take(name: str) -> bool;
+    fn leave(name: str);
+}
+
+layer Turns.Kept: Turns {
+    let taken: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer drop_taken(move taken)
+    fn take(name: str) -> bool {
+        taken.with_mutex { mut all =>
+            if all.contains(name) { false } else { all.push(name.clone()); true }
+        }
+    }
+    fn leave(name: str) { taken.with_mutex { mut all => all.retain { one => one != name } } }
+}
+
+fn drop_taken(move taken: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { taken.release_mutex_with { move all => { let _ = all } } }
+
+/// Waits for the turn; the caller gives it back with `defer Turns.leave(name)`.
+fn take_turn(name: str) needs { Turns, git.Caller, std.sys.Clock } fails { intra.Refusal } {
+    while !Turns.take(name) {
+        check_wanted()?
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+struct Repo {
+    root: str,
+    /// Where the asked folder sits under the root, ending in `/`; empty at the root.
+    folder: str,
+    /// This checkout's own git folder: operations in progress live here.
+    git_dir: str,
+    /// The repository's, which its worktrees share.
+    common: str,
+}
+
+fn Repo.operation(repo: Repo) -> Option<str> needs { std.sys.Fs } {
+    for (name, operation) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry_pick"), ("REVERT_HEAD", "revert")] {
+        if is_there(std.path.join(repo.git_dir, name)) { return .Some(operation.clone()) }
+    }
+    .None
+}
+
+fn Repo.linked(repo: Repo) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(repo.git_dir)).ok() is .Some(own) { own != repo.common } else { false }
+}
+
+/// The checkout a linked worktree hangs off.
+fn Repo.main_checkout(repo: Repo) -> Option<str> needs { std.sys.Fs } {
+    if repo.common.ends_with("/.git") && repo.linked() { parent_of(repo.common) } else { .None }
+}
+
+fn folder(cwd: str) -> str needs { std.sys.Fs } fails { intra.Refusal } {
+    if !is_absolute(cwd) { fail intra.bad_input("no_checkout: This chat has no folder to look in") }
+    if !is_folder(cwd) { fail broke("no_checkout: $cwd is not a folder on this device") }
+    cwd.clone()
+}
+
+/// None for a folder with no working tree.
+fn find_repo(cwd: str) -> Option<Repo> needs { Tools } fails { intra.Refusal } {
+    let dir = folder(cwd)?
+    let ran = run(dir, ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--show-prefix"])?
+    if !ran.ok() {
+        if has(ran.all_words(), ["not a git repository", "must be run in a work tree"]) { return .None }
+        fail brief(ran)
+    }
+    let lines = ran.line().lines()
+    if lines.len() < 3 { return .None }
+    let common = joined(dir, lines[2])
+    .Some(Repo {
+        root: lines[0].clone(),
+        folder: lines.get_cloned(3) ?? "",
+        git_dir: lines[1].clone(),
+        common: std.sys.Fs.resolve(common) ?? common,
+    })
+}
+
+fn open_repo(cwd: str) -> Repo needs { Tools } fails { intra.Refusal } {
+    let .Some(repo) = find_repo(cwd)? else { fail broke("not_a_repo: $cwd is not in a git repository") }
+    repo
+}

@@ -1,0 +1,197 @@
+/// The rows of commands, file changes, searches and tool calls.
+namespace codex
+
+fn value_text(value: std.json.Value) -> contracts.Any { contracts.Any { text: value.encode() } }
+
+fn Session.tell_step(mut s: Session, t: u64, item: str, kind: contracts.ExecutionNodeKind, move base: contracts.TurnItemBase, move row: contracts.TurnItemKind, session_scoped: bool) {
+    let node = s.node(t, item, kind, base.status, base.updated_at)
+    s.tell_node(move node)
+    s.tell_item(move base, move row, session_scoped)
+}
+
+fn Session.tell_command(mut s: Session, t: u64, item: std.json.Value, session_scoped: bool) {
+    let id = text_in(item, "id") ?? ""
+    let said = text_in(item, "status") ?? ""
+    let now = s.now.clone()
+    let base = s.base(t, id, item_status(said), now)
+    let output = text_in(item, "aggregatedOutput")
+    if said == "declined" {
+        base.tool_non_execution_kind = .Some("declined")
+        if s.turns[t].denials.remove(id) is .Some(denial) && (output ?? "").is_empty() { output = .Some(denial) }
+    }
+    s.tell_step(t, id, .ToolCall, move base, .CommandExecution(contracts.CommandExecutionItem {
+        input: text_in(item, "command") ?? "", description: .None, output, output_omitted: .None,
+        output_indicates_failure: .None, exit_code: whole_in(item, "exitCode"), monitor: .None, completion_wake: .None,
+    }), session_scoped)
+}
+
+/// A command whose end Codex never told.
+fn Session.end_command(mut s: Session, t: u64, command: RunningCommand, status: contracts.TurnItemStatus, at: str) {
+    let base = s.base(t, command.id, status, at)
+    s.tell_step(t, command.id, .ToolCall, move base, .CommandExecution(contracts.CommandExecutionItem {
+        input: command.command.clone(), description: .None, output: command.output.clone(), output_omitted: .None,
+        output_indicates_failure: .None, exit_code: .None, monitor: .None, completion_wake: .None,
+    }), false)
+}
+
+fn Session.tell_file_change(mut s: Session, t: u64, item: std.json.Value) {
+    let changes = changes_in(item)
+    if changes.is_empty() { return }
+    let id = text_in(item, "id") ?? ""
+    let said = text_in(item, "status") ?? ""
+    let now = s.now.clone()
+    let base = s.base(t, id, item_status(said), now)
+    if said == "declined" { base.tool_non_execution_kind = .Some("declined") }
+    let details: Vec<contracts.FileChangeDetail> = []
+    for change in changes {
+        details.push(contracts.FileChangeDetail {
+            operation: change.kind.clone(),
+            path: (change.moved_to ?? change.path).clone(),
+            old_path: if change.moved_to is .Some(_) { .Some(change.path.clone()) } else { .None },
+            file_type: .None, mime_type: .None,
+        })
+    }
+    s.tell_step(t, id, .ToolCall, move base, .FileChange(contracts.FileChangeItem {
+        file_name: changes[0].path.clone(), additions: .None, deletions: .None, diff_str: .Some(patch_of(changes)),
+        old_str: .None, new_str: .None, operation: .None, changes: .Some(details),
+    }), false)
+}
+
+fn Session.tell_search(mut s: Session, t: u64, item: std.json.Value, status: contracts.TurnItemStatus, at: str) {
+    let id = text_in(item, "id") ?? ""
+    let base = s.base(t, id, status, at)
+    let patterns = search_patterns(item)
+    s.tell_step(t, id, .ToolCall, move base, .WebSearch(contracts.WebSearchItem {
+        patterns: if patterns.is_empty() { .None } else { .Some(patterns) }, results: .None,
+    }), false)
+}
+
+/// What was looked for, each said once: Codex makes `query` from the action, so it often repeats.
+fn search_patterns(item: std.json.Value) -> Vec<str> {
+    let action = in_it(item, "action")
+    let said: Vec<Option<str>> = match text_in(action, "type") ?? "" {
+        "search" => {
+            let all: Vec<Option<str>> = [.Some(q.clone()) for q in texts_in(action, "queries")]
+            all.push(text_in(action, "query"))
+            all
+        },
+        "openPage" => [text_in(action, "url")],
+        "findInPage" => [text_in(action, "pattern"), text_in(action, "url")],
+        _ => [],
+    }
+    said.push(text_in(item, "query"))
+    let distinct: Vec<str> = []
+    for one in said {
+        if one is .Some(text) {
+            let text = text.trim()
+            if !text.is_empty() && !distinct.contains(text) { distinct.push(text) }
+        }
+    }
+    distinct
+}
+
+/// A call of an MCP server's tool, or of one the client itself gave Codex.
+fn Session.tell_tool(mut s: Session, t: u64, item: std.json.Value, ended: Option<contracts.TurnItemStatus>, at: str) {
+    let id = text_in(item, "id") ?? ""
+    let status = match ended {
+        .Some(status) => status,
+        .None => match text_in(item, "status") ?? "" { "inProgress" => contracts.TurnItemStatus.Running, "failed" => contracts.TurnItemStatus.Failed, _ => contracts.TurnItemStatus.Completed },
+    }
+    let base = s.base(t, id, status, at)
+    let shown = shown_tool(item)
+    base.title = shown.title.clone()
+    base.tool_surface = shown.surface
+    base.tool_icon = shown.icon.clone()
+    base.tool_source = shown.source.clone()
+    let app = if status is .Running { Option<contracts.McpApp>.None } else { app_of(item) }
+    let output = if app is .Some(_) { Option.Some(app_output(item)) } else if is_mcp(item) { mcp_output(item) } else { client_tool_output(item) }
+    s.tell_step(t, id, .ToolCall, move base, .DynamicTool(contracts.DynamicToolItem {
+        tool_name: contracts.unless_blank(.Some(tool_name(item))),
+        viewed_image_path: .None,
+        input: value_text(in_it(item, "arguments")),
+        output: match output { .Some(text) => .Some(contracts.Any { text }), .None => .None },
+        output_omitted: .None, app,
+    }), false)
+}
+
+/// A picture the model looked at, shown as a tool call.
+fn Session.tell_viewed_image(mut s: Session, t: u64, item: std.json.Value) {
+    let id = text_in(item, "id") ?? ""
+    let path = contracts.unless_blank(text_in(item, "path"))
+    let now = s.now.clone()
+    let base = s.base(t, id, .Completed, now)
+    let input = Obj {}
+    input.put("path", path ?? "")
+    s.tell_step(t, id, .ToolCall, move base, .DynamicTool(contracts.DynamicToolItem {
+        tool_name: .Some("view_image"), viewed_image_path: path, input: contracts.Any { text: input.done() },
+        output: .None, output_omitted: .None,
+    }), false)
+}
+
+fn is_mcp(item: std.json.Value) -> bool { text_in(item, "type") == .Some("mcpToolCall") }
+
+fn tool_name(item: std.json.Value) -> str {
+    let tool = text_in(item, "tool") ?? ""
+    if is_mcp(item) { return "${text_in(item, "server") ?? ""}.$tool" }
+    match said_in(item, "namespace") { .Some(space) => "$space.${tool.trim()}", .None => tool.trim() }
+}
+
+/// Whether the tool keeps working after the turn that called it.
+fn is_persistent(item: std.json.Value) -> bool { is_true(in_it(item, "arguments"), "persistent") }
+
+fn mcp_output(item: std.json.Value) -> Option<str> {
+    let result = in_it(item, "result")
+    let answered: Option<str> = .None
+    if result.is_object() {
+        let content = in_it(result, "content")
+        let structured = in_it(result, "structuredContent")
+        let bare = structured.is_null() || ((structured.is_object() || structured.is_array()) && structured.len() == 0)
+        answered = .Some(
+            if bare { if content.is_null() { "[]" } else { content.encode() } }
+            // The pictures are only in the content.
+            else if has_image(content) { "{\"content\":${content.encode()},\"structuredContent\":${structured.encode()}}" }
+            else { structured.encode() }
+        )
+    }
+    let error = in_it(item, "error")
+    if !error.is_object() { return answered }
+    let said = Obj {}
+    said.put("error", text_in(error, "message") ?? "")
+    if answered is .Some(result) { said.raw("result", result) }
+    .Some(said.done())
+}
+
+fn has_image(content: std.json.Value) -> bool {
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(block) && text_in(block, "type") == .Some("image") { return true }
+    }
+    false
+}
+
+fn client_tool_output(item: std.json.Value) -> Option<str> {
+    if in_it(item, "contentItems").is_array() {
+        let parts: Vec<str> = []
+        for part in items_in(item, "contentItems") {
+            let url = text_in(part, "imageUrl") ?? ""
+            match image_parts(url) {
+                .Some(image) => {
+                    let one = Obj {}
+                    one.put("type", "image")
+                    one.put("mimeType", image.0)
+                    one.put("data", image.1)
+                    parts.push(one.done())
+                },
+                .None => parts.push(part.encode()),
+            }
+        }
+        return .Some(json_list(parts))
+    }
+    match in_it(item, "success").as_bool() { .Some(ok) => if ok { .None } else { .Some("{\"success\":false}") }, .None => .None }
+}
+
+/// The type and the data of a `data:image/…;base64,…` URL.
+fn image_parts(url: str) -> Option<(str, str)> {
+    if !std.text.ascii_lower_str(url[0..std.num.min(url.len(), 11)].clone()).starts_with("data:image/") { return .None }
+    let cut = url.find(";base64,") catch { _ => return .None }
+    .Some((std.text.ascii_lower_str(url[5..cut].clone()), url[cut + 8..url.len()].clone()))
+}

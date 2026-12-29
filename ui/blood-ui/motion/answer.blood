@@ -1,0 +1,154 @@
+/// How a control answers the pointer: its hover and pressed colours and opacity come in and go over a short
+/// time (`Scene.answer`), and a change on the way starts from what is on screen. The blend is written into the
+/// frame's own styles, so everything after the commit draws a plain colour.
+namespace ui
+
+/// How long a hover and a press take to come and to go, in milliseconds. Zero is at once, the default.
+@derive(Copy, Eq, Show)
+pub struct Answer {
+    pub hover_ms: u32 = 0u32
+    pub press_ms: u32 = 0u32
+    pub ease: ui.motion.Ease = EASED
+    /// The same for the light of a box's `washes`.
+    pub light_ms: u32 = 0u32
+    pub light_ease: ui.motion.Ease = EASED
+}
+
+/// The curve a colour changes along: CSS's `cubic-bezier(0.4, 0, 0.2, 1)`.
+const EASED: ui.motion.Ease = .Bezier { x1: 0.4, y1: 0.0, x2: 0.2, y2: 1.0 }
+
+@budget(max_heap_allocs: 0)
+fn Answer.at_once(a: Answer) -> bool { a.hover_ms == 0u32 && a.press_ms == 0u32 && a.light_ms == 0u32 }
+
+namespace ui.engine
+
+/// More controls than this on their way at once and the rest answer at once.
+const ANSWERS: u64 = 16
+
+/// A value between 0 and 1 that goes to `to` along the curve of `Answer.ease`.
+@derive(Copy)
+struct Eased { from: f32 = 0.0, to: f32 = 0.0, at: u64 = 0u64, over: u64 = 0u64 }
+
+@budget(max_heap_allocs: 0)
+fn Eased.busy(e: Eased, now: u64) -> bool { e.over > 0u64 && now < e.at.saturating_add(e.over) }
+
+@budget(max_heap_allocs: 0)
+fn Eased.value(e: Eased, now: u64, ease: ui.motion.Ease) -> f32 {
+    if !e.busy(now) { return e.to }
+    e.to + (e.from - e.to) * (1.0 - ease.at(now.saturating_sub(e.at).to_f32() / e.over.to_f32()).x)
+}
+
+@budget(max_heap_allocs: 0)
+fn Eased.aim(mut e: Eased, to: f32, ms: u32, now: u64, ease: ui.motion.Ease) {
+    if e.to == to { return }
+    e = Eased { from: e.value(now, ease), to, at: now, over: ms.to_u64() * 1_000_000u64 }
+}
+
+/// One control the pointer has, or lately had.
+@derive(Copy)
+struct Answering { id: ui.Id, node: u64 = 0u64, hover: Eased = Eased {}, press: Eased = Eased {}, light: Eased = Eased {} }
+
+@budget(max_heap_allocs: 0)
+fn Answering.busy(a: Answering, now: u64) -> bool { a.hover.busy(now) || a.press.busy(now) || a.light.busy(now) }
+
+/// Points every control's hover and press at what the pointer does now, and says whether any of them shows.
+@budget(max_heap_allocs: 0)
+fn Tracks.answer(mut t: Tracks, decl: Decl, eph: Ephemera, now: u64) -> bool {
+    if t.pref is .Instant || t.feel.at_once() {
+        t.answers.clear()
+        return false
+    }
+    for id in [eph.hover, eph.press] {
+        if id.is_none() || t.answers.len() >= ANSWERS { continue }
+        if t.answers.any({ a => a.id == id }) { continue }
+        t.answers.push(Answering { id })
+    }
+    // The controls around the one the pointer is on are hovered with it.
+    let under = if decl.find(eph.hover) is .Some(at) { at.to_u64() } else { decl.len() }
+    loop (at: u64 = under) {
+        if at >= decl.len() || decl.parent[at] == ui.NO_NODE { break }
+        let up = decl.parent[at].to_u64()
+        if holds_hover(decl, up, under) && t.answers.len() < ANSWERS && !t.answers.any({ a => a.id == decl.id[up] }) { t.answers.push(Answering { id: decl.id[up] }) }
+        continue(up)
+    }
+    let kept: u64 = 0
+    for i in 0..t.answers.len() {
+        let a = t.answers[i]
+        let .Some(node) = decl.find(a.id) else { continue }
+        a.node = node.to_u64()
+        a.hover.aim(if eph.hover == a.id || holds_hover(decl, a.node, under) { 1.0 } else { 0.0 }, t.feel.hover_ms, now, t.feel.ease)
+        a.light.aim(a.hover.to, t.feel.light_ms, now, t.feel.light_ease)
+        a.press.aim(if eph.press == a.id { 1.0 } else { 0.0 }, t.feel.press_ms, now, t.feel.ease)
+        if !a.busy(now) && a.hover.to == 0.0 && a.press.to == 0.0 { continue }
+        t.answers[kept] = a
+        kept += 1
+    }
+    t.answers.truncate(kept)
+    kept > 0
+}
+
+/// How much of a hover shows on its first frame: what only shows then can be pressed as soon as it is drawn.
+const FIRST_OF_HOVER: f32 = 0.01
+
+/// How hovered, how pressed and how lit the rows `from..end` are, when an answer is about any of them.
+@budget(max_heap_allocs: 0)
+fn Tracks.answered(t: Tracks, from: u64, end: u64, now: u64) -> Option<(f32, f32, f32)> {
+    let (any, hover, press, light): (bool, f32, f32, f32) = (false, 0.0, 0.0, 0.0)
+    for a in t.answers {
+        if a.node < from || a.node >= end { continue }
+        any = true
+        hover += if a.hover.to > 0.0 { std.f32.max(a.hover.value(now, t.feel.ease), FIRST_OF_HOVER) } else { a.hover.value(now, t.feel.ease) }
+        press += a.press.value(now, t.feel.ease)
+        light += a.light.value(now, t.feel.light_ease)
+    }
+    if any { .Some((ui.clamp01(hover), ui.clamp01(press), ui.clamp01(light))) } else { .None }
+}
+
+/// Writes the look at `hover`, `press` and `light` over the resting one, and takes the other states out. A colour with
+/// no resting value keeps its states, which come at once: what it rests on is not known here. So do all of a style
+/// whose `transition` is `.Snap`.
+@budget(max_heap_allocs: 0)
+fn answer_style(mut st: ui.Style, button: bool, hover: f32, press: f32, light: f32) {
+    if st.transition == .Snap { return }
+    if st.washes.len() > 0 { st.washes = st.washes.at_light(light) }
+    let rest = if st.bg is .None && !button { Option.Some(ui.Color.clear()) } else { st.bg }
+    if rest is .Some(c) && (st.hover_bg is .Some(_) || st.pressed_bg is .Some(_)) {
+        st.bg = .Some(blend(c, st.hover_bg, st.pressed_bg, hover, press))
+        st.hover_bg = .None
+        st.pressed_bg = .None
+    }
+    if st.color is .Some(c) && (st.hover_color is .Some(_) || st.pressed_color is .Some(_)) {
+        st.color = .Some(blend(c, st.hover_color, st.pressed_color, hover, press))
+        st.hover_color = .None
+        st.pressed_color = .None
+    }
+    if st.border is .Some(c) && (st.hover_border is .Some(_) || st.pressed_border is .Some(_)) {
+        st.border = .Some(blend(c, st.hover_border, st.pressed_border, hover, press))
+        st.hover_border = .None
+        st.pressed_border = .None
+    }
+    if st.hover_opacity is .Some(_) || st.pressed_opacity is .Some(_) {
+        let over = st.hover_opacity ?? st.opacity
+        let down = st.pressed_opacity ?? over
+        let mid = st.opacity + (over - st.opacity) * hover
+        st.opacity = mid + (down - mid) * press
+        st.hover_opacity = .None
+        st.pressed_opacity = .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blend(rest: ui.Color, hover: Option<ui.Color>, pressed: Option<ui.Color>, h: f32, p: f32) -> ui.Color {
+    let over = hover ?? rest
+    toward(toward(rest, over, h), pressed ?? over, p)
+}
+
+/// A clear colour has no hue of its own: it takes the other's, so that a wash only fades.
+@budget(max_heap_allocs: 0)
+fn toward(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    if t <= 0.0 || a == b { return a }
+    if t >= 1.0 { return b }
+    if a.a <= 0.0 { return b.scale_alpha(t) }
+    if b.a <= 0.0 { return a.scale_alpha(1.0 - t) }
+    ui.Color.mix_srgb(a, b, t)
+}

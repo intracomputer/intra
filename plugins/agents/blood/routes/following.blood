@@ -1,0 +1,79 @@
+/// What every route that keeps telling shares: the wait for what comes next.
+namespace routes
+
+/// How often a quiet watch looks whether its caller still listens.
+const LISTENING_MS: u64 = 5_000
+/// How many events are taken at once. The rows they change are told once each, as they are after
+/// the last, so a reader who was slow is caught up and nothing is held for them meanwhile.
+const TAKEN: u64 = 500
+
+/// What changed how a thread stands after `sequence`, waited for. None: nobody listens any more, or the program stops.
+fn next_events(sequence: u64, out: intra.Stream) -> Option<Vec<contracts.StoredEvent>> needs { contracts.Events, intra.Own, std.sys.Clock } fails { intra.Refusal } {
+    loop {
+        let came = try { contracts.Events.after(.None, sequence, TAKEN)? } catch { error => fail no_store(error) }
+        if !out.alive() { return .None }
+        if !came.is_empty() { return .Some(came) }
+        let timer = std.time.Timer.start()
+        // A wait that ends early with nothing is the store's, closing.
+        if !contracts.Events.wait(.None, sequence, LISTENING_MS) && timer.elapsed_ms() < LISTENING_MS / 2 { return .None }
+    }
+}
+
+/// What commands print is told at most this often, and after much at once less often: T3's
+/// `CommandOutputHub.ts`. What is stored is told at once.
+const PRINTING_MS: u64 = 100
+const PRINTING_MUCH_MS: u64 = 500
+const MUCH: u64 = 16_384
+
+/// When output was last told, and how long the next waits.
+struct Pace { timer: std.time.Timer, gap_ms: u64 }
+
+fn Pace.told(mut pace: Pace, bytes: u64) needs { std.sys.Clock } {
+    pace.timer = std.time.Timer.start()
+    pace.gap_ms = if bytes > MUCH { PRINTING_MUCH_MS } else { PRINTING_MS }
+}
+
+struct News { events: Vec<contracts.StoredEvent>, printed: Option<contracts.Printed> }
+
+/// The same with what the thread's commands print past `mark`.
+fn next_news(thread_id: str, sequence: u64, mark: u64, pace: Pace, out: intra.Stream) -> Option<News> needs { contracts.Events, contracts.CommandOutput, intra.Own, std.sys.Clock } fails { intra.Refusal } {
+    loop {
+        let events = try { contracts.Events.after(.Some(thread_id.clone()), sequence, TAKEN)? } catch { error => fail no_store(error) }
+        if !out.alive() { return .None }
+        let since = pace.timer.elapsed_ms()
+        let printed: Option<contracts.Printed> = .None
+        if since >= pace.gap_ms {
+            let read = contracts.CommandOutput.since(thread_id, mark)
+            if !read.texts.is_empty() { printed = .Some(read) }
+        }
+        if !events.is_empty() || printed.is_some() { return .Some(News { events, printed }) }
+        let timer = std.time.Timer.start()
+        let limit = if since >= pace.gap_ms { LISTENING_MS } else { pace.gap_ms - since }
+        let came = if since >= pace.gap_ms { contracts.Events.wait_printed(thread_id, sequence, mark, limit) } else { contracts.Events.wait(.Some(thread_id.clone()), sequence, limit) }
+        if !came && timer.elapsed_ms() < limit / 2 { return .None }
+    }
+}
+
+fn has_more(thread_id: Option<str>, sequence: u64) -> bool needs { contracts.Events } fails { intra.Refusal } {
+    try { !contracts.Events.after(thread_id, sequence, 1)?.is_empty() } catch { error => fail no_store(error) }
+}
+
+fn latest(thread_id: Option<str>) -> u64 needs { contracts.Events } fails { intra.Refusal } {
+    try { contracts.Events.latest(thread_id)? } catch { error => fail no_store(error) }
+}
+
+/// A map by ids that come from the providers.
+fn by_id<T>() -> std.SecureMap<str, T> needs { std.sys.Random } fails { intra.Refusal } {
+    try { std.SecureMap.new<str, T>()? } catch { std.sys.IoError { .. } => fail broke("The system gave no random bytes.") }
+}
+
+/// The places of a stream's changes: one stored change may show as several, and each takes a place
+/// of its own after the last.
+struct Places { last: u64 }
+
+fn Places.next(mut places: Places, stored: u64) -> u64 {
+    places.last = if stored > places.last { stored } else { places.last + 1 }
+    places.last
+}
+
+fn end_of(events: Vec<contracts.StoredEvent>, start: u64) -> u64 { if events.is_empty() { start } else { events[events.len() - 1].sequence } }

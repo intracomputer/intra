@@ -1,0 +1,261 @@
+namespace core
+
+/// Why a turn's start may run again: nothing was settled.
+struct StartFailed { words: str }
+
+/// The rows a start reads once and writes back.
+struct Starting {
+    thread: contracts.AppThread,
+    run: contracts.Run,
+    attempt: contracts.RunAttempt,
+    root_node: contracts.ExecutionNode,
+    provider_thread: contracts.ProviderThread,
+    message: contracts.ConversationMessage,
+    last_item: u64,
+    has_turns: bool,
+}
+
+/// `provider-turn.start`: opens the session, loads the thread, marks the run running and sends the
+/// prompt. What the provider then does comes through the ingestor. A run stopped meanwhile is left.
+fn start_turn(thread_id: str, run_id: str, will_retry: bool) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, git.Git, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno, StartFailed } {
+    let .Some(at) = read_starting(thread_id, run_id)? else { return }
+    let policy = runtime_policy(at.thread)?
+    let session_id = at.provider_thread.provider_session_id ?? session_id_or_shared(at.run)
+    LiveRuns.hold(session_id)
+    defer { LiveRuns.let_rest(session_id, std.sys.Clock.now()) }
+    let loaded = scope {
+        // The folder is kept while the session opens, so a first turn waits for the longer one only.
+        let baseline = fork { keep_baseline(at) }
+        defer { std.tasks.Task.join_ok(move baseline) }
+        open_and_load(at, policy, will_retry)?
+    }
+    let .Some(ready) = loaded else { return close_if_deleted(at)? }
+    let agent_turns = agent_turns_of(thread_id)?
+    let .Some(live) = mark_running(ready.at, ready.session, ready.thread)? else { return close_if_deleted(at)? }
+    send_prompt(ready.at, live, policy, agent_turns)?
+}
+
+/// `at`: the rows as the load left them.
+struct Loaded { at: Starting, session: contracts.AdapterSession, thread: contracts.ProviderThread }
+
+/// None: the run failed, or was stopped, before the provider had its thread.
+fn open_and_load(at: Starting, policy: contracts.AdapterRuntimePolicy, will_retry: bool) -> Option<Loaded> needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno, StartFailed } {
+    let session_id = at.provider_thread.provider_session_id ?? session_id_or_shared(at.run)
+    let opened = try { Option.Some(open_session(session_id, at.run.model_selection, policy)?) } catch {
+        contracts.AdapterError { driver, fault, cause } => {
+            let needs_sign_in = fault is .OpenSession { requires_sign_in, .. } && requires_sign_in
+            let error = contracts.AdapterError { driver, fault, cause }
+            if Lifetime.is_stopping() || (will_retry && !needs_sign_in) { fail StartFailed { words: error.message() } }
+            fail_starting(at, "provider-session-open-failure", "Provider session failed to open", error)?
+            Option<contracts.AdapterSession>.None
+        },
+    }
+    let .Some(session) = opened else { return .None }
+    if !is_starting(at)? { return .None }
+    let is_copy = is_copy_due(at)
+    if is_copy && !(is_copyable(at) catch { contracts.AdapterError { .. } => true, _ => ? }) {
+        if tell_instead(at, .None)? is .Some(told) { return open_and_load(told, policy, will_retry)? }
+    }
+    let loaded = try { Option.Some(load_thread(at, session_id, policy)?) } catch {
+        contracts.AdapterError { driver, fault, cause } => {
+            if fault is .SessionStopped {
+                // It ended before anybody used it: the next try opens another.
+                let _ = LiveRuns.closed(session_id)
+                if Lifetime.is_stopping() || will_retry { fail StartFailed { words: contracts.AdapterError { driver, fault, cause }.message() } }
+            }
+            if is_copy {
+                let error = contracts.AdapterError { driver: driver.clone(), fault: fault.clone(), cause: cause.clone() }
+                if Lifetime.is_stopping() || will_retry { fail StartFailed { words: error.message() } }
+                // It won't be copied, but it can still go on from what was said.
+                if tell_instead(at, .Some(core_failure(.ProviderError, error).message.clone()))? is .Some(told) { return open_and_load(told, policy, will_retry)? }
+                if !is_starting(at)? { return .None }
+            }
+            let error = contracts.AdapterError { driver: driver.clone(), fault: fault.clone(), cause: cause.clone() }
+            if is_lost(at, error) && start_over(at, session_id, policy)? is .Some(fresh) { return .Some(Loaded { at: fresh.at, session, thread: fresh.thread }) }
+            if !is_starting(at)? { return .None }
+            fail_starting(at, "provider-thread-load-failure", "Provider thread failed to load", contracts.AdapterError { driver, fault, cause })?
+            Option<contracts.ProviderThread>.None
+        },
+        _ => ?,
+    }
+    let .Some(thread) = loaded else { return .None }
+    .Some(Loaded { at: at.clone(), session, thread })
+}
+
+fn session_id_or_shared(run: contracts.Run) -> str { contracts.shared_provider_session_id(run.provider_instance_id) }
+
+/// None: nothing to start, because the run was stopped or its thread deleted.
+fn read_starting(thread_id: str, run_id: str) -> Option<Starting> needs { contracts.Threads } fails { contracts.StoreError } {
+    let r = contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes, .ProviderThreads, .ProviderTurns, .Messages, .TurnItems], contracts.RecordFilter {
+        run_ids: .Some([run_id.clone()]), node_run_id: .Some(run_id.clone()), message_run_ids: .Some([run_id.clone()]), turn_item_run_id: .Some(run_id.clone()),
+    })?
+    let .Some(run) = r.runs.find({ x => x.id == run_id }) else { return .None }
+    if r.thread.deleted_at is .Some(_) || !(run.status is .Starting) { return .None }
+    let .Some(attempt) = r.attempts.find({ x => Option.Some(x.id.clone()) == run.active_attempt_id }) else { return .None }
+    let .Some(root_node) = r.nodes.find({ x => Option.Some(x.id.clone()) == run.root_node_id }) else { return .None }
+    let .Some(provider_thread) = r.provider_threads.find({ x => Option.Some(x.id.clone()) == run.provider_thread_id }) else { return .None }
+    let .Some(message) = r.messages.find({ x => x.id == run.user_message_id }) else { return .None }
+    let last_item: u64 = 0
+    for item in r.turn_items { last_item = std.num.max(last_item, item.base.ordinal) }
+    let has_turns = r.provider_turns.any({ t => t.provider_thread_id == provider_thread.id })
+    .Some(Starting { thread: r.thread, run, attempt, root_node, provider_thread, message, last_item, has_turns })
+}
+
+/// The open session, or a new one. Only one start at a time opens for a thread; two threads that
+/// share a session are kept apart by the driver, which answers the second with the open one.
+fn open_session(session_id: str, selection: contracts.ModelSelection, policy: contracts.AdapterRuntimePolicy) -> contracts.AdapterSession needs { contracts.Adapters, LiveRuns, ThreadLocks } fails { contracts.AdapterError } {
+    ThreadLocks.enter(session_id)
+    defer { ThreadLocks.leave(session_id) }
+    if LiveRuns.session(session_id) is .Some(open) { return open }
+    let opened = contracts.Adapters.open(selection.instance_id, contracts.AdapterOpenSessionInput {
+        provider_session_id: session_id.clone(), model_selection: selection.clone(), runtime_policy: policy.clone(), prompt_suggestions: .None,
+    })?
+    LiveRuns.opened(opened.clone())
+    opened
+}
+
+/// The provider's own thread: made new, taken up where it was, or as the open session has it.
+fn load_thread(at: Starting, session_id: str, policy: contracts.AdapterRuntimePolicy) -> contracts.ProviderThread needs { contracts.Threads, contracts.Adapters, LiveRuns } fails { contracts.AdapterError, contracts.StoreError } {
+    let known = contracts.ProviderThread { provider_session_id: .Some(session_id.clone()), ..at.provider_thread.clone() }
+    if known.native_thread_ref is .Some(_) && LiveRuns.has_loaded(session_id, at.thread.id, load_of(at, known, policy)) { return known }
+    let thread = ask_for_thread(at, session_id, policy)?
+    LiveRuns.loaded(session_id, at.thread.id, load_of(at, thread, policy))
+    thread
+}
+
+fn load_of(at: Starting, thread: contracts.ProviderThread, policy: contracts.AdapterRuntimePolicy) -> str {
+    "${std.json.encode(thread.native_thread_ref)} ${std.json.encode(at.run.model_selection)} ${std.json.encode(policy)}"
+}
+
+fn ask_for_thread(at: Starting, session_id: str, policy: contracts.AdapterRuntimePolicy) -> contracts.ProviderThread needs { contracts.Threads, contracts.Adapters } fails { contracts.AdapterError, contracts.StoreError } {
+    if at.provider_thread.native_thread_ref is .None {
+        if at.provider_thread.forked_from is .Some(from) { return ask_for_fork(at, from, session_id, policy)? }
+        return contracts.call_for_thread(session_id, .EnsureThread { input: contracts.AdapterEnsureThreadInput {
+            thread_id: at.thread.id.clone(), title: .Some(at.thread.title.clone()), model_selection: at.run.model_selection.clone(), runtime_policy: policy.clone(),
+            provider_session_id: .Some(session_id.clone()), existing_provider_thread: .Some(at.provider_thread.clone()), force_new_native_thread: .None,
+        } })?
+    }
+    contracts.call_for_thread(session_id, .ResumeThread { input: contracts.AdapterResumeThreadInput {
+        provider_thread: contracts.ProviderThread { provider_session_id: .Some(session_id.clone()), ..at.provider_thread.clone() },
+        thread_id: .Some(at.thread.id.clone()), model_selection: .Some(at.run.model_selection.clone()), runtime_policy: .Some(policy.clone()),
+        imported_native_session: if at.has_turns { .None } else { .Some(true) }, restart_continuation_run_id: .None,
+    } })?
+}
+
+fn is_starting(at: Starting) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.run(at.run.thread_id, at.run.id)? is .Some(run) && run.status is .Starting && run.active_attempt_id == at.run.active_attempt_id
+}
+
+fn starting_guard(at: Starting) -> contracts.WriteGuard {
+    .RunCurrent { thread_id: at.run.thread_id.clone(), run_id: at.run.id.clone(), attempt_id: at.attempt.id.clone(), status: .Starting, unless_interrupted: false }
+}
+
+/// The run is running from here. None: it was stopped first.
+fn mark_running(at: Starting, session: contracts.AdapterSession, loaded: contracts.ProviderThread) -> Option<LiveRun> needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let now = contracts.now()
+    let session_id = session.provider_session.id
+    let driver = session.provider_session.driver
+    let provider_thread = contracts.ProviderThread {
+        id: at.provider_thread.id.clone(), driver: driver.clone(), provider_instance_id: at.run.provider_instance_id.clone(),
+        provider_session_id: .Some(session_id.clone()), app_thread_id: .Some(at.thread.id.clone()), owner_node_id: at.provider_thread.owner_node_id.clone(),
+        first_run_ordinal: .Some(at.provider_thread.first_run_ordinal ?? at.run.ordinal), last_run_ordinal: .Some(at.run.ordinal),
+        handoff_ids: at.provider_thread.handoff_ids.clone(), forked_from: at.provider_thread.forked_from.clone(),
+        status: .Active, created_at: at.provider_thread.created_at.clone(), updated_at: now.clone(), ..loaded.clone()
+    }
+    let run = contracts.Run { status: .Running, started_at: .Some((at.run.started_at ?? now).clone()), ..at.run.clone() }
+    let native_id: Option<str> = match provider_thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None }
+    let attempt = contracts.RunAttempt {
+        status: .Running, started_at: .Some(now.clone()), native_thread_id: if native_id is .Some(_) { native_id } else { at.attempt.native_thread_id.clone() },
+        started_modes: .Some(contracts.RunAttemptStartedModes { runtime_mode: at.thread.runtime_mode, interaction_mode: at.thread.interaction_mode }), ..at.attempt.clone()
+    }
+    let root_node = contracts.ExecutionNode { status: .Running, started_at: .Some(now.clone()), ..at.root_node.clone() }
+    let plan = Plan.new()
+    let from_driver = About { driver: .Some(driver.clone()), instance_id: .Some(at.run.provider_instance_id.clone()) }
+    // Only this ties the session to the thread; a restart finds what to end by it.
+    let bound = contracts.Threads.records(at.thread.id, [.ProviderSessions], contracts.RecordFilter {})?.provider_sessions
+    if !bound.any({ s => s.id == session_id }) { plan.add(at.thread.id, from_driver, now, .ProviderSessionAttached(session.provider_session.clone()))? }
+    plan.add(at.thread.id, from_driver, now, .ProviderSessionUpdated(session.provider_session.clone()))?
+    plan.add(at.thread.id, from_driver, now, .ProviderThreadUpdated(provider_thread.clone()))?
+    end_fork(at, provider_thread, now, mut plan)?
+    plan.add(at.thread.id, about_run(run), now, .RunUpdated(run.clone()))?
+    plan.add(at.thread.id, about_run(run), now, .RunAttemptUpdated(attempt.clone()))?
+    plan.add(at.thread.id, about_run(run), now, .NodeUpdated(root_node.clone()))?
+    if !contracts.Events.write(contracts.Write { events: plan.events, guards: [starting_guard(at)] })?.committed { return .None }
+    let threads: Set<str> = Set.new()
+    threads.insert(at.thread.id.clone())
+    let provider_threads: Set<str> = Set.new()
+    provider_threads.insert(provider_thread.id.clone())
+    .Some(LiveRun {
+        session_id: session_id.clone(), run, attempt, root_node, scope_id: (at.root_node.checkpoint_scope_id ?? "").clone(), provider_thread, threads, provider_threads,
+        provider_turns: Set.new(), root_turn: .None, turn_seen: false, last_item: at.last_item, ended: false, earlier: [],
+    })
+}
+
+/// A stored message as the provider gets it.
+fn turn_message(m: contracts.ConversationMessage) -> contracts.AdapterTurnMessage {
+    contracts.AdapterTurnMessage {
+        message_id: m.id.clone(), text: if m.from_app is .Some(server) { contracts.app_message(server, m.text) } else { m.text.clone() }, attachments: m.attachments.clone(), created_by: m.created_by, creation_source: m.creation_source,
+        scheduled_task_id: m.scheduled_task_id.clone(), sender_thread_id: m.sender_thread_id.clone(), carried_steer_message_ids: .None,
+    }
+}
+
+/// How far each agent begun under the thread before has come, for a driver that takes one up again.
+fn agent_turns_of(thread_id: str) -> Vec<contracts.AgentTurns> needs { contracts.Threads } fails { contracts.StoreError } {
+    let out: Vec<contracts.AgentTurns> = []
+    let seen: Set<str> = Set.new()
+    for agent in contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter {})?.subagents {
+        if !(agent.origin is .ProviderNative) { continue }
+        let .Some(chat) = agent.child_thread_id else { continue }
+        let .Some(provider_thread_id) = agent.provider_thread_id else { continue }
+        // One sent on has a row for each time, and one chat.
+        if !seen.insert(provider_thread_id.clone()) || contracts.Threads.thread(chat)? is .None { continue }
+        let last: u64 = 0
+        for turn in contracts.Threads.records(chat, [.ProviderTurns], contracts.RecordFilter { provider_turn_thread_ids: .Some([provider_thread_id.clone()]) })?.provider_turns { last = std.num.max(last, turn.ordinal) }
+        if last > 0 { out.push(contracts.AgentTurns { provider_thread_id: provider_thread_id.clone(), last_ordinal: last }) }
+    }
+    out
+}
+
+fn send_prompt(at: Starting, live: LiveRun, policy: contracts.AdapterRuntimePolicy, agent_turns: Vec<contracts.AgentTurns>) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let m = at.message
+    let missed = deliver_handoffs(at, live)?
+    let message = turn_message(m)
+    message.text = with_inline_context(missed.text, message.text)
+    // A name in an app's words calls no skill: only the person's do.
+    let ahead = message.text.len() - if m.from_app is .Some(_) { 0 } else { m.text.len() }
+    let input = contracts.AdapterTurnInput {
+        app_thread: at.thread.clone(), thread_id: at.thread.id.clone(), run_id: at.run.id.clone(), run_ordinal: at.run.ordinal,
+        native_thread_has_turns: .Some(at.has_turns), provider_turn_ordinal: at.run.ordinal, restart_continuation_of_run_id: at.run.restart_continuation_of_run_id.clone(),
+        resume: false, attempt_id: at.attempt.id.clone(), root_node_id: at.root_node.id.clone(), provider_thread: live.provider_thread.clone(),
+        message, inline_context_length: if ahead == 0 { .None } else { .Some(ahead) }, model_selection: at.run.model_selection.clone(), runtime_policy: policy.clone(), app_context: contracts.app_notes(contracts.Threads.apps_said(at.thread.id)?), agent_turns: agent_turns.clone(),
+    }
+    let compacts = m.attachments.is_empty() && std.text.lower(m.text.trim()) == "/compact"
+    LiveRuns.begin(live.clone())
+    try { let _ = contracts.Adapters.call(live.session_id, if compacts { .CompactThread { input } } else { .StartTurn { input } })? } catch {
+        contracts.AdapterError { driver, fault, cause } => {
+            // Its driver may be stopping too; recovery finds the turn open.
+            if Lifetime.is_stopping() { return }
+            // The session may have told the end itself; then this finds the run ended.
+            let failed = fail_live_run(live, contracts.AdapterError { driver, fault, cause }, false)?
+            LiveRuns.let_go(live.attempt.id)
+            if failed { after_run_ended(live.run.thread_id, live.run.id) }
+            return
+        },
+    }
+    // Told only once the prompt was taken, so a refused one tells it again.
+    mark_told(at.run, missed.handoffs, .Inline)?
+}
+
+/// Ends a run whose turn never reached the provider.
+fn fail_starting(at: Starting, signal: str, title: str, error: contracts.AdapterError) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let now = contracts.now()
+    let about = about_run(at.run)
+    let plan = Plan.new()
+    let kind: contracts.TurnItemKind = .Error(contracts.ErrorItem { failure: core_failure(.ProviderError, error), retry: .None })
+    plan.add(at.thread.id, about, now, .TurnItemUpdated(run_item(at.run, contracts.run_signal_turn_item_id(at.run.id, signal), at.last_item + 1, .Failed, .Some(title.clone()), now, kind)))?
+    plan.add(at.thread.id, about, now, .RunUpdated(contracts.Run { status: .Failed, completed_at: .Some(now.clone()), ..at.run.clone() }))?
+    plan.add(at.thread.id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Failed, completed_at: .Some(now.clone()), ..at.attempt.clone() }))?
+    plan.add(at.thread.id, about, now, .NodeUpdated(contracts.ExecutionNode { status: .Failed, completed_at: .Some(now.clone()), ..at.root_node.clone() }))?
+    let written = contracts.Events.write(contracts.Write { events: plan.events, guards: [starting_guard(at)] })?
+    if written.committed { after_run_ended(at.thread.id, at.run.id) }
+}

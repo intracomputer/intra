@@ -1,0 +1,133 @@
+/// What is left of the plan, which `agy usage` tells. Ported from T3 Code's antigravityUsageLimits.
+namespace antigravity
+
+/// The first that has the command.
+const TELLS_LIMITS: str = "1.5.22"
+const LIMITS_MS: i64 = 30_000
+const LONGEST_ANSWER: u64 = 262_144
+const NO_LIMITS: str = "What is left of the Antigravity plan could not be read."
+
+const TOKEN: str = "antigravity-oauth-token"
+
+/// It looks for a sign-in under HOME alone, so it gets a copy in a folder that lasts as long as the
+/// question. The copy is made by the shell: the sign-in never passes through this program.
+const ASK_LIMITS: str = "umask 077; /bin/cp \"$$2\" \"$$3/.gemini/antigravity-cli/\" && exec \"$$1\" --log-file \"$$3/usage.log\" usage --json >\"$$3/out\" 2>\"$$3/err\" </dev/null"
+
+/// The file that holds the sign-in, and how it stands: a new one is another account's, or a newer one.
+@derive(std.Eq)
+struct Token { name: str, stat: std.sys.Stat }
+
+/// A sign-in shared with Google's other tools counts only while its mark is there, and then alone.
+fn token_in(state: str) -> Option<Token> needs { contracts.Environment, std.sys.Fs } {
+    let shares = match std.text.lower((contracts.Environment.var("AGY_UNIFIED_LOGIN") ?? "").trim()) { "" | "1" | "true" | "on" => true, _ => false }
+    let name = if shares && acp.is_there("$state/$TOKEN-unified-session") { "$TOKEN-unified" } else { TOKEN.clone() }
+    let stat = std.sys.Fs.stat("$state/$name") catch { _ => return .None }
+    .Some(Token { name, stat })
+}
+
+/// None: nobody is signed in.
+fn read_limits(home: contracts.Home, program: str, version: str) -> Option<contracts.Any> needs { acp.Connections, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    if !is_from(version, TELLS_LIMITS) { fail no("Antigravity $version can't tell what is left of the plan. The newest from antigravity.google can.") }
+    let state = std.path.join(profile_of(home), STATE_FOLDER)
+    for _ in 0..2 {
+        let .Some(token) = token_in(state) else { return .None }
+        let limits = ask_limits(home, program, token)?
+        // A chat may have renewed the sign-in, or a person changed it, while it was asked.
+        if token_in(state) == .Some(token) { return .Some(limits) }
+    }
+    fail no(NO_LIMITS)
+}
+
+fn ask_limits(home: contracts.Home, program: str, token: Token) -> contracts.Any needs { acp.Connections, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    drop_left_over()
+    let id = contracts.new_id("usage", []) catch { _ => fail no(NO_LIMITS) }
+    let folder = std.path.join(contracts.Folders.scratch(), id.replace(":", "-"))
+    defer drop_scratch(folder)
+    try {
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        std.sys.Fs.make_dir_all("$folder/.gemini/antigravity-cli")?
+        if token.name != TOKEN { std.sys.write_text("$folder/.gemini/antigravity-cli/${token.name}-session", "")? }
+    } catch { std.sys.IoError { .. } => fail no(NO_LIMITS) }
+    let state = std.path.join(profile_of(home), STATE_FOLDER)
+    let start = started_with(profile_of(home), "/bin/sh", ["-c", ASK_LIMITS, "agy", program.clone(), "$state/${token.name}", folder.clone()], folder)
+    start.env = [one.clone() for one in start.env if !["HOME", "GEMINI_HOME", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"].any({ name => one.starts_with("$name=") })]
+    start.env.push("HOME=$folder")
+    start.env.push("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+    let .Some(code) = acp.run_through(start, LIMITS_MS) else { fail no(NO_LIMITS) }
+    if code != 0 {
+        let why = std.text.lower(short_text("$folder/err"))
+        if why.contains("please sign in") { fail no("Sign in to Antigravity again to see what is left of its plan.") }
+        fail no(NO_LIMITS)
+    }
+    let said = std.json.Value.parse(short_text("$folder/out").trim()) catch { _ => fail no(NO_LIMITS) }
+    limits_of(home.id, said, email_in(short_text("$folder/usage.log")), wall_ms())?
+}
+
+/// Copies that a program which was killed left behind. Only one question runs at a time, whatever the account.
+fn drop_left_over() needs { contracts.Folders, std.sys.Fs } {
+    let entries = std.sys.Fs.list(contracts.Folders.scratch()) catch { _ => return }
+    for one in entries { if one.name.starts_with("usage-") { drop_scratch(std.path.join(contracts.Folders.scratch(), one.name)) } }
+}
+
+fn short_text(path: str) -> str needs { std.sys.Fs } {
+    try { if std.sys.Fs.stat(path)?.len > LONGEST_ANSWER { "" } else { std.sys.Fs.read_text(path)? } } catch { _ => "" }
+}
+
+/// Whose they are, which only its log says.
+fn email_in(log: str) -> Option<str> {
+    let mark = "] applyAuthResult: email="
+    for line in log.lines() {
+        if !line.contains("server_oauth.go:") { continue }
+        let at = line.find(mark) catch { _ => continue }
+        let rest = line[at + mark.len()..line.len()].clone()
+        let end = rest.find(", authMethod=") catch { _ => continue }
+        let email = rest[0..end].clone()
+        if email.contains("@") && !email.contains(" ") { return .Some(email) }
+    }
+    .None
+}
+
+struct Window { order: str, json: str }
+
+/// Gemini's windows are the plan's; the other models have some of their own.
+fn limits_of(home_id: str, said: std.json.Value, email: Option<str>, now_ms: i64) -> contracts.Any fails { contracts.ProviderError } {
+    if acp.text_in(said, "status") != .Some("SUCCESS") { fail no(NO_LIMITS) }
+    let windows: Vec<Window> = []
+    for group in acp.items_in(acp.in_it(acp.in_it(said, "command"), "data"), "groups") {
+        let named = acp.said_in(group, "name") ?? ""
+        for bucket in acp.items_in(group, "buckets") {
+            let left = match bucket.get_view("remaining_fraction") { .Some(found) => found.as_f64() ?? { continue }, .None => continue }
+            let id = acp.text_in(bucket, "id") ?? ""
+            let family = family_of(named, id)
+            let gemini = std.text.lower(family) == "gemini"
+            let span = match acp.text_in(bucket, "window") ?? "" { "5h" => "session", "weekly" => "weekly", _ => "" }
+            let label = if span.is_empty() { "$family ${acp.said_in(bucket, "name") ?? "quota"}" } else if !gemini { "$family $span" } else if span == "weekly" { "Weekly" } else { "Session" }
+            let order = "${if gemini { "0" } else { "1" }} $family ${if span.is_empty() { "z" } else { span }} $id"
+            let o = acp.Obj {}
+            o.put("label", label)
+            o.raw("usedFraction", "${std.num.clamp(1.0 - left, 0.0, 1.0)}")
+            o.raw("resetsAt", match reset_of(acp.text_in(bucket, "reset_time") ?? "") { .Some(at) => std.json.encode(at), .None => "null" })
+            windows.push(Window { order, json: o.done() })
+        }
+    }
+    if windows.is_empty() { fail no("Antigravity did not say what is left of its plan.") }
+    windows.sort_by { a, b => std.text.cmp(a.order, b.order) }
+    let whole = acp.Obj {}
+    whole.put("id", home_id)
+    whole.raw("active", "true")
+    whole.raw("usage", acp.json_list([one.json.clone() for one in windows]))
+    whole.raw("usageFetchedAt", "$now_ms")
+    whole.put_some("email", email)
+    contracts.Any { text: whole.done() }
+}
+
+fn family_of(named: str, id: str) -> str {
+    match std.text.lower(named) { "gemini models" | "claude and gpt models" => return named[0..named.len() - 7].clone(), "" => {}, _ => return named.clone() }
+    if id.starts_with("gemini-") { "Gemini" } else if id.starts_with("3p-") { "Claude and GPT" } else { NAME.clone() }
+}
+
+/// 1970 stands for a window that has not begun.
+fn reset_of(said: str) -> Option<str> {
+    let at = std.time.parse_rfc3339(said) catch { _ => return .None }
+    if at.ns > 0 { .Some(contracts.stored_time(at)) } else { .None }
+}

@@ -1,0 +1,152 @@
+/// files.write: replaces a file in one rename, only if it still holds what the caller read. A file with other names
+/// (hard links) is written where it lies, so that they all go on being one file.
+namespace program
+
+/// The Mac's own copy of what a file carries beside its bytes.
+pub shareable extern service Carried {
+    priv fn copy(from: i32, to: i32, state: u64, what: u32) -> i32 = "fcopyfile";
+}
+/// Who may do what beyond its mode (COPYFILE_ACL), and its extended attributes (COPYFILE_XATTR).
+priv const CARRIED: u32 = 5
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Write {
+    path: str,
+    text: str,
+    expected_content_hash: str = "",
+    expected_checkout_id: str = "",
+    encoding: str = "utf8",
+    line_ending: str = "lf",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Conflict {
+    status: str = "conflict",
+    reason: str,
+    @std.Json(omit_empty: true)
+    current_content_hash: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    current_modified_at: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Written {
+    path: str,
+    content_hash: str,
+    size: u64,
+    modified_at: str,
+}
+
+@derive(std.Json)
+priv struct Saved {
+    status: str = "written",
+    file: Written,
+}
+
+priv fn encoded(input: Write) -> std.bytes.Bytes fails { intra.Refusal } {
+    if input.text.contains("\0") || input.text.contains("\r") {
+        fail intra.bad_input("text must use LF line endings and no NUL bytes")
+    }
+    let bytes = std.bytes.Bytes.new()
+    if input.encoding == "utf8Bom" { bytes.push_bytes(BOM) }
+    bytes.push_str(if input.line_ending == "crlf" { input.text.replace("\n", "\r\n") } else { input.text.clone() })
+    if bytes.len() > EDITABLE_BYTES { fail intra.bad_input("the file is larger than the 1 MB a save takes") }
+    bytes
+}
+
+/// The file as it is now, or the conflict that says why it can no longer take this save.
+priv fn still(root: str, path: str, expected: str) -> Result<std.sys.Stat, Conflict> needs { std.sys.Fs } fails { intra.Refusal } {
+    let stat = try { reach_file(root, path)? } catch {
+        blocked => match blocked {
+            .Missing => return .Err(Conflict { reason: "deleted" }),
+            .Link => return .Err(Conflict { reason: "replaced" }),
+            .Broken(message) => fail broken(message),
+            _ => return .Err(Conflict { reason: "notRegularFile" }),
+        },
+    }
+    if is_read_only(stat) { fail intra.bad_input("this file is read-only") }
+    if stat.len > EDITABLE_BYTES { return .Err(Conflict { reason: "changed" }) }
+    let bytes = try { bytes_at(under(root, path), EDITABLE_BYTES + 1)? } catch { e => fail broken(why(e)) }
+    let hash = content_hash(bytes.view_of())
+    if hash != expected {
+        return .Err(Conflict { reason: "changed", current_content_hash: .Some(hash), current_modified_at: .Some(modified(stat)) })
+    }
+    let body = body_of(bytes.view_of())
+    if has_nul(bytes.view_of()) || body.is_none() || line_ending(body ?? "") == "mixed" {
+        fail intra.bad_input("this file cannot be saved as text")
+    }
+    .Ok(stat)
+}
+
+/// The new bytes in a file of their own, on disk, with the permissions and the attributes of the one they replace. A disk
+/// that keeps no attributes has none to lose.
+priv fn stage(old: str, temp: str, bytes: [u8], mode: u16) needs { std.sys.Fs, std.os.Libc, Carried } fails { intra.Refusal } {
+    try {
+        let file = std.sys.Fs.open(temp, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.os.fchmod(file.borrow().raw_fd(), mode.to_u32() & 0xfff)?
+        std.sys.Fs.write_all(file, bytes)?
+        let from = std.sys.Fs.open(old, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move from)
+        let _ = Carried.copy(from.borrow().raw_fd(), file.borrow().raw_fd(), 0, CARRIED)
+        std.sys.Fs.sync(file, .Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail broken(kind.message()),
+        std.os.Errno { code } => fail broken(std.sys.io_of(code, temp).kind.message()),
+    }
+}
+
+/// The bytes in the file itself, under all its names.
+priv fn write_in_place(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.truncate(file, bytes.len)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+priv fn has_other_names(path: str) -> bool needs { std.os.Libc } {
+    let stat = std.os.lstat(path) catch { _ => return false }
+    std.sys.stat_nlink(stat) > 1
+}
+
+/// Stages the bytes, looks at the file once more and puts them in its place.
+priv fn swap(root: str, path: str, temp: str, input: Write, bytes: [u8], mode: u16) -> Option<Conflict> needs { std.sys.Fs, std.os.Libc, Carried } fails { intra.Refusal } {
+    let whole = under(root, path)
+    stage(whole, temp, bytes, mode)?
+    if still(root, path, input.expected_content_hash)? is .Err(conflict) { return .Some(conflict.clone()) }
+    if has_other_names(whole) {
+        try { write_in_place(whole, bytes)? } catch { e => fail broken(why(e)) }
+        let _ = try std.sys.Fs.remove(temp)
+        return .None
+    }
+    try { std.sys.Fs.rename(temp, whole)? } catch { e => fail broken(why(e)) }
+    .None
+}
+
+pub fn write_file(workspace: Workspace, call: intra.Call) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc, Carried } fails { intra.Refusal } {
+    let input = intra.input<Write>(call)?
+    let bytes = encoded(input)?
+    if input.expected_content_hash.is_empty() { fail intra.bad_input("expectedContentHash must not be empty") }
+    if input.expected_checkout_id != workspace.checkout {
+        fail intra.bad_input("the thread's folder changed since this file was opened; open it again")
+    }
+    let root = workspace.root
+    let path = input.path
+    check_entry(path)?
+    let before = match still(root, path, input.expected_content_hash)? {
+        .Ok(stat) => stat,
+        .Err(conflict) => return std.json.encode(conflict),
+    }
+    let folder = under(root, parent_of(path))
+    let temp = "$folder/${temp_name()}"
+    let swapped = try swap(root, path, temp, input, bytes.view_of(), before.mode)
+    if !(swapped is .Ok(.None)) { let _ = try std.sys.Fs.remove(temp) }
+    if swapped? is .Some(conflict) { return std.json.encode(conflict) }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))
+    let after = try { reach_file(root, path)? } catch { blocked => fail blocked.refusal() }
+    std.json.encode(Saved { file: Written { path: path.clone(), content_hash: content_hash(bytes.view_of()), size: after.len, modified_at: modified(after) } })
+}

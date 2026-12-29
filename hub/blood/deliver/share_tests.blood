@@ -1,0 +1,87 @@
+namespace deliver
+
+/// Writes a bundle's list as its build does: "<digest>  <path>" for each.
+priv fn list_in(dir: str, lines: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for (path, sum) in lines { text.push("$sum  $path\n") }
+    std.sys.Fs.write("$dir/$FILES", std.compress.gzip.compress(std.bytes.of_str(text)))?
+}
+priv fn put(path: str, text: str, mode: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.write_text(path, text)?
+    let _ = try std.sys.run_bytes(std.sys.Command { program: "/bin/chmod", args: [mode.clone(), path.clone()], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 10_000_000_000 }, 1000)
+}
+priv fn inode(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.inode }
+
+test "a version takes what it holds unchanged from the one before, and keeps its own of the rest" {
+    provide { std.sys.Host, Links } {
+        let made = std.r#test.TempDir.with_prefix("share")?
+        defer std.r#test.TempDir.close(move made)?
+        let root = std.sys.Fs.resolve(made.path())?
+        let (a, b) = ("$root/a", "$root/b")
+        for (dir, page) in [(a.clone(), "A"), (b.clone(), "B")] {
+            put("$dir/plugins/studio/plugin.json", "{}", "644")?
+            put("$dir/plugins/studio/page.html", page, "644")?
+            put("$dir/plugins/theme/deep/page.html", "T", "644")?
+        }
+        put("$a/plugins/theme/lib.js", "same", "644")?
+        put("$b/plugins/studio/lib.js", "same", "644")?
+        list_in(a, [("plugins/studio/plugin.json", "1"), ("plugins/studio/page.html", "a"), ("plugins/theme/deep/page.html", "t"), ("plugins/theme/lib.js", "s")])?
+        list_in(b, [("plugins/studio/plugin.json", "1"), ("plugins/studio/page.html", "b"), ("plugins/theme/deep/page.html", "t"), ("plugins/studio/lib.js", "s")])?
+        let folder = inode("$b/plugins/theme/deep")?
+        let new = share(a, b)?
+        assert new.files == 1 && new.bytes == 1
+        assert inode("$b/plugins/theme/deep")? != folder
+        assert inode("$b/plugins/studio/plugin.json")? == inode("$a/plugins/studio/plugin.json")?
+        assert inode("$b/plugins/studio/lib.js")? == inode("$a/plugins/theme/lib.js")?
+        assert std.sys.Fs.read_text("$b/plugins/studio/page.html")? == "B" && std.sys.Fs.read_text("$b/plugins/theme/deep/page.html")? == "T"
+        assert std.sys.Fs.list("$b/plugins")?.len() == 2 && std.sys.Fs.list("$b/plugins/theme")?.len() == 1
+    }
+}
+
+test "what can run is shared only when its bytes are the same, whatever the lists say" {
+    provide { std.sys.Host, Links } {
+        for same in [false, true] {
+            let made = std.r#test.TempDir.with_prefix("share")?
+            defer std.r#test.TempDir.close(move made)?
+            let root = std.sys.Fs.resolve(made.path())?
+            let (a, b) = ("$root/a", "$root/b")
+            for (dir, text) in [(a.clone(), "old"), (b.clone(), if same { "old" } else { "new" })] {
+                put("$dir/hub", "$text hub", "755")?
+                // No exec bit: its first bytes say what it is.
+                put("$dir/lib.node", "\u{0}", "644")?
+                std.sys.Fs.write("$dir/lib.node", [0xcf, 0xfa, 0xed, 0xfe, text.byte(0)])?
+                put("$dir/plugins/p/run", "$text run", "755")?
+                put("$dir/plugins/p/data.txt", "data", "644")?
+                list_in(dir, [("hub", "a"), ("lib.node", "c"), ("plugins/p/run", "b"), ("plugins/p/data.txt", "d")])?
+            }
+            let _ = share(a, b)?
+            assert (inode("$a/hub")? == inode("$b/hub")?) == same && (inode("$a/lib.node")? == inode("$b/lib.node")?) == same
+            let word = if same { "old" } else { "new" }
+            assert std.sys.Fs.read_text("$b/hub")? == "$word hub" && std.sys.Fs.read_text("$b/plugins/p/run")? == "$word run"
+        }
+    }
+}
+
+test "a list never reaches outside its bundle" {
+    provide { std.sys.Host, Links } {
+        let made = std.r#test.TempDir.with_prefix("share")?
+        defer std.r#test.TempDir.close(move made)?
+        let root = std.sys.Fs.resolve(made.path())?
+        let (a, b) = ("$root/a", "$root/b")
+        put("$root/his/file", "his", "644")?
+        put("$a/linked/file", "theirs", "644")?
+        put("$a/x", "x", "644")?
+        put("$root/file", "his", "644")?
+        put("$b/x", "x", "644")?
+        link_soft("$root/his", "$b/linked")?
+        let lines: Vec<(str, str)> = [("linked/file", "l"), ("../file", "l"), ("./linked/../linked/file", "l"), ("$root/file", "l"), ("x", "x")]
+        for dir in [a.clone(), b.clone()] { list_in(dir, lines.clone())? }
+        let _ = share(a, b)?
+        assert std.sys.Fs.read_text("$root/his/file")? == "his" && std.sys.Fs.read_text("$root/file")? == "his"
+        assert inode("$b/x")? == inode("$a/x")?
+        // One that can't be read lists nothing.
+        std.sys.write_text("$b/$FILES", "x  x\n")?
+        assert share(a, b)?.files == 0
+    }
+}

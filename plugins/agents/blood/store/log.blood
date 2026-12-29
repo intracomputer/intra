@@ -1,0 +1,140 @@
+/// The event log: `orchestration_events`, appended to and read by sequence.
+namespace store
+
+/// Appends one event as the next of its thread's stream and answers its sequence.
+///
+/// A subagent's prompt can be long and comes again with each of its progress events. Only the first
+/// one keeps it; later ones hold '' and the sequence of that one. `prompt_anchors` (a table of this
+/// connection only) remembers which that is.
+priv fn append(db: native.Db, event: contracts.DomainEvent, payload: str, command_id: Option<str>) -> u64 needs { native.Sqlite } fails { Broken } {
+    let base = event.base
+    let kind = event.event.name()
+    let anchor_key = prompt_key(event)
+    let anchor: native.Sql = match anchor_key { .Some(key) => .Int(number(db, "SELECT sequence FROM temp.prompt_anchors WHERE key = ?", [text(key)])?), .None => .Null }
+    let rows = ask(db, r"INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          command_id, causation_event_id, correlation_id, actor_kind, payload_json,
+          metadata_json, application_event_version
+        )
+        SELECT ?1, 'thread', ?2,
+          COALESCE((SELECT MAX(stream_version) + 1 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?2), 0),
+          ?3, ?4, ?5, NULL, ?5, ?6,
+          CASE WHEN ?9 IS NOT NULL AND EXISTS (
+            SELECT 1 FROM orchestration_events
+            WHERE sequence = ?9 AND aggregate_kind = 'thread' AND stream_id = ?2
+              AND json_type(payload_json, '$.promptSequence') IS NULL
+              AND json_extract(payload_json, '$.prompt') = COALESCE(json_extract(?8, '$.prompt'), '')
+          ) THEN json_set(?8, '$.prompt', '', '$.promptSequence', CAST(?9 AS INTEGER)) ELSE ?8 END,
+          ?7, 2
+        RETURNING sequence, json_type(payload_json, '$.promptSequence') IS NULL", [
+        text(base.id), text(base.thread_id), text(kind), text(base.occurred_at), maybe(command_id),
+        text(if base.raw_event_id.is_none() { "server" } else { "provider" }), text(metadata(base)), text(payload), anchor,
+    ])?
+    let sequence = int_of(rows[0][0])
+    if anchor_key is .Some(key) && int_of(rows[0][1]) == 1 {
+        tell(db, "INSERT OR REPLACE INTO temp.prompt_anchors (key, sequence) VALUES (?, ?)", [text(key), .Int(sequence)])?
+    }
+    sequence.to_u64()
+}
+
+priv fn prompt_key(event: contracts.DomainEvent) -> Option<str> {
+    let id = match event.event {
+        .SubagentUpdated(subagent) => subagent.id.clone(),
+        .TurnItemUpdated(item) => if item.kind is .Subagent(_) { item.base.id.clone() } else { return .None },
+        _ => return .None,
+    }
+    .Some("${event.base.thread_id}:${event.event.name()}:$id")
+}
+
+/// What an event carries beside its columns.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Metadata {
+    @std.Json(omit_empty: true)
+    run_id: Option<str>,
+    @std.Json(omit_empty: true)
+    node_id: Option<str>,
+    @std.Json(omit_empty: true)
+    driver: Option<str>,
+    @std.Json(omit_empty: true)
+    provider_instance_id: Option<str>,
+    @std.Json(omit_empty: true)
+    raw_event_id: Option<str>,
+    @std.Json(omit_empty: true)
+    cleanup: Option<bool>,
+}
+
+priv fn metadata(base: contracts.DomainEventBase) -> str {
+    std.json.encode(Metadata {
+        run_id: base.run_id.clone(), node_id: base.node_id.clone(), driver: base.driver.clone(),
+        provider_instance_id: base.provider_instance_id.clone(), raw_event_id: base.raw_event_id.clone(), cleanup: base.cleanup,
+    })
+}
+
+/// A thread's events. The prompt a later one left out is put back.
+priv const STORED: str = r"SELECT sequence, event_id, command_id, stream_id, event_type, occurred_at,
+      CASE WHEN event_type IN ('subagent.updated', 'turn-item.updated') AND json_type(payload_json, '$.promptSequence') = 'integer'
+        THEN json_set(json_remove(payload_json, '$.promptSequence'), '$.prompt',
+          (SELECT json_extract(anchor.payload_json, '$.prompt') FROM orchestration_events AS anchor
+           WHERE anchor.sequence = json_extract(orchestration_events.payload_json, '$.promptSequence')))
+        ELSE payload_json END, metadata_json
+    FROM orchestration_events "
+
+priv fn events_after(db: native.Db, thread_id: Option<str>, sequence: u64, limit: u64) -> Vec<contracts.StoredEvent> needs { native.Sqlite } fails { Broken } {
+    let most: native.Sql = .Int(std.num.min(limit, 9007199254740991).to_i64())
+    // `+ 0`: SQLite looks at a bare bound LIMIT to plan, and reads the words again at every call.
+    let agents = "application_event_version = 2 AND aggregate_kind = 'thread'"
+    stored(match thread_id {
+        .Some(id) => ask(db, "${STORED}WHERE sequence > ? AND $agents AND stream_id = ? ORDER BY sequence LIMIT ? + 0", [count(sequence), text(id), most])?,
+        .None => ask(db, "${STORED}WHERE sequence > ? AND $STANDING ORDER BY sequence LIMIT ? + 0", [count(sequence), most])?,
+    })?
+}
+
+/// Whether `events_after` would answer something.
+priv fn has_after(db: native.Db, thread_id: Option<str>, sequence: u64) -> bool needs { native.Sqlite } fails { Broken } {
+    match thread_id {
+        .Some(_) => latest_sequence(db, thread_id)? > sequence,
+        .None => number(db, "SELECT EXISTS(SELECT 1 FROM orchestration_events WHERE sequence > ? AND $STANDING)", [count(sequence)])? > 0,
+    }
+}
+
+/// The events of any thread that may change how it stands in a list.
+priv const STANDING: str = "application_event_version = 2 AND aggregate_kind = 'thread' AND event_type NOT IN (${contracts.OF_A_REPLY})"
+
+priv fn events_of_command(db: native.Db, command_id: str) -> Vec<contracts.StoredEvent> needs { native.Sqlite } fails { Broken } {
+    // Otherwise the sequence's own index wins and this reads the whole log.
+    stored(ask(db, "${STORED}INDEXED BY idx_orch_events_command_id WHERE command_id = ? AND application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence", [text(command_id)])?)?
+}
+
+priv fn stored(rows: Vec<Vec<native.Sql>>) -> Vec<contracts.StoredEvent> fails { Broken } {
+    let out: Vec<contracts.StoredEvent> = []
+    for row in rows {
+        let base = decoded<Metadata>(text_of(row[7]) ?? "{}")?
+        let kind = text_of(row[4]) ?? ""
+        let event = try { contracts.DomainEventKind.read(kind, text_of(row[6]) ?? "")? } catch {
+            std.json.Bad { at, expected, .. } => fail Broken { cause: "event ${int_of(row[0])} ($kind) doesn't read: expected $expected at $at" },
+        }
+        out.push(contracts.StoredEvent {
+            sequence: int_of(row[0]).to_u64(),
+            command_id: text_of(row[2]),
+            event: contracts.DomainEvent {
+                base: contracts.DomainEventBase {
+                    id: text_of(row[1]) ?? "", thread_id: text_of(row[3]) ?? "", run_id: base.run_id.clone(), node_id: base.node_id.clone(),
+                    driver: base.driver.clone(), provider_instance_id: base.provider_instance_id.clone(), raw_event_id: base.raw_event_id.clone(),
+                    cleanup: base.cleanup, occurred_at: text_of(row[5]) ?? "",
+                },
+                event: move event,
+            },
+        })
+    }
+    out
+}
+
+priv fn latest_sequence(db: native.Db, thread_id: Option<str>) -> u64 needs { native.Sqlite } fails { Broken } {
+    // Each names its index: the planner can pick one that reads every event.
+    let found = match thread_id {
+        .Some(id) => number(db, "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?", [text(id)])?,
+        .None => number(db, "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread'", [])?,
+    }
+    found.to_u64()
+}

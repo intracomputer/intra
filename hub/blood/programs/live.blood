@@ -1,0 +1,338 @@
+/// The programs of the plug-ins the hub serves, and those that attach themselves, such as the shell. A program starts on
+/// its first call and again when it dies, and stops after a while without calls. `run` is its own work.
+namespace programs
+
+/// Asks a program one thing, before it serves. The door's, which holds every connection.
+pub shareable service Ask { fn ask(at: Address, message: str, within_ns: u64) -> Asked; }
+/// `Unreachable`: it doesn't listen yet, or went away before it answered.
+pub enum Asked { Answer { text: str }, Unreachable, Late }
+
+/// One program as `perf.programs` tells it.
+pub struct Stat {
+    pub plugin: str,
+    pub attached: bool,
+    pub up: bool,
+    pub pid: i32,
+    pub restarts: u64,
+    pub cold_ns: u64,
+    pub cpu_ns: u64,
+    pub memory: u64,
+    pub refused: Vec<str>,
+}
+
+/// What a run needs to know.
+pub struct Starting { spec: Spec, at: Address }
+
+pub shareable service Programs {
+    /// Serves a plug-in's program from now on.
+    fn serve(spec: Spec);
+    /// Stops the plug-in's program and waits until it is gone.
+    fn remove(plugin: str);
+    /// Turns the plug-in's program off, whatever it does now, or lets the next call start it. Never waits.
+    fn hold(plugin: str, held: bool);
+    fn is_held(plugin: str) -> bool;
+    fn is_up(plugin: str) -> bool;
+    /// For `attach`: keeps a program that runs already, in place of one of that name.
+    fn attach(name: str, at: Address, sets: Vec<str>) -> u64;
+    /// Where it answered. None: none of that name was attached.
+    fn detach(name: str) -> Option<Address>;
+
+    /// Never waits, nor does any below.
+    fn pick(route: str, set: str, origin: str) -> Pick;
+    fn attached(route: str, set: str) -> Pick;
+    /// Whether the attached program of a set is still to come. Then the call's bell rings once it is there, or it is `forget`ten.
+    fn awaits(set: str, number: u64) -> bool;
+    fn forget(number: u64);
+    fn reach(key: u64, after: Option<u64>, number: u64) -> Reach;
+    /// A call is on its way to it or waits for it, until `leave`: it isn't stopped meanwhile.
+    fn enter(key: u64);
+    fn leave(key: u64);
+    /// It broke off before it answered, or is `late`, and is then killed. True: worth asking its next run.
+    fn failed(key: u64, generation: u64, late: bool) -> bool;
+
+    fn stats() -> Vec<Stat>;
+    fn providers(set: str) -> Vec<str>;
+    fn folders() -> Vec<str>;
+
+    /// For `run`: waits until there is something to run. None: the end.
+    fn next() -> Option<Vec<u64>>;
+    fn starting(key: u64) -> Option<Starting>;
+    fn began(key: u64, pid: i32);
+    /// It said what it serves, and is up.
+    fn serving(key: u64, routes: Vec<str>);
+    /// Its process has ended, or is to be: signals no more.
+    fn ending(key: u64, cpu_ns: u64);
+    fn over(key: u64, why: str);
+    /// An attached program was asked what it serves. Empty: it is up. The sets it may not serve, each
+    /// with why.
+    fn checked(key: u64, why: str) -> Vec<str>;
+    fn limits() -> Limits;
+
+    /// The end: every program is stopped, and `run` then ends.
+    fn end();
+}
+
+pub layer Programs.Kept(limits: Limits): Programs needs { Registry, Usage, contracts.Bell, contracts.Log, contracts.Here, intra.Processes, std.sys.Clock } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = new_book(limits)
+    let nudges: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer drop_nudges(move nudges)
+
+    fn serve(spec: Spec) {
+        book.with_mutex { mut it => it.add(spec) }
+        let key = book.with_mutex { mut it => it.last }
+        let refused = book.with_mutex { mut it => it.register(key) }
+        for why in refused { contracts.Log.line("[${spec.plugin} routes] refused $why") }
+        let _ = nudges.send(0)
+    }
+    fn remove(plugin: str) {
+        book.with_mutex { mut it => { for one in mut it.ones { if one.spec.plugin == plugin && is_managed(one) { retire(mut one) } } } }
+        let _ = nudges.send(0)
+        loop {
+            let busy = book.with_mutex { mut it => is_busy(it, plugin) }
+            if !busy { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let rung = book.with_mutex { mut it => it.drop_retired(plugin) }
+        for number in rung { contracts.Bell.ring(number) }
+    }
+    fn hold(plugin: str, held: bool) {
+        let rung = book.with_mutex { mut it => it.hold(plugin, held) }
+        for number in rung { contracts.Bell.ring(number) }
+        let _ = nudges.send(0)
+    }
+    fn is_held(plugin: str) -> bool { book.with_mutex { mut it => it.ones.any { one => one.spec.plugin == plugin && one.spec.held } } }
+    fn is_up(plugin: str) -> bool { book.with_mutex { mut it => it.ones.any { one => one.spec.plugin == plugin && one.up } } }
+    fn attach(name: str, at: Address, sets: Vec<str>) -> u64 { book.with_mutex { mut it => it.attach(name, at, sets) } }
+    fn detach(name: str) -> Option<Address> {
+        book.with_mutex { mut it =>
+            let at: Option<Address> = .None
+            for one in it.ones { if !is_managed(one) && one.spec.plugin == name { at = .Some(one.at.clone()) } }
+            it.ones.retain { one => is_managed(one) || one.spec.plugin != name }
+            at
+        }
+    }
+
+    fn pick(route: str, set: str, origin: str) -> Pick { book.with_mutex { mut it => it.picked(route, set, origin) } }
+    fn attached(route: str, set: str) -> Pick { book.with_mutex { mut it => it.attached(route, set) } }
+    fn awaits(set: str, number: u64) -> bool { book.with_mutex { mut it => it.awaits(set, number) } }
+    fn forget(number: u64) { book.with_mutex { mut it => { it.early.retain { one => one != number } } } }
+    fn reach(key: u64, after: Option<u64>, number: u64) -> Reach {
+        let now = std.sys.Clock.now()
+        let reach = book.with_mutex { mut it => it.reach(key, after, number, now) }
+        if reach is .Wait { .. } { let _ = nudges.send(0) }
+        reach
+    }
+    fn enter(key: u64) { book.with_mutex { mut it => { if it.at(key) is .Some(i) { it.ones[i].inflight += 1 } } } }
+    fn leave(key: u64) {
+        let now = std.sys.Clock.now()
+        book.with_mutex { mut it => {
+            if it.at(key) is .Some(i) {
+                it.ones[i].inflight -= 1
+                it.ones[i].used_ns = now
+            }
+        } }
+    }
+    fn failed(key: u64, generation: u64, late: bool) -> bool {
+        book.with_mutex { mut it =>
+            let i = it.at(key) ?? return false
+            if it.ones[i].generation == generation {
+                if !is_managed(it.ones[i]) {
+                    it.ones[i].up = false
+                    it.ones[i].wanted = false
+                    it.ones[i].generation += 1
+                } else if late && it.ones[i].pid != 0 { let _ = intra.Processes.signal(it.ones[i].pid, 9) }
+            }
+            is_managed(it.ones[i])
+        }
+    }
+
+    fn stats() -> Vec<Stat> { book.with_mutex { mut it => all_stats(it) } }
+    fn providers(set: str) -> Vec<str> {
+        let all = book.with_mutex { mut it =>
+            let all: Vec<str> = []
+            for one in it.ones { if one.serves.contains(set) { all.push(one.spec.plugin.clone()) } }
+            all
+        }
+        all.sort()
+        all
+    }
+    fn folders() -> Vec<str> {
+        book.with_mutex { mut it =>
+            let all: Vec<str> = []
+            for one in it.ones { if is_managed(one) { all.push(one.spec.folder.clone()) } }
+            all
+        }
+    }
+
+    fn next() -> Option<Vec<u64>> {
+        loop {
+            let now = std.sys.Clock.now()
+            // Signalled with the book held: a pid in it is still that program's.
+            let due = book.with_mutex { mut it =>
+                let due = it.due(now)
+                for pid in due.stop { let _ = intra.Processes.signal(pid, 15) }
+                for pid in due.kill { let _ = intra.Processes.signal(pid, 9) }
+                due
+            }
+            if due.run.len() > 0 { return .Some(due.run) }
+            if due.over { return .None }
+            if due.next_at is .Some(at) { let _ = nudges.recv_timeout(at - now) } else { let _ = try nudges.recv() }
+            while nudges.try_recv() is .Ok(_) {}
+        }
+    }
+    fn starting(key: u64) -> Option<Starting> {
+        let now = std.sys.Clock.now()
+        book.with_mutex { mut it =>
+            let i = it.at(key)?
+            if !it.ones[i].wanted { return .None }
+            if it.ones[i].row > 0 { it.ones[i].restarts += 1 }
+            it.ones[i].row += 1
+            it.ones[i].began_ns = now
+            .Some(Starting { spec: it.ones[i].spec.clone(), at: it.ones[i].at.clone() })
+        }
+    }
+    fn began(key: u64, pid: i32) {
+        book.with_mutex { mut it => { if it.at(key) is .Some(i) { it.ones[i].pid = pid } } }
+        // It may have been stopped meanwhile.
+        let _ = nudges.send(0)
+    }
+    fn serving(key: u64, routes: Vec<str>) {
+        let now = std.sys.Clock.now()
+        let rung = book.with_mutex { mut it =>
+            let i = it.at(key) ?? return []
+            if !is_managed(it.ones[i]) { it.ones[i].refused = it.register(key) }
+            it.ones[i].claims = Set.new()
+            for route in routes { let _ = it.ones[i].claims.insert(route.clone()) }
+            it.ones[i].cold_ns = now - it.ones[i].began_ns
+            it.ones[i].error = ""
+            it.ones[i].up = it.ones[i].wanted
+            let rung = std.mem.replace(mut it.ones[i].waiting, [])
+            rung.append_move(it.arrived(key))
+            rung
+        }
+        for number in rung { contracts.Bell.ring(number) }
+    }
+    fn ending(key: u64, cpu_ns: u64) {
+        book.with_mutex { mut it => {
+            if it.at(key) is .Some(i) {
+                it.ones[i].up = false
+                it.ones[i].pid = 0
+                it.ones[i].kill_at = .None
+                it.ones[i].cpu_ns += cpu_ns
+            }
+        } }
+    }
+    fn over(key: u64, why: str) {
+        let now = std.sys.Clock.now()
+        let rung = book.with_mutex { mut it =>
+            let i = it.at(key) ?? return []
+            let closing = it.closing
+            ended(mut it.ones[i], why, now, closing)
+        }
+        for number in rung { contracts.Bell.ring(number) }
+        let _ = nudges.send(0)
+    }
+    fn checked(key: u64, why: str) -> Vec<str> {
+        let (rung, refused): (Vec<u64>, Vec<str>) = book.with_mutex { mut it =>
+            let i = it.at(key) ?? return ([], [])
+            it.ones[i].busy = false
+            if why.is_empty() { return ([], it.ones[i].refused.clone()) }
+            // Not asked again before the next call.
+            it.ones[i].wanted = false
+            it.ones[i].up = false
+            it.ones[i].failed_at = .Some(it.ones[i].generation)
+            it.ones[i].error = why.clone()
+            it.ones[i].generation += 1
+            (std.mem.replace(mut it.ones[i].waiting, []), it.ones[i].refused.clone())
+        }
+        for number in rung { contracts.Bell.ring(number) }
+        refused
+    }
+    fn limits() -> Limits { limits.clone() }
+    fn end() {
+        let rung = book.with_mutex { mut it =>
+            it.closing = true
+            let all = std.mem.replace(mut it.early, [])
+            for one in mut it.ones {
+                halt(mut one)
+                all.append_move(std.mem.replace(mut one.waiting, []))
+            }
+            all
+        }
+        for number in rung { contracts.Bell.ring(number) }
+        let _ = nudges.send(0)
+    }
+}
+
+priv fn drop_nudges(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
+priv fn new_book(limits: Limits) -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex(Book { limits: limits.clone() }) }
+
+fn Book.add(mut book: Book, spec: Spec) needs { contracts.Here } {
+    book.last += 1
+    book.ones.push(One { key: book.last, spec: spec.clone(), at: .Unix { path: "${contracts.Here.setup().sockets}/${book.last}.sock" }, claims: Set.new(), wanted: spec.warm && !spec.held })
+}
+
+fn Book.attach(mut book: Book, name: str, at: Address, sets: Vec<str>) -> u64 needs { contracts.Here } {
+    let key: u64 = 0
+    for one in book.ones { if !is_managed(one) && one.spec.plugin == name { key = one.key } }
+    if key == 0 {
+        book.add(Spec { plugin: name.clone(), folder: "", command: [], sets: sets.clone() })
+        key = book.last
+    }
+    if book.at(key) is .Some(i) {
+        // One that says again where it listens did not start again.
+        if (book.ones[i].generation > 0 || book.ones[i].up) && book.ones[i].at != at { book.ones[i].restarts += 1 }
+        book.ones[i].at = at.clone()
+        book.ones[i].spec.sets = sets.clone()
+        // The task that attaches it asks it now; `wanted` with `up` false would have `run` ask it too.
+        book.ones[i].busy = true
+        book.ones[i].wanted = true
+    }
+    key
+}
+
+/// Makes the program a provider of its sets. Those it may not serve, each with why.
+fn Book.register(mut book: Book, key: u64) -> Vec<str> needs { Registry } {
+    let i = book.at(key) ?? return []
+    let refused: Vec<str> = []
+    let serves: Vec<str> = []
+    for set in book.ones[i].spec.sets {
+        if set == "program" { refused.push("$set: a routes program may not serve this set") }
+        else if Registry.facts(set).is_none() { refused.push("$set: no route set in the hub's contract") }
+        else { serves.push(set.clone()) }
+    }
+    book.ones[i].serves = serves
+    book.ones[i].refused = refused.clone()
+    refused
+}
+
+priv fn is_busy(book: Book, plugin: str) -> bool {
+    for one in book.ones { if one.spec.plugin == plugin && is_managed(one) && one.busy { return true } }
+    false
+}
+
+/// The program is no longer one of the hub's: nobody is sent to it, and it is stopped.
+priv fn retire(mut one: One) {
+    halt(mut one)
+    one.serves = []
+}
+
+fn Book.drop_retired(mut book: Book, plugin: str) -> Vec<u64> {
+    let rung: Vec<u64> = []
+    for one in mut book.ones { if one.spec.plugin == plugin && is_managed(one) { rung.append_move(std.mem.replace(mut one.waiting, [])) } }
+    book.ones.retain { one => one.spec.plugin != plugin || !is_managed(one) }
+    rung
+}
+
+priv fn all_stats(book: Book) -> Vec<Stat> needs { Usage } {
+    let all: Vec<Stat> = []
+    for one in book.ones {
+        let used = if one.pid == 0 { Used { cpu_ns: 0, memory: 0 } } else { Usage.of(one.pid) }
+        all.push(Stat {
+            plugin: one.spec.plugin.clone(), attached: !is_managed(one), up: one.up, pid: if one.up { one.pid } else { 0 }, restarts: one.restarts,
+            cold_ns: one.cold_ns, cpu_ns: one.cpu_ns + used.cpu_ns, memory: used.memory, refused: one.refused.clone(),
+        })
+    }
+    all.sort_by { a, b => a.plugin.cmp(b.plugin) }
+    all
+}

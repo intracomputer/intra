@@ -1,0 +1,456 @@
+/// The shared state driven as the host drives it: answers in, asks out.
+namespace code
+
+/// A screen that lends the shared state to one pane, as Code's does.
+@derive(kit.Takes)
+enum HolderMsg { Shared(kit.Ev<Msg>), Open(str), Type(str), Write(str, str), Home, Sleep(bool), Pick(str) }
+struct Holder { shared: kit.Slot<Shared, Msg> }
+
+impl kit.Screen<HolderMsg> for Holder {
+    fn draw(s: Holder, cx: kit.Cx, mut v: ui.View<kit.Ev<HolderMsg>>) { () }
+    fn on(mut s: Holder, msg: HolderMsg, mut out: kit.Out<HolderMsg>) {
+        match msg {
+            .Shared(ev) => s.shared.on(ev, mut out, HolderMsg.Shared)
+            .Open(id) => s.shared.screen.open(id)
+            .Home => s.shared.screen.home()
+            .Sleep(yes) => { s.shared.screen.asleep = yes }
+            .Pick(model) => {
+                s.shared.screen.defaults.choice = .Some(Choice { provider: "claude", model: model.clone() })
+                out.tell(s.shared.screen.defaults.save())
+            }
+            .Write(key, words) => { s.shared.screen.drafts.set(key, Draft { text: words.clone() }) }
+            .Type(words) => { s.shared.screen.drafts.set(new_draft("/work/app"), Draft { text: words.clone() }) }
+        }
+    }
+    fn children(mut s: Holder, mut c: kit.Children<HolderMsg>) { c.at(mut s.shared, HolderMsg.Shared) }
+}
+
+struct Host { w: ui.Scene<kit.Ev<HolderMsg>>, app: kit.Stage<Holder, HolderMsg>, asked: Vec<kit.Ask> }
+
+fn host() -> Host {
+    let holder = Holder { shared: kit.Slot.new("code", Shared.new()) }
+    let h = Host { w: ui.Scene.open<kit.Ev<HolderMsg>>(64, 600.0, 400.0), app: kit.Stage.new(move holder, kit.Theme.new(true), kit.Frame { w: 600.0, h: 400.0 }), asked: [] }
+    h.gather()
+    h
+}
+
+fn Host.gather(mut h: Host) {
+    let asks = h.app.take_asks()
+    for a in move asks {
+        if a.what == .Stop { h.asked.retain(|x: kit.Ask| -> bool { x.id != a.id }) } else { h.asked.push(move a) }
+    }
+}
+
+fn Host.say(mut h: Host, move m: HolderMsg) {
+    ui.dispatch(mut h.w, mut h.app, kit.Ev<HolderMsg>.Say(move m))
+    h.gather()
+}
+
+/// Answers every ask of `route` whose input has `with` in it.
+fn Host.answer(mut h: Host, route: str, with: str, event: str, json: str) {
+    let ids: Vec<u64> = []
+    for a in h.asked {
+        let hit = match a.what { .Call { route: r, input } | .Follow { route: r, input } => r == route && input.contains(with), .Every { ms } => route == "every" && "$ms" == with, _ => false }
+        if hit { ids.push(a.id) }
+    }
+    assert ids.len() > 0
+    for id in ids {
+        ui.dispatch(mut h.w, mut h.app, kit.Ev<HolderMsg>.Back { id, answer: .Event { name: event.clone(), json: json.clone() } })
+    }
+    h.gather()
+}
+
+/// The inputs `route` was asked with and that still stand.
+fn Host.asks(h: Host, route: str) -> str {
+    let out: Vec<str> = []
+    for a in h.asked { match a.what { .Call { route: r, input } | .Follow { route: r, input } => { if r == route { out.push(input.clone()) } }, _ => () } }
+    std.text.join(out, "|")
+}
+
+fn chat(id: str, status: str, at: str, ended: str = "") -> str {
+    let result = if ended.is_empty() { "" } else { ",\"resultAt\":\"$ended\"" }
+    let named = "\"id\":\"$id\",\"title\":\"Chat $id\",\"provider\":\"claude\",\"model\":\"opus\",\"cwd\":\"/work/app\",\"projectPath\":\"/work/app\",\"status\":\"$status\""
+    "{$named,\"latestRunId\":\"r1\",\"createdAt\":\"2026-12-10T10:00:00.000Z\",\"updatedAt\":\"$at\",\"archived\":false$result}"
+}
+
+fn row(id: str, n: i64) -> str {
+    "{\"id\":\"$id\",\"threadId\":\"t1\",\"runId\":\"r1\",\"ordinal\":$n,\"kind\":\"user_message\",\"status\":\"completed\",\"title\":null,\"text\":\"$id\",\"streaming\":false,\"updatedAt\":\"2026-12-10T11:00:00.000Z\",\"createdAt\":\"2026-12-10T11:00:00.000Z\"}"
+}
+
+const EARLY: str = "2026-12-10T11:00:00.000Z"
+const LATE: str = "2026-12-10T12:00:00.000Z"
+
+test "opening a chat follows it, and leaving it stops; what is on its way goes when its row comes" {
+    let h = host()
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("t1", "running", EARLY)},${chat("t2", "idle", EARLY)}]}")
+    assert h.asks("git.head") == "{\"cwd\":\"/work/app\",\"dirty\":true}"
+    h.say(.Open("t1"))
+    assert h.asks("threads.follow") == "{\"threadId\":\"t1\",\"limit\":100}"
+    assert h.app.slot.screen.shared.screen.running()
+    // A chat that handed out no work has no subagents to ask for.
+    assert h.asks("threads.subagents") == ""
+
+    h.app.slot.screen.shared.screen.outbox.add("t1", Outgoing { id: "m1", text: "hello" })
+    h.answer("threads.follow", "t1", "snapshot", "{\"sequence\":1,\"thread\":${chat("t1", "running", EARLY)},\"rows\":[${row("u1", 0)}],\"beforeOrdinal\":0}")
+    assert h.app.slot.screen.shared.screen.outbox.of("t1") is .Some(_)
+    h.answer("threads.follow", "t1", "row.updated", "{\"sequence\":2,\"row\":${row("m1", 1)}}")
+    assert h.app.slot.screen.shared.screen.outbox.of("t1") is .None
+    h.answer("threads.follow", "t1", "thread.updated", "{\"sequence\":3,\"thread\":${chat("t1", "idle", LATE)}}")
+    assert !h.app.slot.screen.shared.screen.running()
+
+    h.say(.Home)
+    assert h.asks("threads.follow") == "" && h.asks("threads.subagents") == ""
+}
+
+test "a chat that ends while another is open is unseen until it is opened, and the marks are kept" {
+    let h = host()
+    h.answer("data.list", "sidebar", "snapshot", "{\"sequence\":1,\"entries\":[]}")
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("t1", "idle", EARLY)},${chat("t2", "idle", EARLY)}]}")
+    h.say(.Open("t1"))
+    h.answer("threads.list", "", "thread.updated", "{\"sequence\":2,\"thread\":${chat("t2", "idle", LATE)}}")
+    // It was stopped, or got another name: nothing to read.
+    assert h.app.slot.screen.shared.screen.thread("t2") is .Some(t) && !h.app.slot.screen.shared.screen.unseen(t)
+    h.answer("threads.list", "", "thread.updated", "{\"sequence\":3,\"thread\":${chat("t2", "idle", LATE, LATE)}}")
+    assert h.app.slot.screen.shared.screen.thread("t2") is .Some(t) && h.app.slot.screen.shared.screen.unseen(t)
+    h.say(.Open("t2"))
+    assert h.app.slot.screen.shared.screen.thread("t2") is .Some(t) && !h.app.slot.screen.shared.screen.unseen(t)
+    h.answer("every", "250", "now", "{\"now\":1}")
+    assert h.asks("data.set") == r#"{"plugin":"code","key":"sidebar/seen","value":{"t1":"2026-12-10T11:00:00.000Z","t2":"2026-12-10T12:00:00.000Z"}}"#
+}
+
+test "a new chat's draft is written once it rests, and a saved one comes back with its chips" {
+    let h = host()
+    h.answer("data.list", "drafts", "snapshot", r#"{"sequence":1,"entries":[{"key":"drafts/new:/work/web","value":{"text":"é 😀 @a","attachments":[],"atoms":[{"from":5,"to":7,"id":"x"}]}}]}"#)
+    assert h.app.slot.screen.shared.screen.drafts.get(new_draft("/work/web")) is .Some(d) && d.text == "é 😀 @a" && d.atoms == [input.Atom { from: 8, to: 10, id: "x" }]
+    h.say(.Type("hel"))
+    h.answer("every", "250", "now", "{\"now\":1}")
+    h.say(.Type("hello"))
+    h.answer("every", "250", "now", "{\"now\":2}")
+    assert h.asks("data.set") == ""
+    h.answer("every", "250", "now", "{\"now\":3}")
+    assert h.asks("data.set") == r#"{"plugin":"code","key":"drafts/new:/work/app","value":{"text":"hello","attachments":[],"atoms":[]}}"#
+    h.took()
+    h.say(.Type(""))
+    h.answer("every", "250", "now", "{\"now\":4}")
+    h.answer("every", "250", "now", "{\"now\":5}")
+    assert h.asks("data.delete") == r#"{"plugin":"code","key":"drafts/new:/work/app"}"#
+}
+
+test "words sent from one window are in no other, and what was typed in this one stays" {
+    let h = host()
+    let at = "drafts/new:/work/web"
+    let mine = "drafts/new:/work/app"
+    h.answer("data.list", "drafts", "snapshot", "{\"sequence\":1,\"entries\":[{\"key\":\"$at\",\"value\":{\"text\":\"theirs\"}}]}")
+    h.answer("data.list", "drafts", "entry.set", "{\"sequence\":2,\"entry\":{\"key\":\"$at\",\"value\":{\"text\":\"theirs too\"}}}")
+    assert h.app.slot.screen.shared.screen.drafts.get(new_draft("/work/web")) is .Some(d) && d.text == "theirs too"
+    h.answer("data.list", "drafts", "entry.deleted", "{\"sequence\":3,\"key\":\"$at\"}")
+    assert h.app.slot.screen.shared.screen.drafts.get(new_draft("/work/web")) is .None
+    h.say(.Type("mine"))
+    h.answer("every", "250", "now", "{\"now\":1}")
+    h.answer("every", "250", "now", "{\"now\":2}")
+    h.answer("data.list", "drafts", "entry.set", "{\"sequence\":4,\"entry\":{\"key\":\"$mine\",\"value\":{\"text\":\"theirs\"}}}")
+    assert h.app.slot.screen.shared.screen.drafts.get(new_draft("/work/app")) is .Some(e) && e.text == "mine"
+    h.took()
+    assert h.asks("data.set") == ""
+    h.answer("data.list", "drafts", "entry.deleted", "{\"sequence\":5,\"key\":\"$mine\"}")
+    assert h.app.slot.screen.shared.screen.drafts.get(new_draft("/work/app")) is .Some(f) && f.text == "mine"
+    h.answer("every", "250", "now", "{\"now\":3}")
+    h.answer("every", "250", "now", "{\"now\":4}")
+    assert h.asks("data.set").contains("$mine\",\"value\":{\"text\":\"mine\"")
+}
+
+/// The words that wait for `key`.
+fn Host.words(h: Host, key: str) -> str { if h.app.slot.screen.shared.screen.drafts.get(key) is .Some(d) { d.text.clone() } else { "" } }
+
+/// Refuses every ask of `route`, which then stands no more.
+fn Host.fails(mut h: Host, route: str, code: str) {
+    let ids = [a.id for a in h.asked if a.what is .Call { route: r, .. } && r == route]
+    assert ids.len() > 0
+    h.asked.retain(|a: kit.Ask| -> bool { !ids.contains(a.id) })
+    for id in ids { ui.dispatch(mut h.w, mut h.app, kit.Ev<HolderMsg>.Back { id, answer: .Failed { code: code.clone(), message: "" } }) }
+    h.gather()
+}
+
+/// The hub answers every write there is.
+fn Host.took(mut h: Host) {
+    let ids = [a.id for a in h.asked if a.what is .Call { route: r, .. } && (r == "data.set" || r == "data.delete")]
+    h.asked.retain(|a: kit.Ask| -> bool { !ids.contains(a.id) })
+    for id in ids { ui.dispatch(mut h.w, mut h.app, kit.Ev<HolderMsg>.Back { id, answer: .Ok { json: "{}" } }) }
+    h.gather()
+}
+
+/// Two beats, with what was written before them answered: what rests is written.
+fn Host.rests(mut h: Host) {
+    h.took()
+    for _ in 0..2 { h.answer("every", "250", "now", "{\"now\":1}") }
+}
+
+fn Host.disk(mut h: Host, event: str, key: str, words: str = "") {
+    h.answer("data.list", "drafts", event, if event == "entry.deleted" { "{\"sequence\":9,\"key\":\"drafts/$key\"}" } else { "{\"sequence\":9,\"entry\":{\"key\":\"drafts/$key\",\"value\":{\"text\":\"$words\"}}}" })
+}
+
+fn Host.saved(mut h: Host, entries: str) { h.answer("data.list", "drafts", "snapshot", "{\"sequence\":1,\"entries\":[$entries]}") }
+
+fn Host.listed(mut h: Host, ids: Vec<str>) { h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${std.text.join([chat(id, "idle", EARLY) for id in ids], ",")}]}") }
+
+test "what is typed while the hub starts again is written once it answers; what it refuses is not asked again" {
+    let h = host()
+    h.answer("data.list", "drafts", "snapshot", "{\"sequence\":1,\"entries\":[]}")
+    h.say(.Write("t1", "after it"))
+    h.rests()
+    h.fails("data.set", "io")
+    assert h.asks("data.set") == ""
+    h.answer("every", "250", "now", "{\"now\":1}")
+    assert h.asks("data.set").contains("after it")
+    h.fails("data.set", "invalid")
+    h.say(.Write("t2", "more"))
+    h.rests()
+    assert h.asks("data.set").contains("drafts/t2") && !h.asks("data.set").contains("drafts/t1")
+}
+
+test "what is typed in a chat is written once it rests, at once when the window closes, and never for a chat on its way" {
+    let h = host()
+    h.saved("")
+    h.say(.Write("t1", "a"))
+    h.say(.Write("t2", "b"))
+    h.say(.Write("${STARTING}1", "c"))
+    h.rests()
+    assert h.asks("data.set").contains("drafts/t1") && h.asks("data.set").contains("drafts/t2") && !h.asks("data.set").contains(STARTING)
+    h.took()
+    for n in 1..=4 {
+        assert h.asks("data.set") == ""
+        h.say(.Write("t1", "no pause $n"))
+        h.answer("every", "250", "now", "{\"now\":1}")
+    }
+    assert h.asks("data.set").contains("no pause 4")
+    h.took()
+    h.say(.Write("t1", "a letter more"))
+    h.say(.Shared(.Say(.Leave)))
+    assert h.asks("data.set") == r#"{"plugin":"code","key":"drafts/t1","value":{"text":"a letter more","attachments":[],"atoms":[]}}"#
+}
+
+test "a second write of the same words waits for the first one's answer, so that it can't be overtaken" {
+    let h = host()
+    h.saved("")
+    h.say(.Write("t1", "older"))
+    h.rests()
+    h.say(.Write("t1", "newer"))
+    for _ in 0..6 { h.answer("every", "250", "now", "{\"now\":1}") }
+    assert h.asks("data.set").contains("older") && !h.asks("data.set").contains("newer")
+    h.took()
+    h.answer("every", "250", "now", "{\"now\":1}")
+    assert h.asks("data.set").contains("newer")
+    // The window that closes waits for no beat.
+    h.say(.Write("t1", "newest"))
+    h.say(.Shared(.Say(.Leave)))
+    assert h.asks("data.set").contains("newest")
+}
+
+test "saved words come back; those typed before they came stay, after them, and broken ones are left alone" {
+    let h = host()
+    h.say(.Write("t2", "new"))
+    h.saved(r#"{"key":"drafts/t1","value":{"text":"é 😀 wait"}},{"key":"drafts/t2","value":{"text":"old"}},{"key":"drafts/t3","value":[7]}"#)
+    assert h.words("t1") == "é 😀 wait" && h.words("t2") == "old\nnew" && h.words("t3") == ""
+    h.listed(["t1", "t2", "t3"])
+    assert h.asks("data.delete") == ""
+}
+
+test "a chat missing from the list keeps its words; one the hub removed loses them, on disk too" {
+    let h = host()
+    h.answer("data.list", "drafts", "snapshot", r#"{"sequence":1,"entries":[{"key":"drafts/t1","value":{"text":"kept"}},{"key":"drafts/t9","value":{"text":"gone"}},{"key":"drafts/new:/work/web","value":{"text":"home"}}]}"#)
+    h.say(.Write("t5", "early"))
+    let all: Vec<str> = [chat("t1", "idle", EARLY).replace("\"archived\":false", "\"archived\":true"), chat("t9", "idle", EARLY)]
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${std.text.join(all, ",")}]}")
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":2,\"threads\":[${all[1]}]}")
+    h.rests()
+    assert h.words("t1") == "kept" && h.words("t5") == "early" && h.words("t9") == "gone" && h.asks("data.delete") == ""
+    h.answer("threads.list", "", "thread.removed", "{\"sequence\":3,\"threadId\":\"t9\"}")
+    h.rests()
+    assert h.words("t9") == "" && h.words("t1") == "kept" && h.words(new_draft("/work/web")) == "home"
+    assert h.asks("data.delete") == r#"{"plugin":"code","key":"drafts/t9"}"#
+}
+
+test "the same words sent from another window are done with here; others wait, and neither window erases the other's" {
+    let h = host()
+    h.saved("")
+    h.listed(["t1", "t2"])
+    h.say(.Write("t1", "mine"))
+    h.rests()
+    h.disk("entry.set", "t1", "mine")
+    h.disk("entry.deleted", "t1")
+    assert h.words("t1") == ""
+    h.say(.Write("t2", "mine"))
+    h.rests()
+    h.disk("entry.set", "t2", "mine")
+    h.disk("entry.set", "t2", "theirs")
+    assert h.words("t2") == "mine"
+    h.say(.Write("t2", ""))
+    h.rests()
+    assert h.asks("data.delete") == ""
+    h.disk("entry.deleted", "t2")
+    h.disk("entry.set", "t1", "theirs")
+    assert h.words("t1") == "theirs"
+    h.say(.Write("t1", ""))
+    h.rests()
+    assert h.asks("data.delete") == r#"{"plugin":"code","key":"drafts/t1"}"#
+}
+
+test "a message being written again is so after a restart, and in no window that was open already" {
+    let h = host()
+    let it = r#"{"text":"better","edits":{"id":"q1","text":"good"}}"#
+    h.listed(["t1", "t2"])
+    h.saved("{\"key\":\"drafts/edit:t1\",\"value\":$it}")
+    h.say(.Open("t1"))
+    assert h.app.slot.screen.shared.screen.rewriting() == .Some("q1") && h.app.slot.screen.shared.screen.rewritten() == .Some("better") && h.app.slot.screen.shared.screen.draft_key() == "edit:t1"
+    h.answer("data.list", "drafts", "entry.set", "{\"sequence\":2,\"entry\":{\"key\":\"drafts/edit:t2\",\"value\":$it}}")
+    h.say(.Open("t2"))
+    assert h.app.slot.screen.shared.screen.rewriting() is .None
+}
+
+test "a chat's project is the one it was started for, and a project has its saved look" {
+    let h = host()
+    h.answer("projects.list", "", "answer", r#"{"projects":[{"id":"p1","title":"App","workspaceRoot":"/work/app","createdAt":"2026-12-01T00:00:00.000Z","updatedAt":"","scripts":[],"trackedFolders":[]}]}"#)
+    h.answer("data.list", "projects/", "snapshot", r#"{"sequence":1,"entries":[{"key":"projects/p1","value":{"id":"p1","path":"/work/app","kind":"icon","icon":"rocket","hue":3}}]}"#)
+    h.answer("data.list", "bindings/", "snapshot", r#"{"sequence":1,"entries":[{"key":"bindings/t1","value":{"workspace":"worktree","project":"/work/app"}},{"key":"bindings/t2","value":{"workspace":"scratch"}}]}"#)
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("t1", "idle", EARLY).replace("/work/app", "/copies/x")},${chat("t2", "idle", EARLY)},${chat("t3", "idle", EARLY).replace("/work/app", "/other/web")}]}")
+    let names = [h.app.slot.screen.shared.screen.thread_project_name(t) for t in h.app.slot.screen.shared.screen.threads()]
+    assert names == ["App", "No project", "web"]
+    assert h.app.slot.screen.shared.screen.folders == ["/work/app", "/other/web"]
+    assert h.app.slot.screen.shared.screen.mark("/work/app") == Mark { name: "App", kind: .Icon, source: "rocket", hue: 3 }
+}
+
+test "a chat another one started without a project has none either" {
+    let h = host()
+    let none = r#""cwd":"/data/scratch/start-1a2b","status"#
+    let of = r#""cwd":"/work/app","projectPath":"/work/app","status"#
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("start-1a2b", "idle", EARLY).replace(of, none)},${chat("t2", "idle", EARLY).replace(of, none)}]}")
+    let all = h.app.slot.screen.shared.screen
+    assert [all.thread_project_name(t) for t in all.threads()] == ["No project", "No project"] && all.folders.is_empty()
+}
+
+fn rows_of(from: i64, to: i64, before: str) -> str {
+    let rows: Vec<str> = []
+    for n in from..to { rows.push(row("u$n", n)) }
+    "{\"sequence\":1,\"thread\":${chat("t1", "running", EARLY)},\"rows\":[${std.text.join(rows, ",")}],\"beforeOrdinal\":$before}"
+}
+
+test "a project wears the picture its own folder has, and its first letter without one" {
+    let h = host()
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("t1", "idle", EARLY)}]}")
+    assert h.asks("projects.files").contains("\"cwd\":\"/work/app\"") && h.asks("projects.files").contains("\"icon\":true")
+    assert h.app.slot.screen.shared.screen.tile("/work/app").logo == ""
+    h.answer("projects.files", "/work/app", "", r#"{"entries":[{"name":"favicon.ico","path":"app/favicon.ico","kind":"file","size":9}]}"#)
+    assert h.app.slot.screen.shared.screen.tile("/work/app").logo == "/work/app/app/favicon.ico"
+}
+
+test "asleep it follows nothing, and awake it asks again and keeps the chat whole" {
+    let h = host()
+    h.answer("data.list", "drafts", "snapshot", "{\"sequence\":1,\"entries\":[]}")
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("t1", "running", EARLY)}]}")
+    h.say(.Open("t1"))
+    h.answer("threads.follow", "t1", "snapshot", rows_of(3, 6, "3"))
+    h.say(.Type("half a thought"))
+    h.say(.Sleep(true))
+    let left = [match a.what { .Every { ms } => "$ms", .Follow { route, .. } => route.clone(), .Call { route, .. } => route.clone(), _ => "" } for a in h.asked]
+    assert std.text.join(left, " ") == "250"
+
+    h.say(.Sleep(false))
+    h.answer("threads.follow", "t1", "snapshot", rows_of(5, 9, "5"))
+    assert h.app.slot.screen.shared.screen.follow is .Some(f) && f.len() == 6 && f.row(0) is .Some(r) && r.id == "u3" && f.before == .Some(3)
+    // So many came that some between are missing: what was above goes, and can be asked for again.
+    h.say(.Sleep(true))
+    h.say(.Sleep(false))
+    h.answer("threads.follow", "t1", "snapshot", rows_of(20, 23, "20"))
+    assert h.app.slot.screen.shared.screen.follow is .Some(f) && f.len() == 3 && f.before == .Some(20)
+}
+
+fn picked(h: Host) -> str { if h.app.slot.screen.shared.screen.defaults.choice is .Some(c) { c.model.clone() } else { "" } }
+
+fn saved_model(model: str) -> str {
+    "{\"sequence\":1,\"entries\":[{\"key\":\"defaults/model\",\"value\":{\"provider\":\"claude\",\"model\":\"$model\",\"level\":null,\"fast\":false,\"ultracode\":false,\"permission\":null}}]}"
+}
+
+test "the model of a new chat follows Settings, and a late echo never undoes a newer pick" {
+    let h = host()
+    h.answer("data.list", "defaults/", "snapshot", saved_model("opus"))
+    h.answer("data.list", "defaults/", "snapshot", saved_model("sonnet"))
+    assert picked(h) == "sonnet"
+    h.say(.Pick("opus"))
+    h.say(.Pick("haiku"))
+    h.answer("data.list", "defaults/", "snapshot", saved_model("opus"))
+    assert picked(h) == "haiku"
+    h.answer("data.list", "defaults/", "snapshot", saved_model("haiku"))
+    h.answer("data.list", "defaults/", "snapshot", saved_model("opus"))
+    assert picked(h) == "opus"
+}
+
+/// The clock beats, at this time.
+fn Host.beat(mut h: Host, now: u64) {
+    let .Some(id) = h.asked.find({ a => a.what is .Every { .. } }).map({ move a => a.id }) else { return }
+    ui.dispatch(mut h.w, mut h.app, kit.Ev<HolderMsg>.Back { id, answer: .Ok { json: "{\"now\":$now}" } })
+    h.gather()
+}
+
+/// The question for what is scheduled that stands now.
+fn Host.asks_scheduled(h: Host) -> u64 { h.asked.find({ a => a.what is .Call { route, .. } && route == "list.scheduled.tasks" }).map({ move a => a.id }) ?? 0 }
+
+fn Host.beats_every(h: Host) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in h.asked { if a.what is .Every { ms } { out.push(ms) } }
+    out
+}
+
+test "what is about to run by the clock is asked for again within seconds, and nothing else is" {
+    let h = host()
+    h.answer("threads.list", "", "snapshot", "{\"sequence\":1,\"threads\":[${chat("t1", "idle", EARLY)}]}")
+    h.say(.Open("t1"))
+    assert h.beats_every() == [60_000]
+    let task = "{\"scheduledTaskId\":\"s1\",\"title\":\"Look\",\"threadId\":\"t1\",\"bindToCurrentThread\":false,\"schedule\":{\"type\":\"once\"},\"nextRunAt\":\"1970-01-01T00:10:00.000Z\",\"lastRunAt\":null,\"lastRunStatus\":\"never\",\"lastRunError\":null}"
+    ui.dispatch(mut h.w, mut h.app, kit.Ev<HolderMsg>.Back { id: h.asks_scheduled(), answer: .Ok { json: "{\"tasks\":[$task]}" } })
+    h.gather()
+    assert h.beats_every() == [60_000]
+    h.beat(560_000)
+    assert h.beats_every() == [5000]
+    let before = h.asks_scheduled()
+    h.beat(565_000)
+    assert h.asks_scheduled() != before
+    // Its time long past, the clock is slow again.
+    h.beat(700_000)
+    assert h.beats_every() == [60_000]
+}
+
+test "a chat on its way is there until the hub's own is, once" {
+    let h = Shared.new()
+    let way = hub.Thread { id: "starting:1", title: "Fix it", provider: "claude", status: .Running, created_at: EARLY, updated_at: EARLY, ..std.Default.default() }
+    h.begin(Starting { thread: way, text: "Fix it" })
+    assert h.on_their_way().len() == 1 && h.shown_id() == "starting:1"
+
+    // Another chat opens, and it can be come back to.
+    let old = hub.Thread { id: "t1", title: "Fix it", provider: "claude", ..std.Default.default() }
+    h.put_thread(old.clone())
+    h.open("t1")
+    assert h.on_their_way().len() == 1 && h.shown_id() == "t1"
+    h.open("starting:1")
+    assert h.place is .Starting(_) && h.open_id() is .None
+
+    // An older chat of the same name is not taken for it.
+    let had = Set.new<str>()
+    let _ = had.insert("t1")
+    h.find_beginnings(had)
+    assert h.on_their_way().len() == 1
+
+    // The hub's own comes before its answer: only that one is there, and it is the one shown.
+    let made = hub.Thread { id: "t9", title: "Fix it", provider: "claude", ..std.Default.default() }
+    h.put_thread(made.clone())
+    h.find_beginnings(had)
+    assert h.on_their_way().is_empty() && h.shown_id() == "t9"
+    h.started("starting:1", made)
+    assert h.place == .Chat("t9") && h.threads().len == 2 && h.on_their_way().is_empty()
+}
+
+test "one that is not made is there no more" {
+    let h = Shared.new()
+    h.begin(Starting { thread: hub.Thread { id: "starting:1", title: "Fix it", ..std.Default.default() }, text: "Fix it" })
+    h.arrived("starting:1")
+    assert h.on_their_way().is_empty()
+}

@@ -1,0 +1,125 @@
+/// git.diff: one file against HEAD, or against empty when HEAD has nothing of it. git.compare: the
+/// working tree against where it left origin's base branch, or against a commit.
+namespace program
+
+/// How much of one file's diff is shown.
+const SHOWN: u64 = 200_000
+const FILES: u64 = 100
+
+@derive(std.Json)
+struct FileInput { cwd: str = "", path: str = "" }
+
+@derive(std.Json)
+struct FileDiff { path: str, diff: str, truncated: bool }
+
+fn diff(input: FileInput) -> FileDiff needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(input.cwd)?
+    check_inside(repo.root, input.path)?
+    let born = probe(repo.root, ["rev-parse", "-q", "--verify", "HEAD"])?.is_some()
+    let tracked = born && probe(repo.root, ["ls-files", "--others", "--exclude-standard", "--", literal(input.path)])?.is_none()
+    let shown = shown_diff(repo.root, input.path, if tracked { .Some("HEAD") } else { .None }, false)?
+    FileDiff { path: input.path.clone(), diff: shown.text.clone(), truncated: shown.truncated }
+}
+
+struct Shown { text: str, truncated: bool, new_lines: u64 }
+
+/// One file's diff from a commit, or from nothing. `for_compare`: a rename is two files, and a new file's lines are counted.
+fn shown_diff(root: str, path: str, from: Option<str>, for_compare: bool) -> Shown needs { Tools } fails { intra.Refusal } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv"]
+    if from is .Some(commit) {
+        if for_compare { args.push("--no-renames") }
+        for one in [commit.clone(), "--", literal(path)] { args.push(one.clone()) }
+    } else {
+        // Against empty, so the person's index is never touched by an intent-to-add.
+        for one in ["--no-index", "--", "/dev/null", path.clone()] { args.push(one.clone()) }
+    }
+    // A new file's lines are counted from its whole diff; of another, no more than is shown is read.
+    let whole = from.is_none() && for_compare
+    let ran = run_within(root, args, if whole { OUTPUT_BYTES } else { SHOWN + 4 })?
+    if ran.cut && whole { fail broke("git: this repository has too much to list") }
+    // --no-index answers 1 when the files differ.
+    if !ran.ok() && !ran.cut && !(from.is_none() && ran.code == Option<i64>.Some(1)) { fail brief(ran) }
+    let text = ran.text().trim()
+    let new_lines = if whole { lines_added(text) } else { 0 }
+    if text.len() <= SHOWN { return Shown { text, truncated: false, new_lines } }
+    let kept: view str = text[..text.floor_char_boundary(SHOWN)]
+    Shown { text: kept[..kept.rfind("\n") ?? kept.len()].clone(), truncated: true, new_lines }
+}
+
+/// The lines a whole new file adds: those after its first hunk header.
+fn lines_added(diff: str) -> u64 {
+    let hunks = false
+    let count: u64 = 0
+    for line in diff.lines_views() {
+        if line.starts_with("@@") { hunks = true }
+        if hunks && line.starts_with("+") { count += 1 }
+    }
+    count
+}
+
+fn outside(path: str) -> intra.Refusal { intra.bad_input("path: \"$path\" is not a file in the repository") }
+
+fn is_git_folder(name: str) -> bool { std.text.eq_ignore_ascii_case(name, ".git") }
+
+/// `--no-index` reads whatever the filesystem reaches, so no folder on the way may be a link out of
+/// the checkout or into its `.git`.
+fn check_inside(root: str, path: str) needs { std.sys.Fs } fails { intra.Refusal } {
+    let parts = parts_of(path) ?? []
+    if parts.is_empty() { fail outside(path) }
+    for one in parts { if is_git_folder(one) { fail outside(path) } }
+    let top = std.sys.Fs.resolve(root) catch { _ => fail outside(path) }
+    // The nearest folder above the file that is there.
+    let at = parent_of(std.path.join(root, std.text.join(parts, "/"))) ?? "/"
+    loop {
+        if (try std.sys.Fs.resolve(at)).ok() is .Some(found) {
+            let .Some(rest) = under(found, top) else { fail outside(path) }
+            for one in rest.split("/") { if is_git_folder(one) { fail outside(path) } }
+            return
+        }
+        let .Some(up) = parent_of(at) else { fail outside(path) }
+        at = up
+    }
+}
+
+@derive(std.Json)
+struct CompareInput { cwd: str = "", base: str = "", since: str = "" }
+
+@derive(std.Json)
+struct ComparedFile { path: str, added: u64, removed: u64, diff: str, truncated: bool }
+
+@derive(std.Json)
+struct Compared { files: Vec<ComparedFile> }
+
+/// A changed file; `known`: git tracks it, so its counts are told.
+struct Changed { path: str, added: u64, removed: u64, known: bool }
+
+fn compare(input: CompareInput) -> Compared needs { Tools } fails { intra.Refusal } {
+    let root = open_repo(input.cwd)?.root.clone()
+    let from = if !input.since.is_empty() { read(root, ["rev-parse", "-q", "--verify", "--end-of-options", "${input.since}^{commit}"])? } else {
+        let _ = head_ref(root, input.base)?
+        read(root, ["merge-base", "refs/remotes/origin/${input.base}", "HEAD"])?
+    }
+    let changed: Vec<Changed> = []
+    for file in git.numstat(listed(root, ["diff", "--numstat", "--no-renames", "-z", from.clone()])?) {
+        changed.push(Changed { path: file.path.clone(), added: file.additions, removed: file.deletions, known: true })
+    }
+    for path in listed(root, ["ls-files", "--others", "--exclude-standard", "-z"])? {
+        // A folder here is a repository of its own.
+        if !path.ends_with("/") { changed.push(Changed { path: path.clone(), added: 0, removed: 0, known: false }) }
+    }
+    changed.sort_by { a, b => a.path.cmp(b.path) }
+    changed.truncate(FILES)
+    let files: Vec<ComparedFile> = []
+    for one in changed {
+        let shown = shown_diff(root, one.path, if one.known { .Some(from.clone()) } else { .None }, true)?
+        files.push(ComparedFile { path: one.path.clone(), added: if one.known { one.added } else { shown.new_lines }, removed: one.removed, diff: shown.text.clone(), truncated: shown.truncated })
+    }
+    Compared { files }
+}
+
+fn listed(root: str, args: [str]) -> Vec<str> needs { Tools } fails { intra.Refusal } {
+    let ran = run(root, args)?
+    if !ran.ok() { fail brief(ran) }
+    let text = ran.out.to_str() catch { _ => fail broke("git: a file's name is not text") }
+    text.split("\0").filter { one => !one.is_empty() }
+}

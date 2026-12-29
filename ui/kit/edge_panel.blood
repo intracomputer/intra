@@ -1,0 +1,166 @@
+/// A panel that is away until the pointer is at the window's left edge, as the Dock is. It slides in over the page, stays
+/// while the pointer is on it, and leaves a moment after that left. Nothing beside it moves.
+///
+/// It also stays while a menu or a question is open, while something in it is written, and while a press or a drag that began
+/// in it goes on. A button held down does not bring it, unless what is held is a thing: a row, or a link from the page.
+///
+///     kit.edge_panel(mut v, cx, "side-${times}", .{ w: 264.0, top: 44.0, gap: 6.0 }) { mut v => … }
+///
+/// Another `key` sends it away: the pointer has to leave the edge first before that brings the next one.
+namespace kit
+
+/// How near the edge the pointer has to be, and with something in the hand (Helium's `kWindowEdgeTriggerSize` and its drags'),
+/// in points; how long after the pointer left it stays (Helium and Zen), and after it left through the window's side (Zen), in
+/// milliseconds. There is no wait before it comes.
+const EDGE_NEAR: f32 = 6.0
+const EDGE_HOLDS: f32 = 16.0
+const EDGE_LASTS_MS: u64 = 150
+const EDGE_OUTSIDE_MS: u64 = 1000
+
+/// Its width, where it starts from the window's top, and what stays free beside and under it.
+@derive(Copy, Eq)
+pub struct EdgePanel { pub w: f32, pub top: f32, pub gap: f32 }
+
+@derive(Copy, Eq)
+enum EdgeDo { There(EdgePanel), Waits(u64), Over(u64) }
+
+/// The one panel of the window's edge; `id` is 0 while there is none.
+struct Edge {
+    id: u64 = 0
+    at: EdgePanel = EdgePanel { w: 0.0, top: 0.0, gap: 0.0 }
+    on: bool = false
+    /// The pointer is at the edge and does not count: it has to leave first.
+    spent: bool = false
+    /// The last press was on it.
+    from_it: bool = false
+    downs: u64 = 0
+    /// How long it waits now before it leaves, 0 while it does not; which wait that is; and whether it is over.
+    leaves: u64 = 0
+    turn: u64 = 0
+    due: bool = false
+    /// Where a link from the page or another app is held over the window: the pointer itself is not heard then.
+    carried: Option<(f32, f32)> = .None
+}
+
+/// What there is to know of the pointer and the window once a frame is laid.
+@derive(Copy)
+struct EdgeSeen { x: f32, y: f32, away: bool, tall: f32, down: bool, downs: u64, from: (f32, f32), holds: bool, covered: bool, written: bool }
+
+@derive(Copy, Eq)
+enum EdgeTurn { Same, Draws, Waits(u64) }
+
+@inline
+pub fn edge_panel<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, at: EdgePanel, body: |mut ui.View<Ev<Msg>>| -> ()) {
+    let id = v.scope_id().child(key)
+    v.msgs.push(cx.keep(id, .Edge(.There(at))))
+    if cx.kept.edge.id != id.bits || !cx.kept.edge.on { return }
+    let g = v.open_col(key, ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: at.gap, top: at.top, right: 0.0, bottom: at.gap } })
+    // What is new is what moves: its own width with the gap, and the reach of its shadow.
+    sheet_comes(mut v, EDGE_COMES, .Left, .{ x: 0.0 - at.gap, w: -1.0 })
+    let panel = v.open_row("panel", ui.Box { w: .Hug, h: .Fill })
+    body(mut v)
+    v.end(move panel)
+    // What is under it does not hear the pointer.
+    v.on_input(.{ press: true, moves: false, leave: false, keys: .Never, lifts: false, focus: false }, { move e: ui.InputEvent => if e.kind is .Down { .. } { .Take } else { .Pass } })
+    v.end(move g)
+}
+
+fn Edge.next(mut e: Edge, s: EdgeSeen) -> EdgeTurn {
+    let beside = !s.away && s.x >= 0.0 && s.y >= e.at.top && s.y < s.tall
+    let at_edge = beside && s.x < (if s.holds { EDGE_HOLDS } else { EDGE_NEAR })
+    let inside = beside && s.x < e.at.gap + e.at.w
+    if s.downs != e.downs { e.downs = s.downs; e.from_it = e.on && s.from.0 < e.at.gap + e.at.w && s.from.1 >= e.at.top }
+    if !e.on {
+        if !at_edge { e.spent = false } else if s.down && !s.holds { e.spent = true }
+        if !at_edge || e.spent || s.covered { return .Same }
+        e.on = true
+        e.from_it = false
+        e.leaves = 0
+        e.due = false
+        return .Draws
+    }
+    if inside || s.covered || s.written || e.from_it && (s.down || s.holds) {
+        e.leaves = 0
+        e.due = false
+        return .Same
+    }
+    if e.due {
+        e.on = false
+        e.due = false
+        return .Draws
+    }
+    let ms = if s.away && e.leaves != EDGE_LASTS_MS { EDGE_OUTSIDE_MS } else { EDGE_LASTS_MS }
+    if e.leaves == ms { return .Same }
+    e.leaves = ms
+    e.turn += 1
+    .Waits(ms)
+}
+
+/// The wait `turn` is over, if it is still the one that counts.
+fn Edge.waited(mut e: Edge, turn: u64) { if e.leaves != 0 && e.turn == turn { e.due = true } }
+
+/// After layout: whether the edge's panel comes or goes now. True when it does, for another draw.
+fn Stage.watch_edge<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    let there: Option<(u64, EdgePanel)> = .None
+    if scene.routing.current is .Some(block) {
+        for m in scene.bindings[block].msgs { if m is .Keep(a) && a.to is .Edge(.There(at)) { there = .Some((a.id, at)) } }
+    }
+    let (carried, downs) = (s.kept.edge.carried, scene.eph.downs)
+    let .Some((id, at)) = there else {
+        s.kept.edge = Edge { carried, downs }
+        return false
+    }
+    // One that is there anew does not come to a pointer that was at the edge already.
+    if s.kept.edge.id != id { s.kept.edge = Edge { id, carried, downs, spent: true } }
+    s.kept.edge.at = at
+    let hand = s.kept.hand is .Some(h) && h.moving
+    let (x, y) = carried ?? (scene.eph.pointer_x, scene.eph.pointer_y)
+    let seen = EdgeSeen {
+        x, y, away: carried is .None && scene.eph.pointer != .Hovers, tall: s.frame.h, down: scene.eph.down, downs, from: (scene.eph.down_x, scene.eph.down_y)
+        holds: hand || carried is .Some(_), covered: !s.kept.open.is_empty() || scene.slab.out.hits.any({ h => h.blocks }), written: s.kept.edge.on && written_in(scene, ui.Id { bits: id })
+    }
+    match s.kept.edge.next(seen) {
+        .Same => false
+        .Draws => {
+            // The pointer did it, whatever was typed before.
+            s.keyed = false
+            scene.land(false)
+            true
+        }
+        .Waits(ms) => {
+            ui.dispatch(mut scene, mut s, .Keep(Act { part: 0, id: 0, to: .Edge(.Waits(ms)) }))
+            false
+        }
+    }
+}
+
+/// Whether the field that has the cursor is in the piece `id`.
+priv fn written_in<Msg>(scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let d = scene.slab.v.decl
+    let .Some(outer) = d.find(id) else { return false }
+    let focused = scene.focused()
+    for c in d.text_carets {
+        let up = c.node.to_u64()
+        if d.id[up] != focused { continue }
+        while up > outer.to_u64() && up < d.len() { up = d.parent[up].to_u64() }
+        if up == outer.to_u64() { return true }
+    }
+    false
+}
+
+/// A link is held over the window at `at`, or no longer: the Mac tells of it in place of the pointer.
+pub fn Stage.carries<S, Msg>(mut s: Stage<S, Msg>, at: Option<(f32, f32)>) { s.kept.edge.carried = at }
+
+/// A press in the web page was let go here. Whoever dragged a selection to the edge did not come for the panel. True when that
+/// is so, and the scene has to know where the pointer is.
+pub fn Stage.let_go<S, Msg>(mut s: Stage<S, Msg>, x: f32) -> bool {
+    if s.kept.edge.id == 0 || s.kept.edge.on || x < 0.0 || x >= EDGE_NEAR { return false }
+    s.kept.edge.spent = true
+    true
+}
+
+/// How far from the window's left side what is dragged from elsewhere is of interest: none, the edge, or all of the panel.
+pub fn Stage.edge_w<S, Msg>(s: Stage<S, Msg>) -> f32 {
+    let e = s.kept.edge
+    if e.id == 0 { 0.0 } else if e.on { e.at.gap + e.at.w } else { EDGE_HOLDS }
+}

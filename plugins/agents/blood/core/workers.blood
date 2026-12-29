@@ -1,0 +1,115 @@
+namespace core
+
+/// How often an effect is tried before it is given up.
+priv const MAX_ATTEMPTS: u64 = 5
+
+/// How long an idle lane waits before it looks for itself.
+priv const IDLE_WAIT_MS: u64 = 30000
+
+/// Runs a lane's effects until the program stops, at most `most` at once. Only the lane itself waits
+/// for work; a task lives as long as there is some.
+fn run_lane(lane: contracts.EffectLane, name: str, most: u64) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, contracts.Attachments, contracts.AgentTools, contracts.Environment, git.Git, contracts.Titles, contracts.ScheduledTasks, contracts.PullRequests, contracts.WatchedPullRequests, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let claimed: std.sync.Channel<contracts.Effect> = std.sync.Channel.unbounded()
+    defer drop_claimed(move claimed)
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer ended.release()
+    scope {
+        let crew = intra.Crew.new()
+        while !Lifetime.is_stopping() {
+            crew.reap(ended)
+            if crew.size() >= most {
+                if ended.recv_timeout(1_000_000_000) is .Ok(key) { let _ = ended.send(key) }
+                continue
+            }
+            let key = crew.next_key()
+            let owner = "core:$name:$key"
+            match next_effect(lane, owner) {
+                .Some(effect) => {
+                    let _ = claimed.send(effect)
+                    crew.add(fork { run_effects(lane, name, claimed, key, ended) })
+                },
+                .None => contracts.Outbox.wait(lane, IDLE_WAIT_MS),
+            }
+        }
+        intra.Crew.finish(move crew)
+    }
+}
+
+fn drop_claimed(move line: std.sync.Channel<contracts.Effect>) { let _ = std.sync.Channel.into_vec(move line) }
+
+/// One task of a lane: an effect claimed for it, then what else is due. What it finishes may be what
+/// the next one of the same thread waited for.
+fn run_effects(lane: contracts.EffectLane, name: str, claimed: std.sync.Channel<contracts.Effect>, key: u64, ended: std.sync.Channel<u64>) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, contracts.Attachments, contracts.AgentTools, contracts.Environment, git.Git, contracts.Titles, contracts.ScheduledTasks, contracts.PullRequests, contracts.WatchedPullRequests, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let next = claimed.try_recv().ok()
+    while next is .Some(effect) {
+        // The claim names its owner; two tasks may have taken each other's.
+        try { run_claimed(effect, effect.lease_owner ?? "")? } catch { failure => report("a worker failed", failure) }
+        next = if Lifetime.is_stopping() { .None } else { next_effect(lane, "core:$name:$key") }
+    }
+    let _ = ended.send(key)
+}
+
+fn next_effect(lane: contracts.EffectLane, owner: str) -> Option<contracts.Effect> needs { contracts.Outbox, std.sys.Clock, std.sys.Stdio } {
+    try { contracts.Outbox.claim(lane, owner)? } catch { failure => {
+        report("no work could be claimed", failure)
+        std.sys.Clock.sleep(std.time.millis(1000))
+        Option<contracts.Effect>.None
+    } }
+}
+
+fn report(what: str, failure: contracts.StoreError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("agents: $what: ${failure.message()}")
+}
+
+fn run_claimed(effect: contracts.Effect, owner: str) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, contracts.Attachments, contracts.AgentTools, contracts.Environment, git.Git, contracts.Titles, contracts.ScheduledTasks, contracts.PullRequests, contracts.WatchedPullRequests, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError } {
+    let will_retry = effect.attempt_count < MAX_ATTEMPTS
+    let failure: Option<str> = try { run_effect(effect, will_retry)?; .None } catch {
+        StartFailed { words } => .Some(words),
+        contracts.StoreError.Failed { operation, cause } => .Some("Could not $operation: $cause"),
+        contracts.StoreError.ThreadNotFound { thread_id } => .Some("Thread $thread_id was not found."),
+        contracts.CommandError.Refused { reason } => .Some(reason),
+        contracts.CommandError.Failed { cause } => .Some(cause),
+        contracts.CommandError.AboveLimit => .Some("Above the caller's limit."),
+        std.os.Errno { .. } => .Some("No id could be made."),
+    }
+    let .Some(words) = failure else { return contracts.Outbox.succeed(effect.id, owner)? }
+    // Left as it is: the next start of the program takes it up.
+    if Lifetime.is_stopping() { return }
+    // What isn't ported yet fails at once: a row that waits holds its thread.
+    if !will_retry || words == contracts.NOT_YET { return contracts.Outbox.fail_effect(effect.id, owner, words)? }
+    let again = contracts.now()
+    contracts.Outbox.retry(effect.id, owner, contracts.later(again, retry_delay_ms(effect.attempt_count)) ?? again, words)?
+}
+
+fn retry_delay_ms(attempts: u64) -> i64 {
+    let ms: i64 = 100
+    for _ in 1..std.num.max(attempts, 1) { ms = std.num.min(ms * 2, 30000) }
+    ms
+}
+
+fn run_effect(effect: contracts.Effect, will_retry: bool) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, contracts.Attachments, contracts.AgentTools, contracts.Environment, git.Git, contracts.Titles, contracts.ScheduledTasks, contracts.PullRequests, contracts.WatchedPullRequests, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno, StartFailed } {
+    match effect.request {
+        .ProviderTurnStart { run_id } => start_turn(effect.thread_id, run_id, will_retry)?,
+        .ProviderTurnInterrupt { provider_session_id, provider_thread_id, provider_turn_id, subagent } => {
+            if subagent is .Some(target) { return stop_agent(effect, provider_session_id, provider_thread_id, provider_turn_id, target)? }
+            interrupt_turn(effect, provider_session_id, provider_thread_id, provider_turn_id)?
+        },
+        .ProviderTurnSteer { provider_session_id, provider_thread_id, provider_turn_id, message_id, model_selection, steer_follow_up_after_run_ordinal } =>
+            steer_turn(effect, provider_session_id, provider_thread_id, provider_turn_id, message_id, model_selection, steer_follow_up_after_run_ordinal)?,
+        .RuntimeRequestRespond { provider_session_id, request_id, decision, feedback, answers } =>
+            give_answer(effect, provider_session_id, contracts.AdapterRuntimeRequestResponseInput { request_id: request_id.clone(), decision, feedback: feedback.clone(), answers: answers.clone() }, will_retry)?,
+        .CheckpointCapture { run_id, scope_id } => capture_checkpoint(effect.thread_id, run_id, scope_id)?,
+        .ThreadTitleGenerate { kind } => match kind {
+            .Initial { message_id } => name_thread(effect, message_id)?,
+            .Regenerate => rename_thread(effect)?,
+        },
+        .ProviderSessionApplyThreadTitle { title } => apply_title(effect.thread_id, title)?,
+        .ProviderSessionDetach { provider_session_id, detail, .. } => detach_session(effect.thread_id, provider_session_id, detail ?? "Stopped.")?,
+        .ScheduledTaskRun { due_at } => run_due(effect.thread_id, due_at)?,
+        .McpAppKeep { item_id, provider_session_id } => keep_app(effect.thread_id, item_id, provider_session_id)?,
+        .PullRequestWatchLook => look_at_watched(),
+        .ScheduledTasksCleanup => contracts.ScheduledTasks.remove_of(effect.thread_id)?,
+        .ThreadContentPurge => contracts.Attachments.purge_deleted_threads()?,
+        _ => fail refused(contracts.NOT_YET),
+    }
+}

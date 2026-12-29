@@ -1,0 +1,107 @@
+/// One folder level for files.list's pages, and the entries projects.files answers.
+namespace program
+
+priv const PAGE: u64 = 500
+priv const MOST_LISTED: u64 = 50_000
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ListInput {
+    path: str = "",
+    include_ignored: bool = false,
+    cursor: str = "",
+    limit: Option<i64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Capabilities { move_entry: bool = true, delete_entry: bool = true, create_entry: bool = true }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Page {
+    checkout_id: str,
+    mutation_capabilities: Capabilities = Capabilities {},
+    directory: str,
+    entries: Vec<Entry>,
+    truncated: bool,
+    @std.Json(omit_empty: true)
+    next_cursor: Option<str> = .None,
+}
+
+/// Where the page starts; a cursor from before the folder changed is refused.
+priv fn offset_of(cursor: str, fingerprint: str, count: u64) -> u64 fails { intra.Refusal } {
+    if cursor.is_empty() { return 0 }
+    let parts = cursor.split(":")
+    if parts.len() == 2 && parts[1] == fingerprint {
+        let at = std.num.parse_u64(parts[0]) ?? count + 1
+        if at <= count { return at }
+    }
+    fail intra.bad_input("the folder changed between pages; list it again")
+}
+
+pub fn list_page(workspace: Workspace, call: intra.Call) -> str needs { std.sys.Fs, Person, std.os.Libc, walk.DarwinBulkSys } fails { intra.Refusal } {
+    let input = intra.input<ListInput>(call)?
+    check_folder(input.path)?
+    try { reach_folder(workspace.root, input.path)? } catch { blocked => fail blocked.refusal() }
+    let seen = try { level(under(workspace.root, input.path))? } catch { e => fail broken(e.message()) }
+    if !input.include_ignored { seen.retain { one => !one.ignored } }
+    let keys = [(!one.folder, std.text.lower(one.name)) for one in seen]
+    let order = [at for at in 0..seen.len()]
+    order.sort_unstable_by { a, b =>
+        if keys[a].0 != keys[b].0 { return if keys[a].0 { .Greater } else { .Less } }
+        if keys[a].1 != keys[b].1 { return keys[a].1.cmp(keys[b].1) }
+        seen[a].name.cmp(seen[b].name)
+    }
+    let truncated = order.len() > MOST_LISTED
+    order.truncate(MOST_LISTED)
+    let before = if input.path.is_empty() { "" } else { "${input.path}/" }
+    let facts = "${input.path}\0${input.include_ignored}\0"
+    for at in order { facts.push("$before${seen[at].name}\0${seen[at].folder}\0") }
+    let fingerprint = std.enc.hex_32(std.crypto.sha256(facts))
+    let from = offset_of(input.cursor, fingerprint, order.len())?
+    let asked = input.limit ?? PAGE.to_i64()
+    let most = if asked < 0 { PAGE } else if asked == 0 { 1 } else { std.num.min<u64>(asked.to_u64(), MOST_LISTED) }
+    let to = std.num.min<u64>(from + most, order.len())
+    let entries: Vec<Entry> = []
+    for at in from..to {
+        let one = seen[order[at]].name.clone()
+        let path = "$before$one"
+        let stat = std.sys.Fs.lstat(under(workspace.root, path)) catch { _ => continue }
+        entries.push(entry_of(path, stat, seen[order[at]].ignored))
+    }
+    std.json.encode(Page {
+        checkout_id: workspace.checkout.clone(),
+        directory: input.path.clone(),
+        entries,
+        truncated,
+        next_cursor: if to < order.len() { .Some("$to:$fingerprint") } else { .None },
+    })
+}
+
+@derive(std.Json)
+priv struct FoundFile { name: str, kind: str, size: u64, path: str }
+
+@derive(std.Json)
+priv struct OwnIcon { entries: Vec<FoundFile> }
+
+@derive(std.Json)
+priv struct Matched { entries: Vec<FoundFile>, indexing: bool }
+
+/// projects.files with `icon`: the picture the project has of itself, or nothing.
+pub fn own_icon(root: str) -> str needs { std.sys.Fs } {
+    let entries: Vec<FoundFile> = []
+    if icon_of(root) is .Some(path) && inside(root, path) is .Some(stat) { entries.push(FoundFile { name: name_of(path), kind: "file", size: stat.len, path: path.clone() }) }
+    std.json.encode(OwnIcon { entries })
+}
+
+/// projects.files with `query`: the search's matches as entries.
+pub fn matched(root: str, found: Matches) -> str needs { std.sys.Fs } {
+    let entries: Vec<FoundFile> = []
+    for one in found.matches {
+        let .Some(stat) = inside(root, one.path) else { continue }
+        let folder = stat.kind is .Dir
+        entries.push(FoundFile { name: one.name.clone(), kind: if folder { "directory" } else { "file" }, size: if folder { 0 } else { stat.len }, path: one.path.clone() })
+    }
+    std.json.encode(Matched { entries, indexing: found.indexing })
+}

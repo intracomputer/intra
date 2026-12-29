@@ -1,0 +1,89 @@
+/// The output of the commands that run now. T3's `CommandOutputHub.ts`: a bounded text for each, never stored.
+namespace store
+
+/// How many are kept. Past it the one that printed least lately goes.
+priv const COMMANDS: u64 = 64
+
+priv struct Output { thread_id: str, item_id: str, screen: contracts.Screen, mark: u64 }
+
+/// `awaited`: the threads whose bell rings at the next output. A command that prints without pause rings it
+/// once for each time someone looked, not for each line.
+priv struct Outputs { all: Vec<Output>, last: u64, awaited: Vec<str> }
+
+pub layer CommandOutput: contracts.CommandOutput needs { Bells } {
+    let kept: std.sync.Shared<std.sync.Mutex<Outputs>> = std.sync.Shared.new_mutex(Outputs { all: [], last: 0, awaited: [] })
+    defer drop_outputs(move kept)
+    fn append(thread_id: str, item_id: str, chunk: str, replace: bool) {
+        if chunk.is_empty() && !replace { return }
+        let waits = kept.with_mutex { mut o => o.append(thread_id, item_id, chunk, replace) }
+        if waits { Bells.ring(["thread:$thread_id"]) }
+    }
+    fn since(thread_id: str, mark: u64) -> contracts.Printed { kept.with_mutex { mut o => o.since(thread_id, mark) } }
+    fn is_past(thread_id: str, mark: u64) -> bool { kept.with_mutex { mut o => o.is_past(thread_id, mark) } }
+    fn text(item_id: str) -> Option<str> { kept.with_mutex { mut o => o.text(item_id) } }
+    fn forget(item_ids: Vec<str>) { kept.with_mutex { mut o => o.all.retain({ one => !item_ids.contains(one.item_id) }) } }
+}
+
+priv fn drop_outputs(move kept: std.sync.Shared<std.sync.Mutex<Outputs>>) { std.sync.Shared.release_mutex(move kept) }
+
+/// True: someone waits for it.
+priv fn Outputs.append(mut o: Outputs, thread_id: str, item_id: str, chunk: str, replace: bool) -> bool {
+    let at: u64 = 0
+    while at < o.all.len() && o.all[at].item_id != item_id { at += 1 }
+    if at == o.all.len() {
+        if at == COMMANDS {
+            let oldest: u64 = 0
+            for i in 0..at { if o.all[i].mark < o.all[oldest].mark { oldest = i } }
+            let _ = o.all.try_remove(oldest)
+            at -= 1
+        }
+        o.all.push(Output { thread_id: thread_id.clone(), item_id: item_id.clone(), screen: contracts.Screen.new(), mark: 0 })
+    }
+    if replace { o.all[at].screen = contracts.Screen.new() }
+    o.all[at].screen.feed(chunk)
+    o.last += 1
+    o.all[at].mark = o.last
+    let waits = o.awaited.contains(thread_id)
+    if waits { o.awaited.retain({ one => one != thread_id }) }
+    waits
+}
+
+priv fn Outputs.since(o: Outputs, thread_id: str, mark: u64) -> contracts.Printed {
+    let texts: Vec<contracts.PrintedText> = []
+    for one in o.all {
+        if one.thread_id == thread_id && one.mark > mark { texts.push(contracts.PrintedText { item_id: one.item_id.clone(), text: one.screen.text() }) }
+    }
+    contracts.Printed { mark: o.last, texts }
+}
+
+priv fn Outputs.is_past(mut o: Outputs, thread_id: str, mark: u64) -> bool {
+    for one in o.all { if one.thread_id == thread_id && one.mark > mark { return true } }
+    if !o.awaited.contains(thread_id) { o.awaited.push(thread_id.clone()) }
+    false
+}
+
+priv fn Outputs.text(o: Outputs, item_id: str) -> Option<str> {
+    for one in o.all { if one.item_id == item_id { return .Some(one.screen.text()) } }
+    .None
+}
+
+/// A command that is over, as it is stored: with what it printed while it ran when the provider told none.
+priv fn with_output(item: contracts.TurnItem) -> contracts.TurnItem needs { contracts.CommandOutput } {
+    let .CommandExecution(ran) = item.kind else { return item.clone() }
+    if !is_over(item.base.status) || ran.output.is_some() || (ran.output_omitted ?? false) { return item.clone() }
+    let .Some(printed) = contracts.CommandOutput.text(item.base.id) else { return item.clone() }
+    let next = ran.clone()
+    next.output = .Some(printed)
+    contracts.TurnItem { base: item.base.clone(), kind: .CommandExecution(next) }
+}
+
+/// After the commit: a reader sees the live output until the stored one stands in its place.
+priv fn forget_ended(events: Vec<contracts.StoredEvent>) needs { contracts.CommandOutput } {
+    let over: Vec<str> = []
+    for stored in events {
+        if stored.event.event is .TurnItemUpdated(item) && item.kind is .CommandExecution(_) && is_over(item.base.status) { over.push(item.base.id.clone()) }
+    }
+    if !over.is_empty() { contracts.CommandOutput.forget(over) }
+}
+
+priv fn is_over(status: contracts.TurnItemStatus) -> bool { status is .Completed | .Failed | .Cancelled | .Interrupted }

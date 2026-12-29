@@ -1,0 +1,129 @@
+/// Connecting OpenCode to the person's OpenCode account from the app, one at a time and only when a person asks. OpenCode's own
+/// server gives the page, hears from it by itself and keeps the account; here it is begun, followed and left.
+namespace opencode
+
+/// The account OpenCode has of its own, and the way it signs in on a page.
+const CONNECTS: str = "/api/integration/opencode/connect/oauth"
+const DEVICE: str = "{\"methodID\":\"device\"}"
+const PAGE_MS: u64 = 20_000
+/// A server that just started doesn't know its accounts yet.
+const COLD_NS: u64 = 10_000_000_000
+const LASTS_NS: u64 = 600_000_000_000
+/// Nothing asks like this but while a sign-in is under way.
+const LOOKS_MS: i64 = 500
+const NO_PAGE: str = "OpenCode could not open its sign-in page. Check this Mac's network connection, then try again."
+const UNFINISHED: str = "OpenCode could not finish sign-in. Start again."
+
+shareable service SignIn {
+    fn now() -> contracts.Login;
+    fn enter() -> Option<u64>;
+    fn step(step: contracts.LoginStep);
+    fn leave();
+    fn end(why: Option<str>);
+    fn close();
+}
+
+layer SignIn.One: SignIn {
+    let state: std.sync.Shared<std.sync.Mutex<contracts.Login>> = std.sync.Shared.new_mutex(contracts.Login {})
+    defer drop_login(move state)
+    fn now() -> contracts.Login { state.with_mutex { mut now => now.clone() } }
+    fn enter() -> Option<u64> { state.with_mutex { mut now => now.enter() } }
+    fn step(step: contracts.LoginStep) { state.with_mutex { mut now => now.go(step) } }
+    fn leave() { state.with_mutex { mut now => now.leave() } }
+    fn end(why: Option<str>) { state.with_mutex { mut now => now.end(why) } }
+    fn close() { state.with_mutex { mut now => now.close() } }
+}
+
+fn drop_login(move state: std.sync.Shared<std.sync.Mutex<contracts.Login>>) { std.sync.Shared.release_mutex(move state) }
+
+fn no(reason: str) -> contracts.ProviderError { contracts.ProviderError { reason: reason.clone() } }
+
+/// Starts one and answers its page. Asked again while it waits, the same page.
+fn start_sign_in() -> str needs { SignIn, Server, Wire, Place, Work, contracts.ProviderNews, std.sys.Clock } fails { contracts.ProviderError } {
+    if SignIn.now().step is .Waiting { url } { return url.clone() }
+    if SignIn.enter() is .None { fail no(contracts.ANOTHER_LOGIN) }
+    contracts.ProviderNews.changed()
+    let (url, attempt) = open_page() catch {
+        contracts.ProviderError { reason } => {
+            SignIn.end(.Some(reason.clone()))
+            contracts.ProviderNews.changed()
+            fail no(reason)
+        },
+    }
+    let left = SignIn.now().left
+    if !left { SignIn.step(.Waiting { url: url.clone() }) }
+    // It ends one that was left, too.
+    Work.give(.SignIn { attempt })
+    contracts.ProviderNews.changed()
+    if left { fail no(contracts.LEFT_LOGIN) }
+    url
+}
+
+/// The page, and OpenCode's own id of the attempt.
+fn open_page() -> (str, str) needs { SignIn, Server, Wire, Place, std.sys.Clock } fails { contracts.ProviderError } {
+    let at = Server.connect() catch { Trouble { detail } => fail no("OpenCode could not start: $detail") }
+    defer Server.release(at)
+    let until = std.sys.Clock.now() + COLD_NS
+    loop {
+        let made: Result<std.json.Value, Refused> = try { Wire.ask(at, .Post, in_folder(CONNECTS, Place.scratch()), DEVICE, PAGE_MS)? }
+        match made {
+            .Ok(page) => {
+                let (url, attempt) = (text(page, "url"), text(page, "attemptID"))
+                // Only a page that ends by itself is asked for: the app shows no field for a code.
+                if attempt.is_empty() || text(page, "mode") != "auto" || !contracts.is_page(url) { fail no("OpenCode returned an invalid sign-in link.") }
+                return (url, attempt)
+            },
+            .Err(refused) => if !refused.is_gone() || std.sys.Clock.now() >= until || SignIn.now().left { fail no(NO_PAGE) },
+        }
+        std.sys.Clock.sleep(std.time.millis(SETTLE_EVERY_MS))
+    }
+}
+
+/// Stays with one until its page is done, or the person left.
+fn follow_sign_in(attempt: str) needs { SignIn, Server, Wire, Place, contracts.OpencodeCli, contracts.ProviderNews, std.sys.Clock } {
+    let why: Option<str> = try { hear_out(attempt)?; .None } catch { contracts.ProviderError { reason } => .Some(reason.clone()) }
+    SignIn.end(why)
+    contracts.ProviderNews.changed()
+}
+
+fn hear_out(attempt: str) needs { SignIn, Server, Wire, Place, contracts.OpencodeCli, contracts.ProviderNews, std.sys.Clock } fails { contracts.ProviderError } {
+    let at = Server.connect() catch { Trouble { .. } => fail no(UNFINISHED) }
+    defer Server.release(at)
+    let path = in_folder("$CONNECTS/${encoded(attempt)}", Place.scratch())
+    let until = std.sys.Clock.now() + LASTS_NS
+    loop {
+        let left = SignIn.now().left
+        if left || std.sys.Clock.now() >= until {
+            let _ = try Wire.ask(at, .Delete, path, "", REPLY_MS)
+            fail no(if left { contracts.LEFT_LOGIN } else { contracts.EXPIRED_LOGIN })
+        }
+        let heard: Result<std.json.Value, Refused> = try { Wire.ask(at, .Get, path, "", REPLY_MS)? }
+        match heard {
+            .Ok(now) => match text(now, "status") {
+                "complete" => break,
+                "failed" => fail no(UNFINISHED),
+                "expired" => fail no(contracts.EXPIRED_LOGIN),
+                _ => {},
+            },
+            // The server it was begun on is gone, and the attempt with it.
+            .Err(refused) => if !refused.timed_out { fail no(UNFINISHED) },
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOKS_MS))
+    }
+    SignIn.step(.Checking)
+    contracts.ProviderNews.changed()
+    if contracts.OpencodeCli.check_sign_in(ID) != .Some(true) { fail no(UNFINISHED) }
+}
+
+/// Returns once OpenCode was told.
+fn cancel_sign_in() needs { SignIn, contracts.ProviderNews, std.sys.Clock } {
+    let before = SignIn.now()
+    if !before.running && before.step is .Idle { return }
+    SignIn.leave()
+    loop {
+        let now = SignIn.now()
+        if !now.running || now.number != before.number { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    contracts.ProviderNews.changed()
+}

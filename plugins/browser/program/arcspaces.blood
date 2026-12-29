@@ -1,0 +1,172 @@
+/// The spaces of an Arc or Aside profile, with the sites pinned in each.
+namespace program
+
+const MAX_SIDEBAR_BYTES: u64 = 33_554_432
+
+/// None for a browser with no spaces. A sidebar that is there and can't be read refuses.
+fn source_spaces(id: str, dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Unreadable } {
+    let profile = std.path.file_name(dir) ?? ""
+    match id {
+        "arc" => arc_spaces(dir, profile)?,
+        "aside" => [space_row("aside-${slug(profile)}", given_name(dir, profile) ?? profile.clone(), id, profile, [])],
+        _ => [],
+    }
+}
+
+fn space_row(id: str, title: str, source: str, profile: str, pins: Vec<std.json.Value>) -> std.json.Value {
+    object([("id", js(id)), ("title", js(title)), ("source", js(source)), ("profile", js(profile)), ("pins", list_of(pins))])
+}
+
+/// The name the person gave the profile in that browser, where they did.
+fn given_name(dir: str, profile: str) -> Option<str> needs { std.sys.Fs } {
+    for file in ["../Local State", "Local State"] {
+        let .Some(doc) = small_doc(std.path.join(dir, file)) else { continue }
+        let name = text_at(under(under(under(doc, "profile"), "info_cache"), profile), "name").trim()
+        if !name.is_empty() { return .Some(name) }
+    }
+    .None
+}
+
+fn under(value: std.json.Value, key: str) -> std.json.Value { if at(value, key) is .Some(found) { found.to_owned() } else { .Null } }
+
+/// Arc writes a map as [key, value, key, value].
+fn pairs_at(value: std.json.Value, key: str) -> Vec<(std.json.Value, std.json.Value)> {
+    let list = items_at(value, key)
+    let out: Vec<(std.json.Value, std.json.Value)> = []
+    let i: u64 = 0
+    while i + 1 < list.len() {
+        out.push((list[i].clone(), list[i + 1].clone()))
+        i += 2
+    }
+    out
+}
+
+struct ArcItem { id: str, title: str, parent: str, data: std.json.Value, kids: Vec<str> }
+
+/// The sidebar's file is beside "User Data", beside the profile, or in it.
+fn arc_spaces(dir: str, profile: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Unreadable } {
+    let unreadable = Unreadable { why: "that profile's spaces could not be read" }
+    let out: Vec<std.json.Value> = []
+    let file = ""
+    for one in ["../../StorableSidebar.json", "../StorableSidebar.json", "StorableSidebar.json"] {
+        if file.is_empty() && is_there(std.path.join(dir, one)) { file = std.path.join(dir, one) }
+    }
+    if file.is_empty() { return out }
+    let bytes = std.sys.Fs.read_regular_bounded(real_path(file), MAX_SIDEBAR_BYTES) catch { _ => fail unreadable }
+    let doc = std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) catch { _ => fail unreadable }
+    let .Some(main) = arc_container(under(doc, "sidebar")) else { fail unreadable }
+    let items: Vec<ArcItem> = []
+    let places: Map<str, u64> = Map.new()
+    for (key, item) in pairs_at(main, "items") {
+        let id = or_else(text_at(item, "id"), key.as_str() ?? "")
+        if !item.is_object() || id.is_empty() { continue }
+        let kids: Vec<str> = []
+        for kid in items_at(item, "childrenIds") { if kid.as_str() is .Some(name) { kids.push(name) } }
+        places.insert(id.clone(), items.len())
+        items.push(ArcItem { id, title: text_at(item, "title"), parent: text_at(item, "parentID"), data: under(item, "data"), kids })
+    }
+    for (label, space) in pairs_at(main, "spaces") {
+        if !space.is_object() { continue }
+        let home = arc_profile(space)
+        if !home.is_empty() && home != profile { continue }
+        let title = text_at(space, "title")
+        if title.trim().is_empty() { title = "Space" }
+        let id = or_else(or_else(text_at(space, "id"), label.as_str() ?? ""), title)
+        let pins: Vec<std.json.Value> = []
+        let pinned = arc_pinned(space)
+        if !pinned.is_empty() {
+            let seen: Set<str> = Set.new()
+            let _ = seen.insert(pinned.clone())
+            add_pins(items, places, pinned, mut seen, mut pins)
+        }
+        out.push(space_row("arc-${slug(id)}", title, "arc", profile, pins))
+    }
+    out
+}
+
+/// The container marked global that holds spaces and items, else the first that holds both.
+fn arc_container(sidebar: std.json.Value) -> Option<std.json.Value> {
+    let first: Option<std.json.Value> = .None
+    for (mark, data) in pairs_at(sidebar, "containers") {
+        if at(data, "spaces").is_none() || at(data, "items").is_none() { continue }
+        if at(mark, "global").is_some() { return .Some(data.clone()) }
+        if first.is_none() { first = .Some(data.clone()) }
+    }
+    first
+}
+
+/// The profile a space lives in; "" when it doesn't say.
+fn arc_profile(space: std.json.Value) -> str {
+    let profile = under(space, "profile")
+    if at(profile, "default").is_some() { return "Default" }
+    text_at(under(under(profile, "custom"), "_0"), "directoryBasename")
+}
+
+fn arc_pinned(space: std.json.Value) -> str {
+    for (label, id) in pairs_at(space, "containerIDs") {
+        if (label.as_str() ?? "") == "pinned" && id.as_str() is .Some(name) && !name.is_empty() { return name }
+    }
+    for (mark, id) in pairs_at(space, "newContainerIDs") {
+        if at(mark, "pinned").is_some() && id.as_str() is .Some(name) && !name.is_empty() { return name }
+    }
+    ""
+}
+
+/// The sites under an item, folders and split views opened up, each once.
+fn add_pins(items: Vec<ArcItem>, places: Map<str, u64>, parent: str, mut seen: Set<str>, mut out: Vec<std.json.Value>) {
+    let kids: Vec<str> = []
+    if places.get_cloned(parent) is .Some(i) { kids = items[i].kids.clone() }
+    if kids.is_empty() {
+        for item in items { if item.parent == parent { kids.push(item.id.clone()) } }
+        kids.sort_by { a, b => std.text.cmp(a, b) }
+    }
+    for kid in kids {
+        if !seen.insert(kid.clone()) { continue }
+        let .Some(i) = places.get_cloned(kid) else { continue }
+        let data = items[i].data.clone()
+        if at(data, "tab") is .Some(tab) {
+            let url = text_at(tab, "savedURL").trim()
+            if is_web_address(url) {
+                let title = or_else(or_else(items[i].title.trim(), text_at(tab, "savedTitle").trim()), url)
+                out.push(object([("id", js("")), ("title", js(title)), ("url", js(url))]))
+            }
+        } else if at(data, "list").is_some() || at(data, "splitView").is_some() || at(data, "itemContainer").is_some() {
+            add_pins(items, places, kid, mut seen, mut out)
+        }
+    }
+}
+
+fn is_web_address(url: str) -> bool {
+    let rest = if url.starts_with("http://") { url[7..].clone() } else if url.starts_with("https://") { url[8..].clone() } else { "" }
+    !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with("?") && !rest.starts_with("#")
+}
+
+/// Adds the spaces an import brought: one already here keeps its title and pins and gains only new
+/// addresses. Answers the spaces added and already here, and the pins the same way.
+fn merge_spaces(mut held: Vec<std.json.Value>, more: Vec<std.json.Value>) -> Vec<i64> needs { std.sys.Clock } {
+    let counts: Vec<i64> = [0, 0, 0, 0]
+    for space in more {
+        let same = held.find_index { one => text_at(one, "source") == text_at(space, "source") && text_at(one, "id") == text_at(space, "id") }
+        let i = same ?? held.len()
+        if same.is_some() { counts[1] += 1 } else {
+            held.push(with(space, "pins", list_of([])))
+            counts[0] += 1
+        }
+        let pins = items_at(held[i], "pins")
+        for pin in items_at(space, "pins") {
+            let url = text_at(pin, "url")
+            if pins.find_index({ one => text_at(one, "url") == url }).is_some() { counts[3] += 1; continue }
+            pins.push(with(pin, "id", js(new_pin_id("${text_at(space, "id")}\n$url"))))
+            counts[2] += 1
+        }
+        held[i] = with(held[i], "pins", list_of(pins))
+    }
+    counts
+}
+
+fn new_pin_id(of: str) -> str needs { std.sys.Clock } {
+    let digest = std.crypto.sha256(std.bytes.of_str("${now_ms()}\n$of").view_of())
+    let out = "b"
+    for i in 0..8 { out.push(hex_of(digest[i]).lower()) }
+    out
+}

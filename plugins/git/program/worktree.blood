@@ -1,0 +1,472 @@
+/// git.worktree-add and git.worktree-remove.
+namespace program
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AddInput {
+    cwd: str = "",
+    dest: str = "",
+    branch: str = "",
+    base: str = "",
+    from_default_branch: bool = false,
+    track: bool = false,
+    repositories: Option<Vec<str>>,
+    again: bool = false,
+}
+
+@derive(std.Json)
+struct Added { path: str, branch: str, oid: Option<str> }
+
+/// Ignored local files and warm caches a new worktree starts with when the source has them.
+const CARRIED: [str; 2] = [".env", "node_modules"]
+
+struct Wanted {
+    source: str,
+    dest: str,
+    branch: str,
+    /// Empty: the source's HEAD, or its default branch.
+    base: str = "",
+    from_default: bool = false,
+    track: bool = false,
+}
+
+fn add_worktree(input: AddInput) -> Added needs { Tools } fails { intra.Refusal } {
+    let dest = real(input.dest)?
+    let branch = input.branch.clone()
+    if branch.starts_with("-") || input.base.starts_with("-") { fail intra.bad_input("branch: a branch name does not start with '-'") }
+    if input.again { return add_again(dest, input.cwd, branch)? }
+    if input.repositories is .Some(picked) {
+        add_task(real(input.cwd)?, dest, branch, picked)?
+        return Added { path: dest, branch, oid: .None }
+    }
+    let repo = open_repo(input.cwd)?
+    let oid = make(repo, Wanted { source: repo.root.clone(), dest: dest.clone(), branch: branch.clone(), base: input.base.clone(), from_default: input.from_default_branch, track: input.track })?
+    Added { path: dest, branch, oid: .Some(oid) }
+}
+
+/// Makes the worktree, or finds it already made by the same request, and answers its commit.
+fn make(repo: Repo, wanted: Wanted) -> str needs { Tools } fails { intra.Refusal } {
+    let full = head_ref(wanted.source, wanted.branch)?
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    if Worktree.at(wanted.dest)? is .Some(before) {
+        let made = settled(before)?
+        if made.pending { discard(made)? } else if made.source == wanted.source && made.branch == wanted.branch && is_listed(made)? {
+            return read(wanted.dest, ["rev-parse", "HEAD"])?
+        }
+    }
+    if is_there(wanted.dest) { fail intra.bad_input("${wanted.dest} already exists") }
+    if is_ok(wanted.source, ["rev-parse", "-q", "--verify", full.clone()])? { fail intra.bad_input("a branch named ${wanted.branch} already exists") }
+    let base = if !wanted.base.is_empty() { wanted.base.clone() } else if wanted.from_default { default_base(wanted.source)? } else { "HEAD" }
+    let oid = read(wanted.source, ["rev-parse", "-q", "--verify", "$base^{commit}"])?
+    let made = Worktree { dest: wanted.dest.clone(), source: wanted.source.clone(), branch: wanted.branch.clone(), base: oid.clone(), pending: true }
+    // Recorded before git runs, so whatever stops it, the folder is known as ours.
+    made.save()?
+    try { check_out(wanted, base)? } catch {
+        refusal => {
+            discard(made)?
+            fail refusal
+        },
+    }
+    made.pending = false
+    made.save()?
+    oid
+}
+
+fn check_out(wanted: Wanted, base: str) needs { Tools } fails { intra.Refusal } {
+    write(wanted.source, ["worktree", "add", if wanted.track { "--track" } else { "--no-track" }, "-b", wanted.branch.clone(), wanted.dest.clone(), base.clone()])?
+    carry_all(wanted.source, wanted.dest)?
+}
+
+fn carry_all(source: str, dest: str) needs { Tools } fails { intra.Refusal } {
+    for name in CARRIED {
+        carry(std.path.join(source, name), std.path.join(dest, name)) catch { error => fail broke("git: copying $name: ${std.text.show(error)}") }
+    }
+}
+
+/// Makes a removed worktree or task folder once more. One that stands is left as it is.
+fn add_again(dest: str, cwd: str, branch: str) -> Added needs { Tools } fails { intra.Refusal } {
+    if Task.at(dest)? is .Some(task) {
+        add_task_again(task)?
+        return Added { path: dest.clone(), branch: task.branch.clone(), oid: .None }
+    }
+    // Removed by an app that kept no record of it: the caller knows whose it was.
+    let unknown = Worktree { dest: dest.clone(), source: cwd.clone(), branch: branch.clone(), base: "", pending: false }
+    let made = make_again(Worktree.at(dest)? ?? unknown)?
+    Added { path: dest.clone(), branch: made.last_branch(), oid: .Some(made.head.clone()) }
+}
+
+fn Worktree.last_branch(made: Worktree) -> str { if made.on.is_empty() { made.branch.clone() } else { made.on.clone() } }
+
+/// Makes it on the branch it was on. T3 Code's `restoreMissingWorktree.ts`: the branch itself, else what
+/// was pushed of it, else a new one, which starts from the commit it had while git still has that.
+fn make_again(given: Worktree) -> Worktree needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(given.source)?
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    let made = settled(given)?
+    if made.last_branch().is_empty() { fail intra.bad_input("branch: the branch it was on") }
+    if made.pending {
+        discard(made)?
+        made.head = made.base.clone()
+    } else if is_folder(made.dest) && is_listed(made)? {
+        made.on = probe(made.dest, ["symbolic-ref", "--short", "-q", "HEAD"])? ?? made.branch.clone()
+        made.head = read(made.dest, ["rev-parse", "HEAD"])?
+        return made
+    }
+    // An empty folder may go; anything else there is not ours.
+    if is_there(made.dest) {
+        let empty = drop_empty(made.dest) catch { error => fail unreadable(error) }
+        if !empty { fail intra.bad_input("${made.dest} already exists") }
+    }
+    made.pending = true
+    made.again = true
+    made.save()?
+    try { check_out_again(made)? } catch {
+        refusal => {
+            discard(made)?
+            fail refusal
+        },
+    }
+    made.pending = false
+    made.again = false
+    made.head = read(made.dest, ["rev-parse", "HEAD"])?
+    if made.base.is_empty() { made.base = made.head.clone() }
+    made.save()?
+    made
+}
+
+fn check_out_again(made: Worktree) needs { Tools } fails { intra.Refusal } {
+    unlist(made)?
+    let branch = made.last_branch()
+    if has_ref(made.source, "refs/heads/$branch")? {
+        write(made.source, ["worktree", "add", made.dest.clone(), branch])?
+    } else {
+        let pushed = "refs/remotes/origin/$branch"
+        let from = if has_ref(made.source, pushed)? { pushed } else { made.head.clone() }
+        if from.is_empty() || !has_ref(made.source, "$from^{commit}")? { fail broke("git: the branch $branch is gone, and so is what was on it") }
+        write(made.source, ["worktree", "add", "--no-track", "-b", branch, made.dest.clone(), from])?
+    }
+    carry_all(made.source, made.dest)?
+}
+
+/// origin's HEAD, else main or master; the local branch before origin's.
+fn default_base(source: str) -> str needs { Tools } fails { intra.Refusal } {
+    let names: Vec<str> = if named_default(source)? is .Some(name) { [name.clone()] } else { ["main", "master"] }
+    for name in names {
+        if has_ref(source, "refs/heads/$name")? { return name.clone() }
+        if has_ref(source, "refs/remotes/origin/$name")? { return "origin/$name" }
+    }
+    "HEAD"
+}
+
+/// Copies what `to` lacks. On APFS a file's copy is a clone, sharing blocks until either side writes.
+fn carry(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.lstat(from) catch { _ => return }
+    match found.kind {
+        .Symlink => if !is_there(to) { std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)? },
+        .Dir => {
+            std.sys.Fs.make_dir_all(to)?
+            for entry in std.sys.Fs.list(from)? { carry(std.path.join(from, entry.name), std.path.join(to, entry.name))? }
+        },
+        .File => if !is_there(to) { let _ = std.sys.Fs.copy_file(from, to)? },
+        .Other => {},
+    }
+}
+
+/// Git still lists one whose folder somebody deleted by hand, and refuses the branch and the place. Never `prune`: that
+/// forgets every worktree git can't see just then, also the person's own on a disk that is not plugged in.
+fn unlist(made: Worktree) needs { Tools } fails { intra.Refusal } {
+    if !is_there(made.dest) && is_listed(made)? { write(made.source, ["worktree", "remove", "--force", "--force", made.dest.clone()])? }
+}
+
+/// The record as it is now, for whoever has the repository's turn: another call may have changed it while this one
+/// waited. One that was cut short while it was removed or made once more is made whole first, and nothing in it goes.
+fn settled(given: Worktree) -> Worktree needs { Tools } fails { intra.Refusal } {
+    let made = Worktree.at(given.dest)? ?? given.clone()
+    if !made.pending || !made.again { return made }
+    if git_of(made)? is .Some(git) { fill_in(made, git)? }
+    made.pending = false
+    made.again = false
+    made.git = ""
+    made.save()?
+    made
+}
+
+/// Git's own folder for it. None: what stands there is not this worktree.
+fn git_of(made: Worktree) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    if !is_folder(made.dest) || !is_listed(made)? { return .None }
+    if !is_there(std.path.join(made.dest, ".git")) { return if is_folder(made.git) { .Some(made.git.clone()) } else { .None } }
+    let .Some(repo) = find_repo(made.dest)? else { return .None }
+    if real(repo.root)? == made.dest && repo.common == open_repo(made.source)?.common { .Some(repo.git_dir.clone()) } else { .None }
+}
+
+/// Puts back what is missing from it, and nothing over what stands there.
+fn fill_in(made: Worktree, git: str) needs { Tools } fails { intra.Refusal } {
+    let own = ["--git-dir=$git", "--work-tree=${made.dest}"]
+    if !is_there(std.path.join(git, "index")) {
+        // Cut short while git was making it: what it holds was never written down.
+        take_file(std.path.join(git, "index.lock"))?
+        write(made.dest, [own[0].clone(), own[1].clone(), "read-tree", "HEAD"])?
+    }
+    // Git's own lock while it makes one; a person's has other words.
+    let lock = std.path.join(git, "locked")
+    if (std.sys.Fs.read_text(lock) catch { _ => "" }).trim() == "initializing" { take_file(lock)? }
+    let pointer = std.path.join(made.dest, ".git")
+    if !is_there(pointer) { std.sys.write_text(pointer, "gitdir: $git\n") catch { error => fail unreadable(error) } }
+    // It fails when a file is there already, having written the others.
+    let _ = run(made.dest, ["checkout-index", "--all", "--quiet"])?
+    carry_all(made.source, made.dest)?
+}
+
+/// Takes back a half-made worktree. Runs to the end even when the caller has gone.
+fn discard(made: Worktree) needs { Tools } fails { intra.Refusal } {
+    // Twice forced: git locks a worktree it is still adding.
+    let remove = ["worktree", "remove", "--force", "--force", made.dest.clone()]
+    let unregistered = run_steady(made.source, remove)?.ok()
+    drop_half_made(made) catch { error => fail unreadable(error) }
+    if !unregistered { let _ = run_steady(made.source, remove)? }
+    if made.again {
+        // Its branch was there before and has work: only the folder goes.
+        let before = Worktree { dest: made.dest.clone(), source: made.source.clone(), branch: made.branch.clone(), base: made.base.clone(), pending: false, on: made.on.clone(), head: made.head.clone() }
+        before.save()?
+        return
+    }
+    let _ = run_steady(made.source, ["update-ref", "-d", "refs/heads/${made.branch}", made.base.clone()])?
+    made.forget()?
+}
+
+/// Removes a folder whose `.git` points back into the source, or an empty one: not one someone else put
+/// there since.
+fn drop_half_made(made: Worktree) needs { intra.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let pointer = try { std.sys.Fs.read_text(std.path.join(made.dest, ".git"))? } catch { _ => "" }
+    if pointer.starts_with("gitdir:") && under(pointer[7..].trim(), made.source).is_some() { std.sys.Fs.remove_tree(made.dest)? } else if is_folder(made.dest) { let _ = drop_empty(made.dest)? }
+}
+
+fn is_listed(made: Worktree) -> bool needs { Tools } fails { intra.Refusal } {
+    for line in read(made.source, ["worktree", "list", "--porcelain"])?.lines() {
+        if !line.starts_with("worktree ") { continue }
+        let path = line[9..].clone()
+        if (real(path) ?? "") == made.dest { return true }
+    }
+    false
+}
+
+fn is_on_its_branch(made: Worktree) -> bool needs { Tools } fails { intra.Refusal } {
+    is_folder(made.dest) && is_listed(made)? && probe(made.dest, ["symbolic-ref", "--short", "-q", "HEAD"])? == Option<str>.Some(made.branch.clone())
+}
+
+@derive(std.Json)
+struct RemoveInput { path: str = "", discard: bool = false, linked: bool = false }
+
+@derive(std.Json)
+struct Removed {
+    removed: bool,
+    /// Why it stayed.
+    @std.Json(omit_empty: true)
+    reason: Option<str>,
+}
+
+fn remove_worktree(input: RemoveInput) -> Removed needs { Tools } fails { intra.Refusal } {
+    let path = real(input.path)?
+    let made = Worktree.at(path)?
+    let kept: Option<str> = if input.discard {
+        if made is .Some(made) { throw_away(made)? } else { Option<str>.Some("not-ours") }
+    } else if is_in_use(path)? {
+        .Some("in-use")
+    } else if Task.at(path)? is .Some(task) { remove_task(task)? } else if made is .Some(made) { take_away(made)? } else if input.linked { if linked_at(path)? is .Some(other) { take_away(other)? } else { .Some("not-ours") } } else { .Some("not-ours") }
+    Removed { removed: kept.is_none(), reason: kept }
+}
+
+/// A worktree somebody else made, such as an agent in its shell. None: it is no worktree, it is on no branch and could not be
+/// made again, or it is locked, so that nobody removes it.
+fn linked_at(path: str) -> Option<Worktree> needs { Tools } fails { intra.Refusal } {
+    if !is_folder(path) { return .None }
+    let .Some(repo) = find_repo(path)? else { return .None }
+    let .Some(main) = repo.main_checkout() else { return .None }
+    if real(repo.root)? != path || real(main)? == path || is_there(std.path.join(repo.git_dir, "locked")) { return .None }
+    let .Some(branch) = probe(path, ["symbolic-ref", "-q", "--short", "HEAD"])? else { return .None }
+    .Some(Worktree { dest: path.clone(), source: main.clone(), branch: branch.clone(), base: "", pending: false })
+}
+
+/// How long the programs that were told to end have to be gone.
+const ENDING_NS: u64 = 5_000_000_000
+
+/// Whether a program still runs in the folder: it can write there after the look at what would be lost, and would be left
+/// in a folder that is gone.
+fn is_in_use(folder: str) -> bool needs { Tools } fails { intra.Refusal } {
+    let until = std.sys.Clock.now() + ENDING_NS
+    while intra.Disk.is_worked_in(folder) {
+        if std.sys.Clock.now() > until { return true }
+        check_wanted()?
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Removes a worktree whose work is safe elsewhere, or answers why it stays. Its record stays too: it can
+/// be made once more.
+fn take_away(given: Worktree) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    if !given.pending && !is_there(given.dest) { return .None }
+    let repo = open_repo(given.source)?
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    let made = settled(given)?
+    if made.pending {
+        discard(made)?
+        return .None
+    }
+    if !is_there(made.dest) {
+        unlist(made)?
+        return .None
+    }
+    if why_kept(made)? is .Some(reason) { return .Some(reason.clone()) }
+    // Pending while git deletes the files: one that is cut short there is a folder with files missing.
+    let last = Worktree {
+        dest: made.dest.clone(), source: made.source.clone(), branch: made.branch.clone(), base: made.base.clone(), pending: true, again: true,
+        on: probe(made.dest, ["symbolic-ref", "--short", "-q", "HEAD"])? ?? "",
+        head: read(made.dest, ["rev-parse", "HEAD"])?,
+        git: git_of(made)? ?? "",
+    }
+    last.save()?
+    let ran = run_steady(made.source, ["worktree", "remove", made.dest.clone()])?
+    let _ = settled(last)?
+    if !ran.ok() { fail whole_of(ran) }
+    .None
+}
+
+/// `why_kept`, for one that is asked about on its own.
+fn would_keep(given: Worktree) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(given.source)?
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    why_kept(settled(given)?)?
+}
+
+/// Why it has to stay: it holds something that git could not give back.
+fn why_kept(made: Worktree) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    if made.pending || !is_there(made.dest) { return .None }
+    if git_of(made)?.is_none() { return .Some("not-ours") }
+    let ran = run(made.dest, HELD)?
+    if !ran.ok() { fail brief(ran) }
+    let ignored: Vec<str> = []
+    for record in ran.text().split("\0") {
+        if record.is_empty() { continue }
+        if !record.starts_with("!! ") { return .Some("dirty") }
+        ignored.push(record[3..].clone())
+    }
+    if !is_saved(made)? { return .Some("unmerged") }
+    if has_own_files(made, ignored) || has_unwatched(made)? { .Some("ignored") } else { .None }
+}
+
+/// What `UNSAVED` leaves out as well: git removes a worktree with the files it ignores, such as `.env`,
+/// and says nothing. A folder it ignores as a whole is one entry that ends with a slash.
+const HELD: [str; 5] = ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching"]
+
+/// The folders a tool fills and can fill again, by names nobody gives a folder of their own. Any other that git ignores
+/// may be the person's, such as a `data` with a database: in doubt the worktree stays.
+const REMADE: [str; 13] = ["node_modules", "__pycache__", ".build", ".gradle", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox"]
+
+/// Ordinary words, which say so only where what makes such a folder stands beside it.
+const BUILT: [str; 3] = ["build", "dist", "target"]
+const MAKERS: [str; 9] = ["package.json", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "CMakeLists.txt", "Makefile", "pyproject.toml", "setup.py"]
+
+/// The longest file compared with the project's; a longer one counts as the person's.
+const COMPARED: u64 = 16_777_216
+
+/// Whether something of the person's is among what git ignores. What a tool makes again is not, nor is a
+/// link, nor a file that is the same in the project it came from.
+fn has_own_files(made: Worktree, ignored: Vec<str>) -> bool needs { std.sys.Fs } {
+    // Git names what is in a folder that ignores itself one by one.
+    let tools: Vec<str> = []
+    for path in ignored {
+        if !path.ends_with("/.gitignore") { continue }
+        let folder = path[..path.len() - ".gitignore".len()].clone()
+        if is_remade(std.path.join(made.dest, folder)) && ignores_itself(std.path.join(made.dest, path)) { tools.push(move folder) }
+    }
+    for path in ignored {
+        let of_a_tool = tools.any({ folder => path.starts_with(folder) })
+        if of_a_tool { continue }
+        let here = std.path.join(made.dest, path)
+        if path.ends_with("/") {
+            if !is_remade(here) && holds_a_file(here) { return true }
+            continue
+        }
+        let found = std.sys.Fs.lstat(here) catch { _ => return true }
+        if !(found.kind is .Symlink) && !is_same_file(here, std.path.join(made.source, path)) { return true }
+    }
+    false
+}
+
+/// Git names a folder it ignores also when nothing is in it. One that can't be read counts as holding something.
+fn holds_a_file(folder: str) -> bool needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(folder) catch { _ => return true } {
+        if !(entry.kind is .Dir) || holds_a_file(std.path.join(folder, entry.name)) { return true }
+    }
+    false
+}
+
+/// Whether a file stands there that git was told not to look at, as a person does with settings of their own
+/// (`skip-worktree`, `assume-unchanged`): git calls it clean whatever is in it.
+fn has_unwatched(made: Worktree) -> bool needs { Tools } fails { intra.Refusal } {
+    let ran = run(made.dest, ["ls-files", "-v", "-z"])?
+    if !ran.ok() { fail brief(ran) }
+    for line in ran.text().split("\0") {
+        if line.len() < 3 || line.starts_with("H ") { continue }
+        let unwatched = line.starts_with("S ") || line[..1] == line[..1].lower()
+        if unwatched && is_there(std.path.join(made.dest, line[2..].clone())) { return true }
+    }
+    false
+}
+
+/// By its name, by what makes it, or by what marks a cache (https://bford.info/cachedir) or Python's own folder. One that
+/// only leaves itself out of git is not: so a person hides a folder of theirs.
+fn is_remade(folder: str) -> bool needs { std.sys.Fs } {
+    let plain = std.path.normalize(folder)
+    let name = std.path.file_name(plain) catch { _ => "" }
+    for one in REMADE { if one == name { return true } }
+    for one in BUILT {
+        if one != name { continue }
+        for maker in MAKERS { if is_there(std.path.join(parent_of(plain) ?? plain, maker)) { return true } }
+    }
+    is_there(std.path.join(folder, "CACHEDIR.TAG")) || is_there(std.path.join(folder, "pyvenv.cfg"))
+}
+
+/// Whether this `.gitignore` leaves its whole folder out, as Python's tools write one.
+fn ignores_itself(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    for line in text.lines() { if line.trim() == "*" { return true } }
+    false
+}
+
+fn is_same_file(one: str, other: str) -> bool needs { std.sys.Fs } {
+    try {
+        let (a, b) = (std.sys.Fs.lstat(one)?, std.sys.Fs.lstat(other)?)
+        if !(a.kind is .File) || !(b.kind is .File) || a.len != b.len || a.len > COMPARED { return false }
+        std.sys.Fs.read(one)? == std.sys.Fs.read(other)?
+    } catch { _ => false }
+}
+
+/// Its HEAD is on a remote branch, or already part of main.
+fn is_saved(made: Worktree) -> bool needs { Tools } fails { intra.Refusal } {
+    let head = read(made.dest, ["rev-parse", "HEAD"])?
+    if probe(made.source, ["branch", "-r", "--contains", head.clone()])?.is_some() { return true }
+    for main in ["refs/heads/main", "refs/heads/master"] { if is_ok(made.source, ["merge-base", "--is-ancestor", head.clone(), main.clone()])? { return true } }
+    false
+}
+
+/// The person confirmed it: the worktree and its branch go, saved or not. Still only one made here
+/// and still on the branch it was made with.
+fn throw_away(given: Worktree) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(given.source)?
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    let made = settled(given)?
+    if is_there(made.dest) {
+        if !is_on_its_branch(made)? { return .Some("not-ours") }
+        write(made.source, ["worktree", "remove", "--force", made.dest.clone()])?
+    } else { unlist(made)? }
+    if has_ref(made.source, "refs/heads/${made.branch}")? { write(made.source, ["branch", "-D", made.branch.clone()])? }
+    made.forget()?
+    .None
+}

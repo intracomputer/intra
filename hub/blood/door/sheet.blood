@@ -1,0 +1,151 @@
+/// Pages and files over HTTP: what a request gets of one, worked out by a worker, and how the loop sends it.
+namespace door
+
+/// GET and HEAD of a whole page, of the part of it that is asked for, or of nothing when the caller has it already. A
+/// file's part is a hole the opener fills: `at` and `left`.
+fn laid_out(page: contracts.Page, method: str, asked: [contracts.Header]) -> Sheet {
+    let size = match page.body { .Bytes { bytes } => bytes.len(), .File { size, .. } => size }
+    let (status, at, left, more) = if page.status == 200 { part_of(page, size, asked) } else { (page.status, 0u64, size, "") }
+    let head = "HTTP/1.1 $status ${reason(status)}\r\n"
+    for one in page.headers { if status != 304 || one.name != "Content-Type" { head.push("${one.name}: ${one.value}\r\n") } }
+    head.push(more)
+    if status != 304 { head.push("Content-Length: $left\r\n") }
+    head.push("\r\n")
+    let sent = if method == "HEAD" { 0u64 } else { left }
+    let bytes: Vec<u8> = if page.body is .Bytes { bytes } { std.bytes.Bytes.into_vec(copied(bytes, at, sent)) } else { [] }
+    Sheet { status, head, bytes, at, left: sent }
+}
+
+priv fn copied(bytes: [u8], at: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(bytes[at..at + len])
+    out
+}
+
+/// The status, where the part starts, its length, and the headers that go with it.
+priv fn part_of(page: contracts.Page, size: u64, asked: [contracts.Header]) -> (u16, u64, u64, str) {
+    let tag = ""
+    for one in page.headers { if one.name == "ETag" { tag = one.value.clone() } }
+    let whole = (200u16, 0u64, size, if tag.is_empty() { "" } else { "Accept-Ranges: bytes\r\n" })
+    // Only what has a tag can be had in part or not at all.
+    if tag.is_empty() { return whole }
+    let (known, range, only_if) = (asked_for(asked, "if-none-match"), asked_for(asked, "range"), asked_for(asked, "if-range"))
+    for one in known.split(",") {
+        let it = one.trim()
+        if it == "*" || (if it.starts_with("W/") { it[2..it.len()].clone() } else { it.clone() }) == tag { return (304u16, 0u64, 0u64, "") }
+    }
+    if range.is_empty() || size == 0 || (!only_if.is_empty() && only_if != tag) { return whole }
+    // Several parts at once: the whole is an answer too.
+    if range.contains(",") { return whole }
+    match range_in(range, size) {
+        .Some((from, end)) => (206u16, from, end - from, "Accept-Ranges: bytes\r\nContent-Range: bytes $from-${end - 1}/$size\r\n"),
+        .None => (416u16, 0u64, 0u64, "Content-Range: bytes */$size\r\n"),
+    }
+}
+
+priv fn asked_for(headers: [contracts.Header], name: str) -> str {
+    for one in headers { if one.name == name { return one.value.clone() } }
+    ""
+}
+
+/// "bytes=<from>-<last>", "bytes=<from>-" or "bytes=-<how many at the end>", as from and end. None: no such part.
+fn range_in(range: str, size: u64) -> Option<(u64, u64)> {
+    let (unit, part) = cut(range, "=")
+    if unit.trim() != "bytes" || !part.contains("-") { return .None }
+    let (first, last) = cut(part, "-")
+    if first.trim().is_empty() {
+        let n = std.num.min(number_in(last)?, size)
+        return if n == 0 { .None } else { .Some((size - n, size)) }
+    }
+    let from = number_in(first)?
+    let end = if last.trim().is_empty() { size } else {
+        let at = number_in(last)?
+        if at < from { return .None }
+        if at >= size { size } else { at + 1 }
+    }
+    if from >= size { .None } else { .Some((from, end)) }
+}
+
+priv fn number_in(text: str) -> Option<u64> { try std.num.parse_u64(text.trim()) }
+
+/// A worker's: the page as `get` asks for it, its file open.
+priv fn sheet_for(page: contracts.Page, get: contracts.Get) -> Taken needs { std.sys.Fs } {
+    let sheet = laid_out(page, get.method, get.headers)
+    if page.body is .File { path, .. } && sheet.left > 0 {
+        let file = std.sys.Fs.open(path, .Read) catch { _ => return .Sheet { sheet: laid_out(contracts.Page.text(404, "404 page not found"), get.method, []) } }
+        sheet.file = std.os.into_raw(move file)
+    }
+    .Sheet { sheet }
+}
+
+fn close_file(fd: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(move std.os.from_raw(fd)) }
+
+fn Door.sheet(mut door: Door, number: u64, sheet: Sheet) needs { Needs } {
+    let live = door.live(number) ?? return
+    let token = door.lives[live].conn
+    let place = door.at(token) ?? return
+    door.served(live, sheet)
+    door.conns[place].tx.push_str(sheet.head)
+    if sheet.file >= 0 {
+        // The call is over with its last byte.
+        door.conns[place].file = sheet.file
+        door.conns[place].file_at = sheet.at
+        door.conns[place].file_left = sheet.left
+        door.conns[place].file_of = number
+        door.flush(token)
+        return
+    }
+    door.conns[place].tx.push_bytes(sheet.bytes)
+    door.over(number)
+    door.flush(token)
+    door.caller_said(token)
+}
+
+/// What one turn sends of a file at the most; the others are served between two.
+priv const TURN: u64 = 1_048_576
+
+/// Sends what the socket takes of the file, by the Mac's own sendfile.
+fn Door.send_file(mut door: Door, token: u64) needs { Needs } {
+    let turn: u64 = 0
+    while turn < TURN {
+        let place = door.at(token) ?? return
+        if door.conns[place].file_left == 0 {
+            let number = door.conns[place].file_of
+            close_file(door.conns[place].file)
+            door.conns[place].file = -1
+            door.over(number)
+            if door.conns[place].ending {
+                door.close(token)
+                return
+            }
+            door.watch(place)
+            door.caller_said(token)
+            return
+        }
+        match send_some(door.conns[place].fd, door.conns[place].file, door.conns[place].file_at, std.num.min(door.conns[place].file_left, TURN - turn)) {
+            .Bytes { n } => {
+                door.conns[place].file_at += n
+                door.conns[place].file_left -= n
+                turn += n
+            },
+            .Nothing => break,
+            // Its caller left, or the file got shorter: the length it was told no longer holds.
+            .Over => {
+                door.close(token)
+                return
+            },
+        }
+    }
+    if door.at(token) is .Some(place) { door.watch(place) }
+}
+
+priv fn send_some(to: i32, file: i32, at: u64, len: u64) -> Moved needs { std.sys.Net, std.sys.Fs } {
+    let socket = std.os.from_raw(to)
+    defer { let _ = std.os.into_raw(move socket) }
+    let from = std.os.from_raw(file)
+    defer { let _ = std.os.into_raw(move from) }
+    try {
+        let n = std.sys.Net.sendfile(socket, from, at, len)?
+        if n == 0 { Moved.Over } else { Moved.Bytes { n } }
+    } catch { error => if error.kind is .WouldBlock { Moved.Nothing } else { Moved.Over } }
+}

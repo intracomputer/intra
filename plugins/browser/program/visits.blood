@@ -1,0 +1,146 @@
+/// The person's history and downloads for a script: `browser.history` and `browser.downloads` in scriptapi.blood.
+/// Both are asked for once in a chat, with one question, before anything of them is told; a locked site's pages and
+/// files are in no list. What was downloaded since the chat began is its own, and asks nothing.
+namespace program
+
+const ROWS_AT_ONCE: i64 = 500
+/// How often one search reads on when what it got was on locked sites.
+const READS_ON: u64 = 20
+
+fn is_visit_step(verb: str) -> bool {
+    " history-search history-remove download-list download-show download-pause download-resume download-cancel download-retry ".contains(" $verb ")
+}
+
+fn visit_step(kept: Kept, mut steps: Steps, verb: str, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    match verb {
+        "history-search" => {
+            let limit = given_int(input, "limit")? ?? 100
+            if limit < 1 || limit > ROWS_AT_ONCE { fail intra.bad_input("limit is 1 to $ROWS_AT_ONCE") }
+            ask_visits(kept, mut steps, mut out)?
+            object([("pages", list_of(search_history(kept, steps, text_at(input, "text"), given_int(input, "before")?, limit, out)?))])
+        },
+        "history-remove" => remove_history(kept, mut steps, input, mut out)?,
+        "download-list" => {
+            ask_visits(kept, mut steps, mut out)?
+            object([("downloads", list_of(seen_downloads(kept)?.map { one => only(one, ["id", "name", "url", "path", "state", "receivedBytes", "totalBytes", "startedAtMs", "danger", "canResume"]) }))])
+        },
+        _ => work_download(kept, mut steps, verb, input, mut out)?,
+    }
+}
+
+// --- history -----------------------------------------------------------------------------------------------
+
+/// The person's yes holds for this chat, and ends with it.
+fn ask_visits(kept: Kept, mut steps: Steps, mut out: intra.Stream) needs { intra.Own, std.sys.Clock, std.sys.Net } fails { intra.Refusal } {
+    let who = holder_of(steps.asked.call)
+    if (kept.control.with_mutex { mut ctl => ctl.visits.contains(who) }) { return }
+    ask_person(kept, mut steps, "see your history and downloads, from now on in this chat", mut out)?
+    kept.control.with_mutex { mut ctl => { ctl.visits.insert(who.clone(), true) } }
+}
+
+/// Newest first. The private window keeps none.
+fn search_history(kept: Kept, steps: Steps, text: str, before: Option<i64>, limit: i64, out: intra.Stream) -> Vec<std.json.Value> needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let hosts = all_locked(kept, "browser.run")?
+    let found: Vec<std.json.Value> = []
+    let from = before
+    for _ in 0..READS_ON {
+        on_time(steps, out)?
+        let ask = object([("query", js(text)), ("limit", jn(ROWS_AT_ONCE)), ("profile", js("work"))])
+        if from is .Some(ms) { ask = with(ask, "beforeMs", jn(ms)) }
+        let rows = items_at(shell("history-query", ask)?, "rows")
+        for row in rows {
+            if locked_by(hosts, text_at(row, "url")).is_some() { continue }
+            found.push(only(row, ["url", "title", "visitedAtMs", "visits"]))
+            if found.len().to_i64() == limit { return found }
+        }
+        if rows.len().to_i64() < ROWS_AT_ONCE { break }
+        from = .Some(int_at(rows[rows.len() - 1], "visitedAtMs"))
+    }
+    found
+}
+
+/// These pages as history has them now: an address that is not there, or on a locked site, is refused.
+fn pages_named(kept: Kept, steps: Steps, input: std.json.Value, out: intra.Stream) -> Vec<std.json.Value> needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let given = items_at(input, "urls")
+    if given.is_empty() { fail intra.bad_input("which pages? Give their addresses") }
+    at_once(given.len())?
+    let pages: Vec<std.json.Value> = []
+    for one in given {
+        let url = one.as_str() ?? ""
+        if (pages.any { page => text_at(page, "url") == url || text_at(without_codes(page), "url") == url }) { continue }
+        // An address told without its code names every page it was told for.
+        let known = url.split(NOT_TOLD)[0].clone()
+        let rows = search_history(kept, steps, known, .None, ROWS_AT_ONCE, out)?.filter { row => text_at(row, "url") == url || text_at(without_codes(row), "url") == url }
+        if rows.is_empty() { fail intra.bad_input("no page ${std.json.encode(url)} in history: browser.history.search(text) lists them") }
+        for row in rows { if !(pages.any { page => text_at(page, "url") == text_at(row, "url") }) { pages.push(row.clone()) } }
+    }
+    pages
+}
+
+/// Clearing it all is the person's: here only pages by their address, and nothing brings them back.
+fn remove_history(kept: Kept, mut steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    // Whether a page is in history is told by the answer, so this too is asked first.
+    ask_visits(kept, mut steps, mut out)?
+    let asked = pages_named(kept, steps, input, out)?
+    let names = some_of(asked.map { page => tab_title(page) })
+    ask_person(kept, mut steps, if asked.len() == 1 { "delete the page $names from your history for good" } else { "delete ${how_many(asked.len(), "page")} from your history for good: $names" }, mut out)?
+    let going = pages_named(kept, steps, input, out)?
+    on_time(steps, out)?
+    let answer = delete_pages("work", going.map { page => text_at(page, "url") })?
+    object([("removed", jn(if bool_at(answer, "done") { going.len().to_i64() } else { 0 }))])
+}
+
+// --- downloads ---------------------------------------------------------------------------------------------
+
+/// Those that came by sites of the web alone, none of them locked: the file's own address, the page it was started from and each step
+/// between; a `data:` address names no site. One whose page is not known is left out. The pages go no further than here.
+/// The browser lists the everyday profile's alone.
+fn seen_downloads(kept: Kept) -> Vec<std.json.Value> needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let hosts = all_locked(kept, "browser.run")?
+    items_at(shell("downloads", object([("cameBy", jb(true))]))?, "downloads").filter { one =>
+        let pages = items_at(one, "cameBy")
+        let shut = pages.find_index { page => !is_open_site(hosts, page.as_str() ?? "") }
+        !pages.is_empty() && shut.is_none() && is_open_site(hosts, text_at(one, "url"))
+    }.map { one => without(one, "cameBy") }
+}
+
+fn is_open_site(hosts: Vec<str>, url: str) -> bool { is_from_site(url) && locked_by(hosts, url).is_none() }
+
+fn is_from_site(url: str) -> bool { !site_host(url).is_empty() || (url.starts_with("blob:") && is_made_by_page(url)) }
+
+fn is_own_download(steps: Steps, one: std.json.Value) -> bool { at(one, "startedAtMs").is_some() && int_at(one, "startedAtMs") >= steps.since }
+
+fn download_now(kept: Kept, id: str) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let .Some(one) = with_id(seen_downloads(kept)?, id) else { fail intra.bad_input("no download ${std.json.encode(id)}: browser.downloads.list() lists them") }
+    one
+}
+
+fn work_download(kept: Kept, mut steps: Steps, verb: str, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    let id = text_at(input, "id")
+    let found = with_id(seen_downloads(kept)?, id)
+    // Whether there is such a download is told by the answer, so any but this chat's own is asked first.
+    let own = if found is .Some(one) { is_own_download(steps, one) } else { false }
+    if !own { ask_visits(kept, mut steps, mut out)? }
+    if verb == "download-cancel" { ask_person(kept, mut steps, "cancel the download ${quoted(text_at(download_now(kept, id)?, "name"))}", mut out)? }
+    // Read again: while the person was asked they may have locked its site, or taken it off the list.
+    let one = download_now(kept, id)?
+    let call = object([("id", js(id))])
+    if !bool_at(shell(if verb == "download-show" { "download-reveal" } else { verb }, call)?, "done") { fail refuse(STEP_FAILED, "the browser did not do that to a download that is ${text_at(one, "state")}") }
+    if verb == "download-pause" { note_back(mut steps, "download-resume", call) }
+    if verb == "download-resume" { note_back(mut steps, "download-pause", call) }
+    object([("name", js(text_at(one, "name")))])
+}
+
+fn did_visits(verb: str, answer: std.json.Value) -> str {
+    let name = quoted(text_at(answer, "name"))
+    match verb {
+        "history-search" => "Looked at your browsing history",
+        "history-remove" => "Deleted ${how_many(int_at(answer, "removed").to_u64(), "page")} from your history",
+        "download-list" => "Looked at your downloads",
+        "download-show" => "Showed $name in Finder",
+        "download-pause" => "Paused the download $name",
+        "download-resume" => "Went on with the download $name",
+        "download-cancel" => "Cancelled the download $name",
+        _ => "Started the download $name again",
+    }
+}

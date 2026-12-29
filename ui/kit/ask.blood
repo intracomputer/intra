@@ -1,0 +1,351 @@
+/// Everything a screen wants from outside, as values: it asks, and the answer comes back as a
+/// message. The host and the story runner both read `Stage.take_asks` and answer with `Ev.Back`.
+namespace kit
+
+/// `standing`: a screen names it in `reads` for as long as it wants it, so asking it again is safe.
+/// `every`: a call that is made again after so many ms, and answers only with what is other than the last time.
+/// `under`: the piece whose place the next frame writes into the call (`Out.ask_under`).
+pub struct Ask { pub id: u64, pub what: What, pub standing: bool = false, pub every: u64 = 0, pub under: str = "" }
+
+@derive(Eq)
+pub enum What {
+    /// One answer. `input` is JSON.
+    Call { route: str, input: str }
+    /// A stream: a snapshot, then its changes.
+    Follow { route: str, input: str }
+    /// Ends the standing ask with this id.
+    Stop
+    /// Answers `{"now": <ms of the day's clock>}` at once and then on every beat.
+    Every { ms: u64 }
+    /// Anything else outside the app, by name: `clipboard.write`, `files.pick`.
+    Do { name: str, input: str }
+}
+
+@derive(Eq)
+pub enum Answer {
+    Ok { json: str }
+    Event { name: str, json: str }
+    Failed { code: str, message: str, field: str = "" }
+}
+
+/// Why the outside refused. `field` names the input it is about, for a form.
+@derive(Eq, Show, Hash)
+pub struct Refused { pub code: str, pub message: str, pub field: str = "" }
+
+/// The answer as a `T`.
+pub fn Answer.read<T: std.Json>(a: Answer) -> T fails { Refused } {
+    match a {
+        .Failed { code, message, field } => { fail Refused { code: code.clone(), message: message.clone(), field: field.clone() } }
+        .Ok { json } | .Event { json, .. } => std.json.decode<T>(json) catch {
+            std.json.Bad { .. } => {
+                let unread = Refused { code: "contract", message: "The answer is not what was asked for" }
+                let .Some(whole) = whole_numbers(json) else { fail move unread }
+                std.json.decode<T>(whole) catch { std.json.Bad { .. } => { fail move unread } }
+            }
+        }
+    }
+}
+
+/// The largest whole number a double holds exactly, 2^53, as it is written.
+const EXACT: str = "9007199254740992"
+
+/// `json` with every whole number that is written as a double (`5.0`, `1.798035285453e+12`) written as the integer it
+/// is: Chromium writes each number past 2^31 so, and one past 10^12, a time, with an exponent. None when there is no
+/// such number. A real fraction and a number too large to be exact stay as they are, and so do the words in strings.
+pub fn whole_numbers(json: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let n = json.len()
+    let at: u64 = 0
+    let kept: u64 = 0  // what is copied so far
+    let quoted = false
+    while at < n {
+        let b = json.byte(at)
+        if quoted {
+            if b == '\\' { at += 1 } else if b == '"' { quoted = false }
+            at += 1
+            continue
+        }
+        if b == '"' { quoted = true }
+        if !is_digit(b) {
+            at += 1
+            continue
+        }
+        let from = at
+        while at < n && is_digit(json.byte(at)) { at += 1 }
+        let point = at
+        if at < n && json.byte(at) == '.' {
+            at += 1
+            while at < n && is_digit(json.byte(at)) { at += 1 }
+        }
+        let ends = at
+        let power: u64 = 0
+        let plain = true
+        if at < n && (json.byte(at) == 'e' || json.byte(at) == 'E') {
+            at += 1
+            if at < n && json.byte(at) == '+' { at += 1 } else if at < n && json.byte(at) == '-' { plain = false; at += 1 }
+            while at < n && is_digit(json.byte(at)) {
+                power = std.num.min(power * 10 + (json.byte(at) - '0').to_u64(), 99)
+                at += 1
+            }
+        }
+        if at == point || !plain { continue }
+        if whole(json[from..point], if ends > point { json[point + 1..ends] } else { "" }, power) is .Some(number) {
+            out.push_str(json[kept..from])
+            out.push_str(number)
+            kept = at
+        }
+    }
+    if kept == 0 { return .None }
+    out.push_str(json[kept..n])
+    (try out.to_str()).ok()
+}
+
+/// The number `units`.`parts` times ten to the `power`, when it is whole and exact.
+fn whole(units: str, parts: str, power: u64) -> Option<str> {
+    let last = parts.len()
+    while last > 0 && parts.byte(last - 1) == '0' { last -= 1 }
+    if last > power { return .None }
+    let all = "$units${parts[0..last]}"
+    for _ in last..power { all.push("0") }
+    let first: u64 = 0
+    while first + 1 < all.len() && all.byte(first) == '0' { first += 1 }
+    let number = all[first..all.len()].clone()
+    if is_exact(number) { .Some(number) } else { .None }
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_exact(digits: str) -> bool { digits.len() < EXACT.len() || digits.len() == EXACT.len() && digits <= EXACT }
+
+/// What a read holds: nothing yet, a value, or why there is none. A value stays while its stream
+/// comes back, with the reason beside it.
+pub struct Data<T> { pub value: Option<T> = .None, pub refused: Option<Refused> = .None }
+
+/// Nothing yet.
+pub fn Data.new<T>() -> Data<T> { Data<T> {} }
+
+pub fn Data.waiting<T>(d: Data<T>) -> bool { d.value is .None && d.refused is .None }
+
+/// Takes a whole value, or the reason there is none. False for a stream's change after its
+/// snapshot: that one is the screen's to fold in.
+pub fn Data.take<T: std.Json>(mut d: Data<T>, a: Answer) -> bool {
+    if a is .Event { name, .. } && name != "snapshot" { return false }
+    let got = try a.read<T>()
+    match move got {
+        .Ok(v) => {
+            d.value = .Some(move v)
+            d.refused = .None
+        }
+        .Err(e) => { d.refused = .Some(move e) }
+    }
+    true
+}
+
+/// A screen's standing reads, named again after each message from its state: a new one is asked,
+/// one no longer named is stopped, and one that stands is left alone.
+pub struct Reads<Msg> { priv wants: Vec<Want<Msg>> = [], priv mark: u64 = 0 }
+
+/// What is asked, and the message its answer goes into.
+struct Want<Msg> { what: What, msg: Msg, mark: u64 = 0, every: u64 = 0, under: str = "" }
+
+fn want<Msg: Takes>(move what: What, move msg: Msg) -> Want<Msg> {
+    let name = match what {
+        .Call { route, .. } | .Follow { route, .. } => route.clone()
+        .Do { name, .. } => name.clone()
+        .Every { ms } => "every $ms"
+        .Stop => ""
+    }
+    Want<Msg> { what: move what, msg: placed(name, move msg) }
+}
+
+/// Something outside and what it is told: a hub route, or for `Out.outside` the name of a thing the
+/// app does. A plug-in names each of its routes once, as a function that returns this.
+@derive(Eq, std.Json)
+pub struct Route { priv name: str, priv input: str }
+
+pub fn route<In: std.Json>(name: str, input: In) -> Route { Route { name: name.clone(), input: std.json.encode(input) } }
+
+@derive(std.Json)
+struct WebPage { url: str }
+
+/// A page in the browser the person uses, outside Intra. A tab of ours would open under the dialog that asked for it.
+pub fn page_outside(url: str) -> Route { route("link.open", WebPage { url: url.clone() }) }
+
+/// The hub route it asks, or the outside thing's name.
+pub fn Route.path(at: Route) -> str { at.name.clone() }
+
+fn Route.call(move at: Route) -> What { let Route { name, input } = move at; .Call { route: name, input } }
+fn Route.stream(move at: Route) -> What { let Route { name, input } = move at; .Follow { route: name, input } }
+
+pub fn Reads.follow<Msg: Takes>(mut r: Reads<Msg>, move at: Route, to: fn(move Answer) -> Msg) {
+    r.wants.push(want(at.stream(), to(blank())))
+}
+
+pub fn Reads.query<Msg: Takes>(mut r: Reads<Msg>, move at: Route, to: fn(move Answer) -> Msg) {
+    r.wants.push(Want<Msg> { mark: r.mark, ..want(at.call(), to(blank())) })
+}
+
+/// A query for what the hub cannot stream: asked again every `ms`, and heard only when its answer is another. So a
+/// window nothing happens in draws nothing.
+pub fn Reads.poll<Msg: Takes>(mut r: Reads<Msg>, ms: u64, move at: Route, to: fn(move Answer) -> Msg) {
+    r.wants.push(Want<Msg> { mark: r.mark, every: ms, ..want(at.call(), to(blank())) })
+}
+
+/// The same for one of several, as `query_for` is.
+pub fn Reads.poll_for<Msg: Takes>(mut r: Reads<Msg>, key: str, ms: u64, move at: Route, to: fn(move str, move Answer) -> Msg) {
+    r.wants.push(Want<Msg> { mark: r.mark, every: ms, ..want(at.call(), to(key.clone(), blank())) })
+}
+
+/// The queries named after this are asked again whenever `mark` changes: a count kept in the state of what
+/// makes their answers old. For what a pane sees in `catch_up`; a message's handler has `Out.refresh`.
+pub fn Reads.since<Msg>(mut r: Reads<Msg>, mark: u64) { r.mark = mark }
+
+/// The same for one of several (a folder, a chat): its answers come with `key`, so the message knows whose they are.
+pub fn Reads.follow_for<Msg: Takes>(mut r: Reads<Msg>, key: str, move at: Route, to: fn(move str, move Answer) -> Msg) {
+    r.wants.push(want(at.stream(), to(key.clone(), blank())))
+}
+
+pub fn Reads.query_for<Msg: Takes>(mut r: Reads<Msg>, key: str, move at: Route, to: fn(move str, move Answer) -> Msg) {
+    r.wants.push(Want<Msg> { mark: r.mark, ..want(at.call(), to(key.clone(), blank())) })
+}
+
+/// The day's clock, now and then every `ms`. A screen has no other clock.
+pub fn Reads.every<Msg: Takes>(mut r: Reads<Msg>, ms: u64, to: fn(move Answer) -> Msg) {
+    r.wants.push(want(.Every { ms }, to(blank())))
+}
+
+/// What the window itself tells for as long as it is wanted, such as files carried over it.
+pub fn Reads.outside<Msg: Takes>(mut r: Reads<Msg>, move at: Route, to: fn(move Answer) -> Msg) {
+    let Route { name, input } = move at
+    r.wants.push(want(.Do { name, input }, to(blank())))
+}
+
+/// What a beat of `Reads.every` says: milliseconds of the day's clock.
+@derive(std.Json, Copy)
+pub struct Now {
+    pub now: u64
+    /// How far the Mac's clock is from UTC now, in seconds: negative to the west.
+    pub zone: i64 = 0
+}
+
+/// What a message's handler sends out. Nothing here waits: the answer is another message.
+pub struct Out<Msg> {
+    priv calls: Vec<Want<Msg>> = []
+    priv told: Vec<What> = []
+    priv sent: Sent<Msg> = Sent<Msg> {}
+}
+
+struct Sent<Msg> { later: Vec<Later<Msg>> = [], focus: str = "", show: str = "", floats: Vec<(str, Option<str>)> = [], clip: str = "", unpick: bool = false, again: Vec<Stale> = [], renamed: Vec<(str, str)> = [], goes: bool = false, wrote: bool = false }
+struct Later<Msg> { ms: u64, msg: Msg }
+
+/// What is to be asked again: every query of a route, or the one with this input.
+@derive(Eq)
+struct Stale { route: str, input: Option<str> }
+
+fn stale(again: Vec<Stale>, what: What) -> bool {
+    let .Call { route, input } = what else { return false }
+    for s in again { if s.route == route && (s.input ?? input) == input { return true } }
+    false
+}
+
+pub fn Out.ask<Msg: Takes>(mut o: Out<Msg>, move at: Route, to: fn(move Answer) -> Msg) {
+    o.calls.push(want(at.call(), to(blank())))
+}
+
+/// The same for one of several: the answer comes with `key`.
+pub fn Out.ask_for<Msg: Takes>(mut o: Out<Msg>, key: str, move at: Route, to: fn(move str, move Answer) -> Msg) {
+    o.calls.push(want(at.call(), to(key.clone(), blank())))
+}
+
+/// `ask_for` with the place of the piece `under` as the call's `rect`, for what the browser itself opens there.
+pub fn Out.ask_under<Msg: Takes>(mut o: Out<Msg>, under: str, key: str, move at: Route, to: fn(move str, move Answer) -> Msg) {
+    let w = want(at.call(), to(key.clone(), blank()))
+    w.under = under.clone()
+    o.calls.push(move w)
+}
+
+@derive(std.Json)
+struct Place { x: f32, y: f32, w: f32, h: f32 }
+
+/// Writes where its piece stands into a call that asked for it. With no such piece it goes as it is.
+fn Ask.stand<Msg>(mut a: Ask, scene: ui.Scene<Ev<Msg>>) {
+    if a.under.is_empty() { return }
+    let at = piece(scene, a.under)
+    a.under = ""
+    let .Some(r) = at else { return }
+    if a.what is .Call { route, input } {
+        let place = std.json.encode(Place { x: r.x, y: r.y, w: r.w, h: r.h })
+        a.what = .Call { route: route.clone(), input: "${input[0..input.len() - 1].clone()},\"rect\":$place}" }
+    }
+}
+
+/// Tells the hub something whose answer nobody waits for: a seen mark, a kept draft.
+pub fn Out.tell<Msg>(mut o: Out<Msg>, move at: Route) { o.told.push(at.call()) }
+
+/// Tells the hub to open a page the person goes to: the window brings the browser to the front for it.
+pub fn Out.go<Msg>(mut o: Out<Msg>, move at: Route) { o.tell(move at); o.sent.goes = true }
+
+/// Whether this step opened such a page, here or in a screen inside.
+pub fn Out.goes<Msg>(o: Out<Msg>) -> bool { o.sent.goes }
+
+/// Whether the person wrote in a field: `typed` says so by itself.
+pub fn Out.wrote<Msg>(o: Out<Msg>) -> bool { o.sent.wrote }
+
+/// Tells the window something it answers nothing to.
+pub fn Out.tell_outside<Msg>(mut o: Out<Msg>, move at: Route) {
+    let Route { name, input } = move at
+    o.told.push(.Do { name, input })
+}
+
+pub fn Out.outside<Msg: Takes>(mut o: Out<Msg>, move at: Route, to: fn(move Answer) -> Msg) {
+    let Route { name, input } = move at
+    o.calls.push(want(.Do { name, input }, to(blank())))
+}
+
+/// The same for one of several: the answer comes with `key`.
+pub fn Out.outside_for<Msg: Takes>(mut o: Out<Msg>, key: str, move at: Route, to: fn(move str, move Answer) -> Msg) {
+    let Route { name, input } = move at
+    o.calls.push(want(.Do { name, input }, to(key.clone(), blank())))
+}
+
+/// Asks every standing query of `route` again, whichever screen of the window reads it: one that several read is asked
+/// once, and a screen that isn't shown (`Children.at`) asks when it is again.
+pub fn Out.refresh<Msg>(mut o: Out<Msg>, route: str) { o.sent.again.push(Stale { route: route.clone(), input: .None }) }
+
+/// The same for one query of a route that is asked for many things: the head of this folder, not of every one.
+pub fn Out.refresh_at<Msg>(mut o: Out<Msg>, move at: Route) {
+    let Route { name, input } = move at
+    o.sent.again.push(Stale { route: name, input: .Some(input) })
+}
+
+pub fn Out.send<Msg>(mut o: Out<Msg>, move msg: Msg) { o.sent.later.push(Later<Msg> { ms: 0, msg: move msg }) }
+
+pub fn Out.after<Msg>(mut o: Out<Msg>, ms: u64, move msg: Msg) { o.sent.later.push(Later<Msg> { ms, msg: move msg }) }
+
+/// Opens the float `name` that `Screen.over` draws; `of` is what it is about (a thread's id, or "").
+pub fn Out.open<Msg>(mut o: Out<Msg>, name: str, of: str) { o.sent.floats.push((name.clone(), .Some(of.clone()))) }
+
+/// Closes it. A pick in a menu, Escape and a press outside do that by themselves.
+pub fn Out.close<Msg>(mut o: Out<Msg>, name: str) { o.sent.floats.push((name.clone(), .None)) }
+
+/// Ends the selection (pick.blood): what was picked has had done to it what it was picked for.
+pub fn Out.unpick<Msg>(mut o: Out<Msg>) { o.sent.unpick = true }
+
+/// A row of a `drag_list` has another name from here on, and stays picked under it.
+pub fn Out.renamed<Msg>(mut o: Out<Msg>, was: str, now: str) { o.sent.renamed.push((was.clone(), now.clone())) }
+
+/// Puts words on the clipboard.
+pub fn Out.clip<Msg>(mut o: Out<Msg>, words: str) { o.sent.clip = words.clone() }
+
+/// Gives the keyboard to the piece with this key, once it is drawn.
+pub fn Out.focus<Msg>(mut o: Out<Msg>, key: str) { o.sent.focus = key.clone() }
+
+/// What `focus` was last given in this step, or "".
+pub fn Out.focused<Msg>(o: Out<Msg>) -> str { o.sent.focus.clone() }
+
+/// Scrolls the piece with this key into sight, as little as it takes, and leaves the keyboard where it is.
+pub fn Out.show<Msg>(mut o: Out<Msg>, key: str) { o.sent.show = key.clone() }
+
+/// The keyboard leaves the field that has it: what was typed there has done its work.
+pub fn Out.unfocus<Msg>(mut o: Out<Msg>) { o.sent.focus = NOWHERE }
+const NOWHERE: str = "nowhere, no field"

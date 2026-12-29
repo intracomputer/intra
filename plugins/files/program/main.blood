@@ -1,0 +1,134 @@
+/// The Files plug-in's program: files@0, the files of a thread's folder. plugins/README.md,
+/// "Programs", is the whole contract with the hub. It serves viewer@0 too (viewer.blood).
+namespace program
+
+priv const MOST_QUERY: u64 = 256
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Named { thread_id: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SearchInput {
+    query: Option<str> = .None,
+    limit: Option<i64> = .None,
+    include_ignored: bool = false,
+    /// projects.files names its folder, and may ask for its own icon instead, or for pictures alone.
+    cwd: str = "",
+    icon: bool = false,
+    pictures: bool = false,
+}
+
+@derive(std.Json)
+priv struct WatchInput { watch: bool = false }
+
+priv const GATES: u64 = 16
+
+/// One change at a time in a folder, so a save cannot cross a move or a delete. Two folders can
+/// share a gate; one never has two.
+priv fn gate_of(root: str) -> u64 { std.hash.fnv1a(root) % GATES }
+
+layer Program(drawn: str): intra.Routes needs { Desk, intra.Hub, intra.Disk, intra.Own, std.tasks.Tasks, std.sys.Clock, Person, std.sys.Fs, std.sys.Random, std.os.Libc, walk.DarwinBulkSys, Drawing, Carried } {
+    let gates: Vec<Mutex<bool>> = new_gates()
+    defer drop_gates(move gates)
+
+    fn call(call: intra.Call, mut out: intra.Stream) -> str fails { intra.Refusal } {
+        if call.method == "files.search-home" {
+            let input = intra.input<SearchInput>(call)?
+            return std.json.encode(Desk.search_home(query_of(input)?, limit_of(input, 20, 50)))
+        }
+        if call.method == "viewer.open" { return open_viewer(call)? }
+        if call.method == "viewer.read" { return view_text(call)? }
+        if call.method == "viewer.page" { return view_page(drawn, call)? }
+        if call.method == "projects.files" { return project_files(call, out.listener())? }
+        let workspace = thread_workspace(intra.input<Named>(call)?.thread_id)?
+        match call.method {
+            "files.list" => list_page(workspace, call)?,
+            "files.read" => read_file(workspace, call)?,
+            "files.write" => save(gates.view_linear(), workspace, call)?,
+            "files.create" | "files.move" | "files.delete" => {
+                let outcome = change(gates.view_linear(), workspace, call)?
+                Desk.tell(workspace.root, outcome)
+                outcome.answer
+            },
+            "files.search" => std.json.encode(search(workspace.root, intra.input<SearchInput>(call)?, out.listener())?),
+            "files.watch" => {
+                if !intra.input<WatchInput>(call)?.watch { return look_now(0) }
+                Desk.stream(workspace.root, mut out)
+                "null"
+            },
+            _ => fail intra.no_route(call.method),
+        }
+    }
+}
+
+priv fn query_of(input: SearchInput) -> str fails { intra.Refusal } {
+    let query = if input.query is .Some(typed) { typed.clone() } else { "" }
+    if std.text.char_count(query) > MOST_QUERY { fail intra.bad_input("query: at most 256 characters") }
+    query
+}
+
+priv fn limit_of(input: SearchInput, usual: u64, most: u64) -> u64 {
+    let asked = input.limit ?? usual.to_i64()
+    if asked < 1 { 1 } else { std.num.min<u64>(asked.to_u64(), most) }
+}
+
+priv fn search(root: str, input: SearchInput, at: intra.Listener) -> Matches needs { Desk, std.tasks.Tasks, std.sys.Clock, Person, std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } fails { intra.Refusal } {
+    let query = query_of(input)?
+    let limit = limit_of(input, 200, 200)
+    if !input.include_ignored { return Desk.search(root, query, input.pictures, limit, at) }
+    let all = tree(Order { root: root.clone(), look: .Everything, most: std.u64.MAX })
+    Matches { matches: matches_of(root, containing(all, query, limit)), indexing: false }
+}
+
+priv fn project_files(call: intra.Call, at: intra.Listener) -> str needs { Desk, std.tasks.Tasks, std.sys.Clock, Person, std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } fails { intra.Refusal } {
+    let input = intra.input<SearchInput>(call)?
+    if !input.cwd.starts_with("/") { fail intra.bad_input("projects.files needs a folder") }
+    let root = folder_workspace(input.cwd)?.root
+    if input.icon { return own_icon(root) }
+    if input.query.is_none() { fail intra.bad_input("projects.files needs query or icon") }
+    matched(root, search(root, input, at)?)
+}
+
+priv fn save(gates: [Mutex<bool>], workspace: Workspace, call: intra.Call) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc, Carried } fails { intra.Refusal } {
+    let done: Result<str, intra.Refusal> = gates[gate_of(workspace.root)].with { mut _held => try write_file(workspace, call) }
+    done?
+}
+
+priv fn change(gates: [Mutex<bool>], workspace: Workspace, call: intra.Call) -> Outcome needs { intra.Disk, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    let done: Result<Outcome, intra.Refusal> = gates[gate_of(workspace.root)].with { mut _held => try mutate(workspace, call) }
+    done?
+}
+
+priv fn new_gates() -> Vec<Mutex<bool>> {
+    let gates: Vec<Mutex<bool>> = Vec.new_linear()
+    for _ in 0..GATES { gates.push_linear(Mutex.new(false)) }
+    gates
+}
+
+priv fn drop_gates(move gates: Vec<Mutex<bool>>) {
+    gates.drain_with { move gate => { let _ = Mutex.into_inner(move gate) } }
+}
+
+pub fn main() {
+    let folders = new_folders()
+    defer drop_folders(move folders)
+    let names = new_names()
+    defer drop_home(move names)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_jobs(move jobs)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, Drawing, Carried, intra.Process, intra.Storage, intra.Children, git.Caller.Patient } {
+        let shown = std.sys.Env.var("HOME") ?? ""
+        let home = home_folder(shown)
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        provide { git.Command.Mac(git.environment()), intra.Hub.Live(intra.door()), intra.Stopping.Nothing, Person.At(shown, config), Desk.Kept(home, shown, folders.share(), names.share(), jobs.sink()), Program(std.path.join(std.sys.temp_dir(), "intra-viewer")) } {
+            scope {
+                let keeper = fork { run_jobs(folders, jobs) }
+                intra.serve()
+                jobs.close()
+                std.tasks.Task.join_ok(move keeper)
+            }
+        }
+    }
+}

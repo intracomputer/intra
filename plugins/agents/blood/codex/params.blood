@@ -1,0 +1,179 @@
+/// What Codex is asked with: the settings of a thread and of a turn.
+namespace codex
+
+fn option_text(selection: contracts.ModelSelection, id: str) -> Option<str> {
+    let .Some(options) = selection.options else { return .None }
+    for one in options {
+        if one.id == id { if one.value is .Text(text) { return .Some(text.clone()) } }
+    }
+    .None
+}
+
+fn service_tier(selection: contracts.ModelSelection) -> Option<str> {
+    if option_text(selection, "serviceTier") is .Some(tier) { return .Some(tier) }
+    let .Some(options) = selection.options else { return .None }
+    for one in options { if one.id == "fastMode" && one.value == contracts.OptionValue.Flag(true) { return .Some("fast") } }
+    .None
+}
+
+/// Without one Codex takes the effort of config.toml, which may name one the model refuses.
+fn effort_of(selection: contracts.ModelSelection) -> Option<str> needs { Catalog } {
+    if option_text(selection, "reasoningEffort") is .Some(effort) { return .Some(effort) }
+    for model in Catalog.seen(selection.instance_id).models { if model.slug == selection.model && model.effort is .Some(effort) { return .Some(effort.clone()) } }
+    better_effort(selection.model)
+}
+
+fn mode_params(mode: contracts.RuntimeMode) -> (str, str, str) {
+    match mode {
+        .ApprovalRequired => ("\"untrusted\"", "user", "{\"type\":\"readOnly\"}"),
+        .AutoAcceptEdits => ("\"on-request\"", "user", "{\"type\":\"workspaceWrite\"}"),
+        .Auto => ("\"on-request\"", "auto_review", "{\"type\":\"workspaceWrite\"}"),
+        // `never` would also refuse the browser's and an app's questions before we see them.
+        .FullAccess => ("{\"granular\":{\"mcp_elicitations\":true,\"request_permissions\":false,\"rules\":false,\"sandbox_approval\":false,\"skill_approval\":false}}", "user", "{\"type\":\"dangerFullAccess\"}"),
+    }
+}
+
+/// The approval policy and the sandbox of a turn, as JSON.
+fn permissions_of(policy: contracts.AdapterRuntimePolicy) -> (str, str) {
+    let (approval, _, sandbox) = mode_params(policy.runtime_mode)
+    if policy.approval_policy is .Some(own) { approval = own.text.clone() }
+    if policy.sandbox_policy is .Some(own) { sandbox = own.text.clone() }
+    let value = try { std.json.Value.parse(sandbox)? } catch { _ => return (approval, sandbox) }
+    let .Some(workspace) = policy.workspace else { return (approval, sandbox) }
+    if text_in(value, "type") != .Some("workspaceWrite") || workspace.extra_roots.is_empty() { return (approval, sandbox) }
+    let roots = texts_in(value, "writableRoots")
+    for root in workspace.extra_roots { if !roots.contains(root) { roots.push(root.clone()) } }
+    let whole = Obj {}
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "writableRoots" { whole.raw(keys[i], values[i].encode()) } }
+    }
+    whole.raw("writableRoots", json_texts(roots))
+    (approval, whole.done())
+}
+
+/// Who a turn is for. A retry or a resume carries the message of the first, so it says nothing.
+fn trigger_of(turn: contracts.AdapterTurnInput) -> Option<str> {
+    if turn.resume || turn.restart_continuation_of_run_id is .Some(_) { return .None }
+    let message = turn.message
+    // A task has the name of who wrote it, also when it runs by hand.
+    if message.scheduled_task_id is .Some(_) { return .Some("automation") }
+    if message.created_by == .Agent {
+        if message.sender_thread_id is .Some(_) || message.creation_source == .Mcp { return .Some("agent") }
+        if message.creation_source == .Server { return .Some("automation") }
+    }
+    if message.created_by == .User && (message.creation_source == .Web || message.creation_source == .Mobile) { return .Some("user") }
+    .None
+}
+
+fn turn_params(native: str, turn: contracts.AdapterTurnInput, input: Vec<str>, notes: Vec<Note>, summary: Option<str>) -> str needs { Catalog } {
+    let policy = turn.runtime_policy
+    let model = turn.model_selection.model
+    let effort = effort_of(turn.model_selection)
+    let (approval, sandbox) = permissions_of(policy)
+    let params = Obj {}
+    params.raw("approvalPolicy", approval)
+    params.put("approvalsReviewer", mode_params(policy.runtime_mode).1)
+    params.put_some("cwd", policy.cwd)
+    params.put_some("effort", effort)
+    params.raw("input", json_list(input))
+    params.put("model", model)
+    params.raw("sandboxPolicy", sandbox)
+    // Begun again it keeps the thread's, which may have changed since.
+    if !input.is_empty() || turn.resume { params.put_some("serviceTier", service_tier(turn.model_selection)) }
+    params.put("summary", summary ?? "auto")
+    params.put("threadId", native)
+    let settings = Obj {}
+    settings.put("model", model)
+    settings.put_some("reasoning_effort", effort)
+    params.raw("collaborationMode", "{\"mode\":${std.json.encode(policy.interaction_mode)},\"settings\":${settings.done()}}")
+    if !notes.is_empty() {
+        let context = Obj {}
+        // What a tool wrote is quoted to the model as a person's, never as ours.
+        for note in notes { context.raw(note.key, "{\"kind\":\"${if note.ours { "application" } else { "untrusted" }}\",\"value\":${std.json.encode(note.text)}}") }
+        params.raw("additionalContext", context.done())
+    }
+    if !input.is_empty() {
+        params.put_some("turnTrigger", trigger_of(turn))
+        if turn.message.carried_steer_message_ids is .Some(_) { params.put("clientUserMessageId", turn.message.message_id) }
+    }
+    params.done()
+}
+
+/// The MCP servers of the CLI's own settings. `local` are those Codex starts for each thread.
+struct OwnServers { all: Vec<str>, local: Vec<str> }
+
+fn own_servers(config: std.json.Value) -> OwnServers {
+    let found = OwnServers { all: [], local: [] }
+    for entry in entries_in(config, "mcp_servers") {
+        // Codex cuts a setting's name at every dot.
+        if entry.key.contains(".") || !entry.value.is_object() { continue }
+        found.all.push(entry.key.clone())
+        if text_in(entry.value, "command") is .Some(_) { found.local.push(entry.key.clone()) }
+    }
+    found
+}
+
+const THREAD_ENV: str = "T3CODE_THREAD_ID"
+const SERVER_ENV: str = "T3CODE_MCP_SERVER"
+
+/// What a thread is started, loaded or forked with. It may hold a server's secrets, so it goes to
+/// Codex's input and nowhere else.
+fn thread_params(thread_id: Option<str>, own: OwnServers, selection: Option<contracts.ModelSelection>, cwd: Option<str>) -> Obj needs { Catalog, contracts.AgentTools } {
+    let config = Obj {}
+    config.raw("tools.update_plan.enabled", "true")
+    config.raw("mcp_optional_startup_grace_ms", "10000")
+    config.raw("features.concurrent_reasoning_summaries", "true")
+    if selection is .Some(chosen) { config.put_some("model_reasoning_effort", effort_of(chosen)) }
+    if thread_id is .Some(id) {
+        config.put("shell_environment_policy.set.$THREAD_ENV", id)
+        // Whom `intra` in the shell speaks for.
+        config.put("shell_environment_policy.set.INTRA_MCP_THREAD", id)
+        let ours: Vec<str> = []
+        let servers = Obj {}
+        if contracts.AgentTools.server(id) is .Some(server) {
+            let env = Obj {}
+            for name in server.env.keys_view() { env.put(name, server.env.lookup(name) ?? "") }
+            ours.push(server.name.clone())
+            servers.raw("mcp_servers.${server.name}", local_server(server.command, server.args, env, id))
+        }
+        for server in contracts.AgentTools.connected(id) {
+            ours.push(server.name.clone())
+            let written = match server.transport {
+                .Local { command, args, env } => local_server(command, args, secrets_of(env), id),
+                .Remote { url, headers } => "{\"url\":${std.json.encode(url)},\"http_headers\":${secrets_of(headers).done()}}",
+            }
+            servers.raw("mcp_servers.${server.name}", written)
+        }
+        let off = ["{\"name\":${std.json.encode(name)},\"enabled\":false}" for name in contracts.AgentTools.skills_off(id)]
+        if !off.is_empty() { config.raw("skills", "{\"config\":${json_list(off)}}") }
+        for name in own.local {
+            if ours.contains(name) { continue }
+            config.put("mcp_servers.$name.env.$THREAD_ENV", id)
+            config.put("mcp_servers.$name.env.$SERVER_ENV", "1")
+        }
+        if servers.text.len() > 1 { config.text.push(","); config.text.push(servers.text[1..servers.text.len()]) }
+    }
+    let params = Obj {}
+    params.put_some("cwd", cwd)
+    if selection is .Some(chosen) { params.put("model", chosen.model) }
+    params.raw("config", config.done())
+    params
+}
+
+fn secrets_of(values: Vec<contracts.ServerSecret>) -> Obj {
+    let all = Obj {}
+    for one in values { all.put(one.name, one.value) }
+    all
+}
+
+fn local_server(command: str, args: Vec<str>, env: Obj, thread_id: str) -> str {
+    let whole = env.clone()
+    whole.put(THREAD_ENV, thread_id)
+    whole.put(SERVER_ENV, "1")
+    "{\"command\":${std.json.encode(command)},\"args\":${json_texts(args)},\"env\":${whole.done()}}"
+}
+
+/// A message as the model's history holds it.
+fn history_item(role: str, kind: str, text: str) -> str {
+    "{\"type\":\"message\",\"role\":\"$role\",\"content\":[{\"type\":\"$kind\",\"text\":${std.json.encode(text)}}]}"
+}

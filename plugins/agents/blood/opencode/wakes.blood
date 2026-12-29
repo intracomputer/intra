@@ -1,0 +1,205 @@
+/// The turns OpenCode starts by itself, when work it left running ends or someone writes to it elsewhere.
+/// What it says in one waits here until the core gives it a run.
+namespace opencode
+
+struct Wake {
+    events: Vec<Happened>,
+    /// OpenCode still works on it.
+    running: bool,
+    reports: Vec<contracts.BackgroundWorkReport>,
+    detail: Option<str>,
+    /// The message it begins with.
+    first: Option<str>,
+    /// The agents it started, which no call has named to us yet.
+    children: Vec<str>,
+}
+
+/// The end of work in the background, on its way to the session that started it.
+struct Report { inbox_id: str, work: str, of: Option<contracts.BackgroundWorkReport>, text: str }
+
+fn outcome_in(state: str) -> contracts.NotificationOutcome { match state { "completed" => .Completed, "error" => .Failed, "cancelled" => .Cancelled, _ => .Unknown } }
+
+/// The chat whose wake these words belong to.
+fn Open.waking(open: Open, session: str) -> Option<u64> {
+    if open.chat(session) is .Some(at) {
+        let wakes = open.chats[at].wakes.len()
+        return if wakes > 0 && open.chats[at].wakes[wakes - 1].running { .Some(at) } else { .None }
+    }
+    let .Some(child) = open.children.find_index({ one => one.session == session }) else { return .None }
+    let .Some(at) = open.chat(open.children[child].parent) else { return .None }
+    if open.chats[at].wakes.len() > 0 && open.turn(open.chats[at].session) is .None { .Some(at) } else { .None }
+}
+
+/// Keeps the event for the wake it belongs to. False: it belongs to none.
+fn Open.keep_for_wake(mut open: Open, event: Happened, ends: bool) -> bool {
+    let .Some(at) = open.waking(event.session) else { return false }
+    let last = open.chats[at].wakes.len() - 1
+    open.chats[at].wakes[last].events.push(event.clone())
+    if ends && event.session == open.chats[at].session { open.chats[at].wakes[last].running = false }
+    true
+}
+
+/// Work in the background ended, and the session that started it is told.
+fn Open.report(mut open: Open, session: str, data: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(at) = open.chat(session) else { return }
+    let inbox_id = text(data, "inboxID")
+    let said = piece(data, "item.payload")
+    let state = text(said, "metadata.state")
+    let words = text(said, "text")
+    let source = text(said, "metadata.source")
+    if source != "subagent" {
+        let work = if source == "shell" { text(said, "metadata.shellID") } else { text(said, "metadata.jobID") }
+        if source != "shell" && source != "codemode" { return }
+        let of: Option<contracts.BackgroundWorkReport> = if source == "shell" { .Some(contracts.BackgroundWorkReport { kind: .Command, label: words_at(said, "description"), outcome: outcome_in(state) }) } else { .None }
+        open.chats[at].reports.push(Report { inbox_id, work: work.clone(), of, text: words.clone() })
+        if source == "shell" {
+            let status: contracts.TurnItemStatus = if state == "error" { .Failed } else if state == "cancelled" { .Interrupted } else { .Completed }
+            open.command_over(work, status, reported_output(words), piece(said, "metadata"))
+        }
+        return
+    }
+    let kid = text(said, "metadata.childID")
+    if kid.is_empty() { return }
+    let output = agent_answer(words)
+    let (mine, lost) = open.reported(session, kid, output)
+    let label = words_at(said, "metadata.description") ?? (words_at(said, "description") ?? "")
+    let chat: Option<str> = .None
+    if mine.len() > 0 && open.call_at(mine[0]) is .Some(c) {
+        if open.calls[c].row.title is .Some(title) { label = title.clone() }
+        chat = open.calls[c].row.child_thread_id.clone()
+    }
+    open.chats[at].reports.push(Report {
+        inbox_id, work: kid.clone(), text: words,
+        of: .Some(contracts.BackgroundWorkReport { kind: .Subagent, label: if label.is_empty() { .None } else { .Some(label) }, outcome: outcome_in(state), child_thread_id: chat }),
+    })
+    let status: contracts.SubagentStatus = if open.chats[at].stopped.contains(kid) { .Interrupted } else if state == "error" { .Failed } else if state == "cancelled" { .Cancelled } else { .Completed }
+    for n in lost { if open.call_at(n) is .Some(c) { open.settle_call(n, .Completed, open.calls[c].answer.clone()) } }
+    for n in mine { open.settle_call(n, status, .Some(output.clone())) }
+}
+
+/// The calls a report is for, and those whose own report was lost. It names only the agent, and reports
+/// come in order: so it is for the agent's oldest turn not reported yet, unless that one ended in other words.
+fn Open.reported(open: Open, session: str, kid: str, output: str) -> (Vec<u64>, Vec<u64>) {
+    let waiting = open.calls.filter({ one => one.session == session && one.kid == kid && is_working(one.row.status) })
+    if waiting.len() == 0 { return ([], []) }
+    let begun = waiting.filter({ one => one.kid_turn > 0 })
+    begun.sort_by_key({ one => one.kid_turn })
+    let next = begun.find({ one => one.answer is .None || one.answer == .Some(output.clone()) })
+    let written: u64 = if next is .Some(one) && one.answer is .Some(_) { one.kid_turn } else { 0 }
+    let turn = if written > 0 { written } else { waiting[0].kid_turn }
+    let mine: Vec<u64> = if turn == 0 { [waiting[0].n] } else { [one.n for one in waiting if one.kid_turn == turn] }
+    (mine, [one.n for one in begun if one.kid_turn < written])
+}
+
+/// Takes the reports OpenCode now goes on about. True: all of them are of what the person stopped, so it
+/// is to stop too.
+fn Open.take_reports(mut open: Open, at: u64) -> (Vec<Report>, bool) {
+    let all = std.mem.take(mut open.chats[at].reports)
+    let stopped = open.chats[at].stopped.clone()
+    let over = all.len() > 0 && all.all({ one => stopped.contains(one.work) })
+    open.chats[at].stopped = stopped.filter({ work => !all.any({ one => one.work == work }) })
+    if over { open.unsettle(open.chats[at].session.clone()) }
+    (all, over)
+}
+
+/// OpenCode began a turn nobody here asked for.
+fn Open.wake(mut open: Open, at: u64) -> After {
+    let (reports, stopped) = open.take_reports(at)
+    if stopped { return .Interrupt { sessions: [open.chats[at].session.clone()] } }
+    let first: Option<str> = if reports.len() > 0 { .Some(reports[0].inbox_id.clone()) } else if open.chats[at].outside.len() > 0 { .Some(open.chats[at].outside[0].inbox_id.clone()) } else { .None }
+    let known: Vec<contracts.BackgroundWorkReport> = []
+    for one in reports { if one.of is .Some(of) { known.push(of.clone()) } }
+    open.chats[at].wakes.push(Wake {
+        events: [], running: true, reports: known, detail: if reports.len() == 0 { .None } else { .Some(std.text.join(reports.map({ one => one.text.clone() }), "\n\n")) },
+        first, children: [],
+    })
+    open.ask_for_run(at)
+    .Nothing
+}
+
+/// Asks the core for a run for the first wake that waits, once.
+fn Open.ask_for_run(mut open: Open, at: u64) {
+    if open.chats[at].run_asked || open.chats[at].wakes.len() == 0 { return }
+    let .Some(thread_id) = open.chats[at].thread.app_thread_id.clone() else { return }
+    open.chats[at].run_asked = true
+    let wake = open.chats[at].wakes[0].clone()
+    open.out.said.push(contracts.SessionSaid.Wake { thread_id, provider_thread_id: open.chats[at].thread.id.clone(), reports: wake.reports, detail: wake.detail })
+}
+
+/// The core's run for the first wake, whose turn has begun: shows what was kept. What is left to do
+/// at OpenCode comes back.
+fn Open.run_wake(mut open: Open, session: str) -> Vec<After> needs { std.sys.Clock, std.sys.Random } {
+    let .Some(at) = open.chat(session) else { return [] }
+    open.chats[at].run_asked = false
+    let left: Vec<After> = []
+    if open.chats[at].wakes.try_remove(0) is .Some(wake) {
+        if open.turn(session) is .Some(turn) && wake.first is .Some(first) { open.turns[turn].row.native_turn_ref = .Some(ref_to(first, .Weak)) }
+        if wake.running { open.chats[at].unsettled = false }
+        left = open.replay(session, wake)
+    } else if open.turn(session) is .Some(turn) {
+        // The person's own turn took it in.
+        let over = Ending { session: session.clone(), turn_id: open.turns[turn].row.id.clone(), terminal: .Completed }
+        if open.finish(over) is .Some(directory) { left.push(.Models { directory }) }
+    }
+    if open.chat(session) is .Some(now) { open.ask_for_run(now) }
+    left
+}
+
+/// The person's turn starts while OpenCode goes on by itself: OpenCode reads the message in that same
+/// turn, so its words are this turn's.
+fn Open.join_wake(mut open: Open, session: str) -> Vec<After> needs { std.sys.Clock, std.sys.Random } {
+    let .Some(at) = open.chat(session) else { return [] }
+    let last = open.chats[at].wakes.len()
+    if last == 0 || !open.chats[at].wakes[last - 1].running { return [] }
+    let .Some(wake) = open.chats[at].wakes.try_remove(last - 1) else { return [] }
+    open.replay(session, wake)
+}
+
+fn Open.replay(mut open: Open, session: str, wake: Wake) -> Vec<After> needs { std.sys.Clock, std.sys.Random } {
+    let left: Vec<After> = []
+    for event in wake.events {
+        match open.route(event, true) {
+            .Nothing => {},
+            .End { ending } => if open.finish(ending) is .Some(directory) { left.push(.Models { directory }) },
+            other => left.push(other.clone()),
+        }
+    }
+    open.tell_background(session)
+    left
+}
+
+/// Forgets wakes nobody will see. The answer is the agents they had started, which are to be stopped.
+fn Open.drop_wakes(mut open: Open, wakes: Vec<Wake>) -> Vec<str> {
+    let gone: Vec<str> = []
+    for wake in wakes { for session in wake.children { gone.push(session.clone()) } }
+    let at: u64 = 0
+    while at < gone.len() {
+        for child in open.children { if child.parent == gone[at] && !child.joined && !gone.contains(child.session) { gone.push(child.session.clone()) } }
+        at += 1
+    }
+    gone.retain({ session => open.children.any({ one => one.session == session && !one.joined }) })
+    for session in gone {
+        let .Some(child) = open.children.find_index({ one => one.session == session }) else { continue }
+        if open.chat(open.children[child].parent) is .Some(by) { open.chats[by].stopped.push(session.clone()) }
+        let _ = open.children.try_remove(child)
+    }
+    gone
+}
+
+/// The run a wake was to get is not to be.
+fn drop_wake(desk: Desk, id: str, session: str) needs { Wire, contracts.AdapterEvents, std.sys.Clock } {
+    let gone = desk.on(id) { mut open =>
+        match open.chat(session) {
+            .Some(at) => {
+                open.chats[at].run_asked = false
+                let wake = open.chats[at].wakes.try_remove(0)
+                let gone: Vec<str> = if wake is .Some(first) { open.drop_wakes([first.clone()]) } else { [] }
+                open.ask_for_run(at)
+                open.tell_background(session)
+                gone
+            },
+            .None => [],
+        }
+    } ?? []
+    if desk.at(id) is .Some(at) { for one in gone { let _ = stop_at(at, one) } }
+}

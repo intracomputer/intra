@@ -1,0 +1,125 @@
+/// viewer@0: the files the person opened to look at, from any page. Only those are read: the request
+/// is kept in Files' data, where the window's sheet (ui/viewer) follows it.
+namespace program
+
+priv const OPEN_KEY: str = "viewer/open"
+priv const VIEW_BYTES: u64 = 1_048_576
+
+@derive(std.Json)
+priv struct Shown { src: str = "" }
+
+@derive(std.Json)
+priv struct Opening {
+    @std.Json(raw: true)
+    items: str = "[]",
+    index: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct Opened {
+    id: str,
+    @std.Json(raw: true)
+    items: str,
+    index: u64,
+}
+
+@derive(std.Json)
+priv struct Taken {
+    @std.Json(raw: true)
+    items: str,
+    index: u64,
+}
+
+@derive(std.Json)
+priv struct Kept { key: str, value: Opened }
+
+@derive(std.Json)
+priv struct Asked { key: str }
+
+@derive(std.Json)
+priv struct Gallery { items: Vec<Shown> = [] }
+
+@derive(std.Json)
+priv struct Reply { value: Option<Gallery> = .None }
+
+@derive(std.Json)
+priv struct PageInput { src: str = "", page: i64 = 0 }
+
+@derive(std.Json)
+priv struct ViewText { text: str = "", binary: bool = false, truncated: bool = false }
+
+@derive(std.Json)
+priv struct ViewPage { path: str, page: u64, pages: u64 }
+
+pub fn open_viewer(call: intra.Call) -> str needs { intra.Hub, std.sys.Random } fails { intra.Refusal } {
+    let input = intra.input<Opening>(call)?
+    let shown = try { std.json.decode<Vec<Shown>>(input.items)? } catch { e => fail intra.bad_input("items: ${e.format()}") }
+    if shown.is_empty() { fail intra.bad_input("items: at least one file to show") }
+    let index = if input.index < 0 { 0 } else { std.num.min<u64>(input.index.to_u64(), shown.len() - 1) }
+    let request = Opened { id: short_id(), items: input.items.clone(), index }
+    let _ = intra.Hub.call("data.set", std.json.encode(Kept { key: OPEN_KEY, value: request }))?
+    std.json.encode(Taken { items: input.items.clone(), index })
+}
+
+/// The file a src names: an absolute path, or a file:// URL to one.
+priv fn path_of(src: str) -> str fails { intra.Refusal } {
+    let path = src.trim().clone()
+    if path.starts_with("file://") {
+        let rest = path[7..path.len()]
+        if rest.starts_with("localhost") { rest = rest[9..rest.len()] }
+        let plain = ""
+        try { std.enc.push_percent_decode(mut plain, rest)? } catch { _ => fail intra.bad_input("src: not a file:// URL") }
+        path = move plain
+    }
+    if !path.starts_with("/") || path.contains("\0") { fail intra.bad_input("src: an absolute path or a file:// URL") }
+    path
+}
+
+/// The real path of `src` and what is there, once the person has it open.
+priv fn opened(src: str) -> (str, std.sys.Stat) needs { intra.Hub, std.sys.Fs } fails { intra.Refusal } {
+    let kept = intra.Hub.call("data.get", std.json.encode(Asked { key: OPEN_KEY }))?
+    let request = (try std.json.decode<Reply>(kept)).ok()
+    let there = false
+    if request is .Some(Reply { value: .Some(gallery) }) {
+        for item in gallery.items { if item.src == src { there = true } }
+    }
+    if src.is_empty() || !there { fail intra.bad_input("src: not a file the viewer has open") }
+    let path = path_of(src)?
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.stat(real)?
+        if !(stat.kind is .File) { fail intra.bad_input("src: not a regular file") }
+        (real, stat)
+    } catch {
+        std.sys.IoError { kind, .. } => fail intra.bad_input("src: ${kind.message()}"),
+        intra.Refusal { code, message } => fail intra.Refusal { code, message: message.clone() },
+    }
+}
+
+pub fn view_text(call: intra.Call) -> str needs { intra.Hub, std.sys.Fs } fails { intra.Refusal } {
+    let (path, _) = opened(intra.input<Shown>(call)?.src)?
+    let bytes = try { bytes_at(path, VIEW_BYTES + 1)? } catch { e => fail intra.bad_input("src: ${why(e)}") }
+    std.json.encode(text_of(bytes.view_of()))
+}
+
+/// The first `VIEW_BYTES` as text; a character the cut splits is left out.
+priv fn text_of(bytes: [u8]) -> ViewText {
+    let truncated = bytes.len > VIEW_BYTES
+    let end = std.num.min<u64>(bytes.len, VIEW_BYTES)
+    if has_nul(bytes[0..std.num.min<u64>(end, 8192)]) { return ViewText { binary: true } }
+    let tries: u64 = if truncated { 4 } else { 1 }
+    for cut in 0..tries {
+        if (try std.text.from_utf8_slice(bytes[0..end - cut])).ok() is .Some(text) { return ViewText { text: text.clone(), truncated } }
+    }
+    ViewText { binary: true }
+}
+
+/// `folder` keeps the pages already drawn.
+pub fn view_page(folder: str, call: intra.Call) -> str needs { intra.Hub, std.sys.Fs, std.sys.Random, Drawing } fails { intra.Refusal } {
+    let input = intra.input<PageInput>(call)?
+    let (path, stat) = opened(input.src)?
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail broken(why(e)) }
+    let name = std.text.fmt_hex_u64(std.hash.fnv1a("$path\0${stat.len}-${stat.modified.ns}"), 16)
+    let (picture, page, pages) = draw_page(path, if input.page < 0 { 0 } else { input.page.to_u64() }, "$folder/$name")?
+    std.json.encode(ViewPage { path: picture, page, pages })
+}

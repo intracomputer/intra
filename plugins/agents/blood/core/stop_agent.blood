@@ -1,0 +1,133 @@
+/// Stopping one of the agents a provider started by itself, while its turn goes on.
+namespace core
+
+fn is_task_open(status: contracts.SubagentStatus) -> bool { status is .Pending | .Running | .Waiting }
+
+/// `subagent.stop`. A task the app gave another thread is stopped there, by `DelegatedTasks`.
+fn plan_stop_agent(c: contracts.SubagentStopCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .Subagents, .ProviderThreads, .ProviderTurns], contracts.RecordFilter { run_ids: .Some([c.run_id.clone()]), subagent_ids: .Some([c.subagent_id.clone()]) })?
+    let cannot = refused("The requested native subagent cannot be stopped on this run.")
+    let .Some(task) = seen.subagents.find({ t => t.id == c.subagent_id && t.run_id is .Some(id) && id == c.run_id }) else { fail cannot }
+    let native: Option<str> = match task.native_task_ref { .Some(r) => if r.strength is .Strong { r.native_id.clone() } else { .None }, .None => .None }
+    let .Some(native_task_id) = native else { fail cannot }
+    if !(task.origin is .ProviderNative) || (task.driver != "claudeAgent" && task.driver != "opencode" && task.driver != "codex") { fail cannot }
+    // It ended by itself first.
+    if !is_task_open(task.status) { return }
+
+    let ownerless = refused("The requested native subagent has no owning provider session.")
+    let .Some(run) = seen.runs.find({ r => r.id == c.run_id }) else { fail ownerless }
+    let .Some(owner) = seen.provider_threads.find({ t => Option.Some(t.id.clone()) == run.provider_thread_id }) else { fail ownerless }
+    let .Some(session_id) = owner.provider_session_id else { fail ownerless }
+    if owner.driver != task.driver || owner.provider_instance_id != task.provider_instance_id { fail ownerless }
+    let last: Option<contracts.ProviderTurn> = .None
+    for t in seen.provider_turns { if t.provider_thread_id == owner.id && (last is .None || last is .Some(l) && t.ordinal >= l.ordinal) { last = .Some(t.clone()) } }
+    let .Some(turn) = last else { fail ownerless }
+    let now = contracts.now()
+    plan.add(c.thread_id, about_task(task), now, .SubagentUpdated(contracts.Subagent { updated_at: now.clone(), ..task.clone() }))?
+    plan.effects.push(contracts.PendingEffect {
+        id: "effect:${c.command_id}:subagent.stop:${task.id}", command_id: c.command_id.clone(), thread_id: c.thread_id.clone(),
+        request: .ProviderTurnInterrupt { provider_session_id: session_id.clone(), provider_thread_id: owner.id.clone(), provider_turn_id: turn.id.clone(), subagent: .Some(contracts.EffectSubagentTarget { id: task.id.clone(), native_task_id }) },
+    })
+}
+
+/// Asks the provider to stop the agent, and ends its rows with what the provider says became of it.
+/// Only the provider knows that, so without its word the agent stays as it is.
+fn stop_agent(effect: contracts.Effect, session_id: str, provider_thread_id: str, turn_id: str, target: contracts.EffectSubagentTarget) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, StartFailed } {
+    let owner = contracts.Threads.records(effect.thread_id, [.ProviderThreads], contracts.RecordFilter { provider_thread_ids: .Some([provider_thread_id.clone()]) })?.provider_threads.find({ t => t.id == provider_thread_id })
+    let .Some(owner) = owner else { return }
+    if LiveRuns.session(session_id) is .None { fail StartFailed { words: "No live provider session can confirm this subagent's outcome." } }
+    let input = contracts.AdapterStopSubagentInput { provider_thread: contracts.ProviderThread { provider_session_id: .Some(session_id.clone()), ..owner.clone() }, native_task_id: target.native_task_id.clone(), requested_at: .Some(effect.created_at.clone()) }
+    let answer = try { contracts.Adapters.call(session_id, .StopSubagent { input })? } catch {
+        contracts.AdapterError { driver, fault, cause } => fail StartFailed { words: contracts.AdapterError { driver, fault, cause }.message() },
+    }
+    // None: it was sent on after the person asked, and that work is another.
+    let .Subagent { outcome: .Some(ended) } = answer else { return }
+    let outcome = contracts.BackgroundWorkSettleOutcome {
+        status: match ended.status { .Completed => .Completed, .Failed => .Failed, .Cancelled => .Cancelled },
+        completed_at: ended.completed_at.clone(), result: ended.result.clone(),
+    }
+    let _ = dispatch(.ThreadBackgroundWorkSettle(contracts.ThreadBackgroundWorkSettleCommand {
+        command_id: "${effect.id}:background-work-settled", thread_id: effect.thread_id.clone(), provider_thread_id: provider_thread_id.clone(), provider_turn_id: turn_id.clone(), reason: .None,
+        subagent: .Some(contracts.BackgroundWorkSettleSubagent { id: target.id.clone(), stopped_at: effect.created_at.clone(), outcome }),
+    }), .None)?
+}
+
+fn agent_ending(status: contracts.BackgroundWorkSettleStatus) -> Ending { match status { .Completed => .Completed, .Failed => .Failed, .Cancelled => .Cancelled } }
+
+/// `thread.background-work.settle` of one agent: what its provider didn't end itself.
+fn plan_agent_ended(thread_id: str, ended: contracts.BackgroundWorkSettleSubagent, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let task = contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter { subagent_ids: .Some([ended.id.clone()]) })?.subagents.find({ t => t.id == ended.id })
+    let .Some(task) = task else { return }
+    // Started again after the Stop: that isn't what the person stopped.
+    if task.started_at is .Some(started) && started > ended.stopped_at { return }
+    plan_end_agents(thread_id, [task.id.clone()], agent_ending(ended.outcome.status), ended.outcome.completed_at, ended.outcome.result, contracts.now(), mut plan)?
+}
+
+/// The agents of a run that still work.
+fn agents_of(thread_id: str, run_id: str) -> Vec<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    let seen = contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter { subagent_run_ids: .Some([run_id.clone()]) })?
+    [t.id.clone() for t in seen.subagents if t.origin is .ProviderNative && is_task_open(t.status) && t.run_id is .Some(id) && id == run_id]
+}
+
+/// Ends a provider's own agents: their rows here, except what the plan ended already, and their chats.
+fn plan_end_agents(thread_id: str, ids: Vec<str>, ending: Ending, at: str, result: Option<str>, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    if ids.is_empty() { return }
+    let seen = contracts.Threads.records(thread_id, [.Subagents, .Nodes, .TurnItems], contracts.RecordFilter { subagent_ids: .Some(ids.clone()), node_ids: .Some(ids.clone()), turn_item_types: .Some(["subagent"]), turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?
+    for task in seen.subagents {
+        if !ids.contains(task.id) || !(task.origin is .ProviderNative) || !is_task_open(task.status) { continue }
+        let about = about_task(task)
+        let last = if result is .Some(r) { Option.Some(r.clone()) } else { task.result.clone() }
+        plan.add(thread_id, about, now, .SubagentUpdated(contracts.Subagent { status: ending.task(), completed_at: .Some(at.clone()), updated_at: now.clone(), result: last.clone(), ..task.clone() }))?
+        for n in seen.nodes {
+            if n.id == task.id && is_node_open(n.status) && !plan.writes_node(n.id) { plan.add(thread_id, about, now, .NodeUpdated(contracts.ExecutionNode { status: ending.node(), completed_at: .Some(at.clone()), ..n.clone() }))? }
+        }
+        for i in seen.turn_items {
+            if i.kind is .Subagent(s) && s.subagent_id == task.id && is_item_open(i.base.status) && !plan.writes_item(i.base.id) {
+                let row = ended_item(i, ending.item(), now)
+                row.base.completed_at = .Some(at.clone())
+                row.kind = .Subagent(contracts.SubagentItem { result: last.clone(), ..s.clone() })
+                plan.add(thread_id, about, now, .TurnItemUpdated(row))?
+            }
+        }
+        if task.child_thread_id is .Some(child) { plan_end_agent_chat(child, task.provider_instance_id, ending, at, now, mut plan)? }
+    }
+}
+
+/// The agent's own chat: its turn is no run of the app, so nothing else ends it.
+fn plan_end_agent_chat(child_id: str, instance_id: str, ending: Ending, at: str, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    if contracts.Threads.thread(child_id)? is .None { return }
+    let child = contracts.Threads.records(child_id, [.Nodes, .ProviderTurns, .TurnItems, .Subagents], contracts.RecordFilter { turn_item_run_ids: .Some([.None]), turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?
+    for n in child.nodes {
+        if !(n.kind is .RootTurn) || n.run_id is .Some(_) || !is_node_open(n.status) { continue }
+        let about = About { node_id: .Some(n.id.clone()), instance_id: .Some(instance_id.clone()) }
+        plan.add(child_id, about, now, .NodeUpdated(contracts.ExecutionNode { status: ending.node(), completed_at: .Some(at.clone()), ..n.clone() }))?
+        for i in child.turn_items {
+            if !(i.base.node_id is .Some(id) && id == n.id) || i.base.run_id is .Some(_) || !is_item_open(i.base.status) { continue }
+            // A tool that never answered didn't complete.
+            let is_tool = i.kind is .CommandExecution(_) | .DynamicTool(_)
+            let row = ended_item(i, if is_tool && ending is .Completed { .Failed } else { ending.item() }, now)
+            row.base.completed_at = .Some(at.clone())
+            plan.add(child_id, about, now, .TurnItemUpdated(row))?
+        }
+        for t in child.provider_turns {
+            if t.node_id == n.id && t.run_attempt_id is .None && is_turn_open(t.status) { plan.add(child_id, about, now, .ProviderTurnUpdated(contracts.ProviderTurn { status: ending.turn(), completed_at: .Some(at.clone()), ..t.clone() }))? }
+        }
+    }
+    // Agents it started itself died with the process. One that was stopped alone may have left some.
+    if !(ending is .Interrupted) { return }
+    let nested = [t.id.clone() for t in child.subagents if t.origin is .ProviderNative && t.run_id is .None && is_task_open(t.status)]
+    plan_end_agents(child_id, nested, ending, at, .None, now, mut plan)?
+}
+
+/// The agents of a run whose process is gone, those that outlived its turn too.
+fn end_lost_agents(live: LiveRun) needs { contracts.Threads, contracts.Events, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let thread_id = live.run.thread_id
+    ThreadLocks.enter(thread_id)
+    defer { ThreadLocks.leave(thread_id) }
+    let plan = Plan.new()
+    let now = contracts.now()
+    let ids = agents_of(thread_id, live.run.id)?
+    for run_id in live.earlier { for id in agents_of(thread_id, run_id)? { ids.push(id.clone()) } }
+    plan_end_agents(thread_id, ids, .Interrupted, now, .None, now, mut plan)?
+    if !plan.events.is_empty() { let _ = contracts.Events.write(contracts.Write { events: plan.events })? }
+}

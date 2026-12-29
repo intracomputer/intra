@@ -1,0 +1,141 @@
+/// Codex's threads: begun, loaded, forked, taken back and put away.
+namespace codex
+
+/// Our record of a thread Codex just made.
+fn thread_of(session: str, instance_id: str, said: std.json.Value, app: str, owner: Option<str>, from: Option<contracts.ProviderThreadForkedFrom>) -> contracts.ProviderThread needs { std.sys.Clock } fails { Trouble } {
+    let .Some(native) = text_in(said, "id") else { fail Trouble { words: "Codex answered with no thread." } }
+    let now = contracts.now()
+    contracts.ProviderThread {
+        id: contracts.provider_thread_id(DRIVER, native, .None), driver: DRIVER, provider_instance_id: instance_id.clone(),
+        provider_session_id: .Some(session.clone()), app_thread_id: .Some(app.clone()), owner_node_id: owner.clone(),
+        native_thread_ref: .Some(native_ref(native)), native_conversation_head_ref: .None, status: .Idle,
+        first_run_ordinal: .None, last_run_ordinal: .None, handoff_ids: [], forked_from: from.clone(), pending_background_tasks: [],
+        context_usage: .None, native_metadata: .None, goal: .None,
+        created_at: seconds_in(said, "createdAt") ?? now, updated_at: seconds_in(said, "updatedAt") ?? now,
+    }
+}
+
+fn seconds_in(said: std.json.Value, key: str) -> Option<str> {
+    match whole_in(said, key) { .Some(at) => .Some(moment(at * 1000)), .None => .None }
+}
+
+fn ensure_thread(session: str, instance_id: str, input: contracts.AdapterEnsureThreadInput) -> contracts.ProviderThread needs { AppServers, Catalog, contracts.AgentTools, std.sys.Clock } fails { Trouble } {
+    let cwd = input.runtime_policy.cwd.clone()
+    let own = own_servers(settings_at(session, cwd)?)
+    let params = thread_params(.Some(input.thread_id.clone()), own, .Some(input.model_selection.clone()), cwd)
+    params.put("threadSource", if contracts.is_delegated_task_thread(input.thread_id) { "subagent" } else { "user" })
+    let answer = ask(session, "thread/start", params.done())?
+    let said = in_it(answer, "thread")
+    let made = thread_of(session, instance_id, said, input.thread_id, .None, .None)?
+    let native = native_of(made)?
+    note(session, .Loaded { native: native.clone(), servers: own.all.clone(), model: text_in(answer, "model") })
+    note(session, .Belongs { native, app: input.thread_id.clone() })
+    made
+}
+
+fn resume_thread(session: str, instance_id: str, input: contracts.AdapterResumeThreadInput) -> contracts.ProviderThread needs { AppServers, Catalog, contracts.AgentTools, std.sys.Clock } fails { Trouble } {
+    let native = native_of(input.provider_thread)?
+    let app = match input.thread_id { .Some(id) => Option.Some(id.clone()), .None => input.provider_thread.app_thread_id.clone() }
+    if app is .Some(id) { note(session, .Belongs { native: native.clone(), app: id.clone() }) }
+    let cwd: Option<str> = match input.runtime_policy { .Some(policy) => policy.cwd.clone(), .None => .None }
+    let own = own_servers(settings_at(session, cwd)?)
+    let params = thread_params(app, own, input.model_selection.clone(), cwd)
+    // Codex may go on by itself as it loads: never with more than the run it goes on for has.
+    if input.runtime_policy is .Some(policy) && input.restart_continuation_run_id is .Some(_) {
+        let (approval, sandbox) = permissions_of(policy)
+        params.put("approvalsReviewer", mode_params(policy.runtime_mode).1)
+        params.raw("approvalPolicy", approval)
+        params.put("sandbox", if sandbox.contains("dangerFullAccess") { "danger-full-access" } else { "read-only" })
+    }
+    let answer = load(session, native, own, params)?
+    let resumed = input.provider_thread.clone()
+    let said = in_it(answer, "thread")
+    resumed.provider_session_id = .Some(session.clone())
+    resumed.provider_instance_id = instance_id.clone()
+    resumed.status = .Idle
+    resumed.native_thread_ref = .Some(native_ref(text_in(said, "id") ?? native))
+    resumed.updated_at = seconds_in(said, "updatedAt") ?? contracts.now()
+    resumed
+}
+
+/// Loads a thread. Codex refuses one that is archived, and one it is still putting away.
+fn load(session: str, native: str, own: OwnServers, params: Obj) -> std.json.Value needs { AppServers } fails { Trouble } {
+    let whole = params.clone()
+    whole.raw("excludeTurns", "true")
+    whole.put("threadId", native)
+    let answer = try { ask(session, "thread/resume", whole.done())? } catch {
+        trouble => {
+            if is_archived(trouble.words) {
+                let _ = ask(session, "thread/unarchive", thread_only(native))?
+            } else if speaks_of(trouble.words, "thread ", " is closing") {
+                let _ = AppServers.wait(session, "closed:$native", SIDE_MS)
+            } else { fail trouble.clone() }
+            ask(session, "thread/resume", whole.done())?
+        },
+    }
+    note(session, .Loaded { native: native.clone(), servers: own.all.clone(), model: text_in(answer, "model") })
+    answer
+}
+
+fn is_archived(words: str) -> bool { speaks_of(words, "session ", " is archived") || std.text.lower(words).contains("codex unarchive") }
+
+/// "session 0199… is archived": the words with one name between them.
+fn speaks_of(words: str, before: str, after: str) -> bool {
+    let said = std.text.lower(words)
+    let from = said.find(before) catch { _ => return false }
+    let end = said.find_from(after, from + before.len()) catch { _ => return false }
+    end > from + before.len() && !said[from + before.len()..end].contains(" ")
+}
+
+const IN_USE: str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again."
+
+/// Codex keeps a thread to the one client that has it loaded.
+fn is_in_use(trouble: Trouble) -> bool { trouble.code == -32600 && trouble.words.contains("already has an active writer") }
+
+fn unload_thread(session: str, native: str, archive: bool, await_closed: bool) needs { AppServers } fails { Trouble } {
+    if archive {
+        if !look(session, native).archived {
+            try { let _ = ask(session, "thread/archive", thread_only(native))? } catch {
+                // What it says of one that is archived already.
+                trouble => if !std.text.lower(trouble.words).contains("no rollout found") { fail trouble.clone() },
+            }
+        }
+        note(session, .Unloaded { native: native.clone(), archived: true })
+        return
+    }
+    let was_unloading = look(session, native).unloading
+    note(session, .Unloading { native: native.clone() })
+    let status = text_in(ask(session, "thread/unsubscribe", thread_only(native))?, "status") ?? ""
+    if status == "notLoaded" || (status == "notSubscribed" && !was_unloading) { note(session, .Unloaded { native: native.clone(), archived: false }) }
+    if await_closed { let _ = AppServers.wait(session, "closed:$native", SIDE_MS) }
+}
+
+fn name_thread(session: str, native: str, title: str) needs { AppServers } {
+    if look(session, native).name == .Some(title.clone()) { return }
+    let named = ask_aside(session, "thread/name/set", "{\"threadId\":${std.json.encode(native)},\"name\":${std.json.encode(title)}}")
+    note(session, .Named { native: native.clone(), name: if named { .Some(title.clone()) } else { .None } })
+}
+
+/// What a steer runs on is the thread's own: a message into a turn carries no settings.
+fn set_tier(session: str, native: str, selection: Option<contracts.ModelSelection>) needs { AppServers } {
+    let .Some(chosen) = selection else { return }
+    let .Some(tier) = service_tier(chosen) else { return }
+    let _ = ask_aside(session, "thread/settings/update", "{\"threadId\":${std.json.encode(native)},\"serviceTier\":${std.json.encode(tier)}}")
+}
+
+/// Puts messages of another provider's into a thread. False: this Codex can't.
+fn inject(session: str, input: contracts.AdapterInjectHistoryInput) -> bool needs { AppServers } fails { Trouble } {
+    let native = native_of(input.provider_thread)?
+    let items: Vec<str> = [history_item("user", "input_text", input.context)]
+    let before: Option<contracts.HistoricalMessage> = .None
+    for message in input.messages {
+        let theirs = message.role == contracts.HistoricalMessageRole.User
+        items.push(history_item(if theirs { "user" } else { "assistant" }, if theirs { "input_text" } else { "output_text" }, contracts.historical_text(message, before)))
+        before = .Some(message.clone())
+    }
+    try { let _ = ask(session, "thread/inject_items", "{\"threadId\":${std.json.encode(native)},\"items\":${json_list(items)}}")? } catch {
+        // Only this one says that nothing was written.
+        trouble => { if trouble.code == -32601 { return false } else { fail trouble.clone() } },
+    }
+    true
+}

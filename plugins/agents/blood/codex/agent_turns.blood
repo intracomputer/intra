@@ -1,0 +1,151 @@
+/// The turns of Codex's agents, and how one, or all that a turn started, are stopped.
+namespace codex
+
+/// The end of a turn that was stopped, held until the agents under it ended. `turns`: its names.
+struct HeldEnd { turns: Vec<str>, event: contracts.AdapterEvent }
+
+/// A turn to stop: its thread, whether Codex takes an interrupt for it, and the commands left in it.
+struct Stopping { thread: str, turn: str, begun: bool, processes: Vec<str> }
+
+/// Every name the turn's run goes by.
+fn Turn.all_names(turn: Turn) -> Vec<str> {
+    let all = turn.names.clone()
+    all.push(turn.id.clone())
+    all
+}
+
+/// Whether one of these turns started this agent, or an agent it is under.
+fn Session.is_under(s: Session, agent: Option<str>, turns: Vec<str>) -> bool {
+    let next = agent.clone()
+    while next is .Some(native) {
+        let .Some(a) = s.agent_at(native) else { return false }
+        if turns.contains(s.agents[a].owner.turn) { return true }
+        next = s.agents[a].owner.agent.clone()
+    }
+    false
+}
+
+/// Whether an agent under these turns still works on one of its own.
+fn Session.has_agents_at_work(s: Session, turns: Vec<str>) -> bool {
+    for turn in s.turns { if !turn.settled && s.is_under(turn.agent, turns) { return true } }
+    false
+}
+
+fn Session.agent_turn_started(mut s: Session, a: u64, native: str, at: str) {
+    if s.agents[a].turns.contains(native) { return }
+    s.agents[a].turns.push(native.clone())
+    // Its thread may have been spoken to by a later turn than the one that started it.
+    if s.turn_of_thread(s.agents[a].owner.thread) is .Some(p) { s.agents[a].owner = s.turns[p].owner() }
+    let agent = s.agents[a].clone()
+    // What was stopped starts nothing more.
+    if s.is_under(.Some(agent.native.clone()), s.broken) { s.interrupt_native(agent.native, native); return }
+    let ordinal = agent.before + agent.turns.len()
+    let id = contracts.provider_turn_id(DRIVER, native)
+    let root = if ordinal == 1 { agent.root.clone() } else { contracts.provider_item_id("node", DRIVER, "$native:thread-root") }
+    let input = agent.owner.input.clone()
+    input.app_thread = agent.app.clone()
+    input.thread_id = agent.app.id.clone()
+    input.root_node_id = root.clone()
+    input.provider_turn_ordinal = ordinal
+    s.heed_mode(agent.native, input.runtime_policy.runtime_mode)
+    let stopping = false
+    for turn in s.turns { if turn.interrupting && !turn.settled && s.is_under(.Some(agent.native.clone()), turn.all_names()) { stopping = true } }
+    s.turns.push(Turn {
+        native: native.clone(), id: id.clone(), thread: agent.native.clone(), provider_thread_id: agent.thread.id.clone(), agent: .Some(agent.native.clone()),
+        input, started_at: at.clone(), begun: true, prompt_pending: .None, again: "", interrupting: stopping,
+        positions: std.SecureMap.with_key(s.key), phases: std.SecureMap.with_key(s.key), denials: std.SecureMap.with_key(s.key),
+    })
+    let t = s.turns.len() - 1
+    s.tell_agent(a, AgentNews { status: .Running, again: ordinal > 1, started_at: .Some(at.clone()) })
+    s.tell_agent_thread(a, .Active, s.now.clone())
+    let turn = s.provider_turn(t, .Running, .None)
+    s.tell_turn(t, move turn)
+    s.tell_agent_root(a, root, .Some(id), .Running, at, .None)
+    if stopping { s.ask_interrupt(t) }
+}
+
+fn Session.tell_agent_thread(mut s: Session, a: u64, status: contracts.ProviderThreadStatus, at: str) {
+    let thread = s.agents[a].thread.clone()
+    thread.status = status
+    thread.updated_at = at.clone()
+    s.tell(.ProviderThreadUpdated { driver: DRIVER, provider_thread: thread, pending_background_work: .None, session_scoped: .None, retained_native_turn_ids: .None })
+}
+
+/// The rows of an agent whose turn ended, after the turn's own.
+fn Session.agent_turn_over(mut s: Session, t: u64, status: contracts.ProviderTurnStatus, at: str) {
+    let .Some(native) = s.turns[t].agent.clone() else { return }
+    let .Some(a) = s.agent_at(native) else { return }
+    let over = item_end(status)
+    let (root, turn, began) = (s.turns[t].input.root_node_id.clone(), s.turns[t].id.clone(), s.turns[t].started_at.clone())
+    s.tell_agent_root(a, root, .Some(turn), over, began, .Some(at.clone()))
+    s.tell_agent_thread(a, .Idle, at)
+    s.tell_agent_node(a, over, s.agents[a].item(), .Some(at.clone()))
+    s.tell_agent(a, AgentNews { status: agent_end(status), completed_at: .Some(at.clone()) })
+    let alone = std.mem.replace(mut s.agents[a].stopping, false)
+    if !alone || status != .Interrupted { return }
+    if s.turn_of_thread(s.agents[a].owner.thread) is .Some(p) {
+        s.turns[p].untold.push(s.agents[a].row.title.clone() ?? "an agent")
+        s.tell_stopped_agents(p)
+    }
+}
+
+/// Codex tells an agent how those it started ended, but not that one was interrupted (0.179.0,
+/// `format_inter_agent_completion_message`), so its `wait` goes on to its limit, up to an hour. A developer
+/// note ends the wait. It is no message of the person's, and starts no turn when this one is over.
+fn Session.tell_stopped_agents(mut s: Session, t: u64) {
+    if s.turns[t].waits.is_empty() || s.turns[t].untold.is_empty() || s.turns[t].interrupting { return }
+    let names = std.text.join(std.mem.replace(mut s.turns[t].untold, []), ", ")
+    let text = "<agents_stopped>The person stopped $names. It gives no result: don't wait for it and don't start it again.</agents_stopped>"
+    let params = Obj {}
+    params.put("threadId", s.turns[t].thread)
+    params.raw("items", json_list([history_item("developer", "input_text", text)]))
+    let _ = s.ask("thread/inject_items", params.done())
+}
+
+/// A message sent to an agent after its first turn. The first is the one it was started with.
+fn Session.agent_asked(mut s: Session, t: u64, item: std.json.Value, at: Option<str>) {
+    let .Some(native) = s.turns[t].agent.clone() else { return }
+    let .Some(a) = s.agent_at(native) else { return }
+    if s.turns[t].input.provider_turn_ordinal == 1 { return }
+    let texts = [text_in(part, "text") ?? "" for part in items_in(item, "content") if text_in(part, "type") == .Some("text")]
+    let text = std.text.join(texts, "\n").trim().clone()
+    if text.is_empty() { return }
+    let id = text_in(item, "id") ?? ""
+    let place = s.place(t, id, at)
+    let (turn, root) = (s.turns[t].id.clone(), s.turns[t].input.root_node_id.clone())
+    s.tell_agent_prompt(a, id, .Some(turn), root, text, place.ordinal, place.started_at)
+}
+
+/// The end of a person's turn. One that was stopped is over once the agents under it are.
+fn Session.tell_end(mut s: Session, turns: Vec<str>, move event: contracts.AdapterEvent, held: bool) {
+    if held && s.has_agents_at_work(turns) { s.held.push(HeldEnd { turns: turns.clone(), event }) } else { s.tell(event) }
+}
+
+fn Session.tell_held(mut s: Session) {
+    let held = std.mem.replace(mut s.held, [])
+    for end in held { if s.has_agents_at_work(end.turns) { s.held.push(end.clone()) } else { s.tell(end.event.clone()) } }
+}
+
+/// Marks a turn, and all that runs under it, as being stopped.
+fn Session.stop_turns(mut s: Session, t: u64) -> Stepped {
+    let names = s.turns[t].all_names()
+    let found: Vec<u64> = [t]
+    for i in 0..s.turns.len() { if i != t && s.is_under(s.turns[i].agent, names) { found.push(i) } }
+    let turns: Vec<Stopping> = []
+    for i in found {
+        s.turns[i].interrupting = true
+        let processes: Vec<str> = []
+        for command in s.turns[i].commands { if command.process_id is .Some(id) { processes.push(id.clone()) } }
+        turns.push(Stopping { thread: s.turns[i].thread.clone(), turn: s.turns[i].native.clone(), begun: s.turns[i].begun, processes })
+    }
+    .Stopping { turns }
+}
+
+/// Stops one agent, by the name of the task it is in the thread it is shown in.
+fn Session.stop_agent(mut s: Session, input: contracts.AdapterStopSubagentInput) -> Stepped {
+    let nothing = "This Codex agent runs nothing that can be stopped."
+    let chat = input.provider_thread.app_thread_id.clone() ?? ""
+    let .Some(a) = s.agents.find_index { agent => agent.item() == input.native_task_id && agent.row.thread_id == chat } else { return .Refused { reason: nothing } }
+    if s.turn_of_thread(s.agents[a].native) is .Some(t) { s.agents[a].stopping = true; return s.stop_turns(t) }
+    if is_working(s.agents[a].row.status) { .Refused { reason: nothing } } else { .Done }
+}

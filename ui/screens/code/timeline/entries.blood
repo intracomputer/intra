@@ -1,0 +1,206 @@
+/// The rows of a chat as the timeline counts them: what each one is, whose turn it is in and whether it is over.
+namespace timeline
+
+/// The rows of a chat, oldest first: the older pages, the live one, and messages the hub does not have yet.
+@derive(Copy)
+pub struct Rows { pub older: [hub.Row], pub live: [hub.Row], pub sent: [hub.Row], pub skip: u64 = 0 }
+
+pub fn Rows.len(r: Rows) -> u64 { r.older.len + r.live.len + r.sent.len - r.skip }
+
+pub fn Rows.at(r: Rows, ix: u64) -> view hub.Row {
+    let i = ix + r.skip
+    if i < r.older.len { return r.older[i] }
+    if i < r.older.len + r.live.len { return r.live[i - r.older.len] }
+    r.sent[i - r.older.len - r.live.len]
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Life { Live, Idle, Done, Failed, Declined, Stopped }
+
+@derive(Copy, Eq, Show)
+enum What { Ask, Steer, Reply, Thought, Command, Edit, FileSearch, WebSearch, Tool, Question, Approval, Plan, Compaction, Handoff, Stop, Agent, Page, App, Error, Notice }
+
+/// One row. A run is named by its place in `Read.runs`.
+@derive(Copy)
+struct Entry {
+    row: u64
+    what: What
+    life: Life
+    run: Option<u64>
+    /// Milliseconds of the day's clock.
+    began: i64
+    updated: i64
+    streaming: bool = false
+    /// A question with its answers, or the words of a reply that says nothing.
+    /// A tool of Intra's own whose line names the one thing it worked on.
+    named: bool = false
+    answered: bool = false
+    blank: bool = false
+    /// What came out of it says that it failed; its command has such words.
+    says_failed: bool = false
+    asks_failed: bool = false
+}
+
+struct Read { entries: Vec<Entry> = [], runs: Vec<str> = [] }
+
+fn Read.run(mut r: Read, id: str) -> u64 {
+    // The run asked for is nearly always the newest.
+    let i = r.runs.len()
+    while i > 0 {
+        i -= 1
+        if r.runs[i] == id { return i }
+    }
+    r.runs.push(id.clone())
+    r.runs.len() - 1
+}
+
+fn unsettled(s: hub.RowStatus) -> bool { s == .Running || s == .Pending }
+
+fn life_of(r: hub.Row, working: bool) -> Life {
+    let mine = r.delegation is .None && r.kind != .UserMessage
+    if !working && mine && unsettled(r.status) { return .Stopped }
+    if r.tool is .Some(t) && t.decision == .Some(.Decline) { return .Declined }
+    match r.status {
+        .Pending | .Running | .Waiting => .Live
+        .Idle | .Unknown => .Idle
+        .Completed => .Done
+        .Failed => .Failed
+        .Cancelled | .Interrupted => .Stopped
+    }
+}
+
+/// What a row is, or none when nothing of it shows.
+fn what_of(r: hub.Row, life: Life) -> Option<What> {
+    match r.kind {
+        .UserMessage => .Some(if r.input_intent == .Some(.Steer) { .Steer } else { .Ask })
+        .AssistantMessage => if r.status == .Cancelled && r.text.is_empty() { .None } else { .Some(.Reply) }
+        .Reasoning => .Some(.Thought)
+        .Plan => .Some(.Plan)
+        .Compaction => .Some(.Compaction)
+        .Handoff => .Some(.Handoff)
+        .Interrupted => .Some(.Stop)
+        .Notice => .Some(if r.status == .Failed { .Error } else { .Notice })
+        // A kind of row this app does not know still says its words.
+        .Unknown => .Some(.Notice)
+        .Request => if r.request is .Some(q) { .Some(if q.kind == .Question { .Question } else { .Approval }) } else { .None }
+        .Tool => {
+            let .Some(t) = r.tool else { return .None }
+            if r.delegation is .Some(_) { return .Some(.Agent) }
+            // The app its MCP server brought with the answer.
+            if t.mcp_app is .Some(_) && life != .Live { return .Some(.App) }
+            if t.name == "html_render" && life == .Done && !r.text.trim_view().is_empty() { return .Some(.Page) }
+            .Some(match t.kind { .Command => .Command, .FileChange => .Edit, .WebSearch => .WebSearch, .FileSearch => .FileSearch, _ => .Tool })
+        }
+    }
+}
+
+fn read(rows: Rows, working: bool) -> Read {
+    let out = Read {}
+    for i in 0..rows.len() {
+        let r = rows.at(i)
+        let life = life_of(r, working)
+        let .Some(what) = what_of(r, life) else { continue }
+        let run: Option<u64> = if r.run_id is .Some(id) { .Some(out.run(id)) } else { .None }
+        let updated = code.at_ms(r.updated_at) ?? code.at_ms(r.created_at) ?? 0
+        let streaming = r.streaming && what == .Reply && (working || !unsettled(r.status))
+        out.entries.push(Entry {
+            row: i, what, life, run, updated, began: code.at_ms(r.created_at) ?? updated, streaming
+            named: what == .Tool && r.tool is .Some(t) && t.about is .Some(_)
+            answered: what == .Question && r.request is .Some(q) && q.answers is .Some(_)
+            blank: what == .Reply && !streaming && r.text.trim_view().is_empty()
+            says_failed: life != .Live && says_failed(r, what)
+            asks_failed: what == .Command && output_failed(detail_of(r)) || what == .Approval && r.request is .Some(q) && q.command is .Some(c) && output_failed(c)
+        })
+    }
+    // A reply that says nothing is left out once its turn has one with words.
+    let said = Vec.filled(out.runs.len(), false)
+    for e in out.entries { if e.what == .Reply && !e.blank && e.run is .Some(n) { said[n] = true } }
+    out.entries.retain(|e: Entry| -> bool { !(e.blank && e.run is .Some(n) && said[n]) })
+    // A thought is over when something came after it.
+    for i in 0..out.entries.len() {
+        if i + 1 < out.entries.len() && out.entries[i].what == .Thought && out.entries[i].life == .Live { out.entries[i].life = .Done }
+    }
+    out
+}
+
+fn Entry.is_work(e: Entry) -> bool {
+    match e.what { .Ask | .Steer | .Reply | .Plan | .Handoff | .Stop | .Agent | .Page | .App => false, _ => true }
+}
+
+/// A tool call, or something that stands in the line of tool calls: a thought, a question, an approval.
+fn Entry.is_tool(e: Entry) -> bool { e.is_work() && e.what != .Error && e.what != .Notice && e.what != .Compaction }
+
+fn Entry.failed(e: Entry) -> bool {
+    if e.life == .Failed || e.life == .Declined { return true }
+    e.is_tool() && e.what != .Thought && e.says_failed
+}
+
+fn Entry.succeeded(e: Entry) -> bool { e.is_tool() && !e.failed() && !e.asks_failed && e.life == .Done }
+
+/// Alone on its line, never in a group.
+fn Entry.stands_alone(e: Entry) -> bool {
+    match e.what { .Error => e.life == .Failed, .Notice => true, .Question => e.answered, .Approval => e.life == .Live, .Tool => e.named, _ => false }
+}
+
+/// When it ended, as far as the time a turn took goes.
+fn Entry.end(e: Entry) -> i64 {
+    match e.what {
+        .Ask | .Steer | .Reply => e.updated
+        _ => if e.is_work() && (e.life == .Stopped || e.life == .Declined) { std.num.max(e.began, e.updated) } else { e.began }
+    }
+}
+
+fn says_failed(r: hub.Row, what: What) -> bool {
+    match what {
+        .Command => {
+            let cut = std.num.min<u64>(r.text.len(), 32768)
+            output_failed(r.text[0..r.text.floor_char_boundary(cut)])
+        }
+        .FileSearch | .WebSearch => r.tool is .Some(t) && t.detail is .Some(d) && output_failed(d)
+        .Approval => r.request is .Some(q) && q.command is .None && q.path is .Some(p) && output_failed(p)
+        _ => false
+    }
+}
+
+/// Whether a command's output reads as a failure.
+fn output_failed(words: str) -> bool {
+    let m = std.text.ascii_lower_str(words)
+    for w in ["file not found", "no files found", "enoent", "no such file", "command not found"] { if m.contains(w) { return true } }
+    let from: u64 = 0
+    while from < m.len() {
+        let at = m.find_from("exit", from) catch { NotFound => { return false } }
+        from = at + 4
+        let rest: view str = m[from..m.len()]
+        let said = or(after(rest, "ed with exit code"), or(after(rest, " with exit code"), after(rest, " code")))
+        if said is .Some(n) && is_code(m, from + n) { return true }
+        let coded = or(after(rest, "ed with code"), after(rest, " with code"))
+        if coded is .Some(n) && is_code(m, from + n) && alone_on_line(m, at, from + n) { return true }
+    }
+    false
+}
+
+fn or(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+fn after(words: str, start: str) -> Option<u64> { if words.starts_with(start) { .Some(start.len()) } else { .None } }
+
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// A number over zero stands at `from`, after a space or a colon.
+fn is_code(m: str, from: u64) -> bool {
+    let i = std.text.skip_bytes(m, from, |b| b == ' ' || b == '\t' || b == ':')
+    i > from && i < m.len() && m.byte(i) >= '1' && m.byte(i) <= '9'
+}
+
+/// "Command exited with code 2." is the whole line.
+fn alone_on_line(m: str, at: u64, code_at: u64) -> bool {
+    let start = at
+    while start > 0 && m.byte(start - 1) != '\n' { start -= 1 }
+    let head: view str = m[start..at]
+    let before = head.trim_view()
+    if before != "" && before != "command" && before != "process" { return false }
+    let i = std.text.skip_bytes(m, code_at, |b| b == ' ' || b == '\t')
+    i = std.text.skip_bytes(m, i, digit)
+    if i < m.len() && m.byte(i) == '.' { i += 1 }
+    i = std.text.skip_bytes(m, i, |b| b == ' ' || b == '\t' || b == '\r')
+    i == m.len() || m.byte(i) == '\n'
+}

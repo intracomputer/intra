@@ -1,0 +1,222 @@
+/// What a start of the program settles: no provider outlives the program, so whatever was with one is
+/// over. The conversation isn't: a chat that was at work goes on by itself (`restart.blood`), and any other
+/// with its next message, in the provider's own thread.
+namespace core
+
+priv const CUT: str = "Cancelled because the server restarted before the provider work completed."
+
+fn recover() needs { contracts.Threads, contracts.ScheduledTasks, contracts.WatchedPullRequests, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let threads = try { contracts.Threads.to_recover(.Runtime)? } catch { failure => { report("the open threads could not be read", failure); return } }
+    let going: Vec<GoesOn> = []
+    for id in threads {
+        // One thread that can't be settled doesn't keep the others from it.
+        try { if recover_thread(id)? is .Some(on) { going.push(on.clone()) }; settle_pick(id)? } catch {
+            contracts.StoreError.Failed { operation, cause } => report("thread $id was not settled", contracts.StoreError.Failed { operation, cause }),
+            contracts.StoreError.ThreadNotFound { thread_id } => report("thread $id was not settled", contracts.StoreError.ThreadNotFound { thread_id }),
+            std.os.Errno { .. } => std.sys.Stdio.eprintln("agents: thread $id was not settled: no id could be made"),
+        }
+    }
+    try { let _ = contracts.Outbox.reconcile()? } catch { failure => report("the outbox was not reconciled", failure) }
+    try { contracts.ScheduledTasks.rearm()? } catch { failure => report("what is scheduled was not looked at", failure) }
+    try { wait_for_look()? } catch { failure => report("no look at the watched pull requests was set", failure) }
+    // First of all: a chat that goes on owes nobody a result yet, and what waits there waits behind it.
+    for on in going {
+        try { go_on_after_restart(on)? } catch {
+            std.os.Errno { .. } => std.sys.Stdio.eprintln("agents: thread ${on.run.thread_id} did not go on: no id could be made"),
+            failure => report("thread ${on.run.thread_id} did not go on", failure),
+        }
+    }
+    // Now that nothing old can run: steers nobody read, then the messages that waited.
+    for id in waiting_threads(.UnreadSteers) { for run_id in runs_with_unread(id) { after_run_ended(id, run_id) } }
+    for id in waiting_threads(.QueuedRuns) { after_run_ended(id, "") }
+    // What threads are owed: results nobody wrote down, then wakes that never went out.
+    for id in waiting_threads(.SubagentResults) { settle_owed(id) }
+    for id in waiting_threads(.DelegatedCompletions) { settle_owed(id) }
+}
+
+fn waiting_threads(kind: contracts.RecoveryKind) -> Vec<str> needs { contracts.Threads, std.sys.Stdio } {
+    try { contracts.Threads.to_recover(kind)? } catch { failure => {
+        report("the threads with waiting messages could not be read", failure)
+        let none: Vec<str> = []
+        none
+    } }
+}
+
+fn runs_with_unread(thread_id: str) -> Vec<str> needs { contracts.Threads, std.sys.Stdio } {
+    let ids: Vec<str> = []
+    let items = try { contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter { turn_item_types: .Some(["user_message"]), turn_item_statuses: .Some([.Pending]) })?.turn_items } catch { failure => {
+        report("the steers of thread $thread_id could not be read", failure)
+        return ids
+    } }
+    for i in items { if i.kind is .UserMessage(m) && m.input_intent is .Steer | .PromotedQueuedToSteer && i.base.run_id is .Some(id) && !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// Ids a thread's recovery reads more than once.
+struct Cut {
+    seen: contracts.ThreadProjection,
+    now: str,
+    /// Nodes whose question outlives its turn, answered by a message.
+    asking_nodes: Set<str>,
+    asking_requests: Set<str>,
+    /// Nodes of tasks given to other threads, which end them.
+    delegated: Set<str>,
+}
+
+/// Answers the run that goes on by itself.
+fn recover_thread(thread_id: str) -> Option<GoesOn> needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes, .Subagents, .ProviderSessions, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Messages, .TurnItems], contracts.RecordFilter {})?
+    let now = contracts.now()
+    let cut = Cut { seen, now: now.clone(), asking_nodes: Set.new(), asking_requests: Set.new(), delegated: Set.new() }
+    cut.find_kept()
+    let going = cut.goes_on()?
+    let plan = Plan.new()
+    if going is .Some(on) && !on.lost.is_empty() { plan.add(thread_id, about_run(on.run), now, .RunBackgroundWorkCancelled(contracts.RunBackgroundWorkCancelled { run_id: on.run.id.clone(), restart_cancelled_background_work: on.lost.clone() }))? }
+    let kept: u64 = 0
+    for run in cut.seen.runs {
+        if !is_active(run.status) { continue }
+        if cut.can_keep(run) { kept += 1; cut.keep_unsent(run, kept, mut plan)? } else { cut.end_run(run, going is .Some(on) && on.run.id == run.id, mut plan)? }
+    }
+    // What waited behind a cut turn waits for the person too, after the messages put back.
+    for run in queued_in_order(cut.seen.runs) {
+        // What the provider would have shown there went with its process.
+        if cut.seen.messages.any({ m => m.id == run.user_message_id && is_provider_wake(m) }) { plan_drop_queued(cut.seen, run, now, mut plan)?; continue }
+        kept += 1
+        plan.add(thread_id, about_run(run), now, .RunUpdated(contracts.Run { queue_held: .Some(true), modes: .Some(run.modes ?? least_modes(cut.seen.thread)), queue_position: .Some(.Some(kept)), ..run.clone() }))?
+    }
+    cut.end_requests(mut plan)?
+    cut.end_leftovers(mut plan)?
+    if plan.events.is_empty() { return going }
+    let command_id = "command:runtime-reconcile:startup:$thread_id:$now"
+    let _ = contracts.Events.commit(thread_id, "provider-runtime.reconcile", now, contracts.Write {
+        events: plan.events, command_id: .Some(command_id),
+        cancel_effects: .Some(contracts.EffectCancellation {
+            thread_ids: [thread_id.clone()], reason: CUT,
+            effect_types: ["provider-session.apply-model-selection", "provider-session.apply-thread-title", "provider-turn.start", "provider-turn.interrupt", "provider-turn.steer", "provider-turn.restart", "runtime-request.respond"],
+        }),
+    })?
+    going
+}
+
+fn Cut.find_kept(mut cut: Cut) {
+    for item in cut.seen.turn_items { if is_app_owned(item) && item.kind is .Subagent(s) { cut.delegated.insert(s.subagent_id.clone()) } }
+    for r in cut.seen.runtime_requests {
+        if !(r.status is .Pending) { continue }
+        let is_asked = cut.seen.turn_items.any({ i => i.kind is .UserInputRequest(q) && q.request_id == r.id && i.base.node_id is .Some(n) && n == r.node_id && !q.questions.is_empty() && q.questions.all({ x => !x.question.trim().is_empty() }) })
+        if r.kind is .UserInput && is_asked && !(r.response_capability is .NotResumable { .. }) {
+            cut.asking_nodes.insert(r.node_id.clone())
+            cut.asking_requests.insert(r.id.clone())
+        }
+    }
+}
+
+/// A person's message no provider took: a run is marked running before its prompt is accepted, so
+/// only a turn of one of its attempts proves that it was.
+fn Cut.can_keep(cut: Cut, run: contracts.Run) -> bool {
+    if !(run.status is .Starting | .Running) || cut.was_accepted(run) { return false }
+    cut.seen.messages.any({ m => m.id == run.user_message_id && m.created_by is .User && m.scheduled_task_id is .None && m.notification is .None && m.delegated_completion is .None })
+}
+
+fn Cut.was_accepted(cut: Cut, run: contracts.Run) -> bool {
+    cut.seen.attempts.any({ a => a.run_id == run.id && cut.seen.provider_turns.any({ t => t.run_attempt_id is .Some(id) && id == a.id }) })
+}
+
+/// It waits for the person, who may send it or take it back.
+fn Cut.keep_unsent(cut: Cut, run: contracts.Run, place: u64, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let id = run.thread_id
+    let about = about_run(run)
+    for a in cut.seen.attempts { if run.active_attempt_id is .Some(active) && active == a.id && a.status is .Running { plan.add(id, about, cut.now, .RunAttemptUpdated(contracts.RunAttempt { status: .Pending, started_at: .None, ..a.clone() }))? } }
+    for n in cut.seen.nodes { if run.root_node_id is .Some(root) && root == n.id && n.status is .Running { plan.add(id, about, cut.now, .NodeUpdated(contracts.ExecutionNode { status: .Pending, started_at: .None, ..n.clone() }))? } }
+    for i in cut.seen.turn_items {
+        if i.kind is .UserMessage(m) && m.message_id == run.user_message_id {
+            let base = contracts.TurnItemBase { status: .Pending, started_at: .None, completed_at: .None, updated_at: cut.now.clone(), ..i.base.clone() }
+            plan.add(id, about, cut.now, .TurnItemUpdated(contracts.TurnItem { base, kind: .UserMessage(contracts.UserMessageItem { input_intent: .QueuedTurn, ..m.clone() }) }))?
+        }
+    }
+    plan.add(id, about, cut.now, .RunUpdated(contracts.Run { status: .Queued, queue_held: .Some(true), modes: .Some(least_modes(cut.seen.thread)), queue_position: .Some(.Some(place)), started_at: .None, ..run.clone() }))?
+}
+
+fn Cut.end_run(cut: Cut, run: contracts.Run, goes_on: bool, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let id = run.thread_id
+    let about = about_run(run)
+    let now = cut.now
+    plan.add(id, about, now, .RunUpdated(contracts.Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(now.clone()), ..run.clone() }))?
+    let attempts: Set<str> = Set.new()
+    for a in cut.seen.attempts {
+        if a.run_id != run.id { continue }
+        attempts.insert(a.id.clone())
+        if a.status is .Pending | .Running { plan.add(id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Cancelled, completed_at: .Some(now.clone()), ..a.clone() }))? }
+    }
+    for n in cut.seen.nodes {
+        let ours = n.run_id is .Some(r) && r == run.id
+        if ours && is_node_open(n.status) && !cut.asking_nodes.contains(n.id) && !cut.delegated.contains(n.id) { plan.add(id, About { node_id: .Some(n.id.clone()), ..about_run(run) }, now, .NodeUpdated(contracts.ExecutionNode { status: .Cancelled, completed_at: .Some(now.clone()), ..n.clone() }))? }
+    }
+    for t in cut.seen.provider_turns {
+        if t.run_attempt_id is .Some(a) && attempts.contains(a) && is_turn_open(t.status) { plan.add(id, About { node_id: .Some(t.node_id.clone()), ..about_run(run) }, now, .ProviderTurnUpdated(contracts.ProviderTurn { status: .Cancelled, completed_at: .Some(now.clone()), ..t.clone() }))? }
+    }
+    for m in cut.seen.messages {
+        if m.streaming && m.run_id is .Some(r) && r == run.id { plan.add(id, About { node_id: m.node_id.clone(), ..about_run(run) }, now, .MessageUpdated(contracts.ConversationMessage { streaming: false, updated_at: now.clone(), ..m.clone() }))? }
+    }
+    for i in cut.seen.turn_items {
+        let ours = i.base.run_id is .Some(r) && r == run.id
+        let is_asking = i.base.node_id is .Some(n) && cut.asking_nodes.contains(n)
+        // A card that waits for the person, and a steer the provider never read, are not the run's.
+        let waits = i.kind is .LinkRequest(_) | .FeedbackRequest(_) | .HandoffRequest(_)
+        let unread = i.kind is .UserMessage(m) && i.base.status is .Pending && m.input_intent is .Steer | .PromotedQueuedToSteer
+        if !ours || is_asking || waits || unread || is_app_owned(i) || !is_item_open(i.base.status) { continue }
+        plan.add(id, about_item(i, run.provider_instance_id), now, .TurnItemUpdated(ended_item(i, .Cancelled, now)))?
+    }
+    if !goes_on { plan.add(id, about, now, .TurnItemUpdated(cut_notice(run, now)))? }
+}
+
+/// Ordinal 0: the store gives it its place, after what the run has.
+fn cut_notice(run: contracts.Run, now: str) -> contracts.TurnItem {
+    run_item(run, contracts.run_signal_turn_item_id(run.id, "server-recovery"), 0, .Completed, .Some("Server restarted"), now, .SystemNotice(contracts.SystemNoticeItem { message: CUT, level: .None, mcp_sign_in: .None }))
+}
+
+fn Cut.end_requests(cut: Cut, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    for r in cut.seen.runtime_requests {
+        if !(r.status is .Pending) { continue }
+        let ended = if !cut.asking_requests.contains(r.id) {
+            contracts.RuntimeRequest { status: .Expired, resolved_at: .Some(cut.now.clone()), response_capability: .NotResumable { reason: "The server restarted before this runtime request was resolved." }, ..r.clone() }
+        } else if r.response_capability is .Live { .. } {
+            contracts.RuntimeRequest { response_capability: .Message, ..r.clone() }
+        } else {
+            continue
+        }
+        plan.add(cut.seen.thread.id, About { node_id: .Some(r.node_id.clone()) }, cut.now, .RuntimeRequestUpdated(ended))?
+    }
+}
+
+/// Work that outlived its run, and the provider's own rows. The last of it changes no activity time.
+fn Cut.end_leftovers(cut: Cut, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let id = cut.seen.thread.id
+    let first = plan.events.len()
+    let open_runs: Set<str> = Set.new()
+    for run in cut.seen.runs { if is_active(run.status) { open_runs.insert(run.id.clone()) } }
+    for i in cut.seen.turn_items {
+        let of_open_run = i.base.run_id is .Some(r) && open_runs.contains(r)
+        let is_work = i.kind is .CommandExecution(_) | .DynamicTool(_) | .Subagent(_)
+        if of_open_run || !is_work || !is_item_open(i.base.status) || is_app_owned(i) { continue }
+        plan.add(id, about_item(i, cut.seen.thread.provider_instance_id), cut.now, .TurnItemUpdated(ended_item(i, .Cancelled, cut.now)))?
+        for n in cut.seen.nodes {
+            if i.base.node_id is .Some(node) && node == n.id && is_node_open(n.status) { plan.add(id, About { run_id: n.run_id.clone(), node_id: .Some(n.id.clone()) }, cut.now, .NodeUpdated(contracts.ExecutionNode { status: .Cancelled, completed_at: .Some(cut.now.clone()), ..n.clone() }))? }
+        }
+    }
+    for s in cut.seen.subagents {
+        if s.origin is .ProviderNative && s.status is .Pending | .Running | .Waiting { plan.add(id, About { run_id: s.run_id.clone(), node_id: .Some(s.id.clone()), driver: .Some(s.driver.clone()), instance_id: .Some(s.provider_instance_id.clone()) }, cut.now, .SubagentUpdated(contracts.Subagent { status: .Cancelled, completed_at: .Some(cut.now.clone()), updated_at: cut.now.clone(), ..s.clone() }))? }
+    }
+    for t in cut.seen.provider_turns {
+        if t.run_attempt_id is .None && is_turn_open(t.status) { plan.add(id, About { node_id: .Some(t.node_id.clone()) }, cut.now, .ProviderTurnUpdated(contracts.ProviderTurn { status: .Cancelled, completed_at: .Some(cut.now.clone()), ..t.clone() }))? }
+    }
+    for t in cut.seen.provider_threads {
+        if !(t.status is .Active) && t.pending_background_tasks.is_empty() { continue }
+        plan.add(id, About { driver: .Some(t.driver.clone()), instance_id: .Some(t.provider_instance_id.clone()) }, cut.now, .ProviderThreadUpdated(contracts.ProviderThread { status: if t.status is .Active { .Idle } else { t.status }, pending_background_tasks: [], updated_at: cut.now.clone(), ..t.clone() }))?
+    }
+    for s in cut.seen.provider_sessions {
+        let is_error = s.status is .Error
+        if s.status is .Stopped || (is_error && s.extension_statuses.is_empty()) { continue }
+        plan.add(id, About { driver: .Some(s.driver.clone()), instance_id: .Some(s.provider_instance_id.clone()) }, cut.now, .ProviderSessionUpdated(contracts.ProviderSession { status: if is_error { .Error } else { .Stopped }, extension_statuses: [], updated_at: cut.now.clone(), last_error: if is_error { s.last_error.clone() } else { .None }, ..s.clone() }))?
+    }
+    for i in first..plan.events.len() { plan.events[i].base.cleanup = .Some(true) }
+}

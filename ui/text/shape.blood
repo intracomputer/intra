@@ -1,0 +1,248 @@
+/// One hard line, measured once: where a caret can stand in it and how far along each stop is, in
+/// the text's own order. Breaking it into drawn lines at any width needs nothing else.
+namespace text
+
+/// The longest text shaped in one go, cut after a space where there is one.
+priv const CHUNK: u64 = 1024
+
+struct Run {
+    /// Its first byte in the text, and its length without the line break.
+    start: u64
+    len: u64 = 0
+    /// Its first drawn line.
+    first: u64 = 0
+    /// One advance for every byte: a line of plain ASCII in a mono font keeps nothing else.
+    even: f32 = 0.0
+    /// The stops' bytes, when they aren't every byte.
+    at: Vec<u32> = []
+    /// How far along the line each stop is.
+    xs: Vec<f32> = []
+    /// Each character's direction level, only where there is right-to-left text.
+    levels: Vec<u8> = []
+    rtl: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+fn Run.count(r: Run) -> u64 {
+    if r.xs.is_empty() { if r.even > 0.0 { r.len } else { 0 } } else { r.xs.len() - 1 }
+}
+
+@budget(max_heap_allocs: 0)
+fn Run.byte(r: Run, i: u64) -> u64 { if r.at.is_empty() { i } else { r.at[i].to_u64() } }
+
+@budget(max_heap_allocs: 0)
+fn Run.x(r: Run, i: u64) -> f32 {
+    if r.xs.is_empty() { r.even * i.to_f32() } else { r.xs[i] }
+}
+
+/// The last stop at or before `byte`.
+@budget(max_heap_allocs: 0)
+fn Run.stop(r: Run, byte: u64) -> u64 {
+    let n = r.count()
+    if r.at.is_empty() { return if byte < n { byte } else { n } }
+    let lo: u64 = 0
+    let hi = n + 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if r.at[mid].to_u64() <= byte { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The last stop in `from..=to` at most `x` along the line.
+@budget(max_heap_allocs: 0)
+fn Run.upto(r: Run, from: u64, to: u64, x: f32) -> u64 {
+    let lo = from
+    let hi = to + 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if r.x(mid) <= x { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The span holding `byte`, by index; the last one past their end.
+@budget(max_heap_allocs: 0)
+fn span_at(spans: [Span], byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if spans[mid].start <= byte { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// What one `lay` reuses from line to line.
+struct Shaper {
+    font: ui.Font = ui.Font {}
+    even: f32 = 0.0
+    known: bool = false
+    /// In that mono font, how wide each character past ASCII is.
+    wide: Map<u32, f32> = Map.new<u32, f32>()
+    stops: Vec<u64> = []
+    out: Vec<f32> = []
+}
+
+/// The one advance of a mono font, else 0.
+priv fn Shaper.advance(mut s: Shaper, font: ui.Font) -> f32 needs { Measure } {
+    if s.known && s.font.face == font.face && s.font.effective_pt() == font.effective_pt() { return s.even }
+    let thin = Measure.width("iiiiiiiiii", font)
+    let wide = Measure.width("WWWWWWWWWW", font)
+    s.font = font
+    s.known = true
+    s.wide.clear()
+    s.even = if thin > 0.0 && std.f32.abs(thin - wide) < 0.01 { thin / 10.0 } else { 0.0 }
+    s.even
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plain(text: [u8]) -> bool {
+    for b in text { if b < 32 || b > 126 { return false } }
+    true
+}
+
+/// The stops of `text[start..end]`: every byte needs no list.
+priv fn stops_of(text: [u8], spans: [Span], start: u64, end: u64, mut at: Vec<u32>) {
+    let every = true
+    for i in start..end { if text[i] > 127 { every = false; break } }
+    if every {
+        for k in span_at(spans, start)..spans.len() {
+            if spans[k].start >= end { break }
+            if spans[k].atom is .Some(_) { every = false; break }
+        }
+    }
+    if every { return }
+    let line = text[0..end]
+    let i = start
+    while i < end {
+        at.push((i - start).to_u32())
+        let s = spans[span_at(spans, i)]
+        let next = if s.atom is .Some(_) && s.end > i { s.end } else { std.text.next_grapheme_bytes(line, i) }
+        i = if next > i && next <= end { next } else { end }
+    }
+    at.push((end - start).to_u32())
+}
+
+/// Measures `text[start..end]`, a line with no break in it.
+fn Shaper.run(mut s: Shaper, text: [u8], spans: [Span], start: u64, end: u64, tab: f32) -> Run needs { Measure } {
+    let run = Run { start, len: end - start }
+    if start == end || spans.len() == 0 { return run }
+    let first = spans[span_at(spans, start)]
+    if first.end >= end && first.atom is .None && first.lead == 0.0 && first.trail == 0.0 && plain(text[start..end]) {
+        let even = s.advance(first.font)
+        if even > 0.0 { run.even = even; return run }
+    }
+    stops_of(text, spans, start, end, mut run.at)
+    let count = if run.at.is_empty() { end - start } else { run.at.len() - 1 }
+    if !run.at.is_empty() {
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(text[start..end])
+        let (some, base) = ui.bidi_base(bytes, end - start)
+        if some {
+            let stops: Vec<u64> = []
+            for b in run.at { stops.push(b.to_u64()) }
+            let _ = ui.bidi_levels(bytes, stops, base, mut run.levels)
+            run.rtl = base == 1
+        }
+    }
+    run.xs.reserve(count + 1)
+    run.xs.push(0.0)
+    let i: u64 = 0
+    while i < count {
+        let pen = run.xs[i]
+        let at = start + run.byte(i)
+        let span = spans[span_at(spans, at)]
+        let lead = if at == span.start { span.lead } else { 0.0 }
+        if span.atom is .Some(w) {
+            run.xs.push(pen + lead + w + span.trail)
+            i += 1
+            continue
+        }
+        if text[at] == '\t' {
+            run.xs.push(tab_after(pen, tab, span.font))
+            i += 1
+            continue
+        }
+        let to = stretch(run, text, span.end, i, count)
+        s.measure(mut run, text, span.font, i, to, pen + lead)
+        if start + run.byte(to) == span.end { run.xs[to] += span.trail }
+        i = to
+    }
+    run
+}
+
+priv fn tab_after(pen: f32, tab: f32, font: ui.Font) -> f32 needs { Measure } {
+    if tab > 0.0 { (std.f32.floor(pen / tab + 0.001) + 1.0) * tab } else { pen + 4.0 * Measure.width(" ", font) }
+}
+
+/// The end of what shapes together from stop `i`: one span, one direction, no tab.
+@budget(max_heap_allocs: 0)
+priv fn stretch(r: Run, text: [u8], span_end: u64, i: u64, count: u64) -> u64 {
+    let from = r.byte(i)
+    let j = i + 1
+    while j < count {
+        let b = r.start + r.byte(j)
+        if b >= span_end || text[b] == '\t' { break }
+        if !r.levels.is_empty() && r.levels[j] != r.levels[i] { break }
+        let long = r.byte(j) - from
+        if long >= CHUNK && (text[b - 1] == ' ' || long >= 2 * CHUNK) { break }
+        j += 1
+    }
+    j
+}
+
+/// Pushes the stops after `i` up to `to`, from `pen`. Every step is a width, whichever way it runs.
+priv fn Shaper.measure(mut s: Shaper, mut r: Run, text: [u8], font: ui.Font, i: u64, to: u64, pen: f32) needs { Measure } {
+    if s.apart(mut r, text, font, i, to, pen) { return }
+    let from = r.byte(i)
+    s.stops.clear()
+    s.out.clear()
+    for k in i..to + 1 { s.stops.push(r.byte(k) - from) }
+    let known = Measure.stops(text[r.start + from..r.start + r.byte(to)], font, s.stops, mut s.out)
+    let x = pen
+    for k in 1..to - i + 1 {
+        x += if known { std.f32.abs(s.out[k] - s.out[k - 1]) } else { font.effective_pt() * 0.6 }
+        r.xs.push(x)
+    }
+}
+
+
+/// In a mono font, letters that never change beside each other: each is as wide as it is alone, so a
+/// file full of accents asks about every letter once, not about every line. False: shape it together.
+priv fn Shaper.apart(mut s: Shaper, mut r: Run, text: [u8], font: ui.Font, i: u64, to: u64, pen: f32) -> bool needs { Measure } {
+    let even = s.advance(font)
+    if !(even > 0.0) { return false }
+    for k in i..to {
+        let a = r.start + r.byte(k)
+        let b = r.start + r.byte(k + 1)
+        let (c, step) = ui.utf8_scalar(text, a, b)
+        if a + step != b || !alone(c) { return false }
+    }
+    let x = pen
+    for k in i..to {
+        let a = r.start + r.byte(k)
+        let (c, step) = ui.utf8_scalar(text, a, text.len)
+        if c < 127u32 {
+            x += even
+        } else if s.wide.lookup(c) is .Some(w) {
+            x += w
+        } else {
+            let w = Measure.width(text[a..a + step], font)
+            s.wide.insert(c, w)
+            x += w
+        }
+        r.xs.push(x)
+    }
+    true
+}
+
+/// Latin, Greek and Cyrillic, marks and arrows, Chinese and Korean. Not kana: its font sets テ and ス
+/// closer together.
+@budget(max_heap_allocs: 0)
+priv fn alone(c: u32) -> bool {
+    (c >= 32u32 && c < 127u32) || (c >= 0xa1u32 && c <= 0x2afu32 && c != 0xadu32) || (c >= 0x370u32 && c <= 0x52fu32 && !(c >= 0x483u32 && c <= 0x489u32))
+        || (c >= 0x1e00u32 && c <= 0x1fffu32) || (c >= 0x2010u32 && c <= 0x2027u32) || (c >= 0x2030u32 && c <= 0x205eu32)
+        || (c >= 0x2190u32 && c <= 0x259fu32) || (c >= 0x3001u32 && c <= 0x3029u32)
+        || (c >= 0x4e00u32 && c <= 0x9fffu32) || (c >= 0xac00u32 && c <= 0xd7a3u32)
+}

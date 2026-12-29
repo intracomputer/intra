@@ -1,0 +1,175 @@
+/// The settings an agent offers for a chat: which model, how hard it thinks, what it may do alone.
+namespace acp
+
+/// One setting with a list to choose from.
+pub struct Setting { pub id: str, pub now: str, pub choices: Vec<Choice> }
+pub struct Choice { pub value: str, pub name: str }
+
+/// The setting of a kind, among the options an agent told.
+pub fn setting_of(options: Vec<std.json.Value>, category: str) -> Option<Setting> {
+    let found: Option<std.json.Value> = .None
+    // Several can be of one kind, such as the model's provider beside the model.
+    for option in options { if found is .None && text_in(option, "id") == .Some(category.clone()) { found = .Some(option.clone()) } }
+    for option in options { if found is .None && text_in(option, "category") == .Some(category.clone()) { found = .Some(option.clone()) } }
+    match found { .Some(option) => .Some(setting_in(option)), .None => .None }
+}
+
+fn setting_in(option: std.json.Value) -> Setting {
+    let choices: Vec<Choice> = []
+    for entry in items_in(option, "options") {
+        // A list may come in groups.
+        let group = items_in(entry, "options")
+        if group.is_empty() { group.push(entry.clone()) }
+        for one in group {
+            if text_in(one, "value") is .Some(value) { choices.push(Choice { name: said_in(one, "name") ?? value.clone(), value }) }
+        }
+    }
+    Setting { id: text_in(option, "id") ?? "", now: text_in(option, "currentValue") ?? "", choices }
+}
+
+/// How hard it can think. Another setting of the same kind may only turn thinking on or off.
+fn levels_setting(options: Vec<std.json.Value>) -> Option<Setting> {
+    for option in options {
+        if text_in(option, "category") != .Some("thought_level") && text_in(option, "id") != .Some("thought_level") { continue }
+        let setting = setting_in(option)
+        if !setting.is_switch() { return .Some(setting) }
+    }
+    .None
+}
+
+/// A setting that is on or off.
+fn Setting.is_switch(setting: Setting) -> bool { !setting.choices.is_empty() && setting.choices.all({ one => one.value == "true" || one.value == "false" }) }
+
+fn fast_setting(options: Vec<std.json.Value>) -> Option<Setting> {
+    for option in options { if text_in(option, "id") == .Some("fast") { let setting = setting_in(option); if setting.is_switch() { return .Some(setting) } } }
+    .None
+}
+
+pub fn levels_in(options: Vec<std.json.Value>) -> Vec<str> { match levels_setting(options) { .Some(levels) => [one.value.clone() for one in levels.choices], .None => [] } }
+
+pub fn has_fast(options: Vec<std.json.Value>) -> bool { fast_setting(options) is .Some(_) }
+
+fn Setting.offers(setting: Setting, value: str) -> bool { setting.choices.any({ one => one.value == value }) }
+
+/// The id of the setting made of `models`, which agents of before `configOptions` tell their models with; it is changed by the request of this name.
+const MODELS: str = "session/set_model"
+
+/// The model that stands for the one an agent begins with, where it names none.
+pub const ITS_OWN: str = "default"
+
+fn models_setting(models: std.json.Value) -> std.json.Value {
+    let choices: Vec<str> = []
+    for one in items_in(models, "availableModels") {
+        let id = text_in(one, "modelId") ?? ""
+        if !id.is_empty() { choices.push("{\"value\":${std.json.encode(id)},\"name\":${std.json.encode(said_in(one, "name") ?? id)}}") }
+    }
+    let now = std.json.encode(text_in(models, "currentModelId") ?? "")
+    std.json.Value.parse("{\"id\":${std.json.encode(MODELS)},\"category\":\"model\",\"currentValue\":$now,\"options\":${json_list(choices)}}") catch { _ => std.json.Value.Null }
+}
+
+/// Its settings as it now tells them. The models it told the older way stay: they are never told again.
+fn Session.options_given(mut s: Session, options: Vec<std.json.Value>) {
+    let models = s.options.find({ one => text_in(one, "id") == .Some(MODELS) })
+    s.options = options.clone()
+    if models is .Some(old) && setting_of(options, "model") is .None { s.options.push(old.clone()) }
+}
+
+/// Takes in what the answer to `session/new` or `session/resume` says of the settings.
+fn Session.settings_given(mut s: Session, said: std.json.Value) {
+    if in_it(said, "configOptions").is_array() { s.options = items_in(said, "configOptions") }
+    if in_it(said, "models").is_object() && setting_of(s.options, "model") is .None { s.options.push(models_setting(in_it(said, "models"))) }
+    let modes = in_it(said, "modes")
+    if !modes.is_object() { return }
+    s.mode = text_in(modes, "currentModeId") ?? ""
+    s.modes = [text_in(one, "id") ?? "" for one in items_in(modes, "availableModes")]
+}
+
+/// A chat's settings as they are now.
+struct Settings { native: str, options: Vec<std.json.Value>, told: u64, modes: Vec<str>, mode: str, mode_told: bool, mode_before: Option<str>, model_sent: str }
+
+fn settings_now(session: str) -> Settings needs { Connections } fails { Trouble } {
+    match Connections.step(session, .Settings) { .Some(.Settings { settings }) => settings.clone(), _ => fail Trouble { words: "The session is closed." } }
+}
+
+/// Sets the chat to what is asked for, leaving alone what already is.
+fn configure(driver: str, session: str, selection: Option<contracts.ModelSelection>, policy: contracts.AdapterRuntimePolicy) needs { Connections, Agent, std.sys.Clock } fails { Trouble } {
+    if selection is .Some(asked) {
+        let about = Agent.about(driver)
+        let late = about.models_come_late
+        let known = setting_of(settings_now(session)?.options, "model")
+        if known is .None && late { known = .Some(Setting { id: "model", now: "", choices: [] }) }
+        if known is .Some(models) && !about.picks_model {
+            // A model this account no longer has is said so, never replaced.
+            let own = asked.model == ITS_OWN && !models.offers(ITS_OWN)
+            if !late && !own && !models.offers(asked.model) { fail Trouble { words: Agent.unlisted(driver, asked.model) } }
+            if !own {
+                let unsent = about.always_sets_model && settings_now(session)?.model_sent != asked.model
+                set(driver, session, if unsent { Setting { now: "", ..models.clone() } } else { models.clone() }, asked.model)?
+                if unsent { note(session, .ModelSent { model: asked.model.clone() }) }
+            }
+        }
+        if effort_of(asked) is .Some(effort) {
+            if late { wait_for_model(session, asked.model)? }
+            if levels_setting(settings_now(session)?.options) is .Some(levels) && levels.offers(effort) { set(driver, session, levels, effort)? }
+        } else if !about.first_levels.is_empty() && levels_setting(settings_now(session)?.options) is .Some(levels) {
+            if about.first_levels.find({ one => levels.offers(one) }) is .Some(first) { set(driver, session, levels, first)? }
+        }
+        // It costs more, so it is off until it is picked, whatever the agent itself would do.
+        if fast_setting(settings_now(session)?.options) is .Some(fast) { set(driver, session, fast, if is_fast(asked) { "true" } else { "false" })? }
+    }
+    let now = settings_now(session)?
+    for one in Agent.settings(driver, policy) {
+        // Only by its own id: another setting may be of a kind of that name.
+        if now.options.any({ option => text_in(option, "id") == .Some(one.0.clone()) }) && setting_of(now.options, one.0) is .Some(setting) && setting.offers(one.1) { set(driver, session, setting, one.1)? }
+    }
+    let setting = setting_of(now.options, "mode")
+    let offered = match setting { .Some(modes) => [one.value.clone() for one in modes.choices], .None => now.modes.clone() }
+    let current = match setting { .Some(modes) => modes.now.clone(), .None => now.mode.clone() }
+    let asked_mode = Agent.mode(driver, policy, offered)
+    // One that is only told when to plan goes back to the mode it was in.
+    let .Some(wanted_mode) = if asked_mode is .Some(_) { asked_mode.clone() } else { now.mode_before.clone() } else { return }
+    let before: Option<str> = if asked_mode is .Some(_) && policy.interaction_mode == .Plan { .Some((now.mode_before ?? current).clone()) } else { .None }
+    if setting is .Some(modes) {
+        let unsure = Agent.about(driver).hides_mode && !now.mode_told
+        set(driver, session, if unsure { Setting { now: "", ..modes.clone() } } else { modes.clone() }, wanted_mode)?
+        note(session, .ModeSet { mode: wanted_mode, before })
+        return
+    }
+    if now.mode == wanted_mode { note(session, .ModeSet { mode: wanted_mode, before }); return }
+    let _ = ask(driver, session, "session/set_mode", "{\"sessionId\":${std.json.encode(now.native)},\"modeId\":${std.json.encode(wanted_mode)}}")?
+    note(session, .ModeSet { mode: wanted_mode, before })
+}
+
+/// How long an agent may take to tell the settings of a model it was just given.
+const MODEL_TOLD_MS: u64 = 2_000
+
+fn wait_for_model(session: str, model: str) needs { Connections, std.sys.Clock } fails { Trouble } {
+    for _ in 0..MODEL_TOLD_MS / 25 {
+        if setting_of(settings_now(session)?.options, "model") is .Some(models) && models.now == model { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+/// The option a person sets how hard it thinks with.
+pub const EFFORT: str = "effort"
+
+fn effort_of(selection: contracts.ModelSelection) -> Option<str> {
+    let .Some(options) = selection.options else { return .None }
+    for one in options { if one.id == EFFORT { if one.value is .Text(text) { return .Some(text.clone()) } } }
+    .None
+}
+
+fn is_fast(selection: contracts.ModelSelection) -> bool { (selection.options ?? []).any({ one => one.id == "fastMode" && one.value == contracts.OptionValue.Flag(true) }) }
+
+pub fn set(driver: str, session: str, setting: Setting, value: str) needs { Connections, Agent } fails { Trouble } {
+    if setting.now == value { return }
+    let before = settings_now(session)?
+    if setting.id == MODELS {
+        let _ = ask(driver, session, MODELS, "{\"sessionId\":${std.json.encode(before.native)},\"modelId\":${std.json.encode(value)}}")?
+        note(session, .ModelSet { model: value.clone() })
+        return
+    }
+    let answer = ask(driver, session, "session/set_config_option", "{\"sessionId\":${std.json.encode(before.native)},\"configId\":${std.json.encode(setting.id)},\"value\":${std.json.encode(value)}}")?
+    // What it told by itself meanwhile is newer than its answer.
+    note(session, .Set { options: items_in(answer, "configOptions"), since: before.told })
+}

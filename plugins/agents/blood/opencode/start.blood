@@ -1,0 +1,283 @@
+/// A turn made ready and sent: the session is given its agent, rules, model and servers first.
+namespace opencode
+
+const STILL_STOPPING: str = "OpenCode is still stopping the previous turn. Send the message again in a moment."
+const SESSION_GONE: str = "The OpenCode session no longer exists. Send the message again to continue in a new session."
+/// The key chats have had from the start: another one would leave the old words beside the new.
+const INSTRUCTIONS_KEY: str = "t3-code"
+/// How long a turn waits for a stream that is coming back.
+const STREAM_BACK_NS: u64 = 30_000_000_000
+
+fn start_turn(desk: Desk, id: str, input: contracts.AdapterTurnInput) needs { Wire, Work, contracts.AgentTools, contracts.Attachments, contracts.AdapterEvents, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { contracts.AdapterError } {
+    desk.wait_for_stream(id)
+    let session = session_of(input.provider_thread)?
+    let claimed = desk.on(id) { mut open => open.claim(session) } ?? { fail not_open() }
+    let unsettled = claimed?
+    let ready = {
+        defer desk.unclaim(id, session)
+        // OpenCode went on by itself: what it said meanwhile is this turn's.
+        if input.message.created_by == .Agent && input.message.creation_source == .Provider {
+            begin(desk, id, session, input, false)?
+            let left = desk.on(id) { mut open => open.run_wake(session) } ?? []
+            for after in left { settle_after(desk, id, after) }
+            return
+        }
+        try { prepare(desk, id, session, input, unsettled)? } catch {
+            Refused { detail, .. } => fail contracts.AdapterError {
+                driver: ID.clone(), cause: .Some(detail.clone()),
+                fault: .TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: false },
+            },
+            _ => ?,
+        }
+    }
+    if ready { submit(desk, id, session, input) }
+}
+
+fn Desk.wait_for_stream(desk: Desk, id: str) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let until = std.sys.Clock.now() + STREAM_BACK_NS
+    loop {
+        let next = desk.bell()
+        defer drop_flag(move next)
+        let broken = desk.with(id) { mut open => open.broken is .Some(_) && !open.closing } ?? false
+        let now = std.sys.Clock.now()
+        if !broken || now >= until { return }
+        let _ = next.with { flag => flag.wait_timeout(until - now) }
+    }
+}
+
+/// Takes the chat for a turn. True: OpenCode may still run the one before.
+fn Open.claim(mut open: Open, session: str) -> Result<bool, contracts.AdapterError> {
+    if open.broken is .Some(why) { return .Err(open.stream_lost(why)) }
+    let .Some(at) = open.chat(session) else { return .Err(protocol("OpenCode session $session is not registered")) }
+    if open.turn(session) is .Some(_) || open.chats[at].starting {
+        return .Err(contracts.AdapterError { driver: ID.clone(), fault: .Protocol { detail: "OpenCode session $session already has an active turn", reason: .Some(.PreviousTurnActive) } })
+    }
+    open.chats[at].starting = true
+    .Ok(open.chats[at].unsettled)
+}
+
+fn Desk.unclaim(desk: Desk, id: str, session: str) needs { contracts.AdapterEvents } {
+    let _ = desk.on(id) { mut open => if open.chat(session) is .Some(at) { open.chats[at].starting = false } }
+}
+
+fn Open.stream_lost(open: Open, why: str) -> contracts.AdapterError {
+    contracts.AdapterError { driver: ID.clone(), fault: .EventStream { provider_session_id: open.id.clone(), detached_thread_id: .None, raised_by_us: false }, cause: .Some(why.clone()) }
+}
+
+/// Everything before the prompt. False: the turn is over already, and said why.
+fn prepare(desk: Desk, id: str, session: str, input: contracts.AdapterTurnInput, unsettled: bool) -> bool needs { Wire, Work, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { Refused, contracts.AdapterError } {
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    if unsettled {
+        if is_active(at, session)? {
+            let _ = try Wire.ask(at, .Post, "/api/session/$session/interrupt", "", REPLY_MS)
+            begin(desk, id, session, input, true)?
+            finish_now(desk, id, session, input, .Failed(failure(STILL_STOPPING, .ProviderError)))
+            return false
+        }
+        let _ = desk.on(id) { mut open => if open.chat(session) is .Some(chat) { open.chats[chat].unsettled = false } }
+    }
+    let policy = input.runtime_policy
+    let directory = folder_of(desk, id, policy)
+    let known = desk.on(id) { mut open =>
+        match open.chat(session) { .Some(chat) => Option<(Chat, Option<ModelRef>)>.Some((open.chats[chat].clone(), open.model_of(input.model_selection, directory))), .None => Option<(Chat, Option<ModelRef>)>.None }
+    } ?? Option<(Chat, Option<ModelRef>)>.None
+    let .Some((chat, chosen)) = known else { fail protocol("OpenCode session $session is not registered") }
+    let .Some(model) = chosen else {
+        begin(desk, id, session, input, unsettled)?
+        finish_now(desk, id, session, input, .Failed(failure(malformed_model(input.model_selection.model), .ValidationError)))
+        return false
+    }
+    let agent = if policy.interaction_mode == .Plan { "plan" } else { "build" }
+    if agent != chat.agent {
+        let _ = Wire.ask(at, .Post, "/api/session/$session/agent", "{\"agent\":${quote(agent)}}", REPLY_MS)?
+        let _ = desk.on(id) { mut open => if open.chat(session) is .Some(place) { open.chats[place].agent = agent.clone() } }
+    }
+    let servers = wanted_servers(input.thread_id)
+    write_rules(desk, id, session, policy, servers.map({ one => one.name.clone() }))?
+    let kids = desk.on(id) { mut open =>
+        let calls = open.working(open.tree(session))
+        [one.kid.clone() for one in open.calls if calls.contains(one.n) && !one.kid.is_empty()]
+    } ?? []
+    // They may outlive this turn, and go on under the rules they have when they can't be told.
+    for kid in kids { let _ = try write_rules(desk, id, kid, policy, servers.map({ one => one.name.clone() })) }
+    let title = input.app_thread.title.trim()
+    if (input.app_thread.title_renamed == .Some(true) || input.app_thread.lineage.parent_thread_id is .Some(_)) && !title.is_empty() && chat.title != .Some(title.clone()) {
+        // Only OpenCode's own list shows it.
+        let _ = try Wire.ask(at, .Patch, "/api/session/$session", "{\"title\":${quote(title)}}", REPLY_MS)
+        let _ = desk.on(id) { mut open => if open.chat(session) is .Some(place) { open.chats[place].title = .Some(title.clone()) } }
+    }
+    if !model.is_same(chat.model) {
+        let _ = Wire.ask(at, .Post, "/api/session/$session/model", "{\"model\":${model.json()}}", REPLY_MS)?
+        let _ = desk.on(id) { mut open => if open.chat(session) is .Some(place) { open.chats[place].model = .Some(model.clone()) } }
+    }
+    take_back_steers(desk, id, at, session)
+    give_servers(desk, id, at, session, input.thread_id, directory, servers)
+    instruct(desk, id, at, session, input)?
+    begin(desk, id, session, input, unsettled)?
+    let left = desk.on(id) { mut open =>
+        if open.turn(session) is .Some(place) { open.turns[place].unsent = true }
+        open.set_status(.Running, .None)
+        open.join_wake(session)
+    } ?? []
+    for after in left { settle_after(desk, id, after) }
+    true
+}
+
+fn is_active(at: Connection, session: str) -> bool needs { Wire } fails { Refused } {
+    Wire.ask(at, .Get, "/api/session/active", "", CHECK_MS)?.get_view(session) is .Some(_)
+}
+
+fn instruct(desk: Desk, id: str, at: Connection, session: str, input: contracts.AdapterTurnInput) needs { Wire, contracts.AdapterEvents } fails { Refused } {
+    let words = "${contracts.runtime_instructions("OpenCode", input.model_selection.model, input.runtime_policy)}\n\n${contracts.WAITS_LINE}"
+    let same = desk.on(id) { mut open => match open.chat(session) { .Some(chat) => open.chats[chat].instructions == .Some(words.clone()), .None => true } } ?? true
+    if same { return }
+    let _ = Wire.ask(at, .Put, "/api/experimental/session/$session/instructions/entries/$INSTRUCTIONS_KEY", "{\"value\":${quote(words)}}", REPLY_MS)?
+    let _ = desk.on(id) { mut open => if open.chat(session) is .Some(chat) { open.chats[chat].instructions = .Some(words.clone()) } }
+}
+
+/// Steers of a turn that is over would be read in this one.
+fn take_back_steers(desk: Desk, id: str, at: Connection, session: str) needs { Wire, contracts.AdapterEvents } {
+    let left = desk.on(id) { mut open => match open.chat(session) { .Some(chat) => std.mem.take(mut open.chats[chat].stranded), .None => [] } } ?? []
+    for inbox_id in left { let _ = try Wire.ask(at, .Delete, "/api/session/$session/inbox/${encoded(inbox_id)}", "", REPLY_MS) }
+}
+
+/// The turn is the chat's from here on, and the core hears of it.
+fn begin(desk: Desk, id: str, session: str, input: contracts.AdapterTurnInput, awaiting: bool) needs { contracts.AdapterEvents, std.sys.Clock } fails { contracts.AdapterError } {
+    let begun = desk.on(id) { mut open => open.begin(session, input, awaiting) } ?? { fail not_open() }
+    begun?
+}
+
+fn Open.begin(mut open: Open, session: str, input: contracts.AdapterTurnInput, awaiting: bool) -> Result<(), contracts.AdapterError> needs { std.sys.Clock } {
+    if open.broken is .Some(why) { return .Err(open.stream_lost(why)) }
+    let .Some(at) = open.chat(session) else { return .Err(protocol("OpenCode session $session is not registered")) }
+    let now = contracts.now()
+    let turn = Turn.begin(input, session, open.chats[at].servers, awaiting, now)
+    open.chats[at].thread.status = .Active
+    if open.chats[at].thread.first_run_ordinal is .None { open.chats[at].thread.first_run_ordinal = .Some(input.run_ordinal) }
+    open.chats[at].thread.last_run_ordinal = .Some(input.run_ordinal)
+    open.chats[at].thread.updated_at = now
+    open.out.turn(turn, turn.row.clone())
+    open.turns.push(turn)
+    open.tell_thread(at)
+    .Ok(())
+}
+
+fn finish_now(desk: Desk, id: str, session: str, input: contracts.AdapterTurnInput, terminal: Terminal) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    end_turn(desk, id, Ending { session: session.clone(), turn_id: turn_id(session, input.attempt_id), terminal: terminal.clone() })
+}
+
+/// Sends the message. From here on the stream tells how it goes; only a refusal is told here.
+fn submit(desk: Desk, id: str, session: str, input: contracts.AdapterTurnInput) needs { Wire, contracts.AgentTools, Work, contracts.Attachments, contracts.AdapterEvents, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let turn = turn_id(session, input.attempt_id)
+    let sends = desk.on(id) { mut open =>
+        match open.turn(session) {
+            .Some(at) if open.turns[at].row.id == turn && !open.turns[at].interrupted => {
+                open.turns[at].unsent = false
+                true
+            },
+            _ => false,
+        }
+    } ?? false
+    if !sends { return }
+    let .Some(at) = desk.at(id) else { return }
+    let sent = try {
+        if send(desk, id, at, session, input)? is .Some(body) { Work.give(.Command { id: id.clone(), session: session.clone(), turn_id: turn.clone(), body: body.clone() }) }
+        Option<Refused>.None
+    } catch { refused => .Some(refused) }
+    let .Some(refused) = sent else { return }
+    if refused.status == 404 {
+        end_turn(desk, id, Ending { session: session.clone(), turn_id: turn, terminal: .Failed(failure(SESSION_GONE, .ProviderError)), broken: true })
+        let _ = desk.on(id) { mut open => if open.turn(session) is .None { open.chats.retain({ one => one.session != session }) } }
+        return
+    }
+    let _ = desk.on(id) { mut open => if !refused.is_clear() && open.turn(session) is .Some(_) { open.unsettle(session) } }
+    end_turn(desk, id, Ending { session: session.clone(), turn_id: turn, terminal: .Failed(failure(refused.detail, .ProviderError)) })
+}
+
+/// Sends a compaction or a prompt. A command of OpenCode's own is given back instead: its answer comes
+/// only once it is done.
+fn send(desk: Desk, id: str, at: Connection, session: str, input: contracts.AdapterTurnInput) -> Option<str> needs { Wire, contracts.AgentTools, contracts.Attachments, contracts.AdapterEvents, std.sys.Fs } fails { Refused } {
+    let prompt = prompt_id(session, input.attempt_id)
+    let said = input.message.text.trim()
+    let bare = input.message.attachments.len() == 0
+    if bare && said == "/compact" {
+        let _ = Wire.ask(at, .Post, "/api/session/$session/compact", "{\"id\":${quote(prompt)}}", LOAD_MS)?
+        return .None
+    }
+    let directory = folder_of(desk, id, input.runtime_policy)
+    if bare && command_in(at, directory, said) is .Some(command) {
+        mark_command(desk, id, at, session, turn_id(session, input.attempt_id))?
+        return .Some(command.clone())
+    }
+    let words = if input.resume { "" } else { message_words(input.message) }
+    let body = "{\"id\":${quote(prompt)},\"text\":${quote(words)}${extras(at, directory, input.thread_id, input.message)}}"
+    let _ = Wire.ask(at, .Post, "/api/session/$session/prompt", body, LOAD_MS)?
+    .None
+}
+
+/// OpenCode neither takes nor tells the id of a command's own message: the turn keeps where the
+/// conversation stood before it, for a fork that ends there.
+fn mark_command(desk: Desk, id: str, at: Connection, session: str, turn: str) needs { Wire, contracts.AdapterEvents } fails { Refused } {
+    let newest = Wire.message_page(at, session, "order=desc")?
+    let after = text_at(newest, "cursor.previous")
+    if after is .None && list_at(newest, "data").len() > 0 { return }
+    let _ = desk.on(id) { mut open =>
+        if open.turn(session) is .Some(n) { if open.turns[n].row.id == turn { open.turns[n].row.native_turn_ref = .Some(ref_to("$COMMAND_CURSOR${after ?? ""}", .Weak)) } }
+    }
+}
+
+/// `/name arguments` as OpenCode takes it, when it has that command here.
+fn command_in(at: Connection, directory: str, said: str) -> Option<str> needs { Wire } {
+    if !said.starts_with("/") { return .None }
+    let end: u64 = 1
+    while end < said.len() && !std.text.is_ascii_space(said.byte(end)) { end += 1 }
+    let name = said[1..end].clone()
+    let known = try { items(Wire.ask(at, .Get, in_folder("/api/command", directory), "", REPLY_MS)?) } catch { Refused { .. } => return .None }
+    if !known.any({ one => text(one, "name") == name }) { return .None }
+    .Some("{\"name\":${quote(name)},\"text\":${quote(said[end..].trim())}}")
+}
+
+/// The message, with where each file it carries is.
+fn message_words(message: contracts.AdapterTurnMessage) -> str needs { contracts.Attachments } {
+    contracts.trim_message_text(contracts.message_with_attachments(message.text, message.attachments))
+}
+
+/// The pictures and the skills of a message, as more fields of the prompt's body.
+fn extras(at: Connection, directory: str, thread_id: str, message: contracts.AdapterTurnMessage) -> str needs { Wire, contracts.AgentTools, contracts.Attachments, std.sys.Fs } {
+    let out = ""
+    let files: Vec<str> = []
+    for one in message.attachments {
+        if one.r#type != "image" { continue }
+        // OpenCode refuses the whole prompt when a file of it is missing.
+        if contracts.Attachments.path(one) is .Some(path) && is_file(path) {
+            let uri = "file://"
+            std.enc.push_percent(mut uri, path, .Path)
+            files.push("{\"uri\":${quote(uri)},\"name\":${quote(one.name)}}")
+        }
+    }
+    if files.len() > 0 { out.push(",\"files\":[${std.text.join(files, ",")}]") }
+    let off = contracts.AgentTools.skills_off(thread_id)
+    let named = contracts.skills_named(message.text).filter({ name => !off.contains(name) })
+    if named.len() == 0 { return out }
+    let known = try { items(Wire.ask(at, .Get, in_folder("/api/skill", directory), "", REPLY_MS)?) } catch { Refused { .. } => return out }
+    let skills = named.filter({ name => known.any({ one => text(one, "id") == name }) })
+    if skills.len() > 0 { out.push(",\"skills\":[${std.text.join(skills.map({ name => "{\"id\":${quote(name)}}" }), ",")}]") }
+    out
+}
+
+/// Runs a command of OpenCode's own, whose answer comes once it is done. One that asks the model nothing
+/// starts no execution, so nothing on the stream ends its turn.
+fn run_command(desk: Desk, id: str, session: str, turn_id: str, body: str) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let .Some(at) = desk.at(id) else { return }
+    let refused = try {
+        let _ = Wire.ask(at, .Post, "/api/session/$session/command", body, 0)?
+        Option<Refused>.None
+    } catch { why => .Some(why) }
+    if is_active(at, session) ?? false { return }
+    let busy = desk.on(id) { mut open => open.busy.contains(session) } ?? true
+    if busy { return }
+    let terminal: Terminal = match refused { .Some(why) => .Failed(failure(why.detail, .ProviderError)), .None => .Completed }
+    end_turn(desk, id, Ending { session: session.clone(), turn_id: turn_id.clone(), terminal })
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == .File } catch { _ => false } }

@@ -1,0 +1,134 @@
+/// What OpenCode offers: the models of the providers it is connected to, its commands and skills.
+namespace opencode
+
+/// A model the server lists, and the provider it has it through.
+@derive(std.Eq)
+struct Offer {
+    provider_id: str,
+    id: str,
+    name: str,
+    provider_name: Option<str>,
+    variants: Vec<str>,
+    deprecated: bool,
+    /// How much it can read, in tokens.
+    window: Option<u64>,
+}
+
+const SETTLE_NS: u64 = 5_000_000_000
+const SETTLE_EVERY_MS: i64 = 250
+
+/// A cold server lists some of its models or none, so it is asked until two answers agree or it has
+/// had its time.
+fn offers(at: Connection, directory: str) -> Vec<Offer> needs { Wire, std.sys.Clock } fails { Trouble } {
+    let until = std.sys.Clock.now() + SETTLE_NS
+    let before: Option<Vec<Offer>> = .None
+    loop {
+        let late = std.sys.Clock.now() >= until
+        let read: Option<Vec<Offer>> = try { .Some(read_offers(at, directory, LIST_MS)?) } catch { Refused { .. } => .None }
+        match read {
+            .Some(now) => {
+                if late || (now.len() > 0 && before == .Some(now.clone())) { return now.clone() }
+                before = .Some(now.clone())
+            },
+            .None => if late { return before ?? { fail Trouble { detail: "The OpenCode server could not list its models." } } },
+        }
+        std.sys.Clock.sleep(std.time.millis(SETTLE_EVERY_MS))
+    }
+}
+
+fn read_offers(at: Connection, directory: str, ms: u64) -> Vec<Offer> needs { Wire } fails { Refused } {
+    let models = items(Wire.ask(at, .Get, in_folder("/api/model", directory), "", ms)?)
+    let providers = try { items(Wire.ask(at, .Get, in_folder("/api/provider", directory), "", ms)?) } catch { Refused { .. } => [] }
+    models.map({ model =>
+        let provider_id = text(model, "providerID")
+        Offer {
+            id: text(model, "id"),
+            name: text(model, "name"),
+            provider_name: name_of(providers, provider_id),
+            variants: list_at(model, "variants").map({ variant => text(variant, "id") }),
+            deprecated: text(model, "status") == "deprecated",
+            window: match count_at(model, "limit.input") { .Some(most) => .Some(most), .None => count_at(model, "limit.context") },
+            provider_id,
+        }
+    })
+}
+
+const LIST_MS: u64 = 30_000
+
+fn name_of(providers: Vec<std.json.Value>, id: str) -> Option<str> {
+    for one in providers { if text(one, "id") == id { return text_at(one, "name") } }
+    .None
+}
+
+/// The current ones first, then by name. The provider's name tells two of the same model apart.
+fn models_of(offers: Vec<Offer>) -> Vec<contracts.Model> {
+    let sorted = offers.clone()
+    sorted.sort_by({ a, b => std.text.cmp(order_of(a), order_of(b)) })
+    sorted.map({ one =>
+        let provider = one.provider_name ?? "OpenCode"
+        contracts.Model {
+            id: "${one.provider_id}/${one.id}",
+            name: if provider == "OpenCode" { one.name.clone() } else { "${one.name} · $provider" },
+            levels: one.variants.clone(),
+            fast: false,
+            legacy: one.deprecated,
+        }
+    })
+}
+
+fn order_of(one: Offer) -> str { "${if one.deprecated { "1" } else { "0" }}${std.text.ascii_lower_str(one.name)}" }
+
+/// Commands then skills, as `/` and `$` show them.
+fn invocations_in(at: Connection, directory: str) -> Vec<contracts.Invocation> needs { Wire } fails { Trouble } {
+    let (commands, skills) = try {
+        (Wire.ask(at, .Get, in_folder("/api/command", directory), "", LIST_MS)?, Wire.ask(at, .Get, in_folder("/api/skill", directory), "", LIST_MS)?)
+    } catch { Refused { .. } => fail Trouble { detail: "OpenCode could not list its commands and skills." } }
+    let rows: Vec<contracts.Invocation> = [command_row("compact", "Summarize the conversation and reduce context usage")]
+    let named: Set<str> = Set.new()
+    let _ = named.insert("compact")
+    for one in items(commands) {
+        if words_at(one, "name") is .Some(name) && named.insert(name.clone()) { rows.push(command_row(name, words_at(one, "description") ?? "")) }
+    }
+    let known: Vec<contracts.Invocation> = []
+    for one in items(skills) {
+        if text_at(one, "id") is .Some(name) && text_at(one, "path") is .Some(link) {
+            known.push(contracts.Invocation { kind: "skill", label: name.clone(), name, detail: words_at(one, "description") ?? "", link })
+        }
+    }
+    known.sort_by({ a, b => std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name)) })
+    for one in known { rows.push(one.clone()) }
+    rows
+}
+
+fn command_row(name: str, detail: str) -> contracts.Invocation {
+    contracts.Invocation { kind: "command", name: name.clone(), label: "/$name", detail: detail.clone(), link: "" }
+}
+
+/// The version in what `opencode --version` prints: three numbers with dots between them.
+fn version_in(said: str) -> Option<str> {
+    let at: u64 = 0
+    while at < said.len() {
+        let end = at
+        while end < said.len() && (is_digit(said.byte(end)) || said.byte(end) == '.') { end += 1 }
+        let run = said[at..end].clone()
+        let parts = run.split(".")
+        let glued = end < said.len() && (std.text.is_ascii_alnum(said.byte(end)) || said.byte(end) == '_')
+        if parts.len() == 3 && !glued && parts.filter({ part => part.is_empty() }).len() == 0 { return .Some(run) }
+        at = end + 1
+    }
+    .None
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether version `a` is `b` or later.
+fn at_least(a: str, b: str) -> bool {
+    let (mine, wanted) = (a.split("."), b.split("."))
+    for i in 0..3 {
+        let (x, y) = (part_of(mine, i), part_of(wanted, i))
+        if x != y { return x > y }
+    }
+    true
+}
+
+fn part_of(parts: Vec<str>, i: u64) -> u64 { std.num.parse_u64(parts.get_cloned(i) ?? "0") ?? 0 }

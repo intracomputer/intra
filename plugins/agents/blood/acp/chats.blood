@@ -1,0 +1,149 @@
+/// An agent's chats: begun, gone on with, spoken into and stopped.
+namespace acp
+
+fn native_of(thread: contracts.ProviderThread) -> str fails { Trouble } {
+    let native: Option<str> = match thread.native_thread_ref { .Some(known) => known.native_id.clone(), .None => .None }
+    native ?? { fail Trouble { words: "Provider thread ${thread.id} is missing its native id." } }
+}
+
+fn folder_of(policy: Option<contracts.AdapterRuntimePolicy>) -> str needs { contracts.Folders } {
+    match policy { .Some(one) => (one.cwd ?? contracts.Folders.scratch()).clone(), .None => contracts.Folders.scratch() }
+}
+
+fn ensure_thread(driver: str, session: str, instance_id: str, input: contracts.AdapterEnsureThreadInput) -> contracts.ProviderThread needs { Connections, Agent, contracts.AgentTools, contracts.Folders, std.sys.Clock } fails { Trouble } {
+    let native = new_chat(driver, session, folder_of(.Some(input.runtime_policy.clone())), given_to(input.thread_id))?
+    thread_of(driver, session, instance_id, input.thread_id, native, .None)
+}
+
+fn thread_of(driver: str, session: str, instance_id: str, app_thread_id: str, native: str, forked_from: Option<contracts.ProviderThreadForkedFrom>) -> contracts.ProviderThread needs { std.sys.Clock } {
+    let now = contracts.now()
+    contracts.ProviderThread {
+        id: contracts.provider_thread_id(driver, native, .None), driver: driver.clone(), provider_instance_id: instance_id.clone(),
+        provider_session_id: .Some(session.clone()), app_thread_id: .Some(app_thread_id.clone()), owner_node_id: .None,
+        native_thread_ref: .Some(native_ref(driver, native, .Strong)), native_conversation_head_ref: .None, status: .Idle,
+        first_run_ordinal: .None, last_run_ordinal: .None, handoff_ids: [], forked_from: forked_from.clone(), pending_background_tasks: [],
+        context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now,
+    }
+}
+
+/// Copies a chat, up to a turn of it. The agent copies what it keeps, so the chat needs no process.
+fn fork_thread(driver: str, session: str, instance_id: str, input: contracts.AdapterForkThreadInput) -> contracts.ProviderThread needs { Connections, Agent, contracts.AgentTools, contracts.Folders, std.sys.Clock } fails { Trouble } {
+    let source = input.source_provider_thread
+    let native = native_of(source)?
+    let .Some(seen) = look(session) else { fail Trouble { words: "The session is closed." } }
+    let params = chat_params(driver, session, folder_of(input.runtime_policy.clone()), given_to(input.target_thread_id))
+    params.put("sessionId", native)
+    if input.provider_turn_id is .Some(id) {
+        let turns = [turn.clone() for turn in input.source_provider_turns ?? [] if turn.provider_thread_id == source.id]
+        let .Some(last) = turns.find({ turn => turn.id == id }) else { fail Trouble { words: "The turn to copy this chat from is gone." } }
+        if turns.any({ turn => turn.ordinal > last.ordinal }) {
+            let prompt: Option<str> = match last.native_turn_ref { .Some(known) => if known.strength == .Strong { known.native_id.clone() } else { .None }, .None => .None }
+            let cut: Option<str> = match prompt { .Some(name) => Agent.cut_at(driver, seen.hello, name), .None => .None }
+            let .Some(meta) = cut else { fail Trouble { words: "${Agent.about(driver).name} can't copy this chat from the middle." } }
+            params.raw("_meta", meta)
+        }
+    }
+    let said = ask_for_chat(driver, session, "session/fork", params.done())?
+    let .Some(copy) = contracts.unless_blank(text_in(said, "sessionId")) else { fail Trouble { words: "${Agent.about(driver).name} answered with no session." } }
+    note(session, .Loaded { native: copy.clone(), said })
+    thread_of(driver, session, instance_id, input.target_thread_id, copy, .Some(contracts.ProviderThreadForkedFrom { provider_thread_id: source.id.clone(), provider_turn_id: input.provider_turn_id.clone(), checkpoint_id: .None }))
+}
+
+/// Goes on with a chat, which the agent keeps itself.
+fn resume_thread(driver: str, session: str, instance_id: str, input: contracts.AdapterResumeThreadInput) -> contracts.ProviderThread needs { Connections, Agent, contracts.AgentTools, contracts.Folders, std.sys.Clock } fails { Trouble } {
+    let native = native_of(input.provider_thread)?
+    let .Some(seen) = look(session) else { fail Trouble { words: "The session is closed." } }
+    if seen.native != native {
+        let can = in_it(seen.hello, "agentCapabilities")
+        let resumes = !in_it(in_it(can, "sessionCapabilities"), "resume").is_null()
+        if !resumes && !is_true(can, "loadSession") { fail Trouble { words: "This version of ${Agent.about(driver).name} can't go on with an earlier chat." } }
+        let given = match input.provider_thread.app_thread_id { .Some(thread) => given_to(thread), .None => Given {} }
+        let params = chat_params(driver, session, folder_of(input.runtime_policy.clone()), given)
+        params.put("sessionId", native)
+        // One that loads a chat says all of it again before it answers, and none of that is news.
+        let said = ask_for_chat(driver, session, if resumes { "session/resume" } else { "session/load" }, params.done())?
+        note(session, .Loaded { native: native.clone(), said })
+    }
+    let resumed = input.provider_thread.clone()
+    resumed.provider_session_id = .Some(session.clone())
+    resumed.provider_instance_id = instance_id.clone()
+    resumed.status = .Idle
+    resumed.updated_at = contracts.now()
+    resumed
+}
+
+/// The message as the agent is sent it. What the app has to tell the model goes in front, once: the
+/// instructions with a turn's first message, the notes with any.
+fn prompt_of(session: str, message: contracts.AdapterTurnMessage, guide: Option<str>, context: Option<Vec<contracts.AdapterAppContextNote>>) -> str needs { Connections, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let text = contracts.message_with_attachments(message.text, message.attachments)
+    let hello = match look(session) { .Some(seen) => seen.hello.clone(), .None => std.json.Value.Null }
+    let files = file_blocks(message.attachments, hello)?
+    let parts: Vec<str> = []
+    // One of the agent's own commands has to come first.
+    if !text.starts_with("/") {
+        let notes: Vec<(str, str)> = []
+        if context is .Some(all) { for one in all { notes.push((one.key.clone(), one.text.clone())) } }
+        if Connections.step(session, .Guide { guide: guide.clone(), notes }) is .Some(.Untold { guide, notes }) {
+            if !guide.is_empty() { parts.push("<intra_instructions>\n$guide\n</intra_instructions>") }
+            for note in notes { parts.push("<external_${note.0}>${note.1}</external_${note.0}>") }
+        }
+    }
+    let whole = if parts.is_empty() { text } else { "${std.text.join(parts, "\n\n")}\n\n<user_request>\n$text\n</user_request>" }
+    let blocks: Vec<str> = [text_block(whole)]
+    for file in files { blocks.push(file.clone()) }
+    json_list(blocks)
+}
+
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+fn start_turn(driver: str, session: str, input: contracts.AdapterTurnInput) needs { Connections, Agent, contracts.Attachments, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let _ = native_of(input.provider_thread)?
+    if Connections.step(session, .Busy) is .Some(.Flag { on }) && on { fail Trouble { words: "The previous turn is still active.", reason: .Some(.PreviousTurnActive) } }
+    // It went on by itself, so there is no message to send it.
+    if input.message.created_by is .Agent && input.message.creation_source is .Provider {
+        if Connections.step(session, .Woken { input: input.clone() }) is .Some(.Flag { on }) && on { return }
+        fail Trouble { words: "${Agent.about(driver).name} could not go on." }
+    }
+    configure(driver, session, .Some(input.model_selection.clone()), input.runtime_policy)?
+    let guide = contracts.runtime_instructions(Agent.about(driver).name, input.model_selection.model, input.runtime_policy)
+    let prompt = prompt_of(session, input.message, .Some(guide), input.app_context)?
+    if !Connections.begin(session, input, prompt) { fail Trouble { words: "${Agent.about(driver).name} could not take the message." } }
+}
+
+/// Has the agent sum its chat up, in a turn of its own. False: this version of it can't.
+fn compact_thread(driver: str, session: str, input: contracts.AdapterTurnInput) -> bool needs { Connections, Agent } fails { Trouble } {
+    let _ = native_of(input.provider_thread)?
+    let .Some(seen) = look(session) else { fail Trouble { words: "The session is closed." } }
+    let .Some(method) = Agent.compacts_by(driver, seen.hello) else { return false }
+    if !Connections.compact(session, input, method) { fail Trouble { words: "The previous turn is still active.", reason: .Some(.PreviousTurnActive) } }
+    true
+}
+
+/// Sends a message into a turn. True when the agent waits for the person instead.
+fn steer_turn(session: str, input: contracts.AdapterSteerInput) -> bool needs { Connections, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let prompt = prompt_of(session, input.message, .None, input.app_context)?
+    match Connections.step(session, .Steer { input: input.clone(), prompt }) {
+        .Some(.Declined) => true,
+        .Some(.Refused { reason }) => fail Trouble { words: reason.clone() },
+        .None => fail Trouble { words: "The session is closed." },
+        _ => false,
+    }
+}
+
+/// Stops a turn. The agent answers its message once it stopped; one that doesn't is ended.
+fn interrupt_turn(driver: str, session: str, input: contracts.AdapterInterruptInput) needs { Connections, Agent } fails { Trouble } {
+    let seen = look(session)
+    let turn = match Connections.step(session, .Interrupt { input: input.clone() }) {
+        .Some(.Turn { native }) => native.clone(),
+        .Some(.Refused { reason }) => fail Trouble { words: reason.clone() },
+        _ => return,
+    }
+    if Connections.wait(session, "turn:$turn", STOP_MS) {
+        if !Agent.about(driver).closes_on_stop || input.request_runtime_restart != .Some(true) { return }
+        if seen is .Some(one) { let _ = Connections.ask(session, "session/close", "{\"sessionId\":${std.json.encode(one.native)}}", STOP_MS) }
+        Connections.end_let_go(session)
+        return
+    }
+    note(session, .Cut { turn })
+    Connections.end(session, .None)
+}

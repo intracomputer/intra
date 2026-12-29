@@ -1,0 +1,246 @@
+/// The driver from the core's side: recordings of the real CLI, and what goes wrong with a server.
+namespace opencode
+
+const THREAD: str = r#"{"createdBy":"user","creationSource":"web","id":"thread-1","projectId":"p","title":"Hello","providerInstanceId":"opencode","modelSelection":{"instanceId":"opencode","model":"test/test-model"},"runtimeMode":"approval-required","interactionMode":"default","branch":null,"worktreePath":null,"activeProviderThreadId":null,"lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":"thread-1"},"forkedFrom":null,"createdAt":"2026-12-22T00:00:00.000Z","updatedAt":"2026-12-22T00:00:00.000Z","archivedAt":null,"deletedAt":null}"#
+
+const SESSION: str = "session-1"
+
+fn policy_at(folder: str, mode: contracts.RuntimeMode) -> contracts.AdapterRuntimePolicy {
+    contracts.AdapterRuntimePolicy { runtime_mode: mode, interaction_mode: .Default, cwd: .Some(folder.clone()), approval_policy: .None, sandbox_policy: .None, max_runtime_mode: .None, workspace: .None }
+}
+
+/// Opens a session and a thread in it.
+fn opened(folder: str, mode: contracts.RuntimeMode) -> contracts.ProviderThread needs { contracts.OpencodeDriver } fails { contracts.AdapterError } {
+    let policy = policy_at(folder, mode)
+    let _ = contracts.OpencodeDriver.open(ID, contracts.AdapterOpenSessionInput { provider_session_id: SESSION.clone(), model_selection: SELECTION.clone(), runtime_policy: policy.clone(), prompt_suggestions: .None })?
+    let answer = contracts.OpencodeDriver.call(SESSION, .EnsureThread(contracts.AdapterEnsureThreadInput {
+        thread_id: "thread-1", title: .None, model_selection: SELECTION.clone(), runtime_policy: policy, provider_session_id: .Some(SESSION.clone()),
+        existing_provider_thread: .None, force_new_native_thread: .None,
+    }))?
+    let .Thread(thread) = answer else { fail protocol("no thread") }
+    thread
+}
+
+fn turn_input(thread: contracts.ProviderThread, folder: str, mode: contracts.RuntimeMode, ordinal: u64, said: str) -> contracts.AdapterTurnInput fails { std.json.Bad } {
+    contracts.AdapterTurnInput {
+        app_thread: std.json.decode<contracts.AppThread>(THREAD)?,
+        thread_id: "thread-1", run_id: "run-$ordinal", run_ordinal: ordinal, native_thread_has_turns: .Some(ordinal > 1), provider_turn_ordinal: ordinal,
+        restart_continuation_of_run_id: .None, resume: false, attempt_id: "attempt-$ordinal", root_node_id: "node-$ordinal", provider_thread: thread.clone(),
+        message: message_of("message-$ordinal", said), inline_context_length: .None, model_selection: SELECTION.clone(), runtime_policy: policy_at(folder, mode), app_context: .None,
+    }
+}
+
+fn message_of(id: str, said: str) -> contracts.AdapterTurnMessage {
+    contracts.AdapterTurnMessage { message_id: id.clone(), text: said.clone(), attachments: [], created_by: .User, creation_source: .Web, scheduled_task_id: .None, sender_thread_id: .None, carried_steer_message_ids: .None }
+}
+
+/// What of an event a person would notice, in a line; empty for the rest.
+fn line_of(event: contracts.AdapterEvent) -> str {
+    match event {
+        .TurnItemUpdated { turn_item, .. } => {
+            if turn_item.base.status == .Running || turn_item.base.status == .Waiting { return "" }
+            let done = if turn_item.base.status == .Completed { "done" } else if turn_item.base.status == .Failed { "failed" } else { "stopped" }
+            match turn_item.kind {
+                .AssistantMessage(one) => "$done said ${one.text}",
+                .Reasoning(_) => "$done thought",
+                .CommandExecution(one) => "$done ran ${one.input} -> ${one.output ?? ""}",
+                .FileChange(one) => "$done wrote ${std.path.file_name(one.file_name) ?? one.file_name}",
+                .ApprovalRequest(one) => "$done asked ${one.prompt ?? ""}",
+                .UserInputRequest(_) => "$done questions",
+                .Compaction(one) => "$done compacted ${one.summary ?? ""}",
+                .DynamicTool(one) => "$done used ${one.tool_name ?? ""}",
+                _ => "$done other",
+            }
+        },
+        .RuntimeRequestUpdated { runtime_request, .. } => if runtime_request.status == .Pending { "asks" } else { "" },
+        .SteerUpdated { status, .. } => if status == .Pending { "steer sent" } else if status == .Completed { "steer read" } else { "steer lost" },
+        .TurnTerminalCompleted { status, .. } => if status == .Completed { "end completed" } else { "end interrupted" },
+        .TurnTerminalFailed { failure, .. } => "end failed ${failure.message}",
+        _ => "",
+    }
+}
+
+fn lines() -> Vec<str> needs { Heard } { Heard.all().map({ event => line_of(event) }).filter({ line => !line.is_empty() }) }
+
+/// Waits until `count` lines begin so. False after 20 seconds.
+fn heard(start: str, count: u64) -> bool needs { Heard, std.sys.Clock } {
+    for _ in 0..1_000 {
+        if lines().count({ line => line.starts_with(start) }) >= count { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// The requests shown, in order.
+fn requests() -> Vec<contracts.RuntimeRequest> needs { Heard } {
+    let all: Vec<contracts.RuntimeRequest> = []
+    for event in Heard.all() { if event is .RuntimeRequestUpdated { runtime_request, .. } && runtime_request.status == .Pending { all.push(runtime_request.clone()) } }
+    all
+}
+
+fn answer(at: u64, decision: Option<contracts.ProviderApprovalDecision>, answers: Option<Map<str, contracts.Any>>) needs { contracts.OpencodeDriver, Heard } fails { contracts.AdapterError } {
+    let _ = contracts.OpencodeDriver.call(SESSION, .Respond(contracts.AdapterRuntimeRequestResponseInput { request_id: requests()[at].id.clone(), decision, feedback: .None, answers: answers.clone() }))?
+}
+
+fn last_turn() -> contracts.ProviderTurn needs { Heard } fails { NotFound } {
+    let last: Option<contracts.ProviderTurn> = .None
+    for event in Heard.all() { if event is .ProviderTurnUpdated { provider_turn, .. } { last = .Some(provider_turn.clone()) } }
+    last ?? { fail NotFound {} }
+}
+
+fn recording(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { "OPENCODE_FAKE_RECORDING='${fake_folder()?}/recordings/$name.ndjson'" }
+
+test "the recorded chat: one leave given, one refused, and a turn stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), [recording("opencode_chat")?])?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let thread = opened(temp.path(), .ApprovalRequired)?
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .ApprovalRequired, 1, "Run `echo intra-ok` in the shell, then create hello.txt in this folder containing the word hello. Then answer in one short sentence.")?))?
+                assert heard("asks", 2)
+                answer(0, .Some(.Accept), .None)?
+                answer(1, .Some(.Decline), .None)?
+                assert heard("end", 1)
+                assert lines() == [
+                    "done thought", "asks", "asks", "failed wrote hello.txt", "done ran echo intra-ok -> intra-ok\n", "done thought",
+                    "done said I ran `echo intra-ok` (output: `intra-ok`), but the request to create `hello.txt` was declined, so I didn’t create the file.",
+                    "end completed",
+                ]
+                let turn = last_turn()?
+                assert turn.status == .Completed
+                let .Some(spent) = turn.turn_token_usage else { fail NotFound {} }
+                assert spent.usage_status == .Complete
+                assert spent.input_tokens == .Some(992 + 4608 + 630 + 5120)
+                assert spent.output_tokens == .Some(76 + 103 + 47 + 12)
+
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .ApprovalRequired, 2, "Count from 1 to 500, one number per line.")?))?
+                let running = last_turn()?
+                // The recording has no answer to a stop: the stream tells of it.
+                let _ = try contracts.OpencodeDriver.call(SESSION, .InterruptTurn(contracts.AdapterInterruptInput { provider_thread: thread.clone(), provider_turn_id: running.id.clone(), request_runtime_restart: .None }))
+                assert heard("end interrupted", 1)
+                assert last_turn()?.status == .Interrupted
+                // Both servers were given, and only their own chat may use them.
+                assert bodies_of(temp.path(), "PUT", "-intra").len() > 0
+                let rules = bodies_of(temp.path(), "PATCH", thread.native_thread_ref.clone().and_then({ move one => one.native_id }) ?? "")
+                assert rules.len() == 1 && rules[0].contains("t3u-*")
+            }
+            assert Heard.ended()
+            for pid in started_servers(temp.path()) { assert !lives(pid) }
+        }
+    }
+}
+
+test "the recorded edit: a file written with leave, and a second turn that remembers it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), [recording("opencode_edit")?])?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let thread = opened(temp.path(), .ApprovalRequired)?
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .ApprovalRequired, 1, "Create hello.txt in this folder containing exactly the word hello. Then answer in one short sentence.")?))?
+                assert heard("asks", 1)
+                answer(0, .Some(.Accept), .None)?
+                assert heard("end completed", 1)
+                assert std.sys.Fs.read_text("${temp.path()}/hello.txt")? == "hello"
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .ApprovalRequired, 2, "Which file did you just create? Reply with its name only, using no tool.")?))?
+                assert heard("end completed", 2)
+                assert lines() == ["done thought", "asks", "done wrote hello.txt", "done thought", "done said Created `hello.txt` containing `hello`.", "end completed", "done thought", "done said hello.txt", "end completed"]
+            }
+        }
+    }
+}
+
+test "a question is answered, a turn is steered, a command runs and the chat is compacted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), [])?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let thread = opened(temp.path(), .FullAccess)?
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .FullAccess, 1, "question, then wait with $$deploy and $$unwanted")?))?
+                assert heard("asks", 1)
+                let answers: Map<str, contracts.Any> = Map.new()
+                answers.insert("colour", contracts.Any { text: "\"red\"" })
+                answer(0, .None, .Some(answers))?
+                assert heard("done said Waiting.", 1)
+                let running = last_turn()?
+                let _ = contracts.OpencodeDriver.call(SESSION, .SteerTurn(contracts.AdapterSteerInput {
+                    thread_id: "thread-1", run_id: "run-1", provider_thread: thread.clone(), provider_turn_id: running.id.clone(), message: message_of("message-s", "faster"), model_selection: .None, app_context: .None,
+                }))?
+                assert heard("end completed", 1)
+                assert bodies_of(temp.path(), "POST", "/form/form_1/reply") == ["{\"answer\":{\"colour\":\"red\"}}"]
+                // The skill that is switched off is neither sent along nor allowed.
+                assert bodies_of(temp.path(), "POST", "/prompt")[0].contains("\"skills\":[{\"id\":\"deploy\"}]")
+                assert bodies_of(temp.path(), "POST", "/api/session")[0].contains("{\"action\":\"skill\",\"resource\":\"unwanted\",\"effect\":\"deny\"}]")
+                for body in bodies_of(temp.path(), "PATCH", thread.native_thread_ref.clone().and_then({ move one => one.native_id }) ?? "") { assert !body.contains("permissions") || body.contains("\"resource\":\"unwanted\",\"effect\":\"deny\"}]") }
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .FullAccess, 2, "/review the door")?))?
+                assert heard("end completed", 2)
+                let _ = contracts.OpencodeDriver.call(SESSION, .CompactThread(turn_input(thread, temp.path(), .FullAccess, 3, "")?))?
+                assert heard("end completed", 3)
+                assert lines() == [
+                    "asks", "done said Waiting.", "steer sent", "steer read", "done said Hello from OpenCode.", "end completed",
+                    "done said Reviewed the door.", "end completed", "done compacted The chat so far.", "end completed",
+                ]
+            }
+        }
+    }
+}
+
+test "a stream that breaks comes back, and the turn that ended meanwhile is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), [])?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let thread = opened(temp.path(), .FullAccess)?
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .FullAccess, 1, "drop")?))?
+                assert heard("end completed", 1)
+                let .Some(spent) = last_turn()?.turn_token_usage else { fail NotFound {} }
+                assert spent.usage_status != .Complete
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .FullAccess, 2, "hello")?))?
+                assert heard("end completed", 2)
+                assert started_servers(temp.path()).len() == 1
+            }
+        }
+    }
+}
+
+test "a server that dies in a turn ends the turn, and the next one runs on another server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), [])?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let thread = opened(temp.path(), .FullAccess)?
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .FullAccess, 1, "die")?))?
+                assert heard("end", 1)
+                let _ = contracts.OpencodeDriver.call(SESSION, .StartTurn(turn_input(thread, temp.path(), .FullAccess, 2, "hello")?))?
+                assert heard("end completed", 2)
+                assert lines().contains("done said Hello from OpenCode.")
+            }
+            assert started_servers(temp.path()).len() == 2
+            for pid in started_servers(temp.path()) { assert !lives(pid) }
+        }
+    }
+}

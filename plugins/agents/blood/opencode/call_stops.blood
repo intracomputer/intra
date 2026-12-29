@@ -1,0 +1,114 @@
+/// Stopping agents: one alone, or all that a chat left running in the background.
+namespace opencode
+
+/// What OpenCode said of a stop. `Idle`: nothing ran.
+@derive(Copy, std.Eq)
+enum Stop { Stopped, Idle, Unsaid }
+
+fn stop_at(at: Connection, session: str) -> Stop needs { Wire } {
+    try { if is_on(Wire.ask(at, .Post, "/api/session/$session/interrupt", "", REPLY_MS)?, "interrupted") { Stop.Stopped } else { Stop.Idle } } catch {
+        refused => if refused.is_gone() { Stop.Idle } else { Stop.Unsaid },
+    }
+}
+
+/// Stops an agent. Once OpenCode says so it no longer counts as at work: the event of its end comes later.
+fn stop_kid(desk: Desk, id: str, at: Connection, kid: str) -> Stop needs { Wire, contracts.AdapterEvents } {
+    let said = stop_at(at, kid)
+    if said == .Stopped { let _ = desk.on(id) { mut open => open.busy.retain({ one => one != kid }) } }
+    said
+}
+
+struct ToStop { calls: Vec<u64>, kids: Vec<str>, busy: Vec<str>, commands: Vec<(str, str)> }
+
+/// Stops what the chat has in the background, and what OpenCode would go on to say of it.
+fn stop_background(desk: Desk, id: str, session: str) needs { Wire, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let found = desk.on(id) { mut open => open.to_stop(session) } ?? { return }
+    let .Some(at) = desk.at(id) else { return }
+    stop_commands(desk, id, at, found.commands)
+    let missed: Vec<str> = []
+    for kid in found.kids { if stop_kid(desk, id, at, kid) == .Unsaid { missed.push(kid.clone()) } }
+    for kid in found.busy { let _ = stop_kid(desk, id, at, kid) }
+    let more = desk.on(id) { mut open => open.stopped_background(session, found.calls, missed) } ?? []
+    for one in more { let _ = stop_at(at, one) }
+}
+
+fn Open.to_stop(mut open: Open, session: str) -> ToStop {
+    let sessions = open.tree(session)
+    let found = ToStop { calls: [], kids: [], busy: [], commands: [] }
+    for n in open.working(sessions) {
+        let .Some(c) = open.call_at(n) else { continue }
+        if !open.calls[c].background { continue }
+        found.calls.push(n)
+        for kid in open.kids_of(c) {
+            if open.chat(open.calls[c].session) is .Some(by) { open.chats[by].stopped.push(kid.clone()) }
+            found.kids.push(kid.clone())
+        }
+    }
+    for one in open.left.clone() {
+        if !sessions.contains(one.turn.session) { continue }
+        if open.chat(one.turn.session) is .Some(by) { open.chats[by].stopped.push(one.tool.shell.clone()) }
+        found.commands.push((one.tool.shell.clone(), open.folder(one.turn.input.runtime_policy)))
+    }
+    // One that is over may run again, to answer for its own agent's end.
+    for one in sessions {
+        if one != session && open.busy.contains(one) && open.call_to(one) is .Some(c) && !is_working(open.calls[c].row.status) { found.busy.push(one.clone()) }
+    }
+    found
+}
+
+/// The call's agent, or all that its session started, as long as OpenCode has not said which is whose.
+fn Open.kids_of(open: Open, c: u64) -> Vec<str> {
+    if !open.calls[c].kid.is_empty() { return [open.calls[c].kid.clone()] }
+    let by = open.calls[c].session
+    [one.session.clone() for one in open.children if one.parent == by && !one.joined]
+}
+
+/// Ends the calls that were stopped. The answer is what else has to stop at OpenCode.
+fn Open.stopped_background(mut open: Open, session: str, calls: Vec<u64>, missed: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+    for n in calls {
+        let .Some(c) = open.call_at(n) else { continue }
+        if open.kids_of(c).any({ kid => missed.contains(kid) }) { continue }
+        open.settle_call(n, .Interrupted, .None)
+    }
+    for one in open.tree(session) {
+        let .Some(at) = open.chat(one) else { continue }
+        for report in open.chats[at].reports.clone() { open.chats[at].stopped.push(report.work.clone()) }
+    }
+    let .Some(at) = open.chat(session) else { return [] }
+    let wakes = std.mem.take(mut open.chats[at].wakes)
+    let runs = wakes.any({ wake => wake.running })
+    let gone = open.drop_wakes(wakes)
+    if runs {
+        open.unsettle(session)
+        gone.push(session.clone())
+    }
+    open.tell_background(session)
+    gone
+}
+
+/// Stops one agent, by the name of the task it is in the thread it is shown in. Its caller goes on, and
+/// hears that it was stopped.
+fn stop_agent(desk: Desk, id: str, input: contracts.AdapterStopSubagentInput) -> contracts.AdapterAnswer needs { Wire, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { contracts.AdapterError } {
+    let nothing = protocol("This OpenCode agent runs nothing that can be stopped")
+    let chat = input.provider_thread.app_thread_id.clone() ?? ""
+    let found = desk.on(id) { mut open => open.calls.find({ one => one.native() == input.native_task_id && one.row.thread_id == chat && is_working(one.row.status) }) } ?? { fail not_open() }
+    let .Some(call) = found else { fail nothing }
+    if input.requested_at is .Some(asked) && call.row.started_at is .Some(began) && began > asked { return .Subagent { outcome: .None } }
+    if call.kid.is_empty() { fail nothing }
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    stop_background(desk, id, call.kid)
+    match stop_kid(desk, id, at, call.kid) {
+        .Unsaid => fail protocol("OpenCode did not confirm that the agent stopped"),
+        // It ended by itself, and its report is on the way.
+        .Idle => return .Subagent { outcome: .None },
+        .Stopped => {},
+    }
+    let ended = desk.on(id) { mut open =>
+        open.settle_call(call.n, .Cancelled, .None)
+        match open.call_at(call.n) { .Some(c) => open.calls[c].row.clone(), .None => call.row.clone() }
+    } ?? { fail not_open() }
+    .Subagent { outcome: .Some(contracts.AdapterSubagentOutcome {
+        status: match ended.status { .Completed => .Completed, .Failed => .Failed, _ => .Cancelled },
+        completed_at: ended.completed_at.clone() ?? contracts.now(), result: ended.result.clone(),
+    }) }
+}

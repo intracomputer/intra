@@ -1,0 +1,134 @@
+/// The `data.*` routes of the made-up hub: a real store for each plug-in, as the hub keeps it, so
+/// what a screen writes is there when it reads again.
+namespace stories
+
+struct Entry { key: str, value: std.json.Value }
+
+/// One plug-in's data, its keys in order, and the number of its last change.
+struct Space { plugin: str, entries: Vec<Entry>, sequence: i64 = 0 }
+
+pub struct Store { priv spaces: Vec<Space> }
+
+/// A change a follower hears.
+pub struct Change { pub event: str, pub key: str, pub data: std.json.Value }
+
+pub fn Store.new() -> Store { Store { spaces: [] } }
+
+priv fn Store.space(mut s: Store, plugin: str) -> u64 {
+    for i in 0..s.spaces.len() { if s.spaces[i].plugin == plugin { return i } }
+    s.spaces.push(Space { plugin: plugin.clone(), entries: [] })
+    s.spaces.len() - 1
+}
+
+priv fn Store.put(mut s: Store, at: u64, key: str, value: std.json.Value) {
+    let kept: Vec<Entry> = []
+    let placed = false
+    for e in s.spaces[at].entries {
+        if !placed && e.key >= key {
+            kept.push(Entry { key: key.clone(), value: value.clone() })
+            placed = true
+        }
+        if e.key != key { kept.push(e.clone()) }
+    }
+    if !placed { kept.push(Entry { key: key.clone(), value: value.clone() }) }
+    s.spaces[at].entries = move kept
+}
+
+/// Whether the key was there.
+priv fn Store.drop_key(mut s: Store, at: u64, key: str) -> bool {
+    let had = s.spaces[at].entries.len()
+    let kept: Vec<Entry> = []
+    for e in s.spaces[at].entries { if e.key != key { kept.push(e.clone()) } }
+    s.spaces[at].entries = move kept
+    s.spaces[at].entries.len() < had
+}
+
+priv fn Store.reach(mut s: Store, at: u64, sequence: Option<i64>) {
+    if sequence is .Some(n) && n > s.spaces[at].sequence { s.spaces[at].sequence = n }
+}
+
+/// Fills a space from a story's `data.list` answer: its snapshot, then its changes.
+pub fn Store.seed(mut s: Store, given: std.json.Value) {
+    if given.get_view("error").is_some() { return }
+    let at = s.space(text_at(given, "plugin"))
+    let events = value_at(given, "events")
+    if events is .List { items } {
+        let filled = false
+        for i in 0..items.len() {
+            let event = text_at(items.get(i), "event")
+            let data = value_at(items.get(i), "data")
+            if event == "snapshot" {
+                if !filled { s.fill(at, data) }
+                filled = true
+            } else {
+                s.apply(at, event, data)
+            }
+        }
+        return
+    }
+    let result = value_at(given, "result")
+    if result.get_view("entries").is_some() { s.fill(at, result) } else { s.fill(at, given) }
+}
+
+priv fn Store.fill(mut s: Store, at: u64, from: std.json.Value) {
+    let entries = value_at(from, "entries")
+    if entries is .List { items } {
+        for i in 0..items.len() {
+            let key = text_at(items.get(i), "key")
+            if key.len() > 0 && items.get(i).get_view("value") is .Some(v) { s.put(at, key, v.to_owned()) }
+        }
+    }
+    s.reach(at, value_at(from, "sequence").as_i64())
+}
+
+priv fn Store.apply(mut s: Store, at: u64, event: str, data: std.json.Value) {
+    if event == "entry.set" {
+        let entry = value_at(data, "entry")
+        s.put(at, text_at(entry, "key"), value_at(entry, "value"))
+    } else if event == "entry.deleted" {
+        s.drop_key(at, text_at(data, "key"))
+    }
+    s.reach(at, value_at(data, "sequence").as_i64())
+}
+
+/// A change a story pushes: it lands in the store before anyone hears it.
+pub fn Store.pushed(mut s: Store, plugin: str, event: str, data: std.json.Value) {
+    let at = s.space(plugin)
+    s.apply(at, event, data)
+}
+
+pub fn Store.list(mut s: Store, input: std.json.Value) -> std.json.Value {
+    let at = s.space(text_at(input, "plugin"))
+    let prefix = text_at(input, "prefix")
+    let entries: Vec<std.json.Value> = []
+    for e in s.spaces[at].entries {
+        if e.key.starts_with(prefix) { entries.push(with(with(.Null, "key", words(e.key)), "value", e.value)) }
+    }
+    with(with(.Null, "sequence", std.json.Value.from_i64(s.spaces[at].sequence)), "entries", list_of(entries))
+}
+
+/// `data.get`, `data.set`, `data.delete` and `data.list`: the answer, and the change if there was one.
+pub fn Store.call(mut s: Store, route: str, input: std.json.Value) -> (std.json.Value, Option<Change>) fails { Wrong } {
+    let plugin = text_at(input, "plugin")
+    if plugin.len() == 0 { fail Wrong { why: "the person names a plug-in" } }
+    if route == "data.list" { return (s.list(input), .None) }
+    let key = text_at(input, "key")
+    if key.len() == 0 { fail Wrong { why: "$route needs key" } }
+    let at = s.space(plugin)
+    if route == "data.get" {
+        for e in s.spaces[at].entries { if e.key == key { return (with(.Null, "value", e.value), .None) } }
+        return (with(.Null, "value", .Null), .None)
+    }
+    if route == "data.delete" {
+        if !s.drop_key(at, key) { return (with(.Null, "deleted", .Bool { value: false }), .None) }
+        s.spaces[at].sequence += 1
+        let data = with(with(.Null, "sequence", std.json.Value.from_i64(s.spaces[at].sequence)), "key", words(key))
+        return (with(.Null, "deleted", .Bool { value: true }), .Some(Change { event: "entry.deleted", key: key.clone(), data }))
+    }
+    let .Some(value) = input.get_view("value") else { fail Wrong { why: "$route needs value" } }
+    s.put(at, key, value)
+    s.spaces[at].sequence += 1
+    let sequence = std.json.Value.from_i64(s.spaces[at].sequence)
+    let entry = with(with(.Null, "key", words(key)), "value", value)
+    (with(.Null, "sequence", sequence), .Some(Change { event: "entry.set", key: key.clone(), data: with(with(.Null, "sequence", sequence), "entry", entry) }))
+}

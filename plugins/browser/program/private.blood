@@ -1,0 +1,167 @@
+/// The person's private window: decided once where a call enters, so no route behind has to.
+namespace program
+
+/// One call, with what its caller may see.
+struct Asked {
+    /// The route, whole: "browser.tabs".
+    route: str,
+    input: std.json.Value,
+    call: intra.Call,
+    person: bool,
+    /// The person asked for the private window too.
+    sees: bool,
+}
+
+fn asked(call: intra.Call) -> Asked {
+    let input = parsed(call.params)
+    let person = if call.caller is .Some(caller) { caller.kind == "person" } else { false }
+    let sees = is_set(input, "private") && person
+    // What a caller says of itself counts for nothing: whose a call is, the hub says, and `marked` tells the browser. Nor is it told what a download came by.
+    Asked { route: call.method.clone(), input: without(without(without(input, "private"), "person"), "cameBy"), call: call.clone(), person, sees }
+}
+
+fn is_private_tab(value: std.json.Value) -> bool { value.is_object() && text_at(value, "profile") == "private" }
+
+/// The value with every private tab taken out: dropped from a list, and a field that holds one is null.
+fn scrub(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                if !is_private_tab(items[i]) { out.push(scrub(items[i])) }
+            }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if is_private_tab(values[i]) { out.push(keys[i], .Null) } else { out.push(keys[i], scrub(values[i])) }
+            }
+            out.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Whether anything in it needs taking out: most answers name no private tab.
+fn holds_private(value: std.json.Value) -> bool {
+    if is_private_tab(value) { return true }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { if holds_private(items[i]) { return true } }
+            false
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if holds_private(values[i]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// One event or answer as this call may see it. None when it is about a private tab alone.
+fn visible(value: std.json.Value, sees: bool) -> Option<std.json.Value> {
+    if sees { return .Some(value.clone()) }
+    if at(value, "tab") is .Some(tab) && is_private_tab(tab) { return .None }
+    .Some(if holds_private(value) { scrub(value) } else { value.clone() })
+}
+
+/// What the browser says of a tab or a popup, wherever it stands in an answer.
+fn is_tab(value: std.json.Value) -> bool { value.is_object() && at(value, "id").is_some() && at(value, "window").is_some() && at(value, "url").is_some() }
+
+fn holds_tab(value: std.json.Value) -> bool {
+    if is_tab(value) { return true }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { if holds_tab(items[i]) { return true } }
+            false
+        },
+        .Object { values, .. } => {
+            for i in 0..values.len() { if holds_tab(values[i]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The value with no tab its reader may not know of: it is in no list, and where a call answers with the tab it named,
+/// nothing is said of the page there.
+fn only_known(value: std.json.Value, hosts: Vec<str>) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { if !is_tab(items[i]) || is_known(hosts, items[i]) { out.push(only_known(items[i], hosts)) } }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if is_tab(values[i]) && !is_known(hosts, values[i]) {
+                    out.push(keys[i], with(with(without(values[i], "favicon"), "url", js("")), "title", js("")))
+                } else { out.push(keys[i], only_known(values[i], hosts)) }
+            }
+            out.finish()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// An answer or event as its caller may have it: every one goes through here. None when it is about a private tab alone.
+fn as_told(kept: Kept, asked: Asked, value: std.json.Value) -> Option<std.json.Value> needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let .Some(shown) = visible(value, asked.sees) else { return .None }
+    if asked.person { return .Some(shown) }
+    .Some(without_codes(if holds_tab(shown) { only_known(shown, all_locked(kept, asked.route)?) } else { shown }))
+}
+
+/// Every tab id the input names, at any depth: `tab`, `tabId`, and the ids of `tabs`.
+fn named_tabs(value: std.json.Value, mut out: Vec<str>) {
+    match value {
+        .List { items } => { for i in 0..items.len() { named_tabs(items[i], mut out) } },
+        .Object { keys, values } => {
+            for i in 0..keys.len() { named_in(keys[i], values[i], mut out) }
+        },
+        _ => {},
+    }
+}
+
+fn named_in(key: str, value: std.json.Value, mut out: Vec<str>) {
+    if (key == "tab" || key == "tabId") && value.is_str() {
+        out.push(value.as_str() ?? "")
+        return
+    }
+    if key != "tabs" || !value.is_array() { return named_tabs(value, mut out) }
+    for item in items_of(value) {
+        if item.as_str() is .Some(id) {
+            out.push(id)
+        } else {
+            if item.get_view("id") is .Some(id) && id.is_str() { out.push(id.as_str() ?? "") }
+            named_tabs(item, mut out)
+        }
+    }
+}
+
+/// Refuses a call that names a private tab or window and may not see it, as if it did not exist.
+fn gate(asked: Asked) needs { intra.Hub } fails { intra.Refusal } {
+    let ids: Vec<str> = []
+    named_tabs(asked.input, mut ids)
+    let window = text_at(asked.input, "window")
+    if !asked.sees && text_at(asked.input, "profile").trim() == "private" {
+        fail refuse(-32003, "${asked.route}: the private window is the person's alone")
+    }
+    if asked.route == "browser.context-menu" && text_at(asked.input, "command") == "open-link-private" && !asked.sees {
+        fail refuse(-32003, "only the person, from the Browser, opens a private tab")
+    }
+    // Ask writes a page into Code's thread: never a private one, whoever asks.
+    if (asked.sees && asked.route != "browser.ask") || (ids.is_empty() && window.is_empty()) { return }
+    let answer = hub("browser-native.tabs", nothing()) catch {
+        _ => fail intra.bad_input("the browser's tabs could not be read to check this call"),
+    }
+    // One it may see has a tab of its own in the list. Any other gets the same words, whether it is private or not there at all.
+    let is_there = window.is_empty()
+    for tab in items_at(answer, "tabs") {
+        if !is_private_tab(tab) {
+            if text_at(tab, "window") == window { is_there = true }
+        } else if ids.contains(text_at(tab, "id")) { fail intra.bad_input("no such tab ${text_at(tab, "id")}") }
+    }
+    if !is_there { fail intra.bad_input("no such window $window") }
+}

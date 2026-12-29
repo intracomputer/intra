@@ -1,0 +1,180 @@
+/// Threads as the hub tells them, one started where the person chose, and the ones a search finds.
+namespace program
+
+/// The fields of a thread routes.json names, as the hub gives them.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Thread {
+    id: Option<str>,
+    title: Option<str>,
+    provider: Option<str>,
+    model: Option<str>,
+    cwd: Option<str>,
+    status: Option<str>,
+    latest_run_id: Option<str>,
+    created_at: Option<str>,
+    updated_at: Option<str>,
+    archived: bool = false,
+    @std.Json(omit_empty: true)
+    worktree: Option<str>,
+}
+
+@derive(std.Json)
+struct Threads { threads: Vec<Thread> = [] }
+
+@derive(std.Json, Copy)
+struct Nothing {}
+
+fn threads() -> Vec<Thread> needs { intra.Hub } fails { intra.Refusal } { ask<Nothing, Threads>("threads.list", Nothing {})?.threads.clone() }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct NewWorktree {
+    branch: str,
+    @std.Json(omit_empty: true)
+    base: Option<str>,
+    @std.Json(omit_empty: true)
+    from_default_branch: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    repositories: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true)
+    track: Option<bool> = .None,
+}
+
+/// A file sent with the first message.
+@derive(std.Json)
+struct Attached { name: str, type: str, data: str }
+
+@derive(std.Json)
+struct StartThread {
+    provider: str,
+    @std.Json(omit_empty: true)
+    model: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    title: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    text: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    context: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    attachments: Option<Vec<Attached>> = .None,
+    @std.Json(omit_empty: true)
+    reasoning: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    fast: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    permission: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    worktree: Option<NewWorktree> = .None,
+    /// Null, not left out, for a thread with no folder.
+    cwd: Option<str>,
+}
+
+/// What threads.start answers; `thread` is the thread's own JSON.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Started {
+    @std.Json(raw: true)
+    thread: str,
+    run_id: Option<str>,
+}
+
+/// As whoever called: an agent's thread starts with its own chat's permission.
+fn start_thread(call: intra.Call, thread: StartThread) -> Started needs { intra.Hub } fails { intra.Refusal } {
+    ask_as<StartThread, Started>(call, "threads.start", thread)?
+}
+
+fn thread_from(started: Started) -> Thread fails { intra.Refusal } { read_answer<Thread>(started.thread)? }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct StartInput {
+    provider: Option<str>, model: Option<str>, cwd: Option<str>, title: Option<str>, text: Option<str>, workspace: Option<str>,
+    reasoning: Option<str>, fast: Option<bool>, permission: Option<str>, repositories: Option<Vec<str>>, base: Option<str>, from_default_branch: Option<bool>,
+    attachments: Option<Vec<Attached>>,
+}
+
+/// Lowercase letters, digits, `.`, `_` and `-`: a name git and a folder both take.
+fn slug_of(name: str) -> str {
+    let out = ""
+    for c in std.text.lower(name).chars() {
+        let fits = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if fits { out.push_scalar(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    let slug = std.text.trim_matches(out, "-")
+    if slug.is_empty() { "project" } else { slug }
+}
+
+fn random_letters() -> str needs { std.sys.Random } fails { intra.Refusal } {
+    let bytes = std.sys.Random.bytes(4) catch { _ => fail broke("no random bytes") }
+    let out = ""
+    for byte in bytes { out.push(base36(byte.to_u64() % 36)) }
+    out
+}
+
+/// A thread in the chosen workspace: a project's folder, a new worktree of it, or no folder.
+fn start(call: intra.Call, home: str) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    let input = intra.input<StartInput>(call)?
+    let provider = need(input.provider, "provider")?
+    let workspace = input.workspace ?? "local"
+    if workspace != "local" && workspace != "worktree" && workspace != "scratch" { fail intra.bad_input("workspace: local, worktree or scratch") }
+    let cwd: Option<str> = .None
+    if workspace != "scratch" && (given(input.cwd)) != "" { cwd = .Some(real_folder(given(input.cwd), "cwd", home)?) }
+    let thread = StartThread {
+        provider, model: said(input.model), title: said(input.title), text: input.text.clone(), attachments: input.attachments.clone(), reasoning: input.reasoning.clone(),
+        fast: input.fast, permission: input.permission.clone(), cwd: cwd.clone(),
+    }
+    if workspace != "worktree" { return std.json.encode(start_thread(call, thread)?) }
+    let .Some(folder) = cwd else { fail intra.bad_input("cwd: a project folder for a worktree") }
+    let branch = "intra/${slug_of(std.path.file_name(folder) ?? "")}-${base36(now_ms())}${random_letters()?}"
+    thread.worktree = .Some(NewWorktree {
+        branch: branch.clone(), base: said(input.base), repositories: input.repositories.clone(),
+        from_default_branch: if input.from_default_branch ?? false { .Some(true) } else { .None },
+    })
+    let started = start_thread(call, thread)?
+    let made = thread_from(started)?
+    if made.id is .Some(id) {
+        // The header shows where a thread works from its first moment. The thread is started whether
+        // or not the list could be kept.
+        let at = given(made.cwd)
+        if input.repositories is .Some(names) {
+            for name in names { let _ = try link_worktree(id, std.path.join(at, name), branch) }
+        } else {
+            let _ = try link_worktree(id, at, branch)
+        }
+    }
+    std.json.encode(started)
+}
+
+@derive(std.Json)
+struct Search { query: Option<str> }
+
+/// Threads that need the person first, then the running ones, then the rest: the sidebar's order.
+fn standing(thread: Thread) -> u64 {
+    match given(thread.status) { "waiting" | "failed" => 1, "running" => 2, _ => 3 }
+}
+
+fn newest_first(a: Thread, b: Thread) -> Ordering { std.text.cmp(given(b.updated_at), given(a.updated_at)) }
+
+fn sidebar_order(a: Thread, b: Thread) -> Ordering {
+    let (one, other) = (standing(a), standing(b))
+    if one < other { return .Less }
+    if one > other { return .Greater }
+    newest_first(a, b)
+}
+
+/// Title, folder and folder name.
+fn found_by(thread: Thread) -> str {
+    let cwd = given(thread.cwd)
+    let label = if cwd.is_empty() { "No folder" } else { std.path.file_name(cwd) ?? cwd }
+    std.text.lower("${given(thread.title)} $cwd $label")
+}
+
+fn search(call: intra.Call) -> str needs { intra.Hub } fails { intra.Refusal } {
+    let .Some(query) = intra.input<Search>(call)?.query else { fail intra.bad_input("query: a string") }
+    let words = std.text.lower(query.trim())
+    let found: Vec<Thread> = []
+    for thread in threads()? { if words.is_empty() || found_by(thread).contains(words) { found.push(thread.clone()) } }
+    found.sort_by(sidebar_order)
+    std.json.encode(Threads { threads: found })
+}

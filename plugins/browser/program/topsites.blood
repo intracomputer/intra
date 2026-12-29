@@ -1,0 +1,177 @@
+/// The New Tab row: the sites the person put there, then the ones visited most of late.
+namespace program
+
+const ADDED: str = "topsites/added/"
+const HIDDEN: str = "topsites/hidden/"
+const DAY_MS: f64 = 86_400_000.0
+
+fn top_sites(kept: Kept, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock } fails { intra.Refusal } { top_sites_of(kept, WORK, input)? }
+
+fn top_sites_of(kept: Kept, profile: str, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock } fails { intra.Refusal } {
+    let limit = given_int(input, "limit")? ?? 4
+    if limit < 1 { limit = 1 }
+    if limit > 12 { limit = 12 }
+    top_row(kept, profile, limit.to_u64())?
+}
+
+fn top_sites_add(kept: Kept, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock } fails { intra.Refusal } {
+    let route = "browser.top-sites-add"
+    let url = full_address(given_text(input, "url")? ?? "")
+    let host = site_host(url)
+    if host.is_empty() { fail intra.bad_input("url: an http or https address") }
+    let title = (given_text(input, "title")? ?? "").trim()
+    if at(site_state(host)?, "added").is_none() {
+        let value = object([("url", js(url)), ("title", js(title)), ("addedAtMs", jn(now_ms()))])
+        let _ = hub("data.set", object([("key", js("$ADDED$host")), ("value", value)])) catch { why => fail named(route, why) }
+    }
+    let _ = hub("data.delete", object([("key", js("$HIDDEN$host"))])) catch { why => fail named(route, why) }
+    top_row(kept, WORK, 4)?
+}
+
+fn top_sites_remove(kept: Kept, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock } fails { intra.Refusal } {
+    let route = "browser.top-sites-remove"
+    let host = site_host(given_text(input, "url")? ?? "")
+    if host.is_empty() { fail intra.bad_input("url: an http or https address") }
+    let _ = hub("data.delete", object([("key", js("$ADDED$host"))])) catch { why => fail named(route, why) }
+    let _ = hub("data.set", object([("key", js("$HIDDEN$host")), ("value", nothing())])) catch { why => fail named(route, why) }
+    top_row(kept, WORK, 4)?
+}
+
+/// An address as the person writes it, https when it says none.
+fn full_address(text: str) -> str {
+    let url = text.trim()
+    if url.is_empty() || url.contains("://") { url } else { "https://$url" }
+}
+
+/// What is kept of a site: that it was put there, or taken off.
+fn site_state(host: str) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let out = nothing()
+    for (prefix, word) in [(ADDED, "added"), (HIDDEN, "hidden")] {
+        for entry in site_entries("$prefix$host", "browser.top-sites")? { if text_at(entry, "key") == "$prefix$host" { out = with(out, word, under(entry, "value")) } }
+    }
+    out
+}
+
+fn site_entries(prefix: str, route: str) -> Vec<std.json.Value> needs { intra.Hub } fails { intra.Refusal } {
+    let found = hub("data.list", object([("prefix", js(prefix))])) catch { why => fail named(route, why) }
+    items_at(found, "entries")
+}
+
+struct Site { host: str, url: str, title: str, score: f64, best: i64 }
+
+fn site_doc(url: str, title: str, host: str, added: bool) -> std.json.Value {
+    object([("url", js(url)), ("title", js(title)), ("host", js(host)), ("added", jb(added))])
+}
+
+fn top_row(kept: Kept, profile: str, limit: u64) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock } fails { intra.Refusal } {
+    let route = "browser.top-sites"
+    let skip = keyed<bool>()
+    for entry in site_entries(HIDDEN, route)? {
+        let key = text_at(entry, "key")
+        if key.starts_with(HIDDEN) { skip.insert(key[HIDDEN.len()..].clone(), true) }
+    }
+    let added: Vec<(i64, str, str)> = []
+    for entry in site_entries(ADDED, route)? {
+        let value = entry.get("value") ?? nothing()
+        if !site_host(text_at(value, "url")).is_empty() { added.push((int_at(value, "addedAtMs"), text_at(value, "url"), text_at(value, "title"))) }
+    }
+    added.sort_by { a, b => if a.0 == b.0 { std.text.cmp(a.1, b.1) } else { order_of(a.0, b.0) } }
+    let out: Vec<std.json.Value> = []
+    let taken = keyed<bool>()
+    for site in added {
+        let host = site_host(site.1)
+        if taken.contains(host) { continue }
+        taken.insert(host.clone(), true)
+        skip.insert(host.clone(), true)
+        out.push(site_doc(site.1, if site.2.trim().is_empty() { host.clone() } else { site.2.clone() }, host, true))
+    }
+    for site in visited_sites(profile, skip) catch { why => fail named(route, why) } {
+        out.push(site_doc(site.url, site_title(site.title, site.host), site.host, false))
+    }
+    out.truncate(limit)
+    iconed(kept, object([("sites", list_of(out))]), "sites", WORK)
+}
+
+fn order_of(a: i64, b: i64) -> std.Ordering { if a < b { .Less } else { if a > b { .Greater } else { .Equal } } }
+
+/// Sites of the last 90 days by how often and how lately they were visited: a visit counts half as
+/// much every 14 days.
+fn visited_sites(profile: str, skip: std.SecureMap<str, bool>) -> Vec<Site> needs { intra.Hub, Place, std.sys.Clock } fails { intra.Refusal } {
+    let now = now_ms()
+    let place = keyed<u64>()
+    let sites: Vec<Site> = []
+    for entry in past_pages("", 500, profile, TABS_MS)? {
+        let url = text_at(entry, "url")
+        let host = site_host(url)
+        let visited = int_at(entry, "visitedAtMs")
+        let age = (now - visited).to_f64()
+        if host.is_empty() || skip.contains(host) || visited <= 0 || age > 90.0 * DAY_MS { continue }
+        let visits = std.num.max<i64>(int_at(entry, "visits"), 1)
+        let score = visits.to_f64() * std.f64.pow(0.5, (if age > 0.0 { age } else { 0.0 }) / DAY_MS / 14.0)
+        let .Some(i) = place.get_cloned(host) else {
+            place.insert(host.clone(), sites.len())
+            sites.push(Site { host, url, title: text_at(entry, "title"), score, best: visits })
+            continue
+        }
+        sites[i].score = sites[i].score + score
+        if visits > sites[i].best || (visits == sites[i].best && std.text.cmp(url, sites[i].url) is .Less) {
+            sites[i].best = visits
+            sites[i].url = url
+            sites[i].title = text_at(entry, "title")
+        }
+    }
+    sites.sort_by { a, b => if a.score > b.score { .Less } else { if a.score < b.score { .Greater } else { std.text.cmp(a.host, b.host) } } }
+    sites
+}
+
+/// An address's scheme and what follows it up to the path, or none.
+fn authority_of(raw: str) -> Option<(str, str)> {
+    let .Some(split) = (try raw.find("://")).ok() else { return .None }
+    let rest = raw[split + 3..].clone()
+    let end = std.text.skip_bytes(rest, 0, |byte| byte != '/' && byte != '\\' && byte != '?' && byte != '#')
+    let whole = rest[0..end].clone()
+    let from = if (try std.text.rfind(whole, "@")).ok() is .Some(sign) { sign + 1 } else { 0 }
+    .Some((raw[0..split].clone(), whole[from..].clone()))
+}
+
+/// The host of `host:port`, brackets off, and the port as written.
+fn host_and_port(whole: str) -> Option<(str, str)> {
+    if whole.starts_with("[") {
+        let .Some(end) = (try whole.find("]")).ok() else { return .None }
+        let after = whole[end + 1..].clone()
+        return .Some((whole[1..end].clone(), after))
+    }
+    let .Some(end) = (try whole.find(":")).ok() else { return .Some((whole.clone(), "")) }
+    .Some((whole[0..end].clone(), whole[end..].clone()))
+}
+
+fn address_host(raw: str) -> str {
+    let .Some(parts) = authority_of(raw) else { return "" }
+    let .Some(split) = host_and_port(parts.1) else { return "" }
+    split.0.lower()
+}
+
+/// A web address's host without a leading www.; "" for anything else.
+fn site_host(raw: str) -> str {
+    let .Some(parts) = authority_of(raw.trim()) else { return "" }
+    if !std.text.eq_ignore_ascii_case(parts.0, "http") && !std.text.eq_ignore_ascii_case(parts.0, "https") { return "" }
+    let .Some(split) = host_and_port(parts.1) else { return "" }
+    if !split.1.is_empty() && !split.1.starts_with(":") { return "" }
+    for i in 1..split.1.len() { if split.1.byte(i) < '0' || split.1.byte(i) > '9' { return "" } }
+    for i in 0..split.0.len() { if split.0.byte(i) <= ' ' || split.0.byte(i) == '%' { return "" } }
+    let host = split.0.lower()
+    if host.starts_with("www.") { host[4..].clone() } else { host }
+}
+
+/// Short enough for a tile: the last part of a page title, or the host when the title is an address.
+fn site_title(title: str, host: str) -> str {
+    let whole = title.trim()
+    if whole.is_empty() || whole.contains("://") { return host.clone() }
+    for between in [" - ", " | ", " — ", " · "] {
+        if (try std.text.rfind(whole, between)).ok() is .Some(i) && i > 0 {
+            let tail = whole[i + between.len()..].trim()
+            if !tail.is_empty() && tail.len() <= 24 { return tail }
+        }
+    }
+    whole
+}

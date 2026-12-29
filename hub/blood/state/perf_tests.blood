@@ -1,0 +1,90 @@
+namespace state
+
+layer Serving.Empty: contracts.Serving {
+    fn contract() -> Vec<contracts.RouteSet> { [] }
+    fn apply(delivery: contracts.Delivery) fails { contracts.Refusal } {}
+    fn running_threads() -> u64 { 0 }
+    fn folders() -> Vec<str> { [] }
+    fn stats() -> str { "{\"programs\":[{\"plugin\":\"a\",\"up\":true,\"memoryBytes\":1048576},{\"plugin\":\"b\"}]}" }
+}
+
+fn timed(traceparent: str, route: str, arrived_ns: i64, ns: i64) -> contracts.Timed {
+    contracts.Timed { traceparent: traceparent.clone(), route: route.clone(), set: "s", budget_ms: 1, arrived_ns, first_ns: arrived_ns + ns, ended_ns: arrived_ns + ns }
+}
+
+fn measured(route: str, params: str) -> str needs { Timings, Meters, SpanLog, contracts.Serving, std.sys.Clock } {
+    said_to(try perf(contracts.Call { number: 1, route: route.clone(), params: params.clone(), by: person() }, "then"))
+}
+
+test "a bucket is off by a sixteenth at most" {
+    for us in [0u64, 15, 16, 17, 100, 999, 12_345, 7_000_000] {
+        let middle = bucket_middle(bucket_of(us))
+        let off = if middle > us.to_f64() { middle - us.to_f64() } else { us.to_f64() - middle }
+        assert off <= us.to_f64() / 16.0
+    }
+}
+
+test "a slow call keeps its waterfall, with the call it made and the disk work done for it" {
+    provide { std.sys.Host } {
+        provide { Timings.Kept, Meters.Kept, SpanLog.Queued, Serving.Empty } {
+            let outer = Timings.begin("a.slow", "00-0123456789abcdef0123456789abcdef-00000000000000aa-01")
+            assert outer.starts_with("00-0123456789abcdef0123456789abcdef-") && outer.len() == 55
+            let inner = Timings.begin("a.fast", outer)
+            Meters.count("p", "data.set", inner, Tally { writes: 1, bytes_written: 9, ns: 1000 })
+            let now = std.sys.Clock.now().to_i64()
+            Timings.finish(timed(inner, "a.fast", now, 1000))
+            Timings.finish(timed(outer, "a.slow", now, 5_000_000))
+            let trace = measured("perf.trace", "{\"traceId\":\"0123456789abcdef0123456789abcdef\"}")
+            assert trace.contains("\"overBudget\":true") && trace.contains("\"parentId\":\"00000000000000aa\",\"route\":\"a.slow\"")
+            assert trace.contains("{\"kind\":\"call\",\"name\":\"a.fast\"") && trace.contains("{\"kind\":\"storage\",\"name\":\"p:data.set\"")
+            assert measured("perf.trace", "{\"traceId\":\"zz\"}").starts_with("-32602")
+            let routes = measured("perf.routes", "{\"set\":\"s\"}")
+            assert routes.starts_with("{\"since\":\"then\",\"routes\":[{\"route\":\"a.slow\",\"set\":\"s\",\"budgetMs\":1,\"calls\":1,\"errors\":0,\"overBudget\":1")
+            assert measured("perf.io", "{}").starts_with("{\"io\":[{\"route\":\"data.set\",\"plugin\":\"p\",\"reads\":0,\"writes\":1")
+            assert measured("perf.programs", "{\"plugin\":\"b\"}") == "{\"programs\":[{\"plugin\":\"b\"}]}"
+        }
+    }
+}
+
+test "the span log cleans names, writes what it was given and turns its files over" {
+    assert safe_name("/x/y?token=abc") == "/x/y" && safe_name("a${"b".repeat(60)}") == "a${"b".repeat(38)}" && safe_name("é!") == "__"
+    assert log_line(Record { at: 5, span: "rpc.call", route: "r", ns: 1_234_567, bytes_in: 3, failed: true }) == "{\"ts\":5,\"house\":\"hub\",\"span\":\"rpc.call\",\"dur_ms\":1.2346,\"meta\":{\"route\":\"r\",\"bytes_in\":3,\"failed\":true}}\n"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        provide { contracts.Here.At(at(folder.path())), SpanLog.Queued, Serving.Empty } {
+            for i in 0..5000 { SpanLog.add(Record { span: "x" }) }
+            SpanLog.close()
+            write_spans(100_000)
+        }
+        let perf = std.path.join(folder.path(), "perf")
+        let old = std.sys.Fs.read_text(std.path.join(perf, "spans.1.jsonl"))?
+        assert old.contains("\"span\":\"log.dropped\",\"meta\":{\"dropped\":904}")
+    }
+}
+
+test "a call that fails counts, and a page's report joins its trace" {
+    provide { std.sys.Host } {
+        provide { Timings.Kept, Meters.Kept, SpanLog.Queued, Serving.Empty } {
+            let own = Timings.begin("a.wrong", "00-0123456789abcdef0123456789abcdef-00000000000000aa-01")
+            Timings.finish(contracts.Timed { error: "no such thing", ..timed(own, "a.wrong", std.sys.Clock.now().to_i64(), 5_000_000) })
+            assert measured("perf.routes", "{}").contains("\"route\":\"a.wrong\",\"set\":\"s\",\"budgetMs\":1,\"calls\":1,\"errors\":1")
+            for ms in ["2", "4"] { assert measured("perf.report", "{\"source\":\"shell\",\"plugin\":\"p\",\"measures\":[{\"name\":\"paint\",\"ms\":$ms,\"traceId\":\"0123456789abcdef0123456789abcdef\"}]}") == "{}" }
+            assert measured("perf.routes", "{}").contains("\"source\":\"shell\",\"plugin\":\"p\",\"name\":\"paint\",\"count\":2")
+            let trace = measured("perf.trace", "{\"traceId\":\"0123456789abcdef0123456789abcdef\"}")
+            assert trace.contains("\"error\":\"no such thing\"") && trace.contains("\"name\":\"paint\",\"ms\":2")
+        }
+    }
+}
+
+test "a route nobody has is counted by its name, and too many names are counted together" {
+    provide { std.sys.Host } {
+        provide { Timings.Kept, Meters.Kept, SpanLog.Queued, Serving.Empty } {
+            for _ in 0..3 { Timings.unknown("panels.list", 71) }
+            assert measured("perf.routes", "{\"set\":\"unknown\"}").contains("\"route\":\"panels.list\",\"set\":\"unknown\",\"budgetMs\":0,\"calls\":3,\"errors\":3,\"overBudget\":0,\"p50Ms\":0")
+            for i in 0..100 { Timings.unknown("made.up-$i", 1) }
+            assert Timings.routes().len() == UNKNOWN_NAMES + 1
+            assert measured("perf.routes", "{}").contains("\"route\":\"others\",\"set\":\"unknown\",\"budgetMs\":0,\"calls\":69")
+        }
+    }
+}

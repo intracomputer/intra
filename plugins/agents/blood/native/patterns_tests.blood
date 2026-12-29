@@ -1,0 +1,102 @@
+/// The README's patterns, whole and running. Copy from here.
+namespace native
+
+// A service, and the layer that keeps its state for as long as it is provided.
+pub shareable service Tally {
+    fn add(name: str) -> u64 fails { Refused };
+    fn count(name: str) -> u64;
+}
+
+pub struct Refused { pub why: str }
+
+pub layer Tally.Kept: Tally {
+    let counts: std.sync.Shared<std.sync.Mutex<Map<str, u64>>> = std.sync.Shared.new_mutex(Map.new())
+    defer drop_counts(move counts)
+    fn add(name: str) -> u64 fails { Refused } {
+        if name.is_empty() { fail Refused { why: "a name is needed" } }
+        counts.with_mutex { mut all =>
+            let next = (all.lookup(name) ?? 0) + 1
+            all.insert(name.clone(), next)
+            next
+        }
+    }
+    fn count(name: str) -> u64 { counts.with_mutex { mut all => all.lookup(name) ?? 0 } }
+}
+
+fn drop_counts(move counts: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>) {
+    counts.release_mutex_with { move all => { let _ = all } }
+}
+
+test "a layer keeps state and a caller matches its error" {
+    provide { Tally.Kept } {
+        assert Tally.add("a")? == 1
+        assert Tally.add("a")? == 2
+        let why = try { let _ = Tally.add("")?; "" } catch { Refused { why } => why }
+        assert why == "a name is needed"
+    }
+}
+
+// Work that comes while the program runs: a queue, and a supervisor that owns every task it starts.
+pub shareable service Jobs {
+    fn give(name: str);
+    /// Waits for a job. False: closed and empty.
+    fn waiting() -> bool;
+    /// The job `waiting` saw. Only the task that will do it calls this.
+    fn take() -> Option<str>;
+    fn close();
+}
+
+pub layer Jobs.Queue: Jobs {
+    let line: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer drop_line(move line)
+    let bell: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer drop_line(move bell)
+    fn give(name: str) { let _ = line.send(name.clone()); let _ = bell.send("") }
+    fn waiting() -> bool { try { let _ = bell.recv()?; true } catch { _ => false } }
+    fn take() -> Option<str> { line.try_recv().ok() }
+    fn close() { bell.close() }
+}
+
+fn drop_line(move line: std.sync.Channel<str>) { let _ = std.sync.Channel.into_vec(move line) }
+
+fn work() needs { Jobs, Tally } {
+    if Jobs.take() is .Some(name) { let _ = try Tally.add(name) }
+}
+
+fn supervise() needs { Jobs, Tally, std.tasks.Tasks } {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while Jobs.waiting() { running.push_linear(fork { work() }) }
+        running.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+}
+
+test "a supervisor runs what it is given and ends with all of it done" {
+    provide { std.tasks.PoolTasks, Tally.Kept, Jobs.Queue } {
+        scope {
+            let running = fork { supervise() }
+            for _ in 0..40 { Jobs.give("job") }
+            Jobs.close()
+            std.tasks.Task.join_ok(move running)
+        }
+        assert Tally.count("job") == 40
+    }
+}
+
+// Trying again: a loop with a wait that doubles, on the clock so a test doesn't wait.
+fn add_with_retry(name: str, times: u64) -> u64 needs { Tally, std.sys.Clock } fails { Refused } {
+    loop (tried: u64 = 1, wait_ms: i64 = 200) {
+        let refused = try { return Tally.add(name)? } catch { error => error }
+        if tried == times { fail refused }
+        std.sys.Clock.sleep(std.time.millis(wait_ms))
+        continue(tried + 1, wait_ms * 2)
+    }
+}
+
+test "a retry ends with the last error" {
+    provide { std.sys.Clock.Fixed, Tally.Kept } {
+        assert add_with_retry("b", 3)? == 1
+        let why = try { let _ = add_with_retry("", 3)?; "" } catch { Refused { why } => why }
+        assert why == "a name is needed"
+    }
+}

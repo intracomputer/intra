@@ -1,0 +1,294 @@
+/// Adding an account, and signing in to one from the app, one at a time. It runs the CLI's own `auth login`, whose page ends it by itself.
+namespace claude
+
+/// The CLI has its page ready within a second.
+priv const OPENS_NS: u64 = 30000000000
+priv const LASTS_NS: u64 = 300000000000
+priv const LOGOUT_NS: u64 = 30000000000
+/// How often a wait here looks again; nothing waits like this but while a sign-in is under way.
+priv const LOOKS_NS: u64 = 50000000
+priv const ANOTHER: str = "Another sign-in is under way. Finish or cancel it first."
+priv const UNFINISHED: str = "Claude Code could not finish sign-in. Start sign-in again."
+priv const NO_PAGE: str = "Claude Code did not open its sign-in page. Start sign-in again."
+/// Stands in for the browser and keeps the link the CLI opens: the one it prints ends on a code to carry over, this one comes back by itself. As T3 Code's `ClaudeAuth.ts`.
+priv const BROWSER: str = "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$0.part\" && mv \"$0.part\" \"$0.url\"\n"
+
+enum Step {
+    Idle,
+    Starting,
+    /// The page to sign in on. Told to who asks for it, never listed.
+    Waiting { url: str },
+    Checking,
+    Failed { why: str },
+}
+
+struct Now {
+    /// Counts the sign-ins, so that who waits for one knows its own.
+    number: u64 = 0,
+    step: Step,
+    /// The provider being signed in to.
+    provider: Option<str> = .None,
+    running: bool = false,
+    left: bool = false,
+    waiting: Option<Home> = .None,
+    stopped: bool = false,
+}
+
+shareable service SignIn {
+    priv fn now() -> Now;
+    /// Takes the one place there is; none when it is taken.
+    priv fn enter(home: Home) -> Option<u64>;
+    priv fn step(step: Step);
+    /// Asks the one under way to end, and forgets how the last one went.
+    priv fn leave();
+    priv fn end(why: Option<str>);
+    /// The next one to run; none once the program stops.
+    priv fn next() -> Option<Home>;
+    priv fn close();
+}
+
+layer SignIn.One: SignIn {
+    let state: std.sync.Shared<std.sync.Mutex<Now>> = std.sync.Shared.new_mutex(Now { step: .Idle })
+    defer drop_now(move state)
+    let bell: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    fn now() -> Now { state.with_mutex { mut now => now.clone() } }
+    fn enter(home: Home) -> Option<u64> {
+        let taken = state.with_mutex { mut now => {
+            if now.running || now.stopped { Option<u64>.None } else {
+                now = Now { number: now.number + 1, step: .Starting, provider: .Some(home.id.clone()), running: true, waiting: .Some(home.clone()) }
+                .Some(now.number)
+            }
+        } }
+        if taken.is_some() { let _ = bell.send(1) }
+        taken
+    }
+    fn step(step: Step) { state.with_mutex { mut now => now.step = step.clone() } }
+    fn leave() { state.with_mutex { mut now => if now.running { now.left = true } else { now.step = .Idle; now.provider = .None } } }
+    fn end(why: Option<str>) {
+        state.with_mutex { mut now => {
+            now.running = false
+            now.step = if now.left { .Idle } else if why is .Some(words) { .Failed { why: words.clone() } } else { .Idle }
+            if now.left { now.provider = .None }
+        } }
+    }
+    fn next() -> Option<Home> {
+        let _ = try { bell.recv()? } catch { _ => return .None }
+        state.with_mutex { mut now => { let home = now.waiting.clone(); now.waiting = .None; home } }
+    }
+    fn close() {
+        state.with_mutex { mut now => { now.stopped = true; now.left = true } }
+        bell.close()
+    }
+}
+
+fn drop_now(move state: std.sync.Shared<std.sync.Mutex<Now>>) { std.sync.Shared.release_mutex(move state) }
+
+/// As the list tells it: nothing when no sign-in is under way and the last one went well.
+fn sign_in_json(now: Now) -> Option<str> {
+    let o = Obj {}
+    match now.step {
+        .Idle => return .None,
+        .Starting => o.text("step", "starting"),
+        .Waiting { .. } => o.text("step", "waiting"),
+        .Checking => o.text("step", "checking"),
+        .Failed { why } => { o.text("step", "failed"); o.text("message", why) },
+    }
+    if now.provider is .Some(id) { o.text("provider", id) }
+    .Some(o.done())
+}
+
+/// Starts one and answers its page. Asked again while it waits, the same page.
+fn start_sign_in(id: str) -> str needs { Account, SignIn, contracts.Environment, contracts.Folders, contracts.ProviderNews, std.sys.Clock, std.sys.Fs } fails { contracts.ProviderError } {
+    let now = SignIn.now()
+    if now.running {
+        if now.provider == Option<str>.Some(id.clone()) && now.step is .Waiting { url } { return url.clone() }
+        fail no(ANOTHER)
+    }
+    if cli_path().is_none() { fail no("Claude Code isn't installed.") }
+    let .Some(number) = SignIn.enter(home_of(id)?) else { fail no(ANOTHER) }
+    contracts.ProviderNews.changed()
+    loop {
+        let now = SignIn.now()
+        if now.number != number { fail no("Sign-in was cancelled.") }
+        match now.step {
+            .Waiting { url } => return url.clone(),
+            .Failed { why } => fail no(why),
+            .Idle => fail no("Sign-in was cancelled."),
+            _ => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+}
+
+/// Returns once the CLI is gone.
+fn cancel_sign_in() needs { SignIn, contracts.ProviderNews, std.sys.Clock } {
+    let number = SignIn.now().number
+    SignIn.leave()
+    loop {
+        let now = SignIn.now()
+        if !now.running || now.number != number { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    contracts.ProviderNews.changed()
+}
+
+/// Runs each sign-in that is asked for, to its end.
+fn keep_signing_in() needs { Account, SignIn, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    while SignIn.next() is .Some(home) {
+        let why: Option<str> = try { authenticate(home)?; SignIn.step(.Checking); contracts.ProviderNews.changed(); joined(home)?; .None } catch { error => .Some(error.reason.clone()) }
+        SignIn.end(why)
+        contracts.ProviderNews.changed()
+    }
+}
+
+/// Runs the CLI's sign-in to its end.
+fn authenticate(home: Home) needs { SignIn, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { contracts.ProviderError } {
+    let folder = std.path.join(contracts.Folders.data(), "claude-sign-in")
+    // What one cut off by a crash left goes first.
+    let _ = try std.sys.Fs.remove_tree(folder)
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let browser = std.path.join(folder, "browser")
+    try {
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(browser), .CreateNew, 0o700)?
+        let written = try std.sys.Fs.write_all(file, std.bytes.of_str(BROWSER))
+        std.sys.Fs.close(move file)?
+        written?
+    } catch { _ => fail no("Could not start Claude Code sign-in.") }
+    let child = try { intra.Processes.start(cli_run(home, ["auth", "login", "--claudeai"], home_or(.None), ["BROWSER=$browser"]))? } catch { _ => fail no("Could not start Claude Code sign-in.") }
+    let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+    let why = attended(child.pid, child.io, mail, "$browser.url")
+    // It said its last word a moment before it is over.
+    let tries: u64 = 0
+    while why.is_none() && tries < 60 && !intra.Processes.ended(child) { tries += 1; std.sys.Clock.sleep(std.time.millis(50)) }
+    let code = intra.Processes.reap(move child)
+    std.sync.Channel.close_drain(move mail) { move left => drop_mail(move left) }
+    if why is .Some(words) { fail no(words) }
+    if code != 0 { fail no(UNFINISHED) }
+}
+
+fn attended(pid: i32, io: std.os.Fd, mail: std.sync.Channel<Mail>, link: str) -> Option<str> needs { SignIn, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let why: Option<str> = .None
+    scope {
+        let reader = fork { read_lines(io, 1, mail) }
+        why = watched(mail, link)
+        if why.is_some() { let _ = intra.Processes.signal(pid, SIGKILL) }
+        std.tasks.Task.join_ok(move reader)
+    }
+    why
+}
+
+/// Hands on the page the CLI opened, once it is in the file `link`; why it did not end by itself.
+fn watched(mail: std.sync.Channel<Mail>, link: str) -> Option<str> needs { SignIn, contracts.ProviderNews, std.sys.Clock, std.sys.Fs } {
+    let began = std.sys.Clock.now()
+    let shown = false
+    loop {
+        if SignIn.now().left { return .Some("Sign-in was cancelled.") }
+        if !shown && sign_in_url(std.sys.Fs.read_text(link) ?? "") is .Some(url) {
+            shown = true
+            SignIn.step(.Waiting { url })
+            contracts.ProviderNews.changed()
+        }
+        let gone = std.sys.Clock.now() - began
+        if !shown && gone >= OPENS_NS { return .Some(NO_PAGE.clone()) }
+        if gone >= LASTS_NS { return .Some("Sign-in expired. Start again.") }
+        match move mail.recv_timeout(LOOKS_NS) {
+            .Ok(one) => match move one {
+                .Gone { .. } => return if shown { .None } else { .Some(NO_PAGE.clone()) },
+                other => drop_mail(move other),
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+/// A sign-in page of Claude's that comes back to this Mac by itself; any other link is none.
+fn sign_in_url(word: str) -> Option<str> {
+    let url = word.trim().clone()
+    if url.len() > 16384 || has_space(url) || !url.starts_with("https://") { return .None }
+    let end: u64 = 8
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let host = url[8..end].clone()
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        // A user, a port or an escape is nothing the CLI's link has.
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') { return .None }
+    }
+    if !url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A") && !url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A") { return .None }
+    for known in ["claude.ai", "claude.com", "anthropic.com"] { if host == known || host.ends_with(".$known") { return .Some(url) } }
+    .None
+}
+
+fn has_space(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) <= ' ' { return true } }
+    false
+}
+
+/// A folder of its own for one more account, for nobody else to read.
+fn new_home() -> Home needs { contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    let folder = "${made_in()}/${new_uuid()}"
+    try {
+        std.sys.Fs.make_dir_all(made_in())?
+        std.sys.Fs.create_dir_mode(folder, 448)?
+    } catch { _ => fail no("Could not make room for the account.") }
+    home_in(folder, "")
+}
+
+/// Removes the folder made for an account.
+fn discard(home: Home) -> bool needs { contracts.Folders, std.sys.Fs } {
+    let name = home.folder[(home.folder.len() - 36)..home.folder.len()]
+    if home.folder != "${made_in()}/$name" || name.contains("/") { return false }
+    if !(std.sys.Fs.exists(home.folder) ?? false) { return true }
+    try { std.sys.Fs.remove_tree(home.folder)?; true } catch { _ => false }
+}
+
+fn sign_out(home: Home) needs { contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { contracts.ProviderError } {
+    let ran = written(cli_run(home, ["auth", "logout"], home_or(.None), ["BROWSER=true"]), "", LOGOUT_NS) catch { _ => fail no("Could not sign out of Claude Code.") }
+    if ran.code != 0 { fail no("Could not sign out of Claude Code.") }
+}
+
+/// The CLI ended well: serves the account it is signed in to now.
+fn joined(home: Home) needs { Account, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { contracts.ProviderError } {
+    let login = ask_status(home)
+    if login.signed_in != Option<bool>.Some(true) { fail no(UNFINISHED) }
+    Account.keep_login(home.folder, login)
+    save_accounts()?
+}
+
+/// One more account, listed from now on: signing in to it is asked for after.
+fn add_account(look: contracts.ProviderLook, folder: Option<str>) -> str needs { Account, contracts.Environment, contracts.Folders, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    // What the last run kept is read before anything is added to it.
+    let known = accounts()
+    let theirs: Option<str> = if folder is .Some(said) { .Some(contracts.config_folder(said)?) } else { .None }
+    if theirs is .Some(at) {
+        if at.starts_with("${made_in()}/") || shown(known).any({ one => one.folder == at }) { fail no(contracts.TAKEN_FOLDER) }
+        Account.bring_back(at)
+    }
+    let home = if theirs is .Some(at) { home_in(at, known.first) } else { new_home()? }
+    Account.add_home(home)
+    Account.keep_seen(home.folder)
+    Account.keep_look(home.folder, look)
+    // Theirs may be signed in already: the CLI is asked.
+    if home.made { Account.keep_login(home.folder, Login { signed_in: .Some(false), at: std.sys.Clock.now() }) }
+    save_accounts()?
+    contracts.ProviderNews.changed()
+    home.id.clone()
+}
+
+/// Removes an account. One made here is signed out and its folder deleted; the person's own folder and
+/// its sign-in are not touched. Its chats keep it as theirs.
+fn take_out(id: str) needs { Account, SignIn, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { contracts.ProviderError } {
+    if SignIn.now().running { fail no("A sign-in is under way. Finish or cancel it first.") }
+    let home = home_of(id)?
+    let known = Account.known()
+    let others = shown(known).find_index({ other => other.id != home.id && is_signed_in(known, other) }).is_some()
+    if home.folder == own_folder() && !others { fail no("This is the only account signed in. Add another one first.") }
+    if home.made {
+        if login_of(known, home).signed_in != Option<bool>.Some(false) && cli_path().is_some() { sign_out(home)? }
+        Account.keep_login(home.folder, Login { signed_in: .Some(false), at: std.sys.Clock.now() })
+        if !discard(home) { fail no("Could not delete the account's folder.") }
+    }
+    Account.remove(home.folder)
+    save_accounts()?
+    contracts.ProviderNews.changed()
+}

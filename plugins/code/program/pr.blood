@@ -1,0 +1,186 @@
+/// A pull request is a thread: it works in a worktree on the request's own branch, and Code keeps
+/// which request it is under pr/<threadId>, where the House follows it.
+namespace program
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PrRecord { thread_id: str, number: i64, title: str, author: str, head: str, base: str, repo: str, cwd: str, worktree: str }
+
+@derive(std.Json)
+struct PrShown {
+    @std.Json(flatten: true)
+    record: PrRecord,
+    action: str,
+}
+
+@derive(std.Json)
+struct Prs { prs: Vec<Pull> }
+
+@derive(std.Json)
+struct PrAnswer { pr: PrShown }
+
+@derive(std.Json)
+struct PrOpened { thread: Thread, pr: PrShown }
+
+@derive(std.Json)
+struct Comments { comments: Vec<Comment> }
+
+@derive(std.Json)
+struct Commented { comment: Comment }
+
+@derive(std.Json)
+struct Repository { cwd: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PrNamed { thread_id: Option<str>, cwd: Option<str> }
+
+@derive(std.Json)
+struct RecordHeld { value: Option<PrRecord> }
+
+@derive(std.Json)
+struct RecordKept { key: str, value: PrRecord }
+
+@derive(std.Json)
+struct RecordList { entries: Vec<RecordHeld> = [] }
+
+fn record_of(call: intra.Call) -> PrRecord needs { intra.Hub } fails { intra.Refusal } {
+    let named = intra.input<PrNamed>(call)?
+    if said(named.thread_id).is_some() {
+        let id = given(named.thread_id)
+        let held = ask<Key, RecordHeld>("data.get", Key { key: "pr/$id" })?
+        let .Some(record) = held.value else { fail intra.bad_input("threadId: $id is not a pull request thread") }
+        return record.clone()
+    }
+    let cwd = given(named.cwd)
+    if cwd.is_empty() { fail intra.bad_input("threadId (or cwd, the PR thread's worktree): not empty") }
+    for held in ask<Prefix, RecordList>("data.list", Prefix { prefix: "pr/" })?.entries {
+        if held.value is .Some(record) { if record.worktree == cwd { return record.clone() } }
+    }
+    fail intra.bad_input("cwd: $cwd is not a pull request thread's worktree")
+}
+
+@derive(std.Json)
+struct GitStatus { branch: Option<str>, ahead: Option<i64>, changes: Option<i64>, files: Vec<GitFile> = [] }
+
+@derive(std.Json)
+struct GitFile { path: str }
+
+/// The one action the header offers: push while the worktree differs from the request's head at
+/// origin, else approve, then approved.
+fn shown_pr(record: PrRecord) -> PrShown needs { intra.Hub, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let pull = pull_of(record.cwd, record.number)?
+    let status = ask<Folder, GitStatus>("git.status", Folder { cwd: record.worktree.clone() })?
+    let differs = (status.changes ?? 0) > 0 || (status.ahead ?? 0) > 0
+    PrShown { record: record.clone(), action: if differs { "push" } else if pull.approved { "approved" } else { "approve" } }
+}
+
+fn prs(call: intra.Call) -> str needs { intra.Hub, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let input = intra.input<Repository>(call)?
+    std.json.encode(Prs { prs: pulls_of(cwd_of(input.cwd)?)? })
+}
+
+fn pr_get(call: intra.Call) -> str needs { intra.Hub, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    std.json.encode(PrAnswer { pr: shown_pr(record_of(call)?)? })
+}
+
+fn safe_ref(name: str, field: str) -> str fails { intra.Refusal } {
+    let good = !name.is_empty() && !name.starts_with("-")
+    for at in 0..name.len() {
+        let c = name.byte(at)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter && c != '.' && c != '_' && c != '/' && c != '-' { good = false }
+    }
+    if !good { fail intra.bad_input("$field: not a branch name Code takes") }
+    name.clone()
+}
+
+@derive(std.Json)
+struct Compared { cwd: str, base: str }
+
+@derive(std.Json)
+struct Changed {
+    kept: bool = true,
+    @std.Json(raw: true)
+    files: str = "[]",
+}
+
+/// What the request changes, its worktree's own edits among it, against where it left its base: the
+/// shape threads.diff answers.
+fn pr_diff(call: intra.Call) -> str needs { intra.Hub } fails { intra.Refusal } {
+    let record = record_of(call)?
+    std.json.encode(ask<Compared, Changed>("git.compare", Compared { cwd: record.worktree.clone(), base: safe_ref(record.base, "base")? })?)
+}
+
+fn pr_comments(call: intra.Call) -> str needs { intra.Hub, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let record = record_of(call)?
+    std.json.encode(Comments { comments: comments_of(record.cwd, record.number)? })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CommentInput {
+    body: Option<str>,
+    path: Option<str>,
+    line: Option<f64>,
+    @std.Json(raw: true)
+    reply_to: str = "null",
+    author: Option<str>,
+}
+
+@derive(std.Json)
+struct HeadOf { cwd: str, branch: str }
+
+fn pr_comment(call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let record = record_of(call)?
+    let input = intra.input<CommentInput>(call)?
+    let draft = Draft { body: need(input.body, "body")?, author: "you", reply_to: .None, path: "", line: 0, commit: "" }
+    if (given(input.author)) != "" { draft.author = given(input.author) }
+    let parent = plain(input.reply_to)
+    if parent.is_empty() {
+        let missing = "path and line (a line of the PR head), or replyTo: one is needed"
+        let .Some(path) = input.path else { fail intra.bad_input(missing) }
+        let .Some(line) = whole(input.line) else { fail intra.bad_input(missing) }
+        let head = ask<HeadOf, Remote>("git.remote", HeadOf { cwd: record.worktree.clone(), branch: record.head.clone() })?
+        let .Some(commit) = head.oid else { fail intra.bad_input("the pull request's branch has not been fetched") }
+        draft.path = path.clone()
+        draft.line = line
+        draft.commit = commit.clone()
+    } else {
+        draft.reply_to = .Some(parent)
+    }
+    std.json.encode(Commented { comment: add_comment(record.cwd, record.number, draft)? })
+}
+
+@derive(std.Json)
+struct Action { action: Option<str> }
+
+@derive(std.Json)
+struct StageAll { cwd: str, all: bool = true }
+
+@derive(std.Json)
+struct CommitAs { cwd: str, message: str }
+
+@derive(std.Json)
+struct PushTo { cwd: str, to: str }
+
+/// The worktree's edits become one commit on the request's own branch at origin.
+fn push_fix(record: PrRecord) needs { intra.Hub } fails { intra.Refusal } {
+    let head = safe_ref(record.head, "head")?
+    let cwd = record.worktree
+    if (ask<Folder, GitStatus>("git.status", Folder { cwd: cwd.clone() })?.changes ?? 0) > 0 {
+        let _ = intra.Hub.call("git.stage", std.json.encode(StageAll { cwd: cwd.clone() }))?
+        let _ = intra.Hub.call("git.commit", std.json.encode(CommitAs { cwd: cwd.clone(), message: "Address review comments on PR #${record.number}" }))?
+    }
+    let _ = intra.Hub.call("git.push", std.json.encode(PushTo { cwd: cwd.clone(), to: head }))?
+}
+
+fn pr_act(call: intra.Call) -> str needs { intra.Hub, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let record = record_of(call)?
+    match given(intra.input<Action>(call)?.action) {
+        "push" => push_fix(record)?,
+        "approve" => approve(record.cwd, record.number)?,
+        _ => fail intra.bad_input("action: push or approve"),
+    }
+    std.json.encode(PrAnswer { pr: shown_pr(record)? })
+}

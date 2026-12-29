@@ -1,0 +1,145 @@
+/// code.changes: a thread's list brought up to date: every checkout it wrote in and every pull request from them,
+/// whatever the repository. The list is the record under links/, so the House follows it as it fills.
+namespace program
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ChangesInput { thread_id: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PlacesAsked { thread_id: str, @std.Json(omit_empty: true) after: Option<str>, @std.Json(omit_empty: true) cwd: Option<str> }
+
+@derive(std.Json)
+struct WrotePlace { path: str, first: str, last: str }
+
+@derive(std.Json)
+struct WrotePlaces { own: str, places: Vec<WrotePlace>, urls: Vec<str>, after: str, cwd: str }
+
+@derive(std.Json)
+struct Standing { root: str, main: str, branch: Option<str>, base: Option<str>, url: Option<str>, added: u64, removed: u64, commits: u64, since: u64 }
+
+@derive(std.Json)
+struct StandingAnswer { standing: Option<Standing> }
+
+const DRAWN: str = "state mergedAt closedAt createdAt headRepository { nameWithOwner } number url title isDraft headRefName baseRefName additions deletions last: commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
+
+/// A folder that is gone, or that git can't read now, stands nowhere.
+fn standing_at(path: str) -> Option<Standing> needs { intra.Hub } {
+    let answer = ask<Folder, StandingAnswer>("git.standing", Folder { cwd: path.clone() }) catch { intra.Refusal { .. } => return .None }
+    answer.standing.clone()
+}
+
+fn Standing.on_default(now: Standing) -> bool { now.branch.is_none() || now.branch == now.base }
+
+/// Whether the branch it is on was already there when the thread last wrote: else that is another's work.
+fn Standing.was_there(now: Standing, wrote: str) -> bool { stamp(now.since * 1000) <= wrote }
+
+fn Standing.link(now: Standing, path: str, at: str) -> WorktreeLink {
+    WorktreeLink {
+        path: path.clone(), branch: given(now.branch), at: at.clone(), repo: std.path.file_name(now.main) ?? "",
+        repository: repository_in(given(now.url)) ?? "", added: now.added, removed: now.removed,
+        base: given(now.base), commits: now.commits, linked: now.root != now.main,
+    }
+}
+
+/// How the checkouts of the list stand now, with those the thread wrote in since.
+fn checkouts(links: Links, wrote: WrotePlaces) -> Vec<WorktreeLink> needs { intra.Hub } {
+    let all: Vec<WorktreeLink> = []
+    for one in links.worktrees {
+        let last = one.at.clone()
+        for place in wrote.places { if place.path == one.path { last = place.last.clone() } }
+        let now = standing_at(one.path)
+        if now is .Some(there) && (there.root != there.main || given(there.branch) == one.branch || there.was_there(last)) {
+            all.push(there.link(one.path, one.at))
+        } else {
+            let left = one.clone()
+            left.gone = true
+            all.push(left)
+        }
+    }
+    for place in wrote.places {
+        if links.worktrees.any({ one => one.path == place.path }) { continue }
+        let .Some(there) = standing_at(place.path) else { continue }
+        let holds = there.root != there.main || !there.on_default() || there.added + there.removed > 0
+        if holds && there.was_there(place.last) { all.push(there.link(place.path, place.first)) }
+    }
+    all
+}
+
+/// The pull requests to ask GitHub about: those not known to be over, those the thread made, and its branches' own.
+fn wanted(links: Links, trees: Vec<WorktreeLink>, urls: Vec<str>) -> Vec<ChatPull> needs { intra.Hub } {
+    let all: Vec<ChatPull> = []
+    for one in links.prs {
+        if one.number > 0 && !one.repository.is_empty() && one.state != "merged" && one.state != "closed" { all.push(ChatPull { chat: "", repository: one.repository.clone(), number: .Some(one.number.to_u64()), branch: "", linked: one.at.clone() }) }
+    }
+    for url in urls {
+        if repository_in(url) is .Some(repository) && number_in(url) is .Some(n) && !links.prs.any({ one => one.is(repository, n.to_i64()) }) { all.push(ChatPull { chat: "", repository, number: .Some(n), branch: "", linked: "" }) }
+    }
+    for tree in trees {
+        if tree.gone || tree.repository.is_empty() || tree.branch.is_empty() { continue }
+        if links.prs.any({ one => one.state == "open" && one.repository == tree.repository && given(one.head) == tree.branch }) { continue }
+        all.push(ChatPull { chat: "", repository: tree.repository.clone(), number: .None, branch: tree.branch.clone(), linked: tree.at.clone() })
+    }
+    if all.len() > MOST_WATCHED { all.slice(0, MOST_WATCHED) } else { all }
+}
+
+fn later(a: str, b: str) -> str { if a > b { a.clone() } else { b.clone() } }
+
+fn checks_in(end: GhEnd) -> str {
+    let .Some(list) = end.last else { return "" }
+    for node in list.nodes { if node is .Some(one) && one.commit.status_check_rollup is .Some(rollup) { return match rollup.state { "SUCCESS" => "success", "FAILURE" | "ERROR" => "failure", _ => "pending" } } }
+    ""
+}
+
+/// What GitHub said of one, as it is listed. None: a branch's one that was over before the thread came to the branch.
+fn ChatPull.link(one: ChatPull, end: GhEnd) -> Option<PullLink> {
+    let over = given(end.closed_at)
+    if one.number is .None && !over.is_empty() && over <= one.linked { return .None }
+    let .Some(number) = end.number else { return .None }
+    .Some(PullLink {
+        number, title: end.title.clone(), head: end.head_ref_name.clone(), base: end.base_ref_name.clone(), worktree: .None,
+        // Read late, it may be merged by now: it joined when it was made.
+        at: later(given(end.created_at), one.linked), repository: one.repository.clone(), url: end.url.clone(), state: std.text.lower(end.state),
+        draft: end.is_draft ?? false, checks: checks_in(end), added: end.additions ?? 0, removed: end.deletions ?? 0,
+    })
+}
+
+/// With GitHub out of reach, or no account, the list keeps what it knew.
+fn asked_of_github(pulls: Vec<ChatPull>, home: str) -> Vec<PullLink> needs { std.sys.Process } {
+    if pulls.is_empty() { return [] }
+    let parts: Vec<str> = []
+    for at in 0..pulls.len() { parts.push(pulls[at].query(at, DRAWN)) }
+    let ran = gh_graph(home, "query { ${std.text.join(parts, " ")} }") catch { intra.Refusal { .. } => return [] }
+    let .Ok(answer) = ran else { return [] }
+    let all: Vec<PullLink> = []
+    for at in 0..pulls.len() { if pulls[at].end_in(node_in(answer, "pr$at")) is .Some(end) && pulls[at].link(end) is .Some(link) { all.push(link.clone()) } }
+    all
+}
+
+fn changes(call: intra.Call, home: str) -> str needs { intra.Hub, std.sys.Process } fails { intra.Refusal } {
+    std.json.encode(Linked { links: brought_up(need(intra.input<ChangesInput>(call)?.thread_id, "threadId")?, home)? })
+}
+
+fn brought_up(id: str, home: str) -> Links needs { intra.Hub, std.sys.Process } fails { intra.Refusal } {
+    let before = links_of(id)?
+    let after: Option<str> = .None
+    let cwd: Option<str> = .None
+    if before.read is .Some(read) {
+        after = .Some(read.after.clone())
+        cwd = .Some(read.cwd.clone())
+    }
+    let wrote = ask<PlacesAsked, WrotePlaces>("threads.places", PlacesAsked { thread_id: id.clone(), after, cwd })?
+    before.name_repositories(wrote.own)
+    let trees = checkouts(before, wrote)
+    let pulls = asked_of_github(wanted(before, trees, wrote.urls), home)
+    // Read again: a link may have been made while git and GitHub were asked.
+    let links = links_of(id)?
+    let was = std.json.encode(links)
+    links.name_repositories(wrote.own)
+    for one in trees { links.put_worktree(one) }
+    for one in pulls { links.put_pull(one) }
+    links.read = .Some(ReadTo { after: wrote.after.clone(), cwd: wrote.cwd.clone() })
+    if std.json.encode(links) != was { keep_links(links)? }
+    links
+}

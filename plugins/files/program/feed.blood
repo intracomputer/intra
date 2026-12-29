@@ -1,0 +1,134 @@
+/// One folder that is watched or searched, and what its readers are told: numbered frames in order. A
+/// reader that falls behind is told to look again instead of being handed part of what happened.
+namespace program
+
+const UNREAD: u64 = 64
+
+priv linear struct Reader { id: u64, frames: std.sync.Sink<str>, behind: bool }
+
+priv linear struct Readers { sequence: u64, last_id: u64, all: Vec<Reader> }
+
+/// A handle: every holder shares one folder.
+pub linear struct Folder {
+    pub root: str,
+    /// Home is not: it is told to look again now and then.
+    pub watched: bool,
+    /// Set once nothing that happens can be missed.
+    pub open: std.sync.Shared<std.sync.WaitFlag>,
+    readers: std.sync.Shared<Mutex<Readers>>,
+    /// Told after every frame.
+    news: intra.News,
+    /// The one it has, if it was searched.
+    pub index: std.sync.Shared<Mutex<Vec<Index>>>,
+}
+
+pub fn Folder.new(root: str, watched: bool) -> Folder {
+    Folder {
+        root: root.clone(),
+        watched,
+        open: std.sync.Shared.new(std.sync.WaitFlag.new()),
+        readers: std.sync.Shared.new_mutex(Readers { sequence: 0, last_id: 0, all: Vec.new_linear() }),
+        news: intra.News.new(),
+        index: std.sync.Shared.new_mutex(Vec.new_linear()),
+    }
+}
+
+pub fn Folder.share(folder: Folder) -> Folder {
+    Folder { root: folder.root.clone(), watched: folder.watched, open: folder.open.share(), readers: folder.readers.share(), news: folder.news.share(), index: folder.index.share() }
+}
+
+pub fn Folder.drop(move folder: Folder) {
+    let Folder { open, readers, news, index, .. } = move folder
+    open.release()
+    intra.News.release(move news)
+    readers.release_mutex_with { move readers =>
+        let Readers { all, .. } = move readers
+        all.drain_with { move reader => close_reader(move reader) }
+    }
+    index.release_mutex_with { move has => has.drain_with { move one => one.drop() } }
+}
+
+pub fn Folder.is_open(folder: Folder) -> bool { folder.open.with { open => open.is_set() } }
+
+pub fn Folder.opened(folder: Folder) { folder.open.with { open => open.notify_all() } }
+
+pub fn Folder.wait_open(folder: Folder, limit_ns: u64) { let _ = folder.open.with { open => open.wait_timeout(limit_ns) } }
+
+priv fn close_reader(move reader: Reader) {
+    let Reader { frames, .. } = move reader
+    frames.release()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Frame { pub sequence: u64, pub resync_required: bool, pub changes: Vec<Change> }
+
+/// "Look at the whole folder now".
+pub fn look_now(sequence: u64) -> str { std.json.encode(Frame { sequence, resync_required: true, changes: [] }) }
+
+pub fn Folder.publish(folder: Folder, look_again: bool, changes: Vec<Change>) {
+    folder.readers.with_mutex { mut readers =>
+        readers.sequence += 1
+        let text = std.json.encode(Frame { sequence: readers.sequence, resync_required: look_again, changes: changes.clone() })
+        for at in 0..readers.all.len_linear() {
+            if tell(readers.all.view_linear(), at, text) { continue }
+            mark_behind(mut readers.all, at)
+        }
+    }
+    folder.news.tell()
+}
+
+priv fn tell(readers: [Reader], at: u64, text: str) -> bool { readers[at].frames.try_send(text.clone()) is .Ok(_) }
+
+priv fn mark_behind(mut readers: Vec<Reader>, at: u64) { readers[at].behind = true }
+
+/// A new reader: its id, and the number of the last frame it was too late for.
+pub fn Folder.join(folder: Folder, frames: std.sync.Channel<str>) -> (u64, u64) {
+    folder.readers.with_mutex { mut readers =>
+        readers.last_id += 1
+        readers.all.push_linear(Reader { id: readers.last_id, frames: frames.sink(), behind: false })
+        (readers.last_id, readers.sequence)
+    }
+}
+
+pub fn Folder.leave(folder: Folder, id: u64) {
+    folder.readers.with_mutex { mut readers =>
+        for at in 0..readers.all.len_linear() {
+            if readers.all[at].id != id { continue }
+            let reader = readers.all.swap_remove(at) catch { _ => return }
+            close_reader(move reader)
+            return
+        }
+    }
+}
+
+/// The last frame's number, when frames were lost on this reader; asking makes good for it.
+pub fn Folder.missed(folder: Folder, id: u64) -> Option<u64> {
+    folder.readers.with_mutex { mut readers =>
+        for at in 0..readers.all.len_linear() {
+            if readers.all[at].id != id || !readers.all[at].behind { continue }
+            readers.all[at].behind = false
+            return .Some(readers.sequence)
+        }
+        .None
+    }
+}
+
+/// files.watch: a first frame that says "look now", then every batch of changes in order, until the
+/// caller leaves.
+pub fn Folder.stream(folder: Folder, mut out: intra.Stream) needs { std.sys.Net, std.sys.Poll } {
+    let frames: std.sync.Channel<str> = std.sync.Channel.new(UNREAD)
+    let (id, sequence) = folder.join(frames)
+    let there = out.tell("snapshot", look_now(sequence))
+    while there {
+        let seen = folder.news.count()
+        if folder.missed(id) is .Some(last) {
+            while frames.try_recv().ok() is .Some(_) {}
+            there = out.tell("files.changed", look_now(last))
+        }
+        while there && frames.try_recv().ok() is .Some(text) { there = out.tell("files.changed", text) }
+        there = there && folder.news.wait_for(seen, out.listener())
+    }
+    folder.leave(id)
+    frames.release()
+}

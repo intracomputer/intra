@@ -1,0 +1,93 @@
+/// Opening a pull request: its branches are fetched and a thread starts in a worktree of its own, so
+/// nothing in the person's checkout moves.
+namespace program
+
+@derive(std.Json)
+struct OpenInput { cwd: Option<str>, number: Option<f64>, provider: Option<str>, model: Option<str> }
+
+@derive(std.Json)
+struct Fetched { cwd: str, branches: Vec<str> }
+
+@derive(std.Json)
+struct Branch { name: Option<str>, remote: Option<bool> }
+
+@derive(std.Json)
+struct Branches { branches: Vec<Branch> = [] }
+
+fn number_of(number: Option<f64>) -> i64 fails { intra.Refusal } {
+    let .Some(given) = whole(number) else { fail intra.bad_input("number: a pull request number") }
+    if given < 1 { fail intra.bad_input("number: a pull request number") }
+    given
+}
+
+/// `pr/7`, or the first of `pr/7-2`, `pr/7-3` the checkout doesn't have.
+fn free_branch(cwd: str, number: i64) -> str needs { intra.Hub } fails { intra.Refusal } {
+    let taken: Vec<str> = []
+    for one in ask<Folder, Branches>("git.branches", Folder { cwd: cwd.clone() })?.branches {
+        if !(one.remote ?? false) { taken.push(given(one.name)) }
+    }
+    let name = "pr/$number"
+    let next: u64 = 2
+    while taken.contains(name) {
+        name = "pr/$number-$next"
+        next += 1
+    }
+    name
+}
+
+/// What the thread's agent is told of the request.
+fn context_of(pull: Pull, comments: Vec<Comment>) -> str {
+    let author = if pull.author.is_empty() { "someone" } else { pull.author.clone() }
+    let head = given(pull.head)
+    let base = given(pull.base)
+    let parts: Vec<str> = [
+        "This thread is pull request #${pull.number} \"${pull.title}\" by $author ($head into $base).",
+        "Its branch is checked out in your folder, a worktree: the person's own checkout is not touched.",
+    ]
+    if !pull.body.is_empty() { parts.push("Description:\n${pull.body}") }
+    if comments.is_empty() { parts.push("No review comments yet.") } else {
+        let lines: Vec<str> = ["Review comments:"]
+        for one in comments {
+            let path = one.path ?? "null"
+            let line = if one.line is .Some(at) { "$at" } else { "null" }
+            lines.push("- ${one.id} $path:$line ${one.author}: ${one.body}")
+        }
+        parts.push(std.text.join(lines, "\n"))
+    }
+    parts.push("Read review comments with the code_pr-comments tool and answer one with code_pr-comment (cwd: your folder, replyTo its id). Fix code here; the person pushes it with Push fix.")
+    std.text.join(parts, "\n\n")
+}
+
+fn pr_open(call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let input = intra.input<OpenInput>(call)?
+    let number = number_of(input.number)?
+    let provider = need(input.provider, "provider")?
+    let cwd = cwd_of(input.cwd)?
+    let pull = pull_of(cwd, number)?
+    let head = safe_ref(given(pull.head), "head")?
+    let base = safe_ref(given(pull.base), "base")?
+    let _ = intra.Hub.call("git.fetch", std.json.encode(Fetched { cwd: cwd.clone(), branches: [head.clone(), base.clone()] }))?
+    let root = ask<Folder, Remote>("git.remote", Folder { cwd: cwd.clone() })?.root ?? ""
+    let comments = comments_of(cwd, number)?
+    let started = start_thread(call, StartThread {
+        provider,
+        model: said(input.model),
+        title: .Some("PR #$number · ${pull.title}"),
+        text: .Some("Review pull request #$number: ${pull.title}"),
+        context: .Some(context_of(pull, comments)),
+        worktree: .Some(NewWorktree { branch: free_branch(cwd, number)?, base: .Some("refs/remotes/origin/$head"), track: .Some(true) }),
+        cwd: .Some(cwd.clone()),
+    })?
+    let thread = thread_from(started)?
+    let .Some(id) = thread.id else { fail broke("threads.start: no thread id") }
+    let folder = given(thread.cwd)
+    let record = PrRecord {
+        thread_id: id.clone(), number, title: pull.title.clone(), author: pull.author.clone(), head: head.clone(), base,
+        repo: std.path.file_name(root) ?? "", cwd: cwd.clone(), worktree: folder.clone(),
+    }
+    let _ = intra.Hub.call("data.set", std.json.encode(RecordKept { key: "pr/$id", value: record.clone() }))?
+    // The thread is open whether or not its list of links could be kept.
+    let _ = try link_worktree(id, folder, head)
+    let _ = try link_pull(id, pull, cwd, .Some(folder))
+    std.json.encode(PrOpened { thread, pr: shown_pr(record)? })
+}

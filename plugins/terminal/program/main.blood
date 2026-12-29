@@ -1,0 +1,172 @@
+/// Terminal's program: the person's shells. Only the person's own call reaches one; the hub refuses
+/// everyone else too, so neither rule alone carries the door. plugins/README.md, "Programs".
+namespace program
+
+const FORBIDDEN: i64 = -32003
+const UNAVAILABLE: i64 = -32004
+
+/// The most one write carries.
+const WRITE_MAX: u64 = 65_536
+
+@derive(std.Json)
+struct Start { id: str = "", cwd: str = "" }
+
+@derive(std.Json)
+struct Write { id: str = "", text: str = "", paste: bool = false }
+
+/// A command line for whichever of `ids` is free in `cwd`.
+@derive(std.Json)
+struct Run { ids: Vec<str> = [], cwd: str = "", command: str = "" }
+
+@derive(std.Json)
+struct Ran { id: str }
+
+@derive(std.Json)
+struct Programs { cwd: str = "", words: Vec<str> = [] }
+
+@derive(std.Json)
+struct Runnable { cwd: str, runs: Vec<str> }
+
+/// The most words one question names.
+const WORDS_MAX: u64 = 256
+
+@derive(std.Json)
+struct Read { id: str = "", after: Option<i64> }
+
+@derive(std.Json)
+struct Resize { id: str = "", cols: i64 = 80, rows: i64 = 24 }
+
+@derive(std.Json)
+struct Scroll { id: str = "", delta: i64 = 0 }
+
+@derive(std.Json)
+struct Close { id: str = "" }
+
+@derive(std.Json)
+struct CloseThread { @std.Json(rename: "threadId") thread: str = "" }
+
+fn unavailable(message: str) -> intra.Refusal { intra.Refusal { code: UNAVAILABLE, message: message.clone() } }
+
+fn no_session(id: str) -> intra.Refusal {
+    intra.bad_input("no terminal session ${if id.is_empty() { "(empty)" } else { id }}")
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-'
+}
+
+fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() { if !is_name_byte(id.byte(i)) { return false } }
+    true
+}
+
+/// How a thread's sessions start: plugins/code/house/panes.ts, `termSessionOf`. The "_" keeps threads
+/// apart whose ids share a start ("t1" never reaches "t10_term"), and a long id is known by its end: the
+/// chats of agents all start alike. Empty when the thread names none.
+fn prefix_of(thread: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..thread.len() { if is_name_byte(thread.byte(i)) { out.push_byte(thread.byte(i)) } }
+    if out.is_empty() { return "" }
+    out.push_byte('_')
+    let whole = out.to_str() ?? ""
+    if whole.len() > 49 { whole[whole.len() - 49..whole.len()].clone() } else { whole }
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn start(asked: Start, home: str) -> str needs { Shells, std.sys.Fs } fails { intra.Refusal } {
+    let input = Start { id: asked.id.clone(), cwd: if asked.cwd == "~" { home.clone() } else { asked.cwd.clone() } }
+    if !is_id(input.id) { fail intra.bad_input("terminal id is letters, digits, _ or -, at most 64") }
+    if !input.cwd.starts_with("/") { fail intra.bad_input("cwd must be an absolute folder") }
+    if !is_folder(input.cwd) { fail intra.bad_input("This folder has moved or been deleted.") }
+    try { Shells.start(input.id, input.cwd)? } catch {
+        e => fail unavailable("The shell didn't start: $e"),
+    }
+    std.json.encode(input)
+}
+
+fn write(input: Write) -> str needs { Shells } fails { intra.Refusal } {
+    if input.text.len() > WRITE_MAX { fail intra.bad_input("text is too long to write at once") }
+    match Shells.write(input.id, input.text, input.paste) {
+        .None => fail no_session(input.id),
+        .Some(false) => fail unavailable("terminal: terminal has ended"),
+        .Some(true) => "{\"accepted\":true}",
+    }
+}
+
+/// One line, and nothing in it that a terminal obeys.
+fn is_line(command: str) -> bool {
+    for c in command.chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { return false } }
+    !command.is_empty()
+}
+
+fn run(input: Run) -> str needs { Shells } fails { intra.Refusal } {
+    if input.command.len() > WRITE_MAX || !is_line(input.command) { fail intra.bad_input("command must be one line of text") }
+    if !input.cwd.starts_with("/") { fail intra.bad_input("cwd must be an absolute folder") }
+    std.json.encode(Ran { id: Shells.run(input.ids, input.cwd, input.command) })
+}
+
+fn answer(call: intra.Call, search: str, home: str) -> str needs { Shells, std.sys.Fs } fails { intra.Refusal } {
+    match call.method {
+        "terminal.start" => start(intra.input<Start>(call)?, home)?,
+        "terminal.write" => write(intra.input<Write>(call)?)?,
+        "terminal.run" => run(intra.input<Run>(call)?)?,
+        "terminal.programs" => {
+            let input = intra.input<Programs>(call)?
+            if input.words.len() > WORDS_MAX { fail intra.bad_input("too many words at once") }
+            std.json.encode(Runnable { cwd: input.cwd.clone(), runs: runnable(search, home, input.cwd, input.words) })
+        },
+        "terminal.read" => {
+            let input = intra.input<Read>(call)?
+            let .Some(seen) = Shells.read(input.id, input.after) else { fail no_session(input.id) }
+            std.json.encode(seen)
+        },
+        "terminal.resize" => {
+            let input = intra.input<Resize>(call)?
+            if !Shells.resize(input.id, input.cols, input.rows) { fail no_session(input.id) }
+            "{\"resized\":true}"
+        },
+        "terminal.scroll" => {
+            let input = intra.input<Scroll>(call)?
+            if !Shells.scroll(input.id, input.delta) { fail no_session(input.id) }
+            "{\"scrolled\":true}"
+        },
+        "terminal.close" => "{\"closed\":${Shells.close(intra.input<Close>(call)?.id)}}",
+        "terminal.close-thread" => {
+            let prefix = prefix_of(intra.input<CloseThread>(call)?.thread)
+            "{\"closed\":${if prefix.is_empty() { 0u64 } else { Shells.close_all(prefix) }}}"
+        },
+        _ => fail intra.no_route(call.method),
+    }
+}
+
+/// `search` and `home` are the PATH and the home folder the person's shells start with.
+layer Program(search: str, home: str): intra.Routes needs { Shells, std.sys.Fs } {
+    fn call(call: intra.Call, mut _out: intra.Stream) -> str fails { intra.Refusal } {
+        let person = if call.caller is .Some(caller) { caller.kind == "person" } else { false }
+        // The hub alone calls this one, for whoever archived or deleted the chat.
+        if !person && call.method != "terminal.close-thread" {
+            fail intra.Refusal { code: FORBIDDEN, message: "${call.method}: only the person may drive a terminal" }
+        }
+        answer(call, search, home)?
+    }
+}
+
+layer Stopping: intra.Stopping needs { Shells } { fn stop() { Shells.stop() } }
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Process, std.os.Libc, std.sys.ProcSys, pty.PtySys, Kernel } {
+        provide { Shells.Live(login_shell(), shell_env()), Program(std.sys.Env.var("PATH") ?? "", std.sys.Env.var("HOME") ?? ""), Stopping } {
+            scope {
+                let watching = fork { Shells.watch() }
+                intra.serve()
+                // Only when the socket can't be served: asked to stop, `serve` ends the program itself.
+                Shells.stop()
+                std.tasks.Task.join_ok(move watching)
+            }
+        }
+    }
+}

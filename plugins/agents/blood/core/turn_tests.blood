@@ -1,0 +1,306 @@
+/// One plain turn, from the command to the finished answer, and what can go wrong on the way.
+namespace core
+
+bundle Bench = { store.Live, StandInGit, Script.Memory, StandInTitles, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live }
+
+const HOLD: contracts.DispatchLimit = contracts.DispatchLimit { runtime_mode: .ApprovalRequired, interaction_mode: .Default }
+
+fn choice(instance_id: str) -> contracts.ModelSelection { contracts.ModelSelection { instance_id: instance_id.clone(), model: "model-1", options: .None } }
+
+fn create(command_id: str, thread_id: str, text: str, instance_id: str) -> contracts.Command {
+    .ThreadCreate(contracts.ThreadCreateCommand {
+        created_by: .User, creation_source: .Web, command_id: command_id.clone(), thread_id: thread_id.clone(), project_id: "project", title: "Mine", title_renamed: .Some(true),
+        model_selection: choice(instance_id), runtime_mode: .FullAccess, interaction_mode: .Default, branch: .None, worktree_path: .None, tool_overrides: .None, group: .None,
+        link_origin: .None, delegated_from: .None, workflow_run: .None, imported_native_thread: .None,
+        initial_message: .Some(contracts.ThreadCreateInitialMessage {
+            message_id: "message-$command_id", text: text.clone(), attachments: [], context: .None, title_seed: .None, scheduled_task_id: .None, sender_thread_id: .None,
+            linked_sender: .None, output_schema: .None, workspace_strategy: .None,
+        }),
+    })
+}
+
+fn message(command_id: str, thread_id: str, text: str) -> contracts.Command {
+    .MessageDispatch(contracts.MessageDispatchCommand {
+        notification: .None, guest_message_id: .None, created_by: .User, creation_source: .Web, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None,
+        idle_compaction: .None, fresh_context: .None, output_schema: .None, command_id: command_id.clone(), thread_id: thread_id.clone(), message_id: "message-$command_id",
+        text: text.clone(), context: .None, attachments: [], title_seed: .None, model_selection: .None, source_plan_ref: .None, restart_continuation_of_run_id: .None,
+        usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None,
+        usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None, dispatch_mode: .StartImmediately, by_person: true,
+    })
+}
+
+struct Missing { what: str }
+
+/// Waits, at most ten seconds, until the thread is as asked, and answers it as it is then.
+fn once(thread_id: str, wanted: contracts.ThreadProjection -> bool) -> contracts.ThreadProjection needs { contracts.Threads, contracts.Events, std.sys.Clock } fails { Missing, contracts.StoreError } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let seen = contracts.Events.latest(.None)?
+        if thread_now(thread_id)? is .Some(p) && wanted(p) { return p }
+        if std.sys.Clock.now() >= end { break }
+        // What the script notes is no event, so it looks again by itself too.
+        let _ = contracts.Events.wait(.None, seen, 50)
+    }
+    let .Some(p) = thread_now(thread_id)? else { fail Missing { what: "thread $thread_id was never made" } }
+    p
+}
+
+fn over(p: contracts.ThreadProjection, run: u64) -> bool { p.runs.len() > run && p.runs[run].status is .Completed | .Failed | .Interrupted | .Cancelled }
+
+fn has_command(p: contracts.ThreadProjection) -> bool { p.turn_items.any({ i => i.kind is .CommandExecution(_) }) }
+
+fn told() -> Vec<str> needs { contracts.Events } fails { contracts.StoreError } { [e.event.event.name() for e in contracts.Events.after(.Some("t1"), 0, 10_000)?] }
+
+fn error_of(p: contracts.ThreadProjection) -> str {
+    for i in p.turn_items { if i.kind is .Error(e) { return e.failure.message.clone() } }
+    ""
+}
+
+/// Why a command was refused; empty when it wasn't.
+fn refusal(command: contracts.Command, limit: Option<contracts.DispatchLimit>) -> str needs { contracts.Orchestrator } {
+    try { let _ = contracts.Orchestrator.dispatch(command, limit)?; "" } catch {
+        contracts.CommandError.Refused { reason } => reason,
+        contracts.CommandError.AboveLimit => "above the limit",
+        contracts.CommandError.Failed { cause } => "failed: $cause",
+    }
+}
+
+test "a new thread's message becomes a finished answer, and the next one goes on in the same session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let made = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        assert [e.event.event.name() for e in made.events] == ["thread.created", "thread.metadata-updated", "provider-thread.updated", "run.created", "run-attempt.created", "node.updated", "checkpoint-scope.created", "message.updated", "turn-item.updated"]
+        let p = once("t1", { p => over(p, 0) })?
+        assert p.runs[0].status is .Completed
+        assert p.attempts[0].status is .Completed
+        assert p.nodes[0].status is .Completed
+        assert p.provider_turns[0].status is .Completed
+        assert p.provider_threads[0].status is .Idle
+        assert p.turn_items.any({ i => i.kind is .AssistantMessage(m) && m.text == "Hello!" })
+        let turn_events = ["provider-session.attached", "provider-session.updated", "provider-thread.updated", "run.updated", "run-attempt.updated", "node.updated", "provider-turn.updated", "turn-item.updated", "provider-turn.updated", "run-attempt.updated", "run.updated", "node.updated", "provider-thread.updated"]
+        let all_told = told()?
+        let after_command = all_told.slice(made.events.len(), all_told.len())
+        // Its checkpoint may be stored by now too, whole and after all of these.
+        assert after_command.slice(0, turn_events.len()) == turn_events
+        let rest = after_command.slice(turn_events.len(), after_command.len())
+        assert rest.is_empty() || rest == ["checkpoint.captured", "checkpoint.captured", "turn-item.updated", "run.updated"]
+        assert contracts.Outbox.effect("effect:checkpoint.capture:${p.runs[0].id}")? is .Some(_)
+        // What the reply changed is on its checkpoint and on the row that shows it.
+        let kept = once("t1", { p => p.runs[0].checkpoint_id is .Some(_) })?
+        let changed = [contracts.CheckpointFileSummary { path: "a.txt", kind: "modified", additions: 2, deletions: 1 }]
+        assert kept.checkpoints.any({ c => Option.Some(c.id.clone()) == kept.runs[0].checkpoint_id && c.status is .Ready && c.files == changed })
+        assert kept.turn_items.any({ i => i.kind is .Checkpoint(c) && c.files == changed })
+
+        let _ = contracts.Orchestrator.dispatch(message("c2", "t1", "hello"), .None)?
+        let after = once("t1", { p => over(p, 1) })?
+        assert after.runs[1].status is .Completed
+        assert after.runs[1].ordinal == 2
+        assert Script.calls() == ["open", "ensure", "start hello", "start hello"]
+
+        // The session has the thread as it was, so another model loads it again.
+        let .MessageDispatch(other) = message("c3", "t1", "hello") else { fail Missing { what: "a message" } }
+        other.model_selection = .Some(contracts.ModelSelection { model: "model-2", ..choice("fake") })
+        let _ = contracts.Orchestrator.dispatch(.MessageDispatch(other), .None)?
+        let _ = once("t1", { p => over(p, 2) })?
+        assert Script.calls()[4..].to_vec() == ["resume", "start hello"]
+    } } }
+}
+
+test "a picture a tool gives back is a file its row names, and one too large or no picture is no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "draw", "fake"), .None)?
+        let p = once("t1", { p => over(p, 0) })?
+        let answer = ""
+        for i in p.turn_items { if i.kind is .DynamicTool(tool) && tool.output is .Some(output) { answer = output.text.clone() } }
+        let kept = std.sys.Fs.list(std.path.join(folder.path(), "attachments"))?
+        assert kept.len() == 1 && kept[0].name.ends_with(".png")
+        assert answer == "{\"content\":[{\"type\":\"text\",\"text\":\"Here\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"path\":\"${std.path.join(folder.path(), "attachments/${kept[0].name}")}\"},{\"type\":\"image\",\"mimeType\":\"image/png\"},{\"type\":\"image\",\"mimeType\":\"image/png\"}]}"
+        assert std.sys.Fs.read(std.path.join(folder.path(), "attachments/${kept[0].name}"))? == std.enc.base64_decode_vec(std.bytes.of_str(DOT), .Standard)?
+    } } }
+}
+
+test "a browser script's picture is no file here, nor are its bytes kept: the browser keeps its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "browse", "fake"), .None)?
+        let p = once("t1", { p => over(p, 0) })?
+        let answer = ""
+        for i in p.turn_items { if i.kind is .DynamicTool(tool) && tool.output is .Some(output) { answer = output.text.clone() } }
+        assert !std.sys.Fs.exists(std.path.join(folder.path(), "attachments"))?
+        assert answer == "{\"content\":[{\"type\":\"text\",\"text\":\"Here\"},{\"type\":\"image\",\"mimeType\":\"image/png\"},{\"type\":\"image\",\"mimeType\":\"image/png\"},{\"type\":\"image\",\"mimeType\":\"image/png\"}]}"
+    } } }
+}
+
+test "the same command twice runs once, also when both come together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let one = fork { refusal(create("c1", "t1", "hello", "fake"), .None) }
+        let two = fork { refusal(create("c1", "t1", "hello", "fake"), .None) }
+        assert std.tasks.Task.join_ok(move one) == ""
+        assert std.tasks.Task.join_ok(move two) == ""
+        let p = once("t1", { p => over(p, 0) })?
+        assert p.runs.len() == 1
+        // Two different commands at once: one makes the thread, the other is told so, now and again.
+        let three = fork { refusal(create("c3", "t3", "hello", "fake"), .None) }
+        let four = fork { refusal(create("c4", "t3", "hello", "fake"), .None) }
+        let words = [std.tasks.Task.join_ok(move three), std.tasks.Task.join_ok(move four)]
+        let no = "Thread t3 already exists. Use a new thread id."
+        assert (words[0] == "" && words[1] == no) || (words[0] == no && words[1] == "")
+        assert refusal(create(if words[0] == no { "c3" } else { "c4" }, "t3", "hello", "fake"), .None) == no
+    } } }
+}
+
+test "a caller never gets a thread more than it has itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        assert refusal(create("c1", "t1", "hello", "fake"), .Some(HOLD)) == "above the limit"
+        assert contracts.Threads.thread("t1")? is .None
+        // Nor may it speak in one that has more. The same command goes through once it may.
+        assert refusal(create("c1", "t1", "hello", "fake"), .None) == ""
+        assert refusal(message("c2", "t1", "hello"), .Some(HOLD)) == "above the limit"
+        assert contracts.Events.receipt("c2")? is .None
+    } } }
+}
+
+test "a provider that dies in the middle fails the run and ends what was open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "die", "fake"), .None)?
+        let p = once("t1", { p => over(p, 0) })?
+        assert p.runs[0].status is .Failed
+        assert p.provider_turns[0].status is .Interrupted
+        assert error_of(p) == "It crashed."
+        for i in p.turn_items { if i.kind is .CommandExecution(_) { assert i.base.status is .Interrupted } }
+        // The thread goes on in a new session.
+        let _ = contracts.Orchestrator.dispatch(message("c2", "t1", "hello"), .None)?
+        assert once("t1", { p => over(p, 1) })?.runs[1].status is .Completed
+        assert Script.calls() == ["open", "ensure", "start die", "open", "resume", "start hello"]
+    } } }
+}
+
+test "a session that ended says nothing more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let session_id = (p.provider_threads[0].provider_session_id ?? "").clone()
+        let .Some(turn) = Script.turn(session_id) else { fail Missing { what: "no turn began" } }
+        contracts.AdapterEvents.tell(session_id, .Ended)
+        let ended = once("t1", { p => is_kept(p, 0) })?
+        assert ended.runs[0].status is .Failed
+        assert error_of(ended) == "Provider event stream ended without a root terminal."
+        let before = contracts.Events.latest(.None)?
+        finish_turn(session_id, turn)
+        // Another thread's whole turn goes by the same ingestor, after the late words.
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "hello", "fake"), .None)?
+        let _ = once("t2", { p => over(p, 0) })?
+        assert log_after(before)?.all({ e => e.event.base.thread_id == "t2" })
+    } } }
+}
+
+test "a start that fails says why; one worth trying again is tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "flaky"), .None)?
+        assert once("t1", { p => over(p, 0) })?.runs[0].status is .Completed
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "hello", "signed-out"), .None)?
+        let out = once("t2", { p => over(p, 0) })?
+        assert out.runs[0].status is .Failed
+        assert error_of(out) == "Sign in first."
+        let _ = contracts.Orchestrator.dispatch(create("c3", "t3", "refuse", "fake"), .None)?
+        let no = once("t3", { p => over(p, 0) })?
+        assert no.runs[0].status is .Failed
+        assert error_of(no) == "No, thanks."
+    } } }
+}
+
+test "a stop leaves an open turn open, with everything told before it stored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let session_id = (p.provider_threads[0].provider_session_id ?? "").clone()
+        let .Some(turn) = Script.turn(session_id) else { fail Missing { what: "no turn began" } }
+        for i in 0..200 { say(session_id, item_told(turn, "late-$i", .Completed, .CommandExecution(contracts.CommandExecutionItem { input: "true", description: .None, output: .None, output_omitted: .None, output_indicates_failure: .None, exit_code: .Some(0), monitor: .None, completion_wake: .None }))) }
+        stop()
+        // The drivers stop after the core, and what they say then is no failure of the turn.
+        contracts.AdapterEvents.tell(session_id, .Ended)
+        let .Some(left) = thread_now("t1")? else { fail Missing { what: "no thread" } }
+        assert left.runs[0].status is .Running
+        assert left.provider_turns[0].status is .Running
+        assert left.turn_items.any({ i => i.base.id == contracts.provider_item_id("turn-item", "fake", "late-199-${turn.attempt_id}") })
+    } } }
+}

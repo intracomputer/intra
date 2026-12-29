@@ -1,0 +1,200 @@
+/// threads.start, send, steer, resume, stop, archive and delete, and projects.remove, on their way to the agents program;
+/// and threads.turn-changed, which comes from it.
+namespace state
+
+fn thread_routes() -> Vec<str> { ["threads.start", "threads.send", "threads.steer", "threads.resume", "threads.stop", "threads.archive", "threads.delete", "projects.remove", "threads.turn-changed"] }
+
+priv struct ThreadInput { thread: str, archived: bool, running: Option<bool> }
+
+/// What the hub reads of a call it passes on; the rest is the program's to judge.
+priv fn thread_in(call: contracts.Call) -> ThreadInput {
+    let all = contracts.members(contracts.compact(call.params) ?? "{}") ?? []
+    let running: Option<bool> = match contracts.member(all, "running") ?? "" { "true" => .Some(true), "false" => .Some(false), _ => .None }
+    ThreadInput { thread: text_at(all, "threadId"), archived: (contracts.member(all, "archived") ?? "") == "true", running }
+}
+
+fn threads(call: contracts.Call) -> contracts.Answer needs { Runs, contracts.Forward, contracts.Log, std.sys.Random } fails { contracts.Refusal } {
+    match call.route {
+        "threads.stop" => {
+            let it = thread_in(call)
+            if it.thread != "" {
+                // The stop counts before it cancels: a send kept after this sees it and cancels itself.
+                Runs.stopped(it.thread)
+                if (try Runs.cancel_thread(it.thread, STOPPED)) is .Err(error) {
+                    // The turn that runs is still stopped; the person hears that a kept message may yet be sent.
+                    let _ = passed_on(call)?
+                    fail contracts.unavailable("threads.stop: a message waiting to be sent could not be cancelled: ${error.what}")
+                }
+            }
+            passed_on(call)?
+        },
+        "threads.archive" => {
+            let it = thread_in(call)
+            let answer = passed_on(call)?
+            if !it.archived { return answer }
+            // First what ran there ends, then its worktree goes, unless something in it would be lost.
+            close_what_they_opened(call, [it.thread.clone()])
+            let released = (try contracts.Forward.call("threads.release", on_chat(it.thread), call.by)).ok()
+            if released is .Some(json) { contracts.Answer.Result { json: json.clone() } } else { answer }
+        },
+        "threads.delete" => {
+            let it = thread_in(call)
+            // Before anything goes: a message left kept would be sent to a chat that is gone.
+            if it.thread != "" { Runs.cancel_thread(it.thread, "thread deleted") catch { Trouble { what } => fail contracts.unavailable("threads.delete: a message waiting to be sent could not be cancelled: $what") } }
+            // Its reply ends first. One that can't be stopped doesn't keep the chat.
+            let _ = try contracts.Forward.call("threads.stop", call.params, call.by)
+            delete_chats(call)?
+        },
+        "projects.remove" => {
+            let answer = passed_on(call)?
+            // Their worktrees stay, all of them: one press puts away many chats, and nobody looked at each.
+            if answer is .Result { json } { close_what_they_opened(call, ids_in(json)) }
+            answer
+        },
+        "threads.turn-changed" => {
+            let it = thread_in(call)
+            if it.thread == "" { fail contracts.bad_input("threadId is required") }
+            let .Some(running) = it.running else { fail contracts.bad_input("running is required") }
+            contracts.Forward.tell(["browser.turn-changed"], ["{\"threadId\":${contracts.quoted(it.thread)},\"running\":$running}"], call.by)
+            .Result { json: "{}" }
+        },
+        _ => send(call)?,
+    }
+}
+
+priv fn passed_on(call: contracts.Call) -> contracts.Answer needs { contracts.Forward } fails { contracts.Refusal } {
+    try { .Result { json: contracts.Forward.call(call.route, call.params, call.by)? } } catch {
+        contracts.Failure.Gone { cause } => fail contracts.unavailable("${call.route}: $cause"),
+        contracts.Failure.Dropped { cause } => fail contracts.unavailable("${call.route}: $cause"),
+        contracts.Failure.Refused { refusal } => fail refusal.clone(),
+    }
+}
+
+/// The chats an answer names.
+priv fn ids_in(json: str) -> Vec<str> { [std.json.decode<str>(one) ?? "" for one in contracts.items(contracts.member(contracts.members(contracts.compact(json) ?? "") ?? [], "threadIds") ?? "[]")] }
+
+/// Passes a delete on, and ends what ran in every chat that went: its kept messages, its shells and its script room.
+/// The program names them, in its answer or, when it failed half way, in its refusal; the hub guesses none.
+priv fn delete_chats(call: contracts.Call) -> contracts.Answer needs { Runs, contracts.Forward, contracts.Log } fails { contracts.Refusal } {
+    let answer = try passed_on(call)
+    let went: Vec<str> = match answer {
+        .Ok(.Result { json }) => ids_in(json),
+        .Ok(_) => [],
+        .Err(refusal) => refusal.gone.clone(),
+    }
+    for id in went {
+        // The chat is gone whatever happens here, so the rest still ends.
+        if id != "" { Runs.cancel_thread(id, "thread deleted") catch { Trouble { what } => contracts.Log.line("hub: ${call.route}: a message waiting for $id could not be cancelled: $what") } }
+    }
+    close_what_they_opened(call, went)
+    answer?
+}
+
+/// What a route about one chat is given: its id and nothing else.
+priv fn on_chat(id: str) -> str { "{\"threadId\":${contracts.quoted(id)}}" }
+
+/// What the chats opened ends with them, whether or not the caller still waits.
+priv fn close_what_they_opened(call: contracts.Call, threads: Vec<str>) needs { contracts.Forward } {
+    let params: Vec<str> = []
+    for id in threads { if id != "" { params.push(on_chat(id)) } }
+    if !params.is_empty() { contracts.Forward.tell(["terminal.close-thread", "browser.close-thread"], params, call.by) }
+}
+
+/// The run's id, which the provider also gets as the key that tells a second dispatch of the same message.
+priv fn run_id(route: str, thread: str) -> str needs { std.sys.Random } fails { Trouble } {
+    if route == "threads.start" || thread == "" { return "${if route == "threads.start" { "start" } else { "send" }}-${random_hex(8)?}" }
+    let safe = std.bytes.Bytes.new()
+    for c in thread.chars() {
+        if safe.len() >= 80 { break }
+        safe.push_byte(if c < 128 && (letter(c.to_u8()) || digit(c.to_u8()) || c == '-' || c == '_') { c.to_u8() } else { '-' })
+    }
+    "send-${safe.to_str() ?? ""}-${random_hex(4)?}"
+}
+
+/// The input with the key in it, whatever key the caller sent. Of a doubled member the last counts, as in Go, so the
+/// program reads what the hub did.
+fn keyed_input(clean: str, id: str) -> str needs { std.sys.Random } fails { contracts.Refusal } {
+    let .Some(all) = contracts.members(clean) else { fail contracts.bad_input("params must be an object") }
+    let last: std.SecureMap<str, u64> = std.SecureMap.new() catch { _ => fail contracts.unavailable("no random numbers") }
+    for i in 0..all.len() { last.insert(all[i].name.clone(), i) }
+    let out = std.bytes.Bytes.with_capacity(clean.len() + 80)
+    out.push_str("{\"idempotencyKey\":${contracts.quoted(id)}")
+    for i in 0..all.len() {
+        let it = all[i].clone()
+        if it.name == "idempotencyKey" || last.get_cloned(it.name) != .Some(i) { continue }
+        out.push_byte(',')
+        contracts.put_text(mut out, it.name)
+        out.push_byte(':')
+        out.push_str(it.value)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Keeps the message, then sends it. The caller leaving changes nothing: this goes on until the provider has it.
+priv fn send(call: contracts.Call) -> contracts.Answer needs { Runs, contracts.Forward, std.sys.Random } fails { contracts.Refusal } {
+    let thread = thread_in(call).thread
+    let stops = Runs.stops(thread)
+    let .Some(clean) = contracts.compact(if call.params == "" || call.params == "null" { "{}" } else { call.params.clone() }) else { fail contracts.bad_input("params must be an object") }
+    try {
+        let id = run_id(call.route, thread)?
+        Runs.create(Run { id: id.clone(), thread: thread.clone(), steps: [Step { id: "reply", tool: call.route.clone(), input: keyed_input(clean, id)?, caller: call.by.caller.clone() }] })?
+        if Runs.stops(thread) > stops { Runs.cancel(id, STOPPED)? }
+        defer Runs.over(id)
+        execute(id, .Some(call.by.clone()))?
+    } catch {
+        contracts.Refusal { code, message, field } => fail contracts.Refusal { code, message: message.clone(), field: field.clone() },
+        Trouble { what } => fail contracts.unavailable("threads: checkpoint: $what"),
+    }
+}
+
+/// The wait after a try that was cut off: 2, 4, 8, 16, then 30 seconds.
+priv fn pause_ns(time: u64) -> u64 { std.num.min(2u64 << std.num.min(time - 1, 4), 30) * 1_000_000_000 }
+
+/// Runs what is left of a kept run. `by`: its caller, when it is still this hub's to know.
+fn execute(id: str, by: Option<contracts.Admitted>) -> contracts.Answer needs { Runs, contracts.Forward } fails { contracts.Refusal, Trouble } {
+    let output = "null"
+    loop {
+        let (step, time) = match Runs.next(id)? {
+            .Over { run } => return ended(run, output)?,
+            .Try { step, time } => (step.clone(), time),
+        }
+        let why = try {
+            output = contracts.Forward.call(step.tool, if step.input == "" { "{}" } else { step.input.clone() }, by ?? contracts.Admitted { caller: step.caller.clone() })?
+            let run = Runs.finished(id, step.id, output)?
+            if is_over(run) { return ended(run, output)? }
+            continue
+        } catch {
+            contracts.Failure.Gone { cause } => "provider crashed mid-step: $cause",
+            contracts.Failure.Dropped { cause } => "connection lost mid-step: $cause",
+            contracts.Failure.Refused { refusal } => {
+                let _ = Runs.cut_off(id, refusal.message, true)?
+                fail refusal.clone()
+            },
+            _ => ?,
+        }
+        let run = Runs.cut_off(id, why, time >= TRIES)?
+        if is_over(run) { return ended(run, output)? }
+        // The hub is ending: the next one goes on from here.
+        if !Runs.wait(pause_ns(time)) { fail contracts.unavailable("${step.tool}: Intra is starting again; the message is kept and will be sent") }
+    }
+}
+
+priv fn ended(run: Run, output: str) -> contracts.Answer fails { contracts.Refusal } {
+    let tool = if run.steps.len() > 0 { run.steps[0].tool.clone() } else { "" }
+    if run.status == "completed" { return .Result { json: output.clone() } }
+    // A start must answer its chat, so only a send can say it was stopped.
+    if run.status == "cancelled" && run.error == STOPPED && tool != "threads.start" { return .Result { json: "{\"stopped\":true}" } }
+    fail contracts.unavailable("$tool: run ${run.status}: step reply: ${run.error}")
+}
+
+/// Sends what an earlier hub left. One dead run never holds up those behind it.
+fn resume_runs() needs { Runs, contracts.Forward, contracts.Log } {
+    for id in Runs.take_pending() {
+        try { let _ = execute(id, .None)? } catch {
+            contracts.Refusal { message, .. } => contracts.Log.line("hub: resuming $id: $message"),
+            Trouble { what } => contracts.Log.line("hub: resuming $id: $what"),
+        }
+        Runs.over(id)
+    }
+}

@@ -1,0 +1,83 @@
+/// A caller's WebSocket: one message in a frame, both ways.
+namespace door
+
+fn put_frame(mut tx: std.bytes.Bytes, text: str) { http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None) }
+
+/// Opens the socket, unless a page of another origin asks.
+fn Door.open_socket(mut door: Door, token: u64, place: u64, head: Head, by: contracts.Presented) needs { Needs } {
+    let accept = http.websocket_accept_key(header(head.headers, "sec-websocket-key"))
+    if !has_token(header(head.headers, "connection"), "upgrade") || !has_token(header(head.headers, "upgrade"), "websocket") || header(head.headers, "sec-websocket-version") != "13" || accept.is_empty() {
+        door.say_no(token, 426, "a WebSocket is needed here")
+        return
+    }
+    let origin = header(head.headers, "origin")
+    if by.entry == .Local && !origin.is_empty() {
+        let (_, host) = cut(origin, "://")
+        if !std.text.eq_ignore_ascii_case(host, header(head.headers, "host")) {
+            door.say_no(token, 403, "this origin may not open a socket here")
+            return
+        }
+    }
+    door.conns[place].by = by.clone()
+    door.conns[place].use_ = .Socket
+    door.conns[place].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+    door.flush(token)
+}
+
+/// One frame, if it is whole. True: there may be another.
+fn Door.frame(mut door: Door, token: u64, place: u64) -> bool needs { Needs } {
+    match http.ws_decode_frame(door.conns[place].rx.view_of(), LONGEST) {
+        .Incomplete => return false,
+        .TooLarge { .. } => door.end_socket(place, 1009),
+        .Malformed => door.end_socket(place, 1002),
+        .Frame { frame, consumed } => {
+            door.conns[place].rx.consume(consumed)
+            if door.conns[place].rx.is_empty() { door.conns[place].rx = std.bytes.Bytes.new() }
+            if !frame.masked {
+                door.end_socket(place, 1002)
+                return false
+            }
+            match frame.opcode {
+                http.WS_OPCODE_PING => {
+                    http.ws_encode_frame_into(mut door.conns[place].tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                    door.flush(token)
+                },
+                http.WS_OPCODE_PONG => {},
+                http.WS_OPCODE_CLOSE => {
+                    door.end_socket(place, 1000)
+                    return false
+                },
+                _ => {
+                    // A message may come in several frames: only the first says what it is.
+                    let first = frame.opcode != http.WS_OPCODE_CONTINUATION
+                    if first == door.conns[place].lines || door.conns[place].got.len() + frame.payload.len() > LONGEST {
+                        door.end_socket(place, if first == door.conns[place].lines { 1002 } else { 1009 })
+                        return false
+                    }
+                    door.conns[place].lines = !frame.fin
+                    if frame.fin && first {
+                        let by = door.conns[place].by.clone()
+                        door.message(token, by, move frame.payload, "", true)
+                    } else {
+                        door.conns[place].got.push_bytes(frame.payload)
+                        if frame.fin {
+                            let whole = std.mem.replace(mut door.conns[place].got, std.bytes.Bytes.new())
+                            let by = door.conns[place].by.clone()
+                            door.message(token, by, std.bytes.Bytes.into_vec(move whole), "", true)
+                        }
+                    }
+                },
+            }
+            return true
+        },
+    }
+    false
+}
+
+/// Says why, and closes once that is out.
+fn Door.end_socket(mut door: Door, place: u64, code: u16) needs { Needs } {
+    let token = door.conns[place].token
+    http.ws_encode_frame_into(mut door.conns[place].tx, true, http.WS_OPCODE_CLOSE, [(code >> 8).to_u8(), (code & 255).to_u8()], .None)
+    door.conns[place].ending = true
+    door.flush(token)
+}

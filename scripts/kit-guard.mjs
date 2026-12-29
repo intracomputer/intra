@@ -1,0 +1,79 @@
+/** What the kit says once is not said again by hand in a screen: how a thing answers the pointer, how it moves, its colours
+ *  and the sizes of its icons (ui/kit/README.md). `kit-guard.mjs [root]`. */
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+const SCREENS = ["ui/screens", "ui/shell", "ui/viewer"];
+/** The window itself, which has a rule of its own and none of the screens'. */
+const HOST = "ui/host";
+const RULES = [
+  {
+    is: /\b(?:hover|pressed)_(?:bg|border|opacity|color)\s*:/,
+    says: "a hover typed by hand: Theme.live, Theme.line, kit.SHY or kit.GIVES_WAY (ui/kit/states.blood)",
+  },
+  {
+    is: /\bui\.motion\.|\bkit\.over\(|\bui\.Moves\b/,
+    says: "a movement of its own: ui/kit/motion.blood has how long and along which curve",
+  },
+  {
+    is: /(?<!-> )\bui\.Color\s*\{|\bfrom_rgb\(0x|\bColor\.rgb/,
+    says: "a colour typed by hand: Theme.color of a Tone",
+  },
+  {
+    is: /\bicon\(.*\bsize: 1[246]\.0\b/,
+    says: "the size of an icon typed by hand: sizes.s_icon (16, what it is without one), s_icon_sm or s_icon_xs",
+  },
+  {
+    is: /\bicon_button\(.*(?:\.Xs\b.*\bround: true|\bround: true\b.*\.Xs\b)/,
+    says: "a round button in a row: a small one has arene's corner, as `kit.act` has",
+  },
+  {
+    is: /\bif [^{}]+ \{ (\.\w+) \} else \{ \1 \}/,
+    says: "both ways say the same: drop the `if`",
+  },
+  {
+    at: HOST,
+    is: /\bui\.dispatch\(mut l\.scene(?!, mut l\.stage, ev\)$)/,
+    says: "told at the time of the last frame, so what it times ends too soon: Live.tell (ui/host/live.blood)",
+  },
+];
+// The welcome's scene moves as a whole, by its own times.
+const APART = ["ui/screens/welcome/"];
+
+const walk = (dir) =>
+  NodeFS.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(NodePath.join(dir, e.name)) : [NodePath.join(dir, e.name)],
+  );
+
+export function main(argv = process.argv.slice(2)) {
+  const root = argv[0] ?? NodePath.join(HERE, "..");
+  const found = [];
+  let files = 0;
+  for (const file of [...SCREENS, HOST].flatMap((s) => walk(NodePath.join(root, s)))) {
+    const name = NodePath.relative(root, file);
+    if (!name.endsWith(".blood") || name.endsWith("_tests.blood")) continue;
+    if (APART.some((a) => name.startsWith(a))) continue;
+    files++;
+    const rules = RULES.filter((r) => (r.at === HOST) === name.startsWith(`${HOST}/`));
+    NodeFS.readFileSync(file, "utf8")
+      .split("\n")
+      .forEach((line, i) => {
+        if (/^\s*\/\//.test(line)) return;
+        for (const r of rules) if (r.is.test(line)) found.push(`${name}:${i + 1}: ${r.says}`);
+      });
+  }
+  if (!files) found.push(`no screens under ${root}`);
+  if (found.length) {
+    console.error(`kit-guard: refused\n  ${found.join("\n  ")}`);
+    return 1;
+  }
+  console.log(`kit-guard: ok (${files} files)`);
+  return 0;
+}
+
+const isMain =
+  process.argv[1] &&
+  NodePath.resolve(process.argv[1]) === NodePath.resolve(NodeURL.fileURLToPath(import.meta.url));
+if (isMain) process.exit(main());

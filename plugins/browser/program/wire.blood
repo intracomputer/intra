@@ -1,0 +1,253 @@
+/// What every route uses: the hub asked and listened to, files read and written whole, addresses and time.
+namespace program
+
+fn refuse(code: i64, message: str) -> intra.Refusal { intra.Refusal { code, message: message.clone() } }
+
+fn broke(message: str) -> intra.Refusal { refuse(-32603, message) }
+
+/// What the program was started with.
+shareable service Place {
+    /// The folder of the program's own files.
+    fn data() -> str;
+    /// The person's home folder.
+    fn home() -> str;
+    fn door() -> intra.Door;
+    /// Where suggestions are asked for, when not the usual place.
+    fn suggest_url() -> str;
+    /// How long a tab counts as worked on, in milliseconds.
+    fn activity_ms() -> i64;
+    /// What maps of outside names are keyed with, new at every start.
+    fn key() -> std.crypto.SipKey;
+}
+
+layer Place.Given(data: str, home: str, door: intra.Door, suggest_url: str, activity_ms: i64, key: std.crypto.SipKey): Place {
+    fn data() -> str { data.clone() }
+    fn home() -> str { home.clone() }
+    fn door() -> intra.Door { door.clone() }
+    fn suggest_url() -> str { suggest_url.clone() }
+    fn activity_ms() -> i64 { activity_ms }
+    fn key() -> std.crypto.SipKey { key }
+}
+
+/// A map whose names come from outside.
+fn keyed<V>() -> std.SecureMap<str, V> needs { Place } { std.SecureMap.with_key(Place.key()) }
+
+/// The folder of the program's own files, for a route that reads or writes them.
+fn data_dir() -> str needs { Place } fails { intra.Refusal } {
+    let dir = Place.data()
+    if dir.is_empty() { fail broke("INTRA_DATA: not set") }
+    dir
+}
+
+// --- the hub -----------------------------------------------------------------------------------
+
+fn hub(method: str, input: std.json.Value) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    parsed(intra.Hub.call(method, input.encode())?)
+}
+
+fn hub_within(method: str, input: std.json.Value, limit_ms: u64) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    parsed(intra.Hub.call_within(method, input.encode(), limit_ms)?)
+}
+
+/// The same, called as whoever called us.
+fn hub_as(call: intra.Call, method: str, input: std.json.Value) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    parsed(intra.Hub.call_as(call, method, input.encode())?)
+}
+
+/// A refusal with the route's name before its words.
+fn named(route: str, why: intra.Refusal) -> intra.Refusal { refuse(why.code, "$route: ${why.message}") }
+
+/// One line of a route that streams.
+enum Told {
+    Event { name: str, data: std.json.Value },
+    Result { value: std.json.Value },
+    Refused { why: intra.Refusal },
+    /// Icons came that a list was told without: not a line of the route.
+    Icons,
+}
+
+fn told_in(line: str) -> Option<Told> {
+    let said = parsed(line)
+    if at(said, "error") is .Some(error) {
+        let code = if at(error, "code") is .Some(code) { int_of(code) ?? -32603 } else { -32603 }
+        let message = text_at(error, "message")
+        return .Some(.Refused { why: refuse(code, if message.is_empty() { "error" } else { message }) })
+    }
+    if at(said, "params") is .Some(params) {
+        return .Some(.Event { name: text_at(params, "event"), data: params.get("data") ?? .Null })
+    }
+    if said.get_view("result") is .Some(value) { return .Some(.Result { value: value.to_owned() }) }
+    .None
+}
+
+/// Calls a route that streams and hands every line of it to `each`, until the route ends, `each`
+/// answers false or `reader`, for whom it is, leaves. `each` hears of `came` too, when more was told there. HTTP/1.0 so the hub sends lines and nothing else.
+fn follow(method: str, input: std.json.Value, reader: Option<intra.Listener>, came: intra.News, each: |Told| -> bool) needs { Place, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let door = Place.door()
+    let host = door.url.replace("http://", "")
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method)},\"params\":${input.encode()}}"
+    let io = try { std.sys.Net.connect(std.sys.SocketAddr.parse(host)?, .None)? } catch { _ => fail broke("the hub did not answer $method") }
+    defer std.sys.Net.close_quiet(move io)
+    let ask = "POST /rpc HTTP/1.0\r\nHost: $host\r\nAuthorization: Bearer ${door.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    try { std.sys.Net.send(io, std.bytes.of_str(ask))? } catch { _ => fail broke("the hub did not answer $method") }
+    let poller = std.sys.Poll.open() catch { _ => fail broke("the hub's $method cannot be waited for") }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: HUB }, std.sys.Interest.of(.Readable))?
+        if reader is .Some(who) { who.hear_end(mut poller, READER)? }
+    } catch { _ => fail broke("the hub's $method cannot be waited for") }
+    let waker = poller.waker(std.sys.Token { raw: CAME }) catch { _ => fail broke("the hub's $method cannot be waited for") }
+    defer std.sys.Waker.release(move waker)
+    let heard = came.count()
+    let armed = false
+    let events: Vec<std.sys.PollEvent> = []
+    let left = std.bytes.Bytes.new()
+    let headed = false
+    loop {
+        if !armed {
+            armed = came.wakes(heard, waker)
+            let now = came.count()
+            if !armed && now > heard {
+                heard = now
+                if !each(.Icons) { return }
+                continue
+            }
+        }
+        events.clear()
+        if (std.sys.Poll.wait(mut poller, mut events, .None) ?? 0) == 0 { continue }
+        let spoke = false
+        for event in events {
+            if event.token.raw == READER { return }
+            if event.token.raw == CAME { armed = false } else { spoke = true }
+        }
+        if !spoke { continue }
+        let read = std.sys.Net.recv_upto(io, mut left, 65_536) catch { _ => 0 }
+        if !headed {
+            let .Some(end) = find_bytes(left.view_of(), 0, "\r\n\r\n") else {
+                if read == 0 { fail broke("the hub did not answer $method") }
+                continue
+            }
+            headed = true
+            left.consume(end + 4)
+        }
+        let from: u64 = 0
+        while find_bytes(left.view_of(), from, "\n") is .Some(end) {
+            let line = std.text.from_utf8_lossy(left.view_range(from, end))
+            from = end + 1
+            if told_in(line) is .Some(told) && !each(told) { return }
+        }
+        if read == 0 {
+            if told_in(std.text.from_utf8_lossy(left.view_range(from, left.len()))) is .Some(told) { let _ = each(told) }
+            return
+        }
+        if from > 0 { left.consume(from) }
+    }
+}
+
+/// Who a stream's wait heard from.
+const HUB: u64 = 1
+const READER: u64 = 2
+const CAME: u64 = 3
+
+/// Where `wanted` starts in `bytes`, from `from` on.
+fn find_bytes(bytes: [u8], from: u64, wanted: str) -> Option<u64> {
+    let first = wanted.byte(0)
+    let i = from
+    while i + wanted.len() <= bytes.len() {
+        if bytes[i] == first {
+            let same: u64 = 1
+            while same < wanted.len() && bytes[i + same] == wanted.byte(same) { same += 1 }
+            if same == wanted.len() { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// --- files -------------------------------------------------------------------------------------
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    stat.kind is .File
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    stat.kind is .Dir
+}
+
+fn said_of(error: std.sys.IoError) -> str {
+    match error.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        _ => "could not be read or written",
+    }
+}
+
+/// A JSON file; none when it isn't there. A file that is there and cannot be read refuses, so that
+/// nothing writes over it.
+fn read_doc(path: str, route: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { intra.Refusal } {
+    if !is_there(path) { return .None }
+    let bytes = std.sys.Fs.read(path) catch { error => fail refuse(-32004, "$route: $path: ${said_of(error)}") }
+    .Some(std.json.Value.parse_bytes(bytes) catch { error => fail refuse(-32004, "$route: $path: ${error.format()}") })
+}
+
+/// Writes a file whole through another name: a reader sees the old one or the new one, never half.
+fn write_doc(path: str, doc: std.json.Value, temp: str, route: str) needs { std.sys.Fs } fails { intra.Refusal } {
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.write_text(temp, doc.encode())?
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        error => {
+            let _ = try std.sys.Fs.remove(temp)
+            fail refuse(-32004, "$route: $path: ${said_of(error)}")
+        },
+    }
+}
+
+fn folder_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+/// The name a settings file is written under before it takes its own.
+fn temp_beside(path: str) -> str { std.path.join(folder_of(path), ".${std.path.file_name(path) ?? ""}.tmp") }
+
+// --- addresses and time ------------------------------------------------------------------------
+
+const PLAIN_BYTES: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
+
+/// As the web's encodeURIComponent.
+fn encode_part(text: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(text) {
+        if byte < 128 && PLAIN_BYTES.contains(std.text.from_scalar(byte.to_u32())) {
+            std.text.push_byte(mut out, byte)
+        } else {
+            out.push("%${hex_of(byte)}")
+        }
+    }
+    out
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+fn hex_of(byte: u8) -> str {
+    let high = (byte / 16).to_u64()
+    let low = (byte % 16).to_u64()
+    "${HEX[high..high + 1]}${HEX[low..low + 1]}"
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// UTC, milliseconds, a Z.
+fn stamp(ms: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+    let fraction = "${text[19..text.len() - 1]}000"
+    if fraction.starts_with(".") { "${text[0..19]}${fraction[0..4]}Z" } else { "${text[0..19]}.000Z" }
+}
+
+/// Milliseconds from some fixed point, to measure how long something took.
+fn tick() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }

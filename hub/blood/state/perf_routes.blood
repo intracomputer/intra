@@ -1,0 +1,180 @@
+/// perf.*: what the hub measured, slowest against its budget first.
+namespace state
+
+@derive(std.Json)
+priv struct RouteOut {
+    route: str,
+    set: str,
+    @std.Json(rename: "budgetMs") budget_ms: u64,
+    calls: u64,
+    errors: u64,
+    @std.Json(rename: "overBudget") over: u64,
+    @std.Json(rename: "p50Ms") p50: f64,
+    @std.Json(rename: "p90Ms") p90: f64,
+    @std.Json(rename: "p99Ms") p99: f64,
+    @std.Json(rename: "maxMs") most: f64,
+    @std.Json(rename: "bytesIn") bytes_in: u64,
+    @std.Json(rename: "bytesOut") bytes_out: u64,
+    @std.Json(rename: "spanMeanMs") means: Map<str, f64>,
+}
+
+@derive(std.Json)
+priv struct ReportOut {
+    source: str,
+    plugin: str,
+    name: str,
+    count: u64,
+    @std.Json(rename: "p50Ms") p50: f64,
+    @std.Json(rename: "p90Ms") p90: f64,
+    @std.Json(rename: "p99Ms") p99: f64,
+    @std.Json(rename: "maxMs") most: f64,
+}
+
+@derive(std.Json)
+priv struct RoutesOut { since: str, routes: Vec<RouteOut>, reports: Vec<ReportOut> }
+
+@derive(std.Json)
+priv struct TraceOut {
+    @std.Json(rename: "traceId") trace: str,
+    @std.Json(rename: "overBudget") over: bool,
+    calls: Vec<CallOut>,
+    measures: Vec<Measure>,
+}
+
+@derive(std.Json)
+priv struct TracesOut { traces: Vec<TraceOut> }
+
+@derive(std.Json)
+priv struct IoOut {
+    route: str,
+    plugin: str,
+    reads: u64,
+    writes: u64,
+    @std.Json(rename: "bytesRead") bytes_read: u64,
+    @std.Json(rename: "bytesWritten") bytes_written: u64,
+    ms: f64,
+}
+
+@derive(std.Json)
+priv struct IosOut { io: Vec<IoOut> }
+
+@derive(std.Json)
+priv struct PerfInput {
+    set: Option<str> = .None,
+    plugin: Option<str> = .None,
+    @std.Json(rename: "traceId") trace: Option<str> = .None,
+    limit: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct ReportInput { source: str = "", plugin: Option<str> = .None, measures: Vec<Measure> = [] }
+
+fn perf_routes() -> Vec<str> { ["perf.routes", "perf.trace", "perf.io", "perf.report", "perf.programs"] }
+
+fn perf(call: contracts.Call, since: str) -> contracts.Answer needs { Timings, Meters, SpanLog, contracts.Serving, std.sys.Clock } fails { contracts.Refusal } {
+    if call.route == "perf.report" {
+        let it = input<ReportInput>(call)?
+        let plugin = (it.plugin ?? "").clone()
+        for measure in it.measures {
+            Timings.report(it.source, plugin, measure)
+            SpanLog.add(Record { house: if plugin == "" { it.source.clone() } else { plugin.clone() }, span: measure.name.clone(), route: (measure.route ?? "").clone(), ns: (measure.ms * 1_000_000.0).to_i64() })
+        }
+        return .Result { json: "{}" }
+    }
+    let it = input<PerfInput>(call)?
+    match call.route {
+        "perf.routes" => result(routes_out(it, since)),
+        "perf.trace" => result(TracesOut { traces: traces_out(it)? }),
+        "perf.io" => result(IosOut { io: io_out(it) }),
+        _ => contracts.Answer.Result { json: programs_out(it) },
+    }
+}
+
+/// The programs' own samples, of one plug-in when it is named.
+priv fn programs_out(it: PerfInput) -> str needs { contracts.Serving } {
+    let all = contracts.Serving.stats()
+    let .Some(plugin) = it.plugin else { return all }
+    let kept: Vec<str> = []
+    try {
+        let top = std.json.Cursor.new(all)
+        let walk = std.json.Cursor.new(top.field("programs")?.raw()?)
+        while walk.next_elem()? is .Some(one) { if one.str_or("plugin", "")? == plugin { kept.push(std.text.from_utf8_slice(one.raw()?) ?? "{}") } }
+    } catch { std.json.Bad { .. } => {} }
+    "{\"programs\":[${std.text.join(kept, ",")}]}"
+}
+
+priv fn routes_out(it: PerfInput, since: str) -> RoutesOut needs { Timings } {
+    let routes: Vec<RouteOut> = []
+    for one in Timings.routes() {
+        if it.set is .Some(set) && set != one.set { continue }
+        let means: Map<str, f64> = Map.new()
+        for kind in [contracts.SpanKind.Wait, contracts.SpanKind.Permission, contracts.SpanKind.Handler, contracts.SpanKind.Program, contracts.SpanKind.Storage, contracts.SpanKind.Call, contracts.SpanKind.Encode] {
+            let ns = one.spans_ns[kind_index(kind)]
+            if ns > 0 { means.insert(kind_name(kind), ms_of(ns / one.calls.to_i64())) }
+        }
+        routes.push(RouteOut {
+            route: one.route.clone(), set: one.set.clone(), budget_ms: one.budget_ms, calls: one.calls, errors: one.errors, over: one.over,
+            p50: one.times.quantile(0.5), p90: one.times.quantile(0.9), p99: one.times.quantile(0.99), most: ms_of(one.most_ns),
+            bytes_in: one.bytes_in, bytes_out: one.bytes_out, means,
+        })
+    }
+    routes.sort_by { a, b => larger_first(against(a), against(b)) }
+    let reports: Vec<ReportOut> = []
+    for one in Timings.reports() {
+        reports.push(ReportOut { source: one.source.clone(), plugin: one.plugin.clone(), name: one.name.clone(), count: one.count, p50: one.times.quantile(0.5), p90: one.times.quantile(0.9), p99: one.times.quantile(0.99), most: one.most_ms })
+    }
+    reports.sort_by { a, b => "${a.source}/${a.plugin}/${a.name}".cmp("${b.source}/${b.plugin}/${b.name}") }
+    RoutesOut { since: since.clone(), routes, reports }
+}
+
+priv fn larger_first(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+/// How much of its budget a route's p90 takes.
+priv fn against(it: RouteOut) -> f64 { it.p90 / std.num.max(it.budget_ms, 1).to_f64() }
+
+/// One trace by its id, or the last ones over budget.
+priv fn traces_out(it: PerfInput) -> Vec<TraceOut> needs { Timings } fails { contracts.Refusal } {
+    let all = Timings.waterfalls()
+    if it.trace is .Some(id) {
+        if id.len() != 32 || !all_hex(id) { fail contracts.bad_input("traceId is 32 hex characters") }
+        let one = trace_out(folded(id), all)
+        return if one.calls.len() > 0 || one.measures.len() > 0 { [one] } else { [] }
+    }
+    let limit = it.limit ?? 20
+    let most: u64 = if limit > 0 { limit.to_u64() } else { 20 }
+    let seen: Set<str> = Set.new()
+    let traces: Vec<TraceOut> = []
+    for one in all {
+        if traces.len() >= most { break }
+        if !one.over || !seen.insert(one.trace.clone()) { continue }
+        traces.push(trace_out(one.trace, all))
+    }
+    traces
+}
+
+priv fn all_hex(text: str) -> bool {
+    for i in 0..text.len() { if !contracts.is_hex(text.byte(i)) { return false } }
+    true
+}
+
+priv fn trace_out(trace: str, all: Vec<Waterfall>) -> TraceOut needs { Timings } {
+    let calls: Vec<CallOut> = []
+    let over = false
+    for back in 1..=all.len() {
+        let one = all[all.len() - back].clone()
+        if one.trace != trace { continue }
+        for call in one.calls { calls.push(call.clone()) }
+        over = over || one.over
+    }
+    TraceOut { trace: trace.clone(), over, calls, measures: Timings.traced(trace) }
+}
+
+priv fn io_out(it: PerfInput) -> Vec<IoOut> needs { Meters } {
+    let all: Vec<IoOut> = []
+    for one in Meters.list() {
+        if it.plugin is .Some(plugin) && plugin != one.plugin { continue }
+        all.push(IoOut { route: one.route.clone(), plugin: one.plugin.clone(), reads: one.work.reads, writes: one.work.writes, bytes_read: one.work.bytes_read, bytes_written: one.work.bytes_written, ms: ms_of(one.work.ns.to_i64()) })
+    }
+    all.sort_by { a, b => larger_first(a.ms, b.ms) }
+    all
+}

@@ -1,0 +1,103 @@
+/// What passes between us and an agent: one JSON frame a line, both ways.
+namespace acp
+
+/// Reads and writes at once, until the process ends its output.
+fn converse(io: std.os.Fd, pid: i32, lines: std.sync.Channel<str>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, driver: str, session: str) needs { intra.Processes, std.sys.Net, std.sys.Clock, std.sys.Fs, contracts.Folders, std.tasks.Tasks, Agent } {
+    scope {
+        let writer = fork { write_lines(io, lines) }
+        read_frames(io, hub, driver, session)
+        // A process that stopped talking may still hold its input open, and the writer with it.
+        let _ = intra.Processes.signal(pid, 9)
+        lines.close()
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+fn write_lines(io: std.os.Fd, lines: std.sync.Channel<str>) needs { std.sys.Net } {
+    loop {
+        let line = try { lines.recv()? } catch { _ => return }
+        // A process that is gone is noticed by the reader.
+        try { std.sys.Net.send(io, std.bytes.of_str(line).view_of())? } catch { _ => return }
+    }
+}
+
+/// Reads to the end of the process's output, one frame a line, however long the line is.
+fn read_frames(io: std.os.Fd, hub: std.sync.Shared<std.sync.Mutex<Hub>>, driver: str, session: str) needs { intra.Processes, std.sys.Net, std.sys.Clock, std.sys.Fs, contracts.Folders, Agent } {
+    let held = std.bytes.Bytes.new()
+    // What of `held` has been searched, so a long line is searched once.
+    let seen: u64 = 0
+    loop {
+        let read = try { std.sys.Net.recv(io, mut held)? } catch { _ => 0 }
+        if read == 0 { return }
+        let from: u64 = 0
+        while find_line_end(held.view_of(), seen) is .Some(end) {
+            hear(hub, driver, session, held.view_of()[from..end])
+            from = end + 1
+            seen = from
+        }
+        seen = held.len()
+        if from > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held.view_of()[from..held.len()])
+            held = rest
+            seen = held.len()
+        }
+    }
+}
+
+fn find_line_end(bytes: [u8], from: u64) -> Option<u64> {
+    let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+    if end < bytes.len() { .Some(end) } else { .None }
+}
+
+fn hear(hub: std.sync.Shared<std.sync.Mutex<Hub>>, driver: str, session: str, line: [u8]) needs { intra.Processes, std.sys.Clock, std.sys.Fs, contracts.Folders, Agent } {
+    // A line that is not JSON is not of the protocol.
+    let sent = try { std.json.Value.parse_bytes(line)? } catch { _ => { beside(hub, driver, session, line); return } }
+    let .Some(frame) = Agent.heard(driver, session, sent) else { return }
+    let now_ms = wall_ms()
+    let asked = hub.with_mutex { mut h =>
+        h.heard(session, frame, now_ms)
+        h.left_outside(session)
+    }
+    for one in asked { answer_outside(hub, session, one) }
+}
+
+fn answer_outside(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, one: Outside) needs { std.sys.Clock, std.sys.Fs, contracts.Folders, Agent } {
+    let driver = hub.with_mutex { mut h => match h.find(session) { .Some(at) => h.sessions[at].driver.clone(), .None => "" } }
+    if driver.is_empty() { return }
+    let step = answer_to(driver, one)
+    let now_ms = wall_ms()
+    hub.with_mutex { mut h => if h.at_now(session, now_ms) is .Some(at) { let _ = h.sessions[at].step(step); h.settle(at) } }
+}
+
+/// It waits for a sign-in that nobody asked for: it is ended at once, and who waits on it is told why.
+fn beside(hub: std.sync.Shared<std.sync.Mutex<Hub>>, driver: str, session: str, line: [u8]) needs { intra.Processes, std.sys.Clock, Agent } {
+    let words = std.text.from_utf8_slice(line) catch { _ => return }
+    let .Some(why) = Agent.wants_sign_in(driver, words) else { return }
+    let now_ms = wall_ms()
+    let pid = hub.with_mutex { mut h =>
+        h.refuse_all(session, .Refused { code: NEEDS_SIGN_IN, message: why.clone() })
+        h.end(session, .Some(why.clone()), now_ms)
+    }
+    let _ = intra.Processes.signal(pid, 9)
+}
+
+fn Hub.heard(mut h: Hub, session: str, frame: std.json.Value, now_ms: i64) {
+    let .Some(at) = h.at_now(session, now_ms) else { return }
+    let said = in_it(frame, "params")
+    let id = in_it(frame, "id")
+    if text_in(frame, "method") is .Some(method) {
+        if id.is_null() { h.sessions[at].notified(method, said) } else { h.sessions[at].asked(id.encode(), method, said) }
+        h.settle(at)
+        return
+    }
+    let .Some(request) = count_in(frame, "id") else { return }
+    let reply: Reply = match frame.get_view("error") {
+        .Some(error) => .Refused { code: whole_in(error, "code") ?? 0, message: text_in(error, "message") ?? "" },
+        .None => .Result { value: in_it(frame, "result") },
+    }
+    h.sessions[at].prompt_answered(request, reply)
+    // What came of it is told before the one who asked goes on.
+    h.settle(at)
+    h.answer(session, "request:$request", reply)
+}

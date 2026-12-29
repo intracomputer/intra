@@ -1,0 +1,108 @@
+/// Names a chat with one read-only run of the CLI, with every server and plug-in off: what is in the
+/// prompt must not make anything happen.
+namespace codex
+
+const TITLE_MS: i64 = 90_000
+const LIST_MS: i64 = 10_000
+const SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"needsRefinement\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"needsRefinement\"],\"additionalProperties\":false}"
+
+/// Its files are in the folder, so that no output is held in a pipe nobody reads.
+const RUN: str = "f=$$1; shift; exec \"$$@\" <\"$$f/prompt\" >\"$$f/out\" 2>\"$$f/err\""
+
+fn no_plugins() -> Vec<str> { ["--config", "features.connectors=false", "--config", "features.plugins=false", "--config", "features.apps=false"] }
+
+/// Runs the CLI over a folder's `prompt` and answers its exit code; none when its time ran out.
+fn run_codex(home: contracts.Home, program: str, folder: str, args: Vec<str>, limit_ms: i64) -> Option<i32> needs { Catalog, contracts.Environment, intra.Processes, std.sys.Clock } fails { contracts.ProviderError } {
+    let whole = ["-c", RUN, "codex", folder.clone(), program.clone()]
+    let given: Vec<str> = [one.clone() for one in whole]
+    for one in args { given.push(one.clone()) }
+    let env: Vec<str> = ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Intra"]
+    for pair in environment_of(home) { if pair.0 != "CODEX_INTERNAL_ORIGINATOR_OVERRIDE" { env.push("${pair.0}=${pair.1}") } }
+    let child = try { intra.Processes.start(intra.Start { program: "/bin/sh", args: given, cwd: folder.clone(), env })? } catch {
+        _ => fail contracts.ProviderError { reason: "Failed to spawn Codex CLI process" },
+    }
+    let end = wall_ms() + limit_ms
+    while !intra.Processes.ended(child) {
+        if wall_ms() >= end || Catalog.stopping() {
+            let _ = intra.Processes.reap(move child)
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    .Some(intra.Processes.reap(move child))
+}
+
+fn title_for(home: contracts.Home, program: str, seen: Seen, request: contracts.TitleRequest, asked: str) -> str needs { Catalog, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    let id = contracts.new_id("title", []) catch { _ => fail contracts.ProviderError { reason: "Failed to write temp file" } }
+    let folder = std.path.join(std.path.join(contracts.Folders.data(), "scratch"), id.replace(":", "-"))
+    try { std.sys.Fs.make_dir_all(folder)? } catch { _ => fail contracts.ProviderError { reason: "Failed to write temp file" } }
+    defer drop_scratch(folder)
+    write_in(folder, "prompt", "")?
+    let servers = servers_on(home, program, folder)?
+    write_in(folder, "prompt", contracts.title_prompt(request))?
+    write_in(folder, "schema.json", SCHEMA)?
+    let args: Vec<str> = ["exec"]
+    if !servers.is_empty() { args.push("--config"); args.push("mcp_servers={${std.text.join(["${std.json.encode(name)}={enabled=false}" for name in servers], ",")}}") }
+    for one in no_plugins() { args.push(one.clone()) }
+    for name in servers {
+        // Codex cuts a setting's name at the first `=` and at every dot.
+        if !name.contains(".") && !name.contains("=") { args.push("--config"); args.push("mcp_servers.$name.enabled=false") }
+    }
+    args.push("--ephemeral")
+    // Without it the run counts as a chat of the person's.
+    if is_from(seen.version ?? "", 150) { args.push("--thread-source"); args.push("thread_title") }
+    let output = std.path.join(folder, "output.json")
+    for one in [
+        "--skip-git-repo-check", "-s", "read-only", "--model", title_model(seen.models, asked), "--config", "model_reasoning_effort=\"low\"",
+        "--config", "features.codex_hooks=false", "--config", "features.hooks=false", "--config", "daybreak=false",
+        "--output-schema", std.path.join(folder, "schema.json"), "--output-last-message", output.clone(), "-",
+    ] { args.push(one.clone()) }
+    let .Some(code) = run_codex(home, program, folder, args, TITLE_MS)? else { fail contracts.ProviderError { reason: "Codex CLI request timed out." } }
+    if code != 0 {
+        let said = read_in(folder, "err").trim()
+        if said.is_empty() { said = read_in(folder, "out").trim() }
+        fail contracts.ProviderError { reason: if said.is_empty() { "Codex CLI command failed with code $code." } else { "Codex CLI command failed: ${contracts.without_secrets(said)}" } }
+    }
+    let answer = try { std.json.Value.parse(read_in(folder, "output.json"))? } catch { _ => std.json.Value.Null }
+    let .Some(said) = text_in(answer, "title") else { fail contracts.ProviderError { reason: "Codex returned invalid structured output." } }
+    let title = contracts.sanitize_title(said)
+    // Some models repeat the key they were asked for.
+    if std.text.lower(title) == "title" { fail contracts.ProviderError { reason: "The model returned the placeholder title \"title\"." } }
+    title
+}
+
+/// The CLI's own servers that are on. No setting turns every one off, so without their names nothing
+/// is run.
+fn servers_on(home: contracts.Home, program: str, folder: str) -> Vec<str> needs { Catalog, contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Fs } fails { contracts.ProviderError } {
+    let args = no_plugins()
+    for one in ["mcp", "list", "--json"] { args.push(one.clone()) }
+    let unknown = contracts.ProviderError { reason: "Codex could not list its MCP servers to turn them off for this request." }
+    if run_codex(home, program, folder, args, LIST_MS)? != .Some(0) { fail unknown.clone() }
+    let listed = try { std.json.Value.parse(read_in(folder, "out"))? } catch { _ => fail unknown.clone() }
+    if !listed.is_array() { fail unknown.clone() }
+    let names: Vec<str> = []
+    for i in 0..listed.len() {
+        let .Some(server) = listed.at_view(i) else { continue }
+        if in_it(server, "enabled").as_bool() == .Some(false) { continue }
+        let .Some(name) = text_in(server, "name") else { fail unknown.clone() }
+        names.push(name)
+    }
+    names
+}
+
+/// The model asked for when the login has it, or the login's own default.
+fn title_model(models: Vec<KnownModel>, asked: str) -> str {
+    for model in models { if model.slug == asked { return asked.clone() } }
+    for model in models { if family_of(model.slug) == family_of(asked) { return model.slug.clone() } }
+    for model in models { if model.is_default { return model.slug.clone() } }
+    if models.is_empty() { asked.clone() } else { models[0].slug.clone() }
+}
+
+fn write_in(folder: str, name: str, text: str) needs { std.sys.Fs } fails { contracts.ProviderError } {
+    try { std.sys.write_text(std.path.join(folder, name), text)? } catch { _ => fail contracts.ProviderError { reason: "Failed to write temp file" } }
+}
+
+fn read_in(folder: str, name: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(std.path.join(folder, name))? } catch { _ => "" } }
+
+/// The folder is one we just made, under a name of its own.
+fn drop_scratch(folder: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(folder) }

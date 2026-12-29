@@ -1,0 +1,135 @@
+/// The agents the open chat started, over the box: which show, what a person does with them, and the task list's fold.
+namespace composer
+
+/// What is open over the box, for one chat.
+struct Tray {
+    chat: str = ""
+    tasks: bool = false
+    /// Open or folded by the person; until then it opens by itself when an agent asks something.
+    open: Option<bool> = .None
+    finished: bool = false
+    scheduled: bool = false
+    /// Agents seen at work, and those that ended a moment ago, which keep their place until they are read.
+    live: Set<str>
+    resting: Map<str, u64>
+}
+
+fn Tray.new(chat: str) -> Tray { Tray { chat: chat.clone(), live: Set.new<str>(), resting: Map.new<str, u64>() } }
+
+@derive(Eq)
+pub enum TrayDo {
+    Tasks, Open(bool), Finished, Scheduled
+    /// Deletes what is scheduled.
+    Unschedule(str)
+    /// Ends the watch of the pull request at that address.
+    Unwatch(str)
+    Stop(str)
+    /// The other ways to decide for an agent.
+    More(str)
+    Decide(str, hub.ApprovalOptionDecision)
+    Pick(str, str)
+}
+
+/// An answer for an agent on its way: the agent as it was and as it shows meanwhile.
+struct Told { was: hub.SubAgent, now: hub.SubAgent }
+
+const REST_MS: u64 = 900
+const NOT_ENDED: str = "Couldn't stop that subagent — it is still running above."
+const NOT_TOLD: str = "Couldn't answer that subagent — its question is back above; answer it again."
+
+fn at_work(s: hub.SubAgentState) -> bool { !(s is .Done | .Failed | .Stopped) }
+fn asks_person(s: hub.SubAgentState) -> bool { s is .Approval | .Input }
+
+/// Keeps up with who began and who ended.
+fn Tray.see(mut t: Tray, w: code.Shared) {
+    let chat = if w.open_id() is .Some(id) { id.to_owned() } else { "" }
+    if t.chat != chat { t = Tray.new(chat) }
+    for a in w.agents() {
+        if at_work(a.state) {
+            let _ = t.live.insert(a.id.clone())
+            let _ = t.resting.remove(a.id)
+        } else if t.live.remove(a.id) { t.resting.insert(a.id.clone(), 0) }
+    }
+}
+
+/// A beat of the clock that runs while one rests; the first comes at once.
+fn Tray.beat(mut t: Tray) {
+    let left = Map.new<str, u64>()
+    for id in t.resting.keys_view() { if t.resting.get_view(id) is .Some(n) && n < 1 { left.insert(id.clone(), n + 1) } }
+    t.resting = move left
+}
+
+/// Whether the agent has a row of its own, over "N finished".
+fn Tray.stays(t: Tray, a: hub.SubAgent) -> bool { at_work(a.state) || t.resting.contains(a.id) }
+
+fn Tray.shows(t: Tray, w: code.Shared) -> bool { w.agents().any({ a => t.stays(a) }) }
+
+fn Tray.unfolded(t: Tray, w: code.Shared) -> bool { t.open ?? w.agents().any({ a => asks_person(a.state) }) }
+
+fn agent_at(w: code.Shared, id: str) -> Option<hub.SubAgent> {
+    for a in w.agents() { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+fn Composer.crew(mut s: Composer, mut w: code.Shared, d: TrayDo, mut out: kit.Out<Msg>) {
+    match d {
+        .Tasks => s.tray.tasks = !s.tray.tasks
+        .Open(on) => s.tray.open = .Some(on)
+        .Finished => s.tray.finished = !s.tray.finished
+        .Scheduled => s.tray.scheduled = !s.tray.scheduled
+        .Unschedule(id) => {
+            w.drop_scheduled(id)
+            out.ask(hub.delete_scheduled_task(.{ scheduled_task_id: id.clone() }), Msg.Unscheduled)
+        }
+        .Unwatch(url) => {
+            let .Some(t) = s.chat(w) else { return }
+            out.ask(hub.unwatch_pull_request(.{ thread_id: .Some(t.to_owned()), url: .Some(url.clone()) }), Msg.Unwatched)
+            w.drop_watched(url)
+        }
+        .Stop(id) => { if s.chat(w) is .Some(t) { out.ask_for(id, hub.threads_stop_subagent(.{ thread_id: t.to_owned(), subagent_id: id.clone() }), Msg.Ended) } }
+        .More(id) => out.open(CHILD_DECIDE, id)
+        .Decide(id, how) => s.tell(mut w, id, .Some(sent_as(how)), .None, mut out)
+        .Pick(id, label) => {
+            let .Some(a) = agent_at(w, id) else { return }
+            let .Some(q) = a.ask else { return }
+            if q.questions.is_empty() { return }
+            let all = Map.new<str, Vec<str>>()
+            all.insert(q.questions[0].id.clone(), [label.clone()])
+            s.tell(mut w, id, .None, .Some(move all), mut out)
+        }
+    }
+}
+
+/// Answers what an agent asks, in its own chat. Its row says it goes on before the hub does.
+fn Composer.tell(mut s: Composer, mut w: code.Shared, id: str, decision: Option<hub.ThreadsAnswerInputDecision>, move answers: Option<Map<str, Vec<str>>>, mut out: kit.Out<Msg>) {
+    let .Some(was) = agent_at(w, id) else { return }
+    let .Some(chat) = was.thread_id else { return }
+    let .Some(q) = was.ask else { return }
+    let now = was.clone()
+    now.state = .Working
+    now.ask = .None
+    let _ = w.put_agent(was, now)
+    out.ask_for(id, hub.threads_answer(hub.ThreadsAnswerInput { thread_id: chat.clone(), request_id: q.request_id.clone(), decision, answers: move answers }), Msg.Told)
+    s.told.push(Told { was, now })
+    out.focus(s.own_field())
+}
+
+fn Composer.heard_told(mut s: Composer, mut w: code.Shared, id: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Some(i) = s.told.find_index(|x: Told| -> bool { x.was.id == id }) else { return }
+    let .Some(t) = (try s.told.remove(i)).ok() else { return }
+    if (try a.read<hub.ThreadsAnswerOutput>()).ok() is .Some(o) && o.answered { out.refresh("threads.subagents"); return }
+    if w.put_agent(t.now, t.was) { w.trouble = .Some(NOT_TOLD) }
+}
+
+fn ended(mut w: code.Shared, a: kit.Answer, mut out: kit.Out<Msg>) { if a is .Failed { .. } { w.trouble = .Some(NOT_ENDED) } else { out.refresh("threads.subagents") } }
+
+/// About how tall the lists over the words are.
+fn Composer.lists_h(s: Composer, w: code.Shared) -> f32 {
+    if s.fresh { return 0.0 }
+    let out: f32 = 0.0
+    let steps = s.tasks_of(w).len()
+    if steps > 0 { out += 38.0 + if s.tray.tasks { std.f32.min(200.0, 28.0 * steps.to_f32()) } else { 28.0 } }
+    if s.tray.shows(w) && s.tray.unfolded(w) { out += 54.0 + std.f32.min(CREW_MAX_H, 32.0 * w.agents().len().to_f32()) }
+    if s.shows_scheduled(w) { out += 54.0 + std.f32.min(CREW_MAX_H, 32.0 * w.waits_for().to_f32()) }
+    out
+}

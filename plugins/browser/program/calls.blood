@@ -1,0 +1,341 @@
+/// The guards in front of what the browser does for a caller who is not the person: the locked sites,
+/// the profiles, the agents' Spaces and the person's hold, in that order, then the shell.
+namespace program
+
+const SHELL_MS: u64 = 120_000
+const TABS_MS: u64 = 10_000
+
+struct Page { id: str, url: str, profile: str, home: Option<str> }
+
+/// The browser's tabs, read once for one call's guards.
+struct Tabs { read: bool, list: Option<Vec<Page>> }
+
+fn no_tabs() -> Tabs { Tabs { read: false, list: .None } }
+
+fn shell_pages(kept: Kept) -> Option<Vec<Page>> needs { intra.Hub } {
+    let .Ok(answer) = try read_tabs(kept, TABS_MS) else { return .None }
+    let .Some(tabs) = at(answer, "tabs") else { return .None }
+    if !tabs.is_array() { return .None }
+    .Some(pages(answer).filter { page => !text_at(page, "id").is_empty() }.map { page => Page { id: text_at(page, "id"), url: text_at(page, "url"), profile: text_at(page, "profile"), home: home(answer, text_at(page, "id")) } })
+}
+
+/// The page a call names; None when the browser lists none such. Tabs that can't be read refuse.
+fn named_page(kept: Kept, route: str, mut tabs: Tabs, tab: str) -> Option<Page> needs { intra.Hub } fails { intra.Refusal } {
+    if tab.is_empty() { return .None }
+    if !tabs.read {
+        tabs.read = true
+        tabs.list = shell_pages(kept)
+    }
+    let .Some(list) = tabs.list else { fail refuse(-32003, "$route: could not check the site lock against the open tabs (the shell lists none)") }
+    if list.find_index({ page => page.id == tab }) is .Some(i) { .Some(list[i].clone()) } else { .None }
+}
+
+/// Only a page in the person's own profile is anyone else's: one in the private window is refused, and one whose
+/// profile the browser does not name, or by a name that is not known here.
+fn refuse_profile(route: str, page: Option<Page>) fails { intra.Refusal } {
+    let .Some(held) = page else { return }
+    if held.profile == "private" { fail refuse(-32003, "$route: this tab is in the person's private window, which agents never reach") }
+    if held.profile != "work" { fail not_known(route) }
+}
+
+/// Refuses a page in another agent's Space, or a window no open tab opened.
+fn refuse_space(kept: Kept, asked: Asked, page: Option<Page>, tab: str) fails { intra.Refusal } {
+    if tab.is_empty() { return }
+    let home = tab.clone()
+    if page is .Some(held) {
+        let .Some(first) = held.home else { fail refuse(-32003, "${asked.route}: no open tab opened this window, so it is no agent's") }
+        home = first.clone()
+    }
+    check_tab(kept, asked, home)?
+}
+
+fn shell(verb: str, input: std.json.Value) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } { hub_within("browser-native.$verb", input, SHELL_MS)? }
+
+/// A call that opens a page or works in one, as the browser takes it: that judges the page by whose the call is, and has only this
+/// word for it. Without it the page must be one of the web.
+fn marked(asked: Asked, input: std.json.Value) -> std.json.Value { if asked.person { with(input, "person", jb(true)) } else { input.clone() } }
+
+fn tab_in(input: std.json.Value) -> str { text_at(input, "tab").trim() }
+
+/// The tab an answer names, else the one the call did.
+fn answer_tab(answer: std.json.Value, input: std.json.Value) -> str {
+    if at(answer, "tab") is .Some(tab) && at(tab, "id").is_some() { text_at(tab, "id") } else { text_at(input, "tab") }
+}
+
+/// A call to browser@0 past the program's own routes.
+fn browse(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let verb = asked.route["browser.".len()..].clone()
+    drain(kept)
+    match verb {
+        "open" => open(kept, asked)?,
+        "close" => close(kept, asked)?,
+        "move" | "pin" | "unpin" => {
+            let _ = allowed_tabs(kept, asked)?
+            shell(verb, asked.input)?
+        },
+        "space-close" => space_close(kept, asked)?,
+        "act" | "navigate" | "find" | "pip" | "evaluate" => change(kept, asked, verb, mut out)?,
+        "devtools" => devtools(kept, asked, mut out)?,
+        "record" => record(kept, asked)?,
+        "selection" => selection(kept, asked)?,
+        "snapshot" => snapshot(kept, asked)?,
+        "history-forget" => history_forget(kept, asked)?,
+        "history-delete" => history_delete(kept, asked)?,
+        "history-restore" => history_restore(kept, asked)?,
+        "bookmark-remove" | "folder-remove" if asked.person => delete_marks(kept, asked, verb, mut out)?,
+        "bookmark-edit" => edit_mark(kept, asked)?,
+        "bookmark-add" | "bookmark-move" | "bookmark-remove" => bookmarked(verb, asked.input)?,
+        _ => {
+            if !is_verb(verb) { fail intra.no_route(verb) }
+            if !asked.person && verb == "context-menu" { guard_tab(kept, asked, tab_in(asked.input))? }
+            forward(kept, asked, verb, if verb == "native" || verb == "context-menu" { marked(asked, asked.input) } else { asked.input.clone() }, mut out)?
+        },
+    }
+}
+
+// --- browser.open --------------------------------------------------------------------------------
+
+/// The first tab that shows the address, among an agent's own or any agent's.
+fn showing(kept: Kept, url: str, among: Option<Vec<str>>) -> Option<std.json.Value> needs { intra.Hub } {
+    let .Ok(answer) = try read_tabs(kept, TABS_MS) else { return .None }
+    let wanted = plain_address(url)
+    for tab in items_at(answer, "tabs") {
+        let id = text_at(tab, "id")
+        let ours = if among is .Some(own) { own.contains(id) } else { held_by_agent(kept, id) }
+        if ours && plain_address(text_at(tab, "url")) == wanted { return .Some(tab.clone()) }
+    }
+    .None
+}
+
+fn plain_address(url: str) -> str {
+    let out = url.trim()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The profile an open lands in: its Space's, else the one it states, else what the person's window
+/// shows, and Work for anyone else.
+fn open_profile(kept: Kept, asked: Asked, stated: str, space: str) -> str needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let route = asked.route
+    if !asked.person && !stated.is_empty() && stated != "work" { fail intra.bad_input("$route: profile ${std.json.encode(stated)} is not work") }
+    if !space.is_empty() {
+        let held = kept.spaces.with_mutex { mut spaces => if space_at(spaces, space) is .Some(i) { spaces.all[i].profile.clone() } else { "" } }
+        return or_else(or_else(held, stated), "work")
+    }
+    if !asked.person { return or_else(stated, "work") }
+    if stated == "work" || stated == "private" { stated.clone() } else { active_profile(asked.sees) }
+}
+
+fn flag(input: std.json.Value, key: str) -> Option<bool> { if at(input, key) is .Some(value) { value.as_bool() } else { .None } }
+
+/// An agent's open always lands in a Space, its own when it names none, behind the person's tabs.
+fn open(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let ask = SpaceAsk { name: text_at(asked.input, "space").trim(), isolated: flag(asked.input, "isolated"), keep_data: flag(asked.input, "keepData"), profile: text_at(asked.input, "profile").trim() }
+    if ask.name.is_empty() && is_agent(asked.call) { ask.name = own_space(asked.call, ask.profile) }
+    if !asked.person { refuse_page(kept, asked.route, text_at(asked.input, "url"), false)? }
+    let profile = open_profile(kept, asked, ask.profile, ask.name)?
+    if asked.person || ask.name.is_empty() { return open_in(kept, asked, ask, profile)? }
+    let seq = kept.spaces.with_mutex { mut spaces => {
+        spaces.opened += 1
+        spaces.opening.push(spaces.opened)
+        spaces.opened
+    } }
+    let opened = try open_in(kept, asked, ask, profile)
+    kept.spaces.with_mutex { mut spaces => { spaces.opening = spaces.opening.filter { one => one != seq } } }
+    opened?
+}
+
+fn open_in(kept: Kept, asked: Asked, ask: SpaceAsk, profile: str) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let input = asked.input
+    let url = text_at(input, "url")
+    let named_one = !ask.name.is_empty()
+    let space = if named_one || ask.isolated.is_some() || ask.keep_data.is_some() { check_open(kept, asked, ask)? } else { no_space() }
+    // The browser can't keep a Space's cookies apart yet: refused, so none is ever called isolated
+    // while its tabs share the person's.
+    if space.isolated || (ask.isolated ?? false) || (ask.keep_data ?? false) {
+        drop_empty(kept, asked.call, ask.name)
+        fail intra.bad_input("${asked.route}: Isolated Spaces need the next browser build")
+    }
+    let new_tab = is_set(input, "newTab")
+    if !asked.person && named_one && !new_tab && !space.tabs.is_empty() {
+        if showing(kept, url, .Some(space.tabs.clone())) is .Some(tab) {
+            mark_active(kept, asked, text_at(tab, "id"))
+            return object([("tab", tab.clone()), ("existing", jb(true))])
+        }
+    }
+    let call = with(input, "profile", js(profile))
+    if !new_tab && !named_one && kept.spaces.with_mutex({ mut spaces => !spaces.all.is_empty() }) {
+        // An address only an agent shows is opened for the person, never the agent's tab.
+        if showing(kept, url, .None).is_some() { call = with(call, "newTab", jb(true)) }
+    }
+    // A window comes to the front, and a kept site is the person's mark: neither is anyone else's to ask.
+    if !asked.person { call = with(without(without(call, "keepSite"), "window"), "requests", jb(true)) }
+    if named_one {
+        if !asked.person { call = with(with(with(call, "space", js(space.name)), "background", jb(true)), "newTab", jb(true)) }
+        call = with(with(call, "isolated", jb(space.isolated)), "keepData", jb(space.keep_data))
+    }
+    let answer = shell("open", marked(asked, call)) catch { why => {
+        drop_empty(kept, asked.call, ask.name)
+        fail why.clone()
+    } }
+    let tab = answer_tab(answer, input)
+    if named_one && (tab.is_empty() || bool_at(answer, "existing")) {
+        drop_empty(kept, asked.call, ask.name)
+    } else if named_one {
+        // A tab that can't be recorded is closed again, never handed over as nobody's.
+        put_tab(kept, asked, tab, space) catch { why => {
+            let _ = try hub_within("browser-native.close", object([("tabs", texts([tab]))]), TABS_MS)
+            drop_empty(kept, asked.call, ask.name)
+            fail why.clone()
+        } }
+    }
+    if !asked.person { mark_active(kept, asked, tab) }
+    answer
+}
+
+// --- closing ---------------------------------------------------------------------------------------
+
+fn forget_tab(kept: Kept, call: intra.Call, tab: str) {
+    if tab.is_empty() { return }
+    drop_tab(kept, call, tab)
+    forget_words(kept, tab)
+}
+
+/// The tabs a call changes together. One the caller may not touch refuses them all, before the browser hears of any.
+fn allowed_tabs(kept: Kept, asked: Asked) -> Vec<str> needs { intra.Hub } fails { intra.Refusal } {
+    let ids: Vec<str> = []
+    for item in items_at(asked.input, "tabs") {
+        let id = item.as_str() ?? ""
+        if id.trim().is_empty() || id != id.trim() { fail intra.bad_input("${asked.route}: tabs holds something that is no tab id") }
+        ids.push(id)
+    }
+    if ids.is_empty() { fail intra.bad_input("${asked.route}: tabs needs one tab id or more") }
+    if !asked.person {
+        let tabs = no_tabs()
+        for id in ids {
+            let page = named_page(kept, asked.route, mut tabs, id)?
+            refuse_space(kept, asked, page, id)?
+            refuse_profile(asked.route, page)?
+        }
+    }
+    ids
+}
+
+fn close(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let ids = allowed_tabs(kept, asked)?
+    // What an agent's tab showed last is known from then on, whoever closes it: closed_tabs() leaves it out.
+    if (ids.any { id => held_by_agent(kept, id) }) { let _ = try read_tabs(kept, TABS_MS) }
+    let answer = try shell("close", asked.input)
+    for id in ids { forget_tab(kept, asked.call, id) }
+    answer?
+}
+
+/// Ends a Space with every tab in it, and the windows their pages opened.
+fn space_close(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let name = text_at(asked.input, "name").trim()
+    let space = check_end(kept, asked, name)?
+    let closed: i64 = 0
+    if !space.name.is_empty() {
+        let going = space.tabs.clone()
+        for page in shell_pages(kept) ?? [] {
+            if page.home is .Some(home) && space.tabs.contains(home) && !going.contains(page.id) { going.push(page.id.clone()) }
+        }
+        if !going.is_empty() {
+            let answer = hub_within("browser-native.close", object([("tabs", texts(going))]), TABS_MS) ?? .Null
+            for id in items_at(answer, "closed") { if space.tabs.contains(id.as_str() ?? "") { closed += 1 } }
+        }
+        for tab in space.tabs { forget_tab(kept, asked.call, tab) }
+    }
+    object([("name", js(name)), ("closed", jn(closed))])
+}
+
+// --- the changes and the reads -----------------------------------------------------------------------
+
+/// Everything but the person's hold, for the tab a call names.
+fn guard_tab(kept: Kept, asked: Asked, tab: str) needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let tabs = no_tabs()
+    let page = named_page(kept, asked.route, mut tabs, tab)?
+    refuse_shown(kept, asked, page)?
+    refuse_profile(asked.route, page)?
+    refuse_space(kept, asked, page, tab)?
+}
+
+/// How a caller that is not the person moves a tab. A kind that is not named here is refused: the browser may know more of them,
+/// as going to one page of a tab's list, which is the person's.
+fn known_move(asked: Asked) fails { intra.Refusal } {
+    match text_at(asked.input, "kind") {
+        "url" | "back" | "forward" | "reload" | "hard-reload" | "stop" => (),
+        _ => fail intra.bad_input("${asked.route}: kind is one of url, back, forward, reload, hard-reload, stop"),
+    }
+}
+
+/// Refuses a tab by the page it is at now. One the browser does not list is at none that could be judged.
+fn refuse_shown(kept: Kept, asked: Asked, page: Option<Page>) needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let .Some(held) = page else { fail refuse(-32003, "${asked.route}: no such tab") }
+    if asked.route == "browser.navigate" && is_new_tab(held.url) { return }
+    refuse_page(kept, asked.route, held.url, true)?
+}
+
+fn change(kept: Kept, asked: Asked, verb: str, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    let tab = tab_in(asked.input)
+    if asked.person { return shell(verb, marked(asked, asked.input))? }
+    if verb == "navigate" { known_move(asked)? }
+    if verb == "navigate" && text_at(asked.input, "kind") == "url" { refuse_page(kept, asked.route, text_at(asked.input, "url"), false)? }
+    guard_tab(kept, asked, tab)?
+    // While it waited the person had the tab, and may have left it anywhere.
+    if hold(kept, asked, tab, "", mut out)? { guard_tab(kept, asked, tab)? }
+    // The guards ask the browser and may wait for the person: a caller that left meanwhile changes nothing.
+    if !out.alive() { fail stopped() }
+    let input = if verb == "act" || verb == "devtools" || verb == "find" { with_locks(kept, asked)? } else { asked.input.clone() }
+    let answer = shell(verb, marked(asked, input))?
+    mark_active(kept, asked, tab)
+    if verb != "act" { return answer }
+    mark_pointer(kept, tab, asked.input, answer)
+    // Where it landed is for the person's eye, not one more thing an agent is told.
+    without(answer, "at")
+}
+
+/// What a page shows beside its tree is a read; answering its question is a change.
+fn devtools(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    if text_at(asked.input, "method") == "Page.handleJavaScriptDialog" { return change(kept, asked, "devtools", mut out)? }
+    if asked.person { return shell("devtools", marked(asked, asked.input))? }
+    guard_tab(kept, asked, tab_in(asked.input))?
+    shell("devtools", marked(asked, with_locks(kept, asked)?))?
+}
+
+/// An agent's call with every locked site: a page may hold frames of others, and the browser judges
+/// each by its own address.
+fn with_locks(kept: Kept, asked: Asked) -> std.json.Value needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    with(asked.input, "locked", texts(all_locked(kept, asked.route)?))
+}
+
+fn selection(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let tab = tab_in(asked.input)
+    if !asked.person {
+        let tabs = no_tabs()
+        let page = named_page(kept, "browser.selection", mut tabs, tab)?
+        refuse_shown(kept, asked, page)?
+        refuse_profile("browser.selection", page)?
+    }
+    let selected = shell("selection", marked(asked, asked.input))?
+    // Even the person's: Ask puts it in a chat, and a shown password never goes there.
+    let seen = shell("snapshot", marked(asked, object([("tab", js(tab))])))?
+    if at(seen, "passwords") is .Some(held) && bool_at(held, "shown") { fail refuse(-32003, "This page shows a password. Hide it first.") }
+    selected
+}
+
+/// An agent's snapshot is judged once more by the address it came from: a tree it may not have is held back. What
+/// a person must approve on the page is kept before the agent hears of it.
+fn snapshot(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    if asked.person { return shell("snapshot", marked(asked, asked.input))? }
+    let tab = tab_in(asked.input)
+    guard_tab(kept, asked, tab)?
+    let answer = shell("snapshot", marked(asked, asked.input))?
+    if at(answer, "tab") is .Some(shown) { refuse_page(kept, asked.route, text_at(shown, "url"), true)? }
+    let read = answer_tab(answer, asked.input)
+    if !read.is_empty() {
+        keep_gates(kept, read, answer)?
+        mark_active(kept, asked, read)
+    }
+    answer
+}

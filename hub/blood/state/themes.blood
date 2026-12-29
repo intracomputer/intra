@@ -1,0 +1,343 @@
+/// The theme that paints now and the saved ones, in <root>/theme/data/{theme,themes}: read at the first call,
+/// then kept here and written through.
+namespace state
+
+const NOT_READ: str = "Your theme could not be read, so Intra is showing. Your next edit saves a new one."
+
+priv struct Named { name: str, theme: Theme }
+
+/// What stood before a theme was set, for as long as nothing else changed it. `id` names the one change it takes back.
+priv struct Before { id: str, theme: Option<Theme>, active: Option<str>, mode: str }
+
+/// How many changes can be taken back, the last one first.
+const BEFORES: u64 = 20
+
+priv struct Themes {
+    loaded: bool = false,
+    /// In the order they are on disk.
+    saved: Vec<Named> = [],
+    theme: Option<Theme> = .None,
+    /// The saved theme that is active; an edit saves into it.
+    active: Option<str> = .None,
+    mode: str = "system",
+    problem: Option<str> = .None,
+    sequence: u64 = 0,
+    list_sequence: u64 = 0,
+    befores: Vec<Before> = [],
+}
+
+/// What a change leaves to do once no lock is held.
+priv struct Done { json: str, ring: Vec<u64> }
+
+pub shareable service ThemeRoutes { fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal }; }
+
+layer ThemeRoutes.Kept: ThemeRoutes needs { contracts.Here, contracts.Bell, Followers, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let all: std.sync.Shared<std.sync.Mutex<Themes>> = std.sync.Shared.new_mutex(Themes {})
+    fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal } {
+        if call.route == "theme.get" || call.route == "themes.list" {
+            let watch = try { std.json.decode<WatchInput>(call.params)?.watch ?? false } catch { _ => false }
+            return all.with_mutex { mut it => shown(mut it, call, watch)? }
+        }
+        let done = all.with_mutex { mut it => change_themes(mut it, call)? }
+        ring_all(done.ring)
+        contracts.Answer.Result { json: done.json.clone() }
+    }
+}
+
+fn theme_routes() -> Vec<str> { ["theme.get", "theme.set", "theme.undo", "themes.list", "themes.use", "themes.rename", "themes.delete", "themes.import"] }
+
+priv fn shown(mut it: Themes, call: contracts.Call, watch: bool) -> contracts.Answer
+    needs { contracts.Here, Followers, Meters, std.sys.Fs, std.sys.Clock } fails { contracts.Refusal } {
+    load(mut it, call.traceparent)?
+    let one = call.route == "theme.get"
+    let data = if one { active_text(it) } else { list_text(it) }
+    if !watch { return .Result { json: data } }
+    Followers.add(Follower { number: call.number, topic: if one { "theme" } else { "themes" } })
+    .Follow { first: contracts.Event { name: "snapshot", data } }
+}
+
+priv fn read_kept(name: str, trace: str) -> Option<str> needs { contracts.Here, Meters, std.sys.Fs, std.sys.Clock } fails { contracts.Refusal } {
+    let t = Tally {}
+    let text = try read_area(mut t, "theme", "data", name)
+    Meters.count("theme", "storage.read", trace, t)
+    match text { .Ok(it) => it.clone(), .Err(error) => fail broke(error) }
+}
+
+priv fn write_kept(name: str, text: str, trace: str) needs { contracts.Here, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let t = Tally {}
+    let done = try write_area(mut t, "theme", "data", name, text)
+    Meters.count("theme", "storage.write", trace, t)
+    if done is .Err(error) { fail broke(error) }
+}
+
+priv fn load(mut it: Themes, trace: str) needs { contracts.Here, Meters, std.sys.Fs, std.sys.Clock } fails { contracts.Refusal } {
+    if it.loaded { return }
+    // Saved themes that don't read are an error, never an empty list: the next save would replace them all.
+    it.saved = match read_kept("themes", trace)? { .Some(text) => saved_in(text)?, .None => [] }
+    it.list_sequence += 1
+    it.theme = .None
+    it.active = .None
+    it.mode = "system"
+    it.problem = .None
+    if read_kept("theme", trace)? is .Some(text) {
+        if !(try { read_active(mut it, text)? } catch { std.json.Bad { .. } => false }) { it.problem = .Some(NOT_READ) }
+    }
+    it.sequence += 1
+    it.loaded = true
+}
+
+priv fn saved_in(text: str) -> Vec<Named> fails { contracts.Refusal } {
+    let unread = "theme: the saved themes could not be read"
+    let .Some(clean) = contracts.compact(text) else { fail contracts.refusal(contracts.INTERNAL, unread) }
+    let all: Vec<Named> = []
+    try {
+        let top = std.json.Cursor.new(clean)
+        while top.next_field()? is .Some(field) {
+            let name = field.key_str()?
+            let .Some(theme) = theme_in(std.text.from_utf8_slice(field.value.raw()?)?) else { fail contracts.refusal(contracts.INTERNAL, "theme: the saved theme ${contracts.quoted(name)} could not be read") }
+            put_named(mut all, name, theme)
+        }
+    } catch {
+        contracts.Refusal { code, message, .. } => fail contracts.refusal(code, message),
+        _ => fail contracts.refusal(contracts.INTERNAL, unread),
+    }
+    all
+}
+
+/// False: the kept theme could not be read, and the default one paints.
+priv fn read_active(mut it: Themes, text: str) -> bool fails { std.json.Bad } {
+    let .Some(clean) = contracts.compact(text) else { return false }
+    let top = std.json.Cursor.new(clean)
+    if top.kind()? != .Object { return false }
+    if top.get_field("mode")? is .Some(mode) { if mode.kind()? == .Str && is_mode(mode.as_str()?) { it.mode = mode.as_str()? } }
+    if top.get_field("saved")? is .Some(saved) {
+        if saved.kind()? == .Str {
+            let name = saved.as_str()?
+            it.theme = theme_named(it.saved, name)
+            if it.theme.is_none() { return false }
+            it.active = .Some(name)
+            return true
+        }
+    }
+    let .Some(own) = top.get_field("theme")? else { return true }
+    if own.kind()? == .Null { return true }
+    it.theme = theme_in(std.text.from_utf8_slice(own.raw()?) ?? "")
+    it.theme.is_some()
+}
+
+priv fn is_mode(text: str) -> bool { text == "dark" || text == "light" || text == "system" }
+
+priv fn theme_named(all: Vec<Named>, name: str) -> Option<Theme> {
+    for it in all { if it.name == name { return .Some(it.theme.clone()) } }
+    .None
+}
+
+/// Saves `theme` as `name`, whose place in the list stays.
+priv fn put_named(mut all: Vec<Named>, name: str, theme: Theme) {
+    let next = Theme { label: name.clone(), schema: theme.schema, overrides: theme.overrides.clone() }
+    for it in mut all {
+        if it.name == name {
+            it.theme = move next
+            return
+        }
+    }
+    all.push(Named { name: name.clone(), theme: move next })
+}
+
+priv fn saved_text(all: Vec<Named>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        contracts.put_text(mut out, all[i].name)
+        out.push_byte(':')
+        out.push_str(theme_text(all[i].theme))
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn maybe_quoted(text: Option<str>) -> str { match text { .Some(it) => contracts.quoted(it), .None => "null" } }
+
+/// `theme.get`'s answer.
+priv fn active_text(it: Themes) -> str {
+    let (base, fields) = painted(it.theme)
+    let shown = match it.theme { .Some(own) => theme_shown(own), .None => "null" }
+    // The default theme is always current; a kept one has the version of the save that kept it.
+    let schema = match it.theme { .Some(own) => own.schema, .None => SCHEMA }
+    let version = if schema > 0 { ",\"schemaVersion\":$schema" } else { "" }
+    let undo = if it.befores.len() > 0 { ",\"undo\":${contracts.quoted(it.befores[it.befores.len() - 1].id)}" } else { "" }
+    "{\"sequence\":${it.sequence},\"theme\":$shown,\"problem\":${maybe_quoted(it.problem)},\"fields\":$fields,\"mode\":${contracts.quoted(it.mode)},\"saved\":${maybe_quoted(it.active)}$version$undo,\"base\":$base}"
+}
+
+priv fn folded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(small(text.byte(i))) }
+    out.to_str() ?? text.clone()
+}
+
+/// `themes.list`'s answer: A to Z, whatever the case.
+priv fn list_text(it: Themes) -> str {
+    let all = it.saved.clone()
+    all.sort_by { a, b =>
+        let (x, y) = (folded(a.name), folded(b.name))
+        if x == y { a.name.cmp(b.name) } else { x.cmp(y) }
+    }
+    "{\"sequence\":${it.list_sequence},\"themes\":[${std.text.join([theme_shown(one.theme) for one in all], ",")}]}"
+}
+
+@derive(std.Json)
+priv struct ThemeInput {
+    @std.Json(raw: true) theme: str = "",
+    @std.Json(raw: true) mode: str = "",
+    @std.Json(raw: true) name: str = "",
+    @std.Json(raw: true) to: str = "",
+    @std.Json(raw: true) content: str = "",
+    @std.Json(raw: true) id: str = "",
+}
+
+/// A field that must be text.
+priv fn text_in(raw: str, field: str) -> str fails { contracts.Refusal } {
+    try { std.json.decode<str>(raw)? } catch { _ => fail contracts.bad_input("$field: expected a name") }
+}
+
+priv fn change_themes(mut it: Themes, call: contracts.Call) -> Done
+    needs { contracts.Here, Followers, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let trace = call.traceparent.clone()
+    let sent = input<ThemeInput>(call)?
+    if call.route == "theme.set" {
+        if sent.theme == "" { fail contracts.bad_input("theme: missing") }
+        if sent.theme != "null" && !sent.theme.starts_with("{") { fail contracts.bad_input("theme: expected a theme") }
+        let mode = try { std.json.decode<str>(sent.mode)? } catch { _ => "" }
+        if !is_mode(mode) { fail contracts.bad_input("mode: expected dark, light or system") }
+        load(mut it, trace)?
+        return set_theme(mut it, sent.theme, mode, trace)?
+    }
+    if call.route == "theme.undo" {
+        let id = text_in(sent.id, "id")?
+        load(mut it, trace)?
+        return undo_theme(mut it, id, trace)?
+    }
+    let name = text_in(sent.name, "name")?
+    match call.route {
+        "themes.use" => {
+            load(mut it, trace)?
+            let theme = saved_as(it, name)?
+            let mode = it.mode.clone()
+            activate(mut it, .Some(theme), .Some(name), mode, trace, [])?
+        },
+        "themes.rename" => {
+            let to = text_in(sent.to, "to")?
+            load(mut it, trace)?
+            let theme = saved_as(it, name)?
+            if to != name { free_name(it, to)? }
+            it.befores = []
+            let ring = save_all(mut it, with_named(without(it.saved, name), to, theme), trace)?
+            let json = list_text(it)
+            if (it.active ?? "") != name || it.active.is_none() { return Done { json, ring } }
+            let mode = it.mode.clone()
+            let done = activate(mut it, .Some(Theme { label: to.clone(), ..theme }), .Some(to), mode, trace, ring)?
+            Done { json, ring: done.ring.clone() }
+        },
+        "themes.delete" => {
+            load(mut it, trace)?
+            let _ = saved_as(it, name)?
+            it.befores = []
+            let ring = save_all(mut it, without(it.saved, name), trace)?
+            let json = list_text(it)
+            if (it.active ?? "") != name || it.active.is_none() { return Done { json, ring } }
+            let mode = it.mode.clone()
+            let done = activate(mut it, .None, .None, mode, trace, ring)?
+            Done { json, ring: done.ring.clone() }
+        },
+        _ => {
+            let overrides = imported(text_in(sent.content, "content")?)?
+            load(mut it, trace)?
+            free_name(it, name)?
+            let ring = save_all(mut it, with_named(it.saved, name, Theme { label: name.clone(), schema: SCHEMA, overrides }), trace)?
+            Done { json: list_text(it), ring }
+        },
+    }
+}
+
+/// Every save of a theme's content has this version's stamp; a rename keeps the one it had.
+priv fn set_theme(mut it: Themes, raw: str, mode: str, trace: str) -> Done
+    needs { contracts.Here, Followers, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let befores = with_before(it)?
+    if raw == "null" { return activate(mut it, .None, .None, mode, trace, [], move befores)? }
+    let .Some(sent) = theme_in(raw) else { fail contracts.bad_input("This is not a theme Intra can keep.") }
+    let theme = Theme { schema: SCHEMA, ..sent }
+    let .Some(name) = it.active.clone() else { return activate(mut it, .Some(theme), .None, mode, trace, [], move befores)? }
+    let into = Theme { label: name.clone(), ..theme }
+    let ring = save_all(mut it, with_named(it.saved, name, into), trace)?
+    activate(mut it, .Some(into), .Some(name), mode, trace, ring, move befores)?
+}
+
+priv fn with_before(it: Themes) -> Vec<Before> needs { std.sys.Random } fails { contracts.Refusal } {
+    let id = std.Uuid.text(std.Uuid.v4() catch { _ => fail contracts.refusal(contracts.INTERNAL, "theme: no random bytes") })
+    let all = it.befores.clone()
+    if all.len() >= BEFORES { all = all.slice(1, all.len()) }
+    all.push(Before { id, theme: it.theme.clone(), active: it.active.clone(), mode: it.mode.clone() })
+    all
+}
+
+/// Takes back the last change, and only that one: whoever undoes an older one would lose what came after.
+priv fn undo_theme(mut it: Themes, id: str, trace: str) -> Done
+    needs { contracts.Here, Followers, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let befores = it.befores.clone()
+    let last = befores.pop() catch { _ => fail contracts.bad_input("The theme has changed since.") }
+    if last.id != id { fail contracts.bad_input("The theme has changed since.") }
+    let ring: Vec<u64> = []
+    // A saved theme has what it held then.
+    if last.active is .Some(name) && last.theme is .Some(theme) { ring = save_all(mut it, with_named(it.saved, name, theme), trace)? }
+    activate(mut it, last.theme, last.active, last.mode, trace, ring, move befores)?
+}
+
+priv fn saved_as(it: Themes, name: str) -> Theme fails { contracts.Refusal } {
+    theme_named(it.saved, name) ?? fail contracts.bad_input("No saved theme is named \"$name\".")
+}
+
+priv fn free_name(it: Themes, name: str) fails { contracts.Refusal } {
+    if name.trim() == "" || !name_fits(name) { fail contracts.bad_input("A theme's name is 1 to 48 characters.") }
+    if theme_named(it.saved, name).is_some() { fail contracts.bad_input("A theme named \"$name\" is already saved.") }
+}
+
+priv fn with_named(all: Vec<Named>, name: str, theme: Theme) -> Vec<Named> {
+    let next = all.clone()
+    put_named(mut next, name, theme)
+    next
+}
+
+priv fn without(all: Vec<Named>, name: str) -> Vec<Named> {
+    let next = all.clone()
+    next.retain { it => it.name != name }
+    next
+}
+
+/// Writes the saved themes, and only then has them here: a save the disk refused never happened.
+priv fn save_all(mut it: Themes, move next: Vec<Named>, trace: str) -> Vec<u64>
+    needs { contracts.Here, Followers, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    write_kept("themes", saved_text(next), trace)?
+    it.saved = move next
+    it.list_sequence += 1
+    Followers.tell("themes", "", "themes.changed", list_text(it))
+}
+
+priv fn activate(mut it: Themes, theme: Option<Theme>, name: Option<str>, mode: str, trace: str, ring: Vec<u64>, move befores: Vec<Before> = []) -> Done
+    needs { contracts.Here, Followers, Meters, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let what = match name {
+        .Some(own) => "\"saved\":${contracts.quoted(own)}",
+        .None => match theme { .Some(own) => "\"theme\":${theme_text(own)}", .None => "\"theme\":null" },
+    }
+    write_kept("theme", "{$what,\"mode\":${contracts.quoted(mode)}}", trace)?
+    it.theme = theme.clone()
+    it.active = name.clone()
+    it.mode = mode.clone()
+    it.problem = .None
+    it.befores = move befores
+    it.sequence += 1
+    let json = active_text(it)
+    let all = ring.clone()
+    all.append_move(Followers.tell("theme", "", "theme.changed", json))
+    Done { json, ring: all }
+}

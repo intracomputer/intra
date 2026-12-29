@@ -1,0 +1,160 @@
+/// What is known of one chat's Pi and the turn it runs. Every function here is one step: it changes
+/// the session and leaves the lines to write and the events to tell in it.
+namespace pi
+
+const DRIVER: str = "pi"
+const NEVER: i64 = 9_223_372_036_854_775_807
+/// How often streamed text is told.
+const FLUSH_MS: i64 = 50
+
+struct Session {
+    id: str,
+    instance_id: str,
+    cwd: str,
+    now: str = "",
+    now_ms: i64 = 0,
+    asked: u64 = 0,
+    lines: Vec<str> = [],
+    told: Vec<contracts.SessionSaid> = [],
+    /// What to do with an answer nobody waits for.
+    thens: Vec<(u64, Then)> = [],
+    /// What ended, by the key someone may wait with.
+    over: Vec<str> = [],
+    /// We ended it: its end is no failure.
+    closing: bool = false,
+    /// It only answers a question of ours: the core never hears of it.
+    apart: bool = false,
+    /// An apart session ran its prompt to the end.
+    quiet: bool = false,
+    kill_at: Option<i64> = .None,
+
+    /// The session as the core got it at open.
+    row: Option<contracts.ProviderSession> = .None,
+    thread: Option<contracts.ProviderThread> = .None,
+    turn: Option<Turn> = .None,
+    /// The turn before, which late extension output still belongs to.
+    settled: Option<Turn> = .None,
+    /// What `get_available_models` listed: provider, id, context window.
+    models: Vec<Listed> = [],
+    /// What Pi ran on before we chose, to go back to for its default.
+    baseline_model: Option<(str, str)> = .None,
+    baseline_thinking: Option<str> = .None,
+    applied_model: Option<str> = .None,
+    applied_thinking: Option<str> = .None,
+    applied_name: Option<str> = .None,
+    context_window: Option<u64> = .None,
+    last_leaf: Option<str> = .None,
+    leaf_stale: bool = false,
+    /// Dialogs the person allowed for as long as this runs, by their title and words.
+    approvals: Vec<str> = [],
+    questions: Vec<Question> = [],
+    /// Words the person typed that wait for the input that takes them, by how its title begins.
+    follow_ups: Vec<(str, str)> = [],
+    /// Errors of extensions that came with no turn to show them in.
+    errors: Vec<std.json.Value> = [],
+}
+
+struct Listed { provider: str, id: str, window: Option<u64> }
+
+enum Then {
+    /// A prompt, a steer or a compaction was answered.
+    Sent { turn: str, kind: Sent, message_id: Option<str> },
+    /// Whether Pi is idle, so the turn is over.
+    Probe { turn: str, generation: u64, after_activity: bool },
+    /// The session's new entries, then its figures: the last steps of a turn.
+    Tail { turn: str },
+    Stats { turn: str, leaf: Option<(Option<str>, Option<str>)> },
+}
+
+@derive(Copy, std.Eq)
+enum Sent { Start, Steer, Compact }
+
+struct Turn {
+    input: contracts.AdapterTurnInput,
+    id: str,
+    /// Its weak id at Pi, until the session's entries name the user message.
+    native: str,
+    started_at: str,
+    next_ordinal: u64,
+    places: Vec<Place> = [],
+    message_ordinal: u64 = 0,
+    texts: Vec<Text> = [],
+    tools: Vec<Tool> = [],
+    interrupted: bool = false,
+    /// Stop is ending the process: nothing more of this turn is heard.
+    stopping: bool = false,
+    native_aborted: bool = false,
+    saw_activity: bool = false,
+    command_only: bool = false,
+    settle_when_idle: bool = false,
+    generation: u64 = 0,
+    /// Prompts and compactions Pi hasn't answered.
+    unanswered: u64 = 0,
+    compaction: Option<Compacting> = .None,
+    compaction_cancelled: bool = false,
+    after_tokens: Option<u64> = .None,
+    retry: Option<Retry> = .None,
+    failure: Option<contracts.ProviderFailure> = .None,
+    unread_steers: Vec<str> = [],
+    helpers: Vec<Helper> = [],
+    /// It has told a steps list.
+    planned: bool = false,
+    usage: Usage = Usage {},
+    last_usage: Option<(u64, u64, u64)> = .None,
+    live_used: u64 = 0,
+    /// It ended, and its last figures are being asked.
+    ending: bool = false,
+}
+
+struct Place { item: str, ordinal: u64, started_at: str }
+struct Text { item: str, thought: bool, text: str, done: bool, due: Option<i64> }
+struct Tool { call: str, args: std.json.Value, bytes: u64 = 0 }
+struct Compacting { item: str }
+struct Retry { retry: contracts.ProviderRetry, failure: contracts.ProviderFailure }
+struct Usage { messages: u64 = 0, counted: u64 = 0, input: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0, output: u64 = 0 }
+
+fn Session.tell(mut s: Session, move event: contracts.AdapterEvent) {
+    if !s.apart { s.told.push(.Event { event }) }
+}
+
+/// Writes a record and answers the id its response will carry.
+fn Session.ask(mut s: Session, move o: Obj) -> u64 {
+    s.asked += 1
+    o.put("id", "intra-${s.asked}")
+    s.lines.push("${o.done()}\n")
+    s.asked
+}
+
+fn Session.ask_then(mut s: Session, move o: Obj, move then: Then) {
+    let id = s.ask(o)
+    s.thens.push((id, then))
+}
+
+fn Session.close(mut s: Session) {
+    s.closing = true
+    s.kill_at = .Some(s.now_ms + 1_000)
+}
+
+/// The next moment the session has something to do by itself.
+fn Session.due(s: Session) -> i64 {
+    let due = s.kill_at ?? NEVER
+    if s.turn is .Some(turn) { for text in turn.texts { if text.due is .Some(at) && at < due { due = at } } }
+    for question in s.questions { if question.expires is .Some(at) && at < due { due = at } }
+    due
+}
+
+fn Session.wake(mut s: Session) {
+    s.flush_due()
+    s.expire_questions()
+}
+
+/// The process is gone, or is taken to be.
+fn Session.fail(mut s: Session, move words: str) {
+    if s.closing { return }
+    if s.turn is .Some(_) {
+        let failure = contracts.provider_failure(.Some(words.clone()), .None, .TransportError, .None, .None)
+        s.end_turn(.Failed, .Some(failure), .None, .None)
+    }
+    s.cancel_questions()
+    if !s.apart { s.told.push(.Failed { error: contracts.AdapterError { driver: DRIVER, fault: .EventStream { provider_session_id: s.id.clone(), detached_thread_id: .None, raised_by_us: false }, cause: .Some(words) } }) }
+}

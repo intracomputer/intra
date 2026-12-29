@@ -1,0 +1,121 @@
+/// What the agent left running in the background, as the last line of the chat: what it is, for how long, what it printed,
+/// and Stop once the reply is over. T3's `ThreadActivityBanners.tsx`, `BackgroundWorkDetails.tsx`.
+namespace chat
+
+/// One that runs. `mono`: its name is the command itself. `said`: what it printed so far.
+@derive(Eq, Hash)
+struct Left { id: str, label: str, mono: bool, command: str, said: str, time: str }
+
+/// `stop`: None while a reply runs, which has its own Stop; whether it was pressed.
+@derive(Hash)
+struct LeftShown { title: str, all: Vec<Left>, open: Option<bool>, stop: Option<bool> }
+
+/// What a person asked to end, and when.
+struct Ending { ids: Vec<str> = [], at: i64 = 0 }
+
+/// One that has not ended by then may be asked again.
+const ENDS_IN_MS: i64 = 10_000
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "7s", "2m 05s", "1h 02m".
+fn lasted(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${two(s % 60)}s" } else { "${s / 3600}h ${two(s / 60 % 60)}m" }
+}
+
+/// "1 command", "2 commands".
+fn kinds(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+fn many_of(all: Vec<hub.BackgroundTask>, kind: str) -> u64 { all.filter({ t => t.kind == kind }).len() }
+
+fn left_title(all: Vec<hub.BackgroundTask>, named: bool) -> str {
+    let word = if all.any({ t => t.awaited == .Some(true) }) { "Waiting" } else { "Running" }
+    if named { return "$word ·" }
+    let on = if word == "Waiting" { "Waiting on" } else { word }
+    let (commands, monitors) = (many_of(all, "command"), many_of(all, "monitor"))
+    let tasks = all.len() - commands - monitors
+    if all.len() == 1 { return "$on a ${if commands == 1 { "command" } else if monitors == 1 { "monitor" } else { "background task" }}" }
+    let parts: Vec<str> = []
+    if commands > 0 { parts.push(kinds(commands, "command")) }
+    if monitors > 0 { parts.push(kinds(monitors, "monitor")) }
+    if tasks > 0 { parts.push(kinds(tasks, "background task")) }
+    let last = parts.pop() ?? ""
+    if parts.is_empty() { "$on $last" } else { "$on ${std.text.join(parts, ", ")} and $last" }
+}
+
+/// What the row of the call has printed, while the row itself still runs.
+fn printed_in(f: code.Follow, row: Option<str>) -> str {
+    let .Some(id) = row else { return "" }
+    let .Some(s) = f.live.value else { return "" }
+    for r in s.rows { if r.id == id { return if r.status == .Running { uncoloured(r.text) } else { "" } } }
+    ""
+}
+
+fn Chat.left_shown(c: Chat, w: code.Shared, f: code.Follow, working: bool) -> LeftShown {
+    let all: Vec<Left> = []
+    for t in c.left {
+        let command = (t.command ?? "").trim().clone()
+        let label = timeline.one_line(t.label)
+        let since: Option<i64> = if t.started_at is .Some(at) { code.at_ms(at) } else { .None }
+        all.push(Left {
+            id: t.id.clone(), mono: !label.is_empty() && label == timeline.one_line(command), label, command, said: printed_in(f, t.row_id)
+            time: if since is .Some(from) && w.now > 0 { lasted(w.now - from) } else { "" }
+        })
+    }
+    // Details that would only say the line again are not offered.
+    let more = all.len() > 1 || all.any({ l => !l.said.is_empty() || (!l.command.is_empty() && !l.mono) })
+    let asked = w.now < c.ending.at + ENDS_IN_MS && c.left.any({ t => c.ending.ids.contains(t.id) })
+    LeftShown {
+        title: left_title(c.left, all.len() == 1 && !all[0].label.is_empty()), all
+        open: if more { .Some(c.rows_open.contains(LEFT)) } else { .None }
+        stop: if working { .None } else { .Some(asked) }
+    }
+}
+
+fn LeftShown.draw(s: LeftShown, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let one = s.all.len() == 1
+    kit.row(mut v, cx, "left-line", .{ min_h: .Sm, gap: .S1_5, align: .Center }) { mut v =>
+        kit.icon(mut v, cx, "left-icon", .Terminal, .{ size: cx.theme.sizes.s_icon, ink: .MutedForeground })
+        kit.row(mut v, cx, "left-words", .{ w: .Hug, gap: .S1, align: .Center }) { mut v =>
+            kit.text(mut v, cx, "left-title", s.title, .{ type: .Small, ink: .MutedForeground })
+            let names = std.text.join([l.label.clone() for l in s.all if !l.label.is_empty()], ", ")
+            if !names.is_empty() { kit.text(mut v, cx, "left-names", names, .{ type: if one && s.all[0].mono { .CodeSmall } else { .Small }, ink: .MutedForeground }) }
+        }
+        if one && !s.all[0].time.is_empty() { kit.text(mut v, cx, "left-time", s.all[0].time, .{ type: .Small, ink: .MutedForeground }) }
+        if s.open is .Some(open) { kit.button(mut v, cx, "left-more", if open { "Hide" } else { "Details" }, .{ variant: .Ghost, size: .Xs }, .Open(.Row(LEFT))) }
+        if s.stop is .Some(asked) { kit.button(mut v, cx, "left-stop", if asked { "Stopping…" } else { "Stop" }, .{ variant: .Ghost, size: .Xs, disabled: asked }, .StopLeft) }
+    }
+    if s.open != .Some(true) { return }
+    kit.step_nest(mut v, cx, "left-nest") { mut v =>
+        for l in s.all {
+            let key = "left-${l.id}"
+            kit.col(mut v, cx, key, .{ gap: .S0_5, py: .Some(.S0_5) }) { mut v =>
+                if !one {
+                    kit.row(mut v, cx, "$key-head", .{ gap: .S1_5, align: .Center }) { mut v =>
+                        kit.text(mut v, cx, "$key-name", if l.label.is_empty() || l.mono { "Command" } else { l.label.clone() }, .{ type: .Small, ink: .MutedForeground })
+                        if !l.time.is_empty() { kit.text(mut v, cx, "$key-time", l.time, .{ type: .Small, ink: .MutedForeground }) }
+                    }
+                }
+                if !l.command.is_empty() { kit.plain(mut v, cx, "$key-command", l.command, .{ type: .Code }) }
+                if !l.said.is_empty() { kit.scroll_end(mut v, cx, "$key-out", .{ py: .Some(.S1), max_h: .Pt(OUTPUT_MAX) }, l.id.hash(), true) { mut v => kit.plain(mut v, cx, "$key-out-text", l.said, .{ type: .Code, ink: .MutedForeground }) } }
+            }
+        }
+    }
+}
+
+/// Ends what the last reply left running, by that reply's name: a new one that began meanwhile goes on.
+fn Chat.stop_left(mut c: Chat, w: code.Shared, mut out: kit.Out<Msg>) {
+    let run: Option<str> = .None
+    let _ = with_rows(w, c.side) { f => if f.live.value is .Some(s) { run = s.thread.latest_run_id.clone() } }
+    c.ending = Ending { ids: [t.id.clone() for t in c.left], at: w.now }
+    out.ask(hub.threads_stop(.{ thread_id: c.seen.id.clone(), run_id: run }), Msg.LeftStopped)
+}
+
+fn Chat.left_stopped(mut c: Chat, mut w: code.Shared, a: kit.Answer, mut out: kit.Out<Msg>) {
+    if a is .Failed { code, message, field } {
+        c.ending = Ending {}
+        w.unstopped = .Some(kit.Refused { code: code.clone(), message: message.clone(), field: field.clone() })
+        out.send(.Noted)
+    }
+}

@@ -1,0 +1,107 @@
+/// What is told of an agent: its row and node where it was called, and what runs on in the background.
+namespace opencode
+
+fn Open.tell_call(mut open: Open, n: u64) needs { std.sys.Clock } {
+    let .Some(c) = open.call_at(n) else { return }
+    open.calls[c].row.updated_at = contracts.now()
+    let call = open.calls[c].clone()
+    let row = call.row
+    let status = contracts.agent_item_status(row.status)
+    let native = row.native_task_ref.clone()
+    open.out.node(contracts.ExecutionNode {
+        id: row.id.clone(), thread_id: row.thread_id.clone(), run_id: row.run_id.clone(), parent_node_id: .Some(row.parent_node_id.clone()), root_node_id: row.parent_node_id.clone(),
+        kind: .Subagent, status: node_status(status), counts_for_run: false, provider_thread_id: .Some(row.provider_thread_id.clone() ?? call.provider_thread_id.clone()),
+        provider_turn_id: .Some(call.turn_id.clone()), native_item_ref: native.clone(), runtime_request_id: .None, checkpoint_scope_id: .None,
+        started_at: row.started_at.clone(), completed_at: row.completed_at.clone(),
+    })
+    open.out.tell(contracts.AdapterEvent.SubagentUpdated { driver: ID.clone(), subagent: row.clone(), session_scoped: .None })
+    open.out.item(contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: contracts.provider_item_id("turn-item", ID, call.native()), thread_id: row.thread_id.clone(), run_id: row.run_id.clone(), node_id: .Some(row.id.clone()),
+        provider_thread_id: .Some(call.provider_thread_id.clone()), provider_turn_id: .Some(call.turn_id.clone()), native_item_ref: native, parent_item_id: .None,
+        ordinal: call.ordinal, status, title: row.title.clone(), started_at: row.started_at.clone(), completed_at: row.completed_at.clone(), updated_at: row.updated_at.clone(),
+    }, contracts.TurnItemKind.Subagent(contracts.SubagentItem {
+        subagent_id: row.id.clone(), origin: .ProviderNative, driver: ID.clone(), provider_instance_id: row.provider_instance_id.clone(), child_thread_id: row.child_thread_id.clone(),
+        remote_child: .None, prompt: row.prompt.clone(), progress: .None, result: row.result.clone(), prompt_omitted: .None, result_omitted: .None,
+    }))
+    open.tell_background(call.session)
+}
+
+/// The name its rows are made from, and the task the app stops it by.
+fn Call.native(call: Call) -> str { match call.row.native_task_ref { .Some(named) => (named.native_id ?? "").clone(), .None => "" } }
+
+/// Says what still runs in the background of a chat, and of those above it, where that changed.
+fn Open.tell_background(mut open: Open, session: str) needs { std.sys.Clock } {
+    let sessions: Vec<str> = [session.clone()]
+    for c in open.above(session) { sessions.push(open.calls[c].session.clone()) }
+    for one in sessions {
+        let .Some(at) = open.chat(one) else { continue }
+        let tasks: Vec<contracts.PendingBackgroundTask> = []
+        for n in open.working(open.tree(one)) {
+            let .Some(c) = open.call_at(n) else { continue }
+            if !open.calls[c].background { continue }
+            tasks.push(contracts.PendingBackgroundTask {
+                kind: "subagent", task_id: open.calls[c].native(), command: .None, item_id: .None, source_thread_id: .None, description: open.calls[c].row.title.clone(),
+                parent_task_id: .None, native_item_id: .None, run_id: .None, awaited: .None, needs_user_action: .None, needs_user_action_at: .None,
+                child_thread_id: open.calls[c].row.child_thread_id.clone(), provider_instance_id: .None,
+            })
+        }
+        for left in open.left {
+            if !open.tree(one).contains(left.turn.session) { continue }
+            tasks.push(contracts.PendingBackgroundTask {
+                task_id: left.tool.shell.clone(), command: said_in(left.tool.input, ["command"]), item_id: .Some(contracts.provider_item_id("turn-item", ID, left.tool.id)), source_thread_id: .None,
+                description: said_in(left.tool.input, ["description"]), parent_task_id: .None, native_item_id: .None, run_id: .None, awaited: if left.awaited { .Some(true) } else { .None }, needs_user_action: .None,
+                needs_user_action_at: .None, child_thread_id: .None, provider_instance_id: .None,
+            })
+        }
+        if tasks == open.chats[at].thread.pending_background_tasks && open.chats[at].told_background == open.has_background(one) { continue }
+        open.chats[at].thread.pending_background_tasks = tasks
+        open.chats[at].thread.updated_at = contracts.now()
+        open.tell_thread(at)
+    }
+}
+
+fn Open.tell_thread(mut open: Open, at: u64) {
+    let thread = open.chats[at].thread.clone()
+    let works = open.has_background(open.chats[at].session)
+    open.chats[at].told_background = works
+    open.out.tell(contracts.AdapterEvent.ProviderThreadUpdated {
+        driver: ID.clone(), provider_thread: thread, pending_background_work: .Some(works), session_scoped: .None, retained_native_turn_ids: .None,
+    })
+}
+
+/// Whether something of the chat goes on, or is to be told yet, outside its own turn.
+fn Open.has_background(open: Open, session: str) -> bool {
+    let sessions = open.tree(session)
+    for chat in open.chats {
+        if !sessions.contains(chat.session) { continue }
+        if chat.wakes.len() > 0 || chat.reports.len() > 0 || (chat.kid is .Some(_) && open.busy.contains(chat.session)) { return true }
+    }
+    if open.left.any({ one => sessions.contains(one.turn.session) }) { return true }
+    open.calls.any({ one => one.background && is_working(one.row.status) && sessions.contains(one.session) })
+}
+
+/// The node an agent's turn is told under, in its own chat.
+fn tell_kid_root(mut out: Out, turn: Turn, status: contracts.TurnItemStatus, ended: Option<str>) {
+    out.node(contracts.ExecutionNode {
+        id: turn.input.root_node_id.clone(), thread_id: turn.input.thread_id.clone(), run_id: .None, parent_node_id: .None, root_node_id: turn.input.root_node_id.clone(),
+        kind: .RootTurn, status: node_status(status), counts_for_run: false, provider_thread_id: .Some(turn.provider_thread_id.clone()), provider_turn_id: .Some(turn.row.id.clone()),
+        native_item_ref: turn.row.native_turn_ref.clone(), runtime_request_id: .None, checkpoint_scope_id: .None, started_at: turn.row.started_at.clone(), completed_at: ended.clone(),
+    })
+}
+
+/// What the agent was asked, as a message from the chat that asked.
+fn show_agent_prompt(mut out: Out, mut turn: Turn, native: str, asked: str, by: str, now: str) {
+    let message = provider_message(turn, native, .Agent, .User, asked, now)
+    message.sender_thread_id = .Some(by.clone())
+    let message_id = message.id.clone()
+    out.tell(contracts.AdapterEvent.MessageUpdated { driver: ID.clone(), message })
+    let base = turn.item(native, .Completed, Span.of(now, .Completed, now))
+    base.node_id = .Some(turn.input.root_node_id.clone())
+    base.native_item_ref = .Some(ref_to(native, .Weak))
+    out.item(move base, contracts.TurnItemKind.UserMessage(contracts.UserMessageItem {
+        created_by: .Agent, creation_source: .Provider, message_id, scheduled_task_id: .None, sender_thread_id: .Some(by.clone()), linked_sender: .None,
+        idle_compaction: .None, workflow_script: .None, fresh_context: .None, input_intent: .TurnStart, text: asked.clone(), text_omitted: .None,
+        context: .None, attachments: [], model_switch: .None,
+    }))
+}

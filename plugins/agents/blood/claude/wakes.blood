@@ -1,0 +1,200 @@
+/// What goes on after a turn: commands it left running, and the turns the CLI starts by itself when
+/// one of them ends. Such a turn waits here until the core gives it a run.
+namespace claude
+
+struct Wake {
+    /// What the CLI said in turns nobody has seen yet, in order.
+    frames: Vec<std.json.Value> = [],
+    /// What ended, for the words over the run. A result does not name its task and can follow a prompt,
+    /// so what ended in a turn is kept to the end of the next.
+    reports: Vec<Report> = [],
+    /// How many turns the person started.
+    turns: u64 = 0,
+    /// Something ended between turns: the CLI's next words are about it.
+    due: bool = false,
+    /// What the CLI said of the last one that ended.
+    detail: Option<str> = .None,
+    /// The core was asked for a run.
+    said: bool = false,
+    /// What it was asked for went into the person's turn: `DropWake` closes it, and ends nothing kept since.
+    taken_back: bool = false,
+    /// Such a turn goes on now.
+    open: bool = false,
+    /// Its run was cancelled: the rest of it is for nobody.
+    dropping: bool = false,
+    /// Its process ended before it did.
+    broken: bool = false,
+}
+
+struct Report { task: str, turn: u64, of: contracts.BackgroundWorkReport }
+
+fn outcome_of(v: std.json.Value) -> contracts.NotificationOutcome {
+    match text_or(v, "status") { "completed" => .Completed, "stopped" => .Cancelled, _ => .Failed }
+}
+
+/// Something ended. The CLI goes on about it once no turn runs.
+fn note_ended(mut s: Session, t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let task = text_or(v, "task_id")
+    let agents = flag_at(v, "owned_by_subagent")
+    let found = agent_by_task(s, task)
+    if s.work.find_index({ work => work.task == task }) is .Some(at) {
+        let report = contracts.BackgroundWorkReport { kind: s.work[at].kind, label: s.work[at].label.clone(), outcome: outcome_of(v) }
+        // An agent's own command wakes that agent.
+        if s.active || agents { let _ = try s.work.remove(at) } else { s.work[at].over = true }
+        if s.active || !agents { keep_report(mut s, t, v, report) }
+        if s.active { tell_work_now(mut s, t) } else if agents { tell_work(mut s) }
+    } else if found is .Some(at) && !s.agents[at].nested && (if s.active { s.agents[at].background } else { s.agents[at].row.status is .Running }) {
+        keep_report(mut s, t, v, contracts.BackgroundWorkReport { kind: .Subagent, label: s.agents[at].row.title.clone(), outcome: outcome_of(v), child_thread_id: .Some(s.agents[at].child.clone()) })
+    }
+    if found is .Some(at) { s.agents[at].background = false }
+}
+
+fn keep_report(mut s: Session, t: Turn, v: std.json.Value, of: contracts.BackgroundWorkReport) {
+    if s.active && t.woke { return }
+    let task = text_or(v, "task_id")
+    s.wake.reports = s.wake.reports.filter { one => one.task != task }
+    s.wake.reports.push(Report { task, turn: s.wake.turns, of: of.clone() })
+    if s.active { return }
+    s.wake.due = true
+    if contracts.unless_blank(text_at(v, "summary")) is .Some(said) { s.wake.detail = .Some(said) }
+}
+
+/// The person starts a turn.
+fn count_turn(mut s: Session) {
+    s.wake.turns += 1
+    let turn = s.wake.turns
+    s.wake.reports = s.wake.reports.filter { one => one.turn + 1 >= turn }
+    forget_ended(mut s)
+}
+
+/// Whether a turn the CLI starts by itself begins here. An old one says no `init` when a task ended.
+fn begins_wake(s: Session, v: std.json.Value) -> bool {
+    let kind = text_or(v, "type")
+    if kind == "system" { return text_or(v, "subtype") == "init" }
+    s.wake.due && (kind == "assistant" || kind == "stream_event" || (kind == "user" && !flag_at(v, "isReplay")))
+}
+
+/// A frame of the turn itself while none of ours runs.
+fn keep_frame(mut s: Session, t: Turn, v: std.json.Value) needs { contracts.AdapterEvents } {
+    let kind = text_or(v, "type")
+    if begins_wake(s, v) { s.wake.open = true; s.wake.due = false }
+    // The answer to a setting we changed is no turn.
+    if !s.wake.open { return }
+    if s.wake.dropping {
+        if kind == "result" && !is_empty_wake(v) { s.wake.dropping = false; s.wake.open = false }
+        return
+    }
+    if is_empty_wake(v) { return }
+    s.wake.frames.push(v.clone())
+    if kind == "result" { s.wake.open = false }
+    // While the person's prompt waits to be read, these may be the first words of its own turn: only a
+    // result tells.
+    if s.active && s.wake.open { return }
+    ask_for_run(mut s, t)
+}
+
+/// The process is gone. A turn that had said nothing yet was the prompt's own, or is nobody's.
+fn break_wake(mut s: Session) needs { contracts.AdapterEvents } {
+    let silent = !s.wake.said && !s.wake.frames.any { v => text_or(v, "type") != "system" }
+    if silent { s.wake.frames = [] } else if s.wake.open { s.wake.broken = true }
+    s.wake.open = false
+    s.wake.dropping = false
+    s.wake.reports = []
+    if s.turn.clone() is .Some(t) { ask_for_run(mut s, t) }
+}
+
+/// The CLI closes the news of a task with a result of its own, before the turn about it.
+fn is_empty_wake(v: std.json.Value) -> bool {
+    text_or(v, "type") == "result" && text_under(v, "origin", "kind") == .Some("task-notification") && number_at(v, "num_turns") == .Some(0) && !flag_at(v, "is_error")
+}
+
+fn ask_for_run(mut s: Session, t: Turn) needs { contracts.AdapterEvents } {
+    if s.wake.said || s.wake.frames.is_empty() { return }
+    s.wake.said = true
+    let reports = [one.of.clone() for one in std.mem.replace(mut s.wake.reports, [])]
+    let detail = std.mem.replace(mut s.wake.detail, .None)
+    contracts.AdapterEvents.tell(s.id, .Wake { thread_id: t.input.thread_id.clone(), provider_thread_id: t.input.provider_thread.id.clone(), reports, detail })
+}
+
+/// The person spoke while the CLI went on by itself. What it says is the other turn's until it says it
+/// read the prompt; when it reads it in that same turn, that turn's words are the prompt's too.
+/// True: the frame was the other turn's.
+fn is_wakes(mut s: Session, mut t: Turn, v: std.json.Value) -> bool needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    if t.woke { return false }
+    let kind = text_or(v, "type")
+    let subtype = text_or(v, "subtype")
+    if parent_of(v).is_some() || (kind == "system" && (subtype.starts_with("task_") || subtype == "background_tasks_changed" || is_agents_block(v))) { return false }
+    let reads = false
+    for uuid in echoes(v) { if t.prompts.contains(uuid) { reads = true } }
+    if kind == "command_lifecycle" && text_or(v, "state") == "started" && t.prompts.contains(text_or(v, "command_uuid")) { reads = true }
+    if reads { t.read = true }
+    // A CLI that says when it reads a prompt began this one before ours.
+    if !s.wake.open && !(s.answered && !t.read && begins_wake(s, v)) { return false }
+    if kind == "result" && !is_other_turns(t, v) { reads = true }
+    if !reads { keep_frame(mut s, t, v); return true }
+    let start: u64 = 0
+    for i in 0..s.wake.frames.len() { if text_or(s.wake.frames[i], "subtype") == "init" { start = i } }
+    let before: Vec<std.json.Value> = []
+    let shared: Vec<std.json.Value> = []
+    for i in 0..s.wake.frames.len() { if i < start { before.push(s.wake.frames[i].clone()) } else { shared.push(s.wake.frames[i].clone()) } }
+    s.wake.frames = before
+    s.wake.open = false
+    s.wake.dropping = false
+    if s.wake.said && s.wake.frames.is_empty() && !s.wake.taken_back {
+        s.wake.taken_back = true
+        contracts.AdapterEvents.tell(s.id, .WakeOver { thread_id: t.input.thread_id.clone() })
+    }
+    for frame in shared { on_frame(mut s, mut t, frame) }
+    false
+}
+
+/// The core's run for it: it is sent nothing, and shows what was kept.
+fn start_wake(mut s: Session, ask: u64, input: contracts.AdapterTurnInput, native: str) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let made = try { new_turn(input, native, s.process, "")? } catch {
+        _ => { s.answer(ask, .Refused { error: protocol("The Mac gave no random number.") }); return },
+    }
+    let t = made
+    t.woke = true
+    s.active = true
+    forget_ended(mut s)
+    let goes_on = s.wake.open
+    let broken = s.wake.broken
+    s.wake.open = false
+    s.wake.broken = false
+    s.wake.said = false
+    s.wake.taken_back = false
+    tell(s, .ProviderTurnUpdated { driver: DRIVER, thread_id: .None, provider_turn: turn_row(t, .Running, .None), retained_runtime_request_ids: .None })
+    s.answer(ask, .Done { answer: .Done })
+    let later: Vec<std.json.Value> = []
+    for frame in std.mem.replace(mut s.wake.frames, []) { if s.active { on_frame(mut s, mut t, frame) } else { later.push(frame.clone()) } }
+    s.wake.frames = later
+    if s.active && !goes_on { finalize(mut s, mut t, Ending { status: if broken { .Interrupted } else { .Completed } }) }
+    // Its turn was over and another one goes on.
+    if !s.active { s.wake.open = goes_on; ask_for_run(mut s, t) }
+    s.turn = .Some(t)
+}
+
+/// Nobody will see it: the first of the turns kept is forgotten, to its end.
+fn drop_wake(mut s: Session, ask: u64) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if s.wake.taken_back {
+        s.wake.taken_back = false
+        s.wake.said = false
+        if s.turn.clone() is .Some(t) && !(s.active && s.wake.open) { ask_for_run(mut s, t) }
+        s.answer(ask, .Done { answer: .Done })
+        return
+    }
+    let ended = false
+    let later: Vec<std.json.Value> = []
+    for frame in std.mem.replace(mut s.wake.frames, []) {
+        if ended { later.push(frame.clone()) } else if text_or(frame, "type") == "result" { ended = true }
+    }
+    if !ended && s.wake.open { s.wake.dropping = true }
+    s.wake.frames = later
+    s.wake.said = false
+    s.wake.reports = []
+    s.wake.detail = .None
+    forget_ended(mut s)
+    tell_work(mut s)
+    if s.turn.clone() is .Some(t) { ask_for_run(mut s, t) }
+    s.answer(ask, .Done { answer: .Done })
+}

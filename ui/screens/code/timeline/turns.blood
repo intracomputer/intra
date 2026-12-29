@@ -1,0 +1,246 @@
+/// Turns: the entries of one run, and what of a turn that ended folds into "Worked for 2m 5s".
+namespace timeline
+
+/// A stretch of a turn that began with a steer.
+@derive(Copy)
+struct Segment { start: u64, steer: u64 }
+
+struct Turn {
+    run: u64
+    /// Where its entries are, in order.
+    has: Vec<u64> = []
+    /// When its prompt was sent, and the entry its fold's line stands before.
+    since: Option<i64>
+    anchor: u64
+    steers: Vec<Segment> = []
+}
+
+/// What a chat's run did last, as its thread says.
+@derive(Copy)
+struct Latest { run: u64, status: hub.ThreadStatus, stopped: bool, began: i64, ended: Option<i64> }
+
+/// A turn's fold: its line, and the entries it hides while it is shut.
+struct Folded { key: str, label: str, hides: Vec<u64> }
+
+/// The run the chat is on: the one last asked for, or while nothing answers that one yet, the one still at work.
+fn current_run(mut t: Read, rows: Rows, live: bool) -> Option<u64> {
+    let any: Option<str> = .None
+    let sent: Option<str> = .None
+    for k in 0..rows.len() {
+        let r = rows.at(rows.len() - 1 - k)
+        let .Some(id) = r.run_id else { continue }
+        if r.kind == .UserMessage { sent = .Some(id.clone()); break }
+        if any is .None { any = .Some(id.clone()) }
+    }
+    let .Some(run) = (if sent is .Some(_) { sent } else { any }) else { return .None }
+    if live {
+        let answered = false
+        let open: Option<str> = .None
+        for k in 0..rows.len() {
+            let r = rows.at(rows.len() - 1 - k)
+            let .Some(id) = r.run_id else { continue }
+            // The line of a handoff comes with the message, before anything answers it.
+            if r.kind == .UserMessage || r.kind == .Handoff { continue }
+            if id == run { answered = true; break }
+            if open is .None && r.delegation is .None && (unsettled(r.status) || r.status == .Waiting) { open = .Some(id.clone()) }
+        }
+        if !answered && open is .Some(id) { return .Some(t.run(id)) }
+    }
+    .Some(t.run(run))
+}
+
+fn latest_of(mut t: Read, rows: Rows, status: hub.ThreadStatus) -> Option<Latest> {
+    let live = status == .Running || status == .Waiting
+    let .Some(run) = current_run(mut t, rows, live) else { return .None }
+    let first: Option<i64> = .None
+    let last: Option<i64> = .None
+    let stopped = false
+    let name = t.runs[run].clone()
+    for i in 0..rows.len() {
+        let r = rows.at(i)
+        if r.run_id != .Some(name.clone()) { continue }
+        if first is .None { first = .Some(code.at_ms(r.created_at) ?? 0) }
+        last = code.at_ms(r.updated_at)
+        if r.kind == .Interrupted || (r.delegation is .None && unsettled(r.status)) { stopped = true }
+    }
+    .Some(Latest { run, status, stopped: stopped && !live && status != .Failed, began: first ?? 0, ended: if live { .None } else { last } })
+}
+
+/// Groups the entries by the turn they are part of. An entry with no run goes with the prompt before it.
+fn turns_of(mut t: Read, rows: Rows, all: bool) -> Vec<Turn> {
+    let asked: Vec<Option<u64>> = Vec.filled(t.runs.len(), .None)
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        if e.what == .Ask && e.run is .Some(n) && asked[n] is .None { asked[n] = .Some(i) }
+    }
+    let out: Vec<Turn> = []
+    let found: Map<u64, u64> = Map.new<u64, u64>()
+    let runless: Option<u64> = .None
+    let answering: Option<u64> = .None
+    let since: Option<(i64, u64)> = .None
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        if e.what == .Ask {
+            since = if i + 1 < t.entries.len() { .Some((e.began, i + 1)) } else { .None }
+            runless = if e.run is .None { .Some(t.run("runless:${rows.at(e.row).id}")) } else { .None }
+            answering = or(e.run, runless)
+            continue
+        }
+        if e.what == .Steer {
+            if or(e.run, answering) is .Some(run) && found.get_cloned(run) is .Some(n) {
+                let at = out[n].has.len()
+                if out[n].steers.len() > 0 && out[n].steers[out[n].steers.len() - 1].start == at { let _ = out[n].steers.pop() ?? Segment { start: 0, steer: 0 } }
+                out[n].steers.push(Segment { start: at, steer: i })
+            }
+            continue
+        }
+        let folds = e.what == .Reply || e.what == .Agent || (e.is_work() && e.what != .Notice)
+        let own: Option<u64> = if folds { or(e.run, runless) } else { .None }
+        if own is .None && all && !e.is_work() && e.what != .Reply { own = answering }
+        let .Some(mine) = own else { continue }
+        let run = mine
+        if answering is .Some(a) && mine < asked.len() && asked[mine] is .Some(prompt) && prompt > i { run = a }
+        let at = found.get_cloned(run)
+        if at is .None {
+            at = .Some(out.len())
+            found.insert(run, out.len())
+            out.push(Turn { run, since: if since is .Some(s) { .Some(s.0) } else { .None }, anchor: if since is .Some(s) { s.1 } else { i } })
+            since = .None
+        }
+        out[at ?? 0].has.push(i)
+    }
+    out
+}
+
+fn Turn.streams(g: Turn, t: Read) -> bool { g.has.any(|i| t.entries[i].streaming) }
+
+/// Marks the replies that stay in sight in folded turns.
+fn kept_replies(mut t: Read, rows: Rows) -> Vec<bool> {
+    let keep = Vec.filled(t.entries.len(), false)
+    for g in turns_of(mut t, rows, true) {
+        if g.streams(t) { continue }
+        let steps: Vec<Turned> = []
+        let s: u64 = 0
+        for k in 0..g.has.len() + 1 {
+            while s < g.steers.len() && g.steers[s].start == k { steps.push(Turned { said: .Steer }); s += 1 }
+            if k < g.has.len() && heard(t.entries[g.has[k]], g.has[k]) is .Some(x) { steps.push(x) }
+        }
+        retain_replies(steps, t, rows, mut keep)
+    }
+    keep
+}
+
+/// Whether each entry is the last reply of its turn, which is the one with the time and the copy button.
+fn last_replies(t: Read) -> Vec<bool> {
+    let out = Vec.filled(t.entries.len(), false)
+    let of_run: Vec<Option<u64>> = Vec.filled(t.runs.len(), .None)
+    let loose: Option<u64> = .None
+    for i in 0..t.entries.len() {
+        let e = t.entries[i]
+        if e.what == .Ask || e.what == .Steer {
+            if loose is .Some(k) { out[k] = true }
+            loose = .None
+        } else if e.what == .Reply {
+            if e.run is .Some(n) { of_run[n] = .Some(i) } else { loose = .Some(i) }
+        }
+    }
+    if loose is .Some(k) { out[k] = true }
+    for x in of_run { if x is .Some(i) { out[i] = true } }
+    out
+}
+
+/// Up to three agents in a row stay in sight while one of them works.
+fn live_agents(t: Read) -> Vec<bool> {
+    let out = Vec.filled(t.entries.len(), false)
+    let i: u64 = 0
+    while i < t.entries.len() {
+        if t.entries[i].what != .Agent { i += 1; continue }
+        let end = i
+        let live = false
+        while end < t.entries.len() && t.entries[end].what == .Agent && t.entries[end].run == t.entries[i].run {
+            if t.entries[end].life == .Live { live = true }
+            end += 1
+        }
+        if live && end - i <= 3 { for k in i..end { out[k] = true } }
+        i = end
+    }
+    out
+}
+
+fn later(a: Option<i64>, b: i64) -> i64 { if a is .Some(x) { std.num.max(x, b) } else { b } }
+
+/// The folds of the turns that ended, by the entry each stands before.
+fn folds_of(t: Read, rows: Rows, turns: Vec<Turn>, latest: Option<Latest>, active: Vec<bool>, last: Vec<bool>, stay: Vec<bool>) -> Map<u64, Folded> {
+    let out = Map.new<u64, Folded>()
+    let stopped: Vec<Option<i64>> = Vec.filled(t.runs.len(), .None)
+    for e in t.entries { if e.what == .Stop && e.run is .Some(n) { stopped[n] = .Some(later(stopped[n], e.began)) } }
+    for g in turns {
+        let stop: Option<i64> = if g.run < stopped.len() { stopped[g.run] } else { .None }
+        let newest = latest is .Some(l) && l.run == g.run
+        if active[g.run] || (stop is .Some(_) && (latest is .None || newest)) || g.streams(t) { continue }
+        let n = g.has.len()
+        let end = n
+        let squeezed: Option<u64> = .None
+        for k in 0..n {
+            if last[g.has[k]] { end = k }
+            if t.entries[g.has[k]].what == .Compaction { squeezed = .Some(g.has[k]) }
+        }
+        let hidden = Vec.filled(n, false)
+        for k in 0..n {
+            let i = g.has[k]
+            let e = t.entries[i]
+            if k == end || squeezed == .Some(i) || stay[i] { continue }
+            if e.what != .Compaction && k > end && !(e.is_work() && e.life != .Live && !e.failed()) { continue }
+            if (e.what == .Error && e.life == .Failed) || e.answered { continue }
+            hidden[k] = true
+        }
+        if !hides_work(t, g, hidden, 0, n) { continue }
+        let late: Vec<bool> = [k > end && end < n && t.entries[g.has[k]].what == .Agent for k in 0..n]
+        let done: i64 = t.entries[g.has[n - 1]].end()
+        for k in 0..n { if !late[n - 1 - k] { done = t.entries[g.has[n - 1 - k]].end(); break } }
+        if end < n { done = std.num.max(done, t.entries[g.has[end]].updated) }
+        done = later(stop, done)
+        let began = g.since ?? t.entries[g.has[0]].began
+        let took = std.num.max(done - began, 0)
+        if latest is .Some(l) && newest && l.ended is .Some(ended) { took = std.num.max(ended - l.began, 0) }
+        let was_stopped = stop is .Some(_) || (latest is .Some(l) && newest && l.stopped)
+        let first_end = if g.steers.len() > 0 { g.steers[0].start } else { n }
+        let words = if was_stopped { "You stopped after ${duration(took)}" } else { "Worked for ${duration(took)}" }
+        out.insert(g.anchor, Folded { key: t.runs[g.run].clone(), label: words, hides: picked(g, hidden, 0, first_end) })
+        for s in 0..g.steers.len() {
+            let from = g.steers[s].start
+            let to = if s + 1 < g.steers.len() { g.steers[s + 1].start } else { n }
+            if from >= to || !hides_work(t, g, hidden, from, to) { continue }
+            let steer = t.entries[g.steers[s].steer].began
+            let over: Option<i64> = if s + 1 == g.steers.len() { stop } else { .None }
+            for k in from..to { if !late[k] { over = .Some(later(over, t.entries[g.has[k]].end())) } }
+            let went = std.num.max((over ?? steer) - steer, 0)
+            out.insert(g.has[from], Folded { key: "${t.runs[g.run]}:steer:${rows.at(t.entries[g.steers[s].steer].row).id}", label: "Continued for ${duration(went)}", hides: picked(g, hidden, from, to) })
+        }
+    }
+    out
+}
+
+fn hides_work(t: Read, g: Turn, hidden: Vec<bool>, from: u64, to: u64) -> bool {
+    for k in from..to { if hidden[k] && t.entries[g.has[k]].what != .Compaction { return true } }
+    false
+}
+
+fn picked(g: Turn, hidden: Vec<bool>, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in from..to { if hidden[k] { out.push(g.has[k]) } }
+    out
+}
+
+/// "800ms", "1.5s", "42s", "2m 5s", "1h 3m 0s".
+pub fn duration(ms: i64) -> str {
+    if ms < 1000 { return "${std.num.max(ms, 1)}ms" }
+    if ms < 10_000 {
+        let tenths = (ms + 50) / 100
+        return if tenths % 10 == 0 { "${tenths / 10}s" } else { "${tenths / 10}.${tenths % 10}s" }
+    }
+    let s = (ms + 500) / 1000
+    if s < 60 { return "${s}s" }
+    let (h, m, rest) = (s / 3600, s % 3600 / 60, s % 60)
+    if h == 0 { "${m}m ${rest}s" } else if m > 0 { "${h}h ${m}m ${rest}s" } else if rest > 0 { "${h}h ${rest}s" } else { "${h}h" }
+}

@@ -1,0 +1,318 @@
+/// Where the next chat works: its project, that folder itself or a copy of it, and on which branch. An open chat
+/// stays in its folder, whose branch can still change.
+namespace composer
+
+/// A worktree an earlier chat made, or the folder itself, picked with the branch it was on.
+struct Reuse { project: str, path: str, branch: str }
+
+struct Spot {
+    /// What the person picked; until then a repository gets a copy.
+    pick: Option<code.Workspace> = .None
+    reuse: Option<Reuse> = .None
+    /// The branch a new worktree starts from, and the project it was picked in.
+    base: Option<(str, str)> = .None
+    /// The branches of a folder.
+    list: Option<(str, Branches)> = .None
+    /// Why they did not come.
+    refused: str = ""
+    /// The folder the branch menu was opened for.
+    menu: str = ""
+    branches: kit.Command
+    /// A switch on its way: the folder and the branch.
+    busy: Option<(str, str)> = .None
+    projects: kit.Command
+    /// What to begin with in a project.
+    prompts: Option<(str, Vec<hub.SuggestedPrompt>)> = .None
+}
+
+const PROJECTS: str = "project-picker"
+const SCRATCH: str = "no-project"
+const ADD: str = "add-project"
+/// The row that makes a branch: no branch is called so.
+const MAKES: str = "/create"
+
+fn Spot.new() -> Spot { Spot { branches: kit.Command.new(BRANCHES), projects: kit.Command.new(PROJECTS) } }
+
+fn repo(w: code.Shared, cwd: str) -> bool {
+    let .Some(g) = w.git.get_view(cwd) else { return false }
+    code.in_repo(g)
+}
+
+/// What a project's folder needs before a copy of it can be made; none where one can, or where git has not answered. A folder
+/// of several repositories is no repository itself, and each of them can have its copy.
+fn lacks(w: code.Shared, folder: str) -> Option<str> {
+    let .Some(g) = w.git.get_view(folder) else { return .None }
+    if !w.repos(folder).is_empty() { return .None }
+    if !code.in_repo(g) { return .Some("Needs git") }
+    if g.unborn == .Some(true) { .Some("Needs a commit") } else { .None }
+}
+
+/// How often such a folder is asked about again: a terminal or an agent makes the first commit, and nothing tells of it.
+const LACKS_MS: u64 = 2000
+
+fn head_of(cwd: str) -> kit.Route { hub.git_head(.{ cwd: cwd.clone(), dirty: .Some(true) }) }
+
+fn branch_in(w: code.Shared, cwd: str) -> str { if w.git.get_view(cwd) is .Some(g) && g.branch is .Some(b) { b.clone() } else { "" } }
+
+fn Composer.reused(s: Composer) -> Option<view Reuse> {
+    let .Some(r) = s.spot.reuse else { return .None }
+    if r.project == s.folder { .Some(r) } else { .None }
+}
+
+/// A new chat's workspace.
+fn Composer.workspace(s: Composer, w: code.Shared) -> code.Workspace {
+    if s.spot.pick == .Some(.Scratch) || w.folders.is_empty() { return .Scratch }
+    if s.reused() is .Some(_) { return .Local }
+    if lacks(w, s.folder) is .Some(_) { return .Local }
+    if s.spot.pick is .Some(p) { return p }
+    if draft_of(w, s.key).here || !repo(w, s.folder) { .Local } else { .Worktree }
+}
+
+/// The project of a new chat; "" when it has none.
+pub fn Composer.project_of(s: Composer, w: code.Shared) -> str { if s.workspace(w) == .Scratch { "" } else { s.folder.clone() } }
+
+/// The folder whose branch the box shows; "" when there is none.
+fn Composer.branch_cwd(s: Composer, w: code.Shared) -> str {
+    if s.thread(w) is .Some(t) { return (t.cwd ?? "").clone() }
+    if s.workspace(w) == .Scratch { return "" }
+    if s.reused() is .Some(r) { r.path.clone() } else { s.folder.clone() }
+}
+
+/// The branch menu picks what a new worktree starts from, and switches nothing.
+fn Composer.picks_base(s: Composer, w: code.Shared) -> bool { s.thread(w) is .None && s.workspace(w) == .Worktree }
+
+fn Composer.listed(s: Composer, cwd: str) -> Option<view Branches> {
+    let .Some(l) = s.spot.list else { return .None }
+    if l.0 == cwd { .Some(l.1) } else { .None }
+}
+
+fn Composer.base(s: Composer) -> str {
+    if s.spot.base is .Some(b) && b.0 == s.folder { return b.1.clone() }
+    if s.listed(s.folder) is .Some(l) { first_base(l) } else { "" }
+}
+
+/// What the branch button says; none where there is no branch.
+fn Composer.branch_label(s: Composer, w: code.Shared) -> Option<str> {
+    if s.repo_chip(w) is .Some(c) { return .Some(c.label()) }
+    if s.copying(w) is .Some(base) { return if base.is_empty() { .None } else { .Some("From ${code.short_name(base, 28)}") } }
+    let cwd = s.branch_cwd(w)
+    if cwd.is_empty() || !repo(w, cwd) { return .None }
+    let base = s.picks_base(w)
+    let name = if base { s.base() } else if s.spot.busy is .Some(b) && b.0 == cwd { b.1.clone() } else { branch_in(w, cwd) }
+    .Some(if name.is_empty() { "Select branch" } else if base { "From ${code.short_name(name, 28)}" } else { code.short_name(name, 28) })
+}
+
+/// The copy of this project a chat worked in last.
+fn Composer.previous(s: Composer, w: code.Shared) -> str {
+    if !w.repos(s.folder).is_empty() { return "" }
+    let active = if s.reused() is .Some(r) { r.path.clone() } else { "" }
+    let (best, at) = ("", "")
+    for t in w.threads() {
+        let cwd = (t.cwd ?? "").clone()
+        if cwd.is_empty() || cwd == s.folder || cwd == active || t.archived || (t.worktree is .None && w.workspace(t) != .Worktree) { continue }
+        if w.thread_project(t) != .Some(s.folder.clone()) || t.updated_at <= at { continue }
+        best = cwd
+        at = t.updated_at.clone()
+    }
+    if !best.is_empty() && w.git.contains(best) && !repo(w, best) { "" } else { best }
+}
+
+fn Composer.projects(s: Composer, w: code.Shared) -> Vec<kit.CommandRow> {
+    let chosen = s.project_of(w)
+    let out: Vec<kit.CommandRow> = []
+    // In the sidebar's order, whichever is chosen: a row stays where the person found it.
+    let all = w.folders.clone()
+    if !chosen.is_empty() && !all.contains(chosen) { all.push(chosen.clone()) }
+    for f in all { out.push(kit.CommandRow { id: f.clone(), label: w.project_name(f), lead: .Project(w.tile(f)), checked: f == chosen }) }
+    out.push(kit.CommandRow { id: SCRATCH, label: code.NO_PROJECT, lead: .Icon(.ChatDots), checked: chosen.is_empty(), pinned: true })
+    out.push(kit.CommandRow { id: ADD, label: "Add project", lead: .Icon(.FolderAdd), pinned: true })
+    out
+}
+
+fn Composer.found(mut s: Composer, mut w: code.Shared, e: kit.CommandDo, mut out: kit.Out<Msg>) {
+    let rows = s.projects(w)
+    match s.spot.projects.on(e, rows, mut out, Msg.FindPasted) {
+        .Pick(id) | .PickOther(id) => {
+            s.spot.projects.close(mut out)
+            if id == ADD { out.send(.AddProject); return }
+            if id == SCRATCH { s.pick_workspace(mut w, .Scratch) } else { s.pick_project(mut w, id) }
+            out.focus(s.own_field())
+        }
+        .Escape => { s.spot.projects.close(mut out); out.focus(s.own_field()) }
+        _ => ()
+    }
+}
+
+/// Another project: what was typed goes along, unless something is written there already.
+fn Composer.pick_project(mut s: Composer, mut w: code.Shared, folder: str) {
+    if folder != s.folder {
+        if w.drafts.get(code.new_draft(folder)) is .None { w.drafts.move_to(code.new_draft(s.folder), code.new_draft(folder)) }
+        s.folder = folder.clone()
+    }
+    s.picked = true
+    s.spot.reuse = .None
+    if s.spot.pick == .Some(.Scratch) { s.spot.pick = .None }
+    w.defaults.start_in(w.projects.view_of(), folder)
+}
+
+fn Composer.pick_workspace(mut s: Composer, mut w: code.Shared, to: code.Workspace) {
+    s.spot.pick = .Some(to)
+    s.spot.reuse = .None
+    if to != .Scratch { w.defaults.start_in(w.projects.view_of(), s.folder) }
+}
+
+/// Takes the worktree at `path`, which should be on `branch`, and looks whether it still is.
+fn Composer.reuse(mut s: Composer, path: str, branch: str, mut out: kit.Out<Msg>) {
+    s.spot.reuse = .Some(Reuse { project: s.folder.clone(), path: path.clone(), branch: branch.clone() })
+    out.ask_for(path, head_of(path), Msg.WorktreeRead)
+}
+
+fn Composer.worktree_read(mut s: Composer, mut w: code.Shared, path: str, a: kit.Answer) {
+    let .Some(r) = s.spot.reuse else { return }
+    if r.path != path { return }
+    let was = r.branch.clone()
+    let head = a.read<hub.GitHeadOutput>() catch { kit.Refused { .. } => {
+        s.spot.reuse = .None
+        w.trouble = .Some("Couldn't read that worktree, so it wasn't picked.")
+        return
+    } }
+    let now = (head.branch ?? "").clone()
+    w.git.insert(path.clone(), move head)
+    if now.is_empty() || now == was { return }
+    if was.is_empty() {
+        s.spot.reuse = .Some(Reuse { project: s.folder.clone(), path: path.clone(), branch: now })
+        return
+    }
+    s.spot.reuse = .None
+    w.trouble = .Some(moved_line(now, was, "it wasn't picked."))
+}
+
+fn Composer.open_branches(mut s: Composer, mut w: code.Shared, mut out: kit.Out<Msg>) {
+    if s.repo_chip(w) is .Some(_) { out.open(REPOS, ""); return }
+    if s.spot.busy is .Some(_) { return }
+    w.trouble = .None
+    s.spot.menu = s.branch_cwd(w)
+    s.spot.branches.open(mut out)
+    out.refresh_at(head_of(s.spot.menu))
+    out.refresh("git.branches")
+}
+
+fn Composer.branch_list(s: Composer, w: code.Shared) -> Vec<BranchRow> {
+    let .Some(l) = s.listed(s.branch_cwd(w)) else { return [] }
+    branch_rows(l, s.spot.branches.field.text, s.thread(w) is .Some(_), s.picks_base(w))
+}
+
+fn BranchRow.id(r: BranchRow) -> str { if r.makes { MAKES } else { r.name.clone() } }
+
+/// As the palette takes them. They are found already, and a space finds a dash: what is typed is among the words of each.
+fn Composer.branch_options(s: Composer, w: code.Shared) -> Vec<kit.CommandRow> {
+    let out: Vec<kit.CommandRow> = []
+    for r in s.branch_list(w) { out.push(kit.CommandRow { id: r.id(), label: r.label.clone(), hint: r.badge.clone(), words: s.spot.branches.field.text.clone(), disabled: r.off, pinned: r.makes }) }
+    out
+}
+
+fn Composer.found_branch(mut s: Composer, mut w: code.Shared, e: kit.CommandDo, mut out: kit.Out<Msg>) {
+    let rows = s.branch_options(w)
+    match s.spot.branches.on(e, rows, mut out, Msg.BranchPasted) {
+        .Pick(id) | .PickOther(id) => s.pick_branch(mut w, id, mut out)
+        .Escape => { s.spot.branches.close(mut out); out.focus(s.own_field()) }
+        _ => ()
+    }
+}
+
+/// The row `id` of the menu: a base, a branch to switch to, one to make, or the worktree that has it.
+fn Composer.pick_branch(mut s: Composer, mut w: code.Shared, id: str, mut out: kit.Out<Msg>) {
+    let rows = s.branch_list(w)
+    let .Some(i) = rows.find_index(|r: BranchRow| -> bool { r.id() == id }) else { return }
+    if rows[i].off || s.spot.busy is .Some(_) { return }
+    let cwd = s.branch_cwd(w)
+    let .Some(l) = s.listed(cwd) else { return }
+    let name = rows[i].name.clone()
+    let root = l.root.clone()
+    out.close(BRANCHES)
+    out.focus(s.own_field())
+    w.trouble = .None
+    if rows[i].makes { s.switch(cwd, name, true, mut out); return }
+    let .Some(n) = l.branches.find_index(|b: Branch| -> bool { b.name == name }) else { return }
+    let (held, current, first) = (l.branches[n].held(), l.branches[n].current, l.branches[n].default)
+    let held_at = (l.branches[n].worktree ?? "").clone()
+    if s.picks_base(w) { s.spot.base = .Some((s.folder.clone(), name)); return }
+    if held {
+        s.reuse(if held_at == root { s.folder.clone() } else { held_at }, name, mut out)
+        return
+    }
+    if current { return }
+    if first && s.thread(w) is .None && s.reused() is .Some(_) {
+        s.spot.reuse = .Some(Reuse { project: s.folder.clone(), path: s.folder.clone(), branch: name.clone() })
+        s.switch(s.folder.clone(), name, false, mut out)
+        return
+    }
+    s.switch(cwd, name, false, mut out)
+}
+
+fn Composer.switch(mut s: Composer, cwd: str, name: str, makes: bool, mut out: kit.Out<Msg>) {
+    s.spot.busy = .Some((cwd.clone(), name.clone()))
+    out.ask_for(if makes { "+$name" } else { name }, hub.git_switch(.{ cwd: cwd.clone(), branch: name.clone(), create: if makes { .Some(true) } else { .None } }), Msg.Switched)
+}
+
+fn Composer.switched(mut s: Composer, mut w: code.Shared, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Some((cwd, _)) = std.mem.replace(mut s.spot.busy, .None) else { return }
+    let makes = asked.starts_with("+")
+    let name = if makes { asked[1..].clone() } else { asked.clone() }
+    out.refresh("git.branches")
+    out.refresh("git.status")
+    if a is .Failed { message, .. } {
+        out.refresh_at(head_of(cwd))
+        if s.spot.reuse is .Some(r) && r.path == r.project && r.branch == name { s.spot.reuse = .None }
+        w.trouble = .Some(switch_refused(name, makes, message))
+        return
+    }
+    let now = if (try a.read<hub.GitSwitchResult>()).ok() is .Some(o) { o.branch.clone() } else { name }
+    let head = w.git.remove(cwd) ?? hub.GitHeadOutput { worktree: false, branch: .None, project_root: .None }
+    head.branch = .Some(now.clone())
+    head.detached = .None
+    w.git.insert(cwd.clone(), move head)
+    if s.spot.reuse is .Some(r) && r.path == cwd { s.spot.reuse = .Some(Reuse { project: r.project.clone(), path: cwd, branch: now }) }
+}
+
+fn Composer.place_reads(s: Composer, w: code.Shared, mut r: kit.Reads<Msg>) {
+    let cwd = s.branch_cwd(w)
+    let home = s.fresh && w.boxed
+    if home && !s.folder.is_empty() {
+        let head = head_of(s.folder)
+        if lacks(w, s.folder) is .Some(_) { r.poll_for(s.folder, LACKS_MS, head, Msg.Head) } else { r.query_for(s.folder, head, Msg.Head) }
+    }
+    let base = home && s.picks_base(w) && repo(w, cwd) && !(s.spot.base is .Some(b) && b.0 == s.folder)
+    if !cwd.is_empty() && (base || s.spot.menu == cwd) {
+        let of = if s.thread(w) is .Some(t) { w.thread_project(t) ?? "" } else if s.reused() is .Some(x) { x.project.clone() } else { "" }
+        r.query_for(cwd, hub.git_branches(.{ cwd: cwd.clone(), project: if of.is_empty() || of == cwd { .None } else { .Some(of) } }), Msg.Branched)
+    }
+    if home && s.workspace(w) != .Scratch { r.query_for(s.folder, hub.code_suggest(.{ cwd: s.folder.clone() }), Msg.Suggested) }
+}
+
+fn Composer.branched(mut s: Composer, cwd: str, a: kit.Answer) {
+    if a is .Failed { message, .. } { s.spot.refused = message.clone(); return }
+    let got = a.read<Branches>() catch { kit.Refused { .. } => { return } }
+    s.spot.refused = ""
+    s.spot.list = .Some((cwd.clone(), move got))
+}
+
+fn Composer.suggested(mut s: Composer, folder: str, a: kit.Answer) {
+    let got = a.read<hub.CodeSuggestOutput>() catch { kit.Refused { .. } => { return } }
+    let hub.CodeSuggestOutput { prompts } = move got
+    s.spot.prompts = .Some((folder.clone(), move prompts))
+}
+
+/// Puts a prompt in the field. One about the folder's own changes works there, not in a copy.
+fn Composer.take_prompt(mut s: Composer, mut w: code.Shared, i: u64, mut out: kit.Out<Msg>) {
+    let .Some(p) = s.spot.prompts else { return }
+    if p.0 != s.folder || i >= p.1.len() { return }
+    let text = p.1[i].text.clone()
+    let d = draft_of(w, s.key)
+    d.here = p.1[i].id == "diff" || p.1[i].id.starts_with("todo:")
+    d.text = text.clone()
+    d.atoms = []
+    w.drafts.set(s.key, move d)
+    s.field.set(text, [], text.len())
+    out.focus(s.own_field())
+}

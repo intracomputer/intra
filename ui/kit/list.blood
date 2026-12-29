@@ -1,0 +1,569 @@
+/// A list of any length: only the rows near the window are drawn. It keeps its own scroll place, knows
+/// each row's height once it was laid, and holds what you are reading still when rows above it change.
+namespace kit
+
+@derive(Copy, Eq, Hash, Show)
+pub struct List {
+    /// Changes when a row is added, removed or moved. What a row shows is the row's own business.
+    pub rev: u64
+    /// A row's height, or a guess at it until it is laid.
+    pub row_h: f32 = 30.0
+    /// Opens at its end and stays there while rows are added, until someone scrolls away (a chat).
+    pub at_end: bool = false
+    /// Another number than before: what is about to grow is read from its top, so the end is not followed past it.
+    pub held: u64 = 0
+    /// Brings this row into view, once each time it changes.
+    pub reveal: Option<u64> = .None
+    /// How much of its top something floats over: a row brought into view stands under that.
+    pub covered: f32 = 0.0
+    /// A reader does not count its rows: a chat is no list of things.
+    pub plain: bool = false
+    /// Its box was made as tall as its rows. Any other has room under the last one, which scrolls with them (`LIST_FOOT`).
+    pub fits: bool = false
+    /// Shows no thumb (`no-scrollbar`).
+    pub no_bar: bool = false
+    /// Its rows fade out towards the top and the foot where it goes on (`SOFT_EDGE`).
+    pub soft: bool = false
+    /// Its first row only says what came before the others: the place is never held by it.
+    pub led: bool = false
+    /// So many of its last rows only say what goes on now: the place is never held by them either.
+    pub tail: u64 = 0
+}
+
+/// The room at the end of what scrolls (`Space.S2`), so that its last row never stands on what is under it. A row's own would
+/// go when the next one comes.
+const LIST_FOOT: f32 = 8.0
+
+fn List.foot(l: List) -> f32 { if l.fits { 0.0 } else { LIST_FOOT } }
+
+/// How far past each edge rows are drawn, so that a scroll shows no gap.
+const LIST_OVER: f32 = 240.0
+
+/// Draws the rows of `count` that are in view. `id_of` names a row for as long as it lives
+/// (`threads[i].id.hash()`); `row` draws one, best as a `Part`. Never put a list inside a part.
+@inline
+pub fn list<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, l: List, id_of: |u64| -> u64, row: |mut ui.View<Ev<Msg>>, u64| -> ()) {
+    list_on(mut v, cx, key, count, l, .None, { i => id_of(i) }) { mut v, i => row(mut v, i) }
+}
+
+/// `list` whose room, under the rows too, says `right` for the right button.
+@inline
+pub fn list_on<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, l: List, move right: Option<Msg>, id_of: |u64| -> u64, row: |mut ui.View<Ev<Msg>>, u64| -> ()) {
+    let id = list_rows(mut v, cx, key, count, l, { i => id_of(i) }, { mut v, i => row(mut v, i) })
+    v.on_input(.{ press: right is .Some(_), moves: false, leave: false, keys: .Never, lifts: false, focus: false }, { move e: ui.InputEvent =>
+        match e.kind {
+            .Down { button: .Right, .. } => if move right is .Some(m) { .Send(.At { x: e.rect.x + e.x, y: e.rect.y + e.y, msg: move m }) } else { .Pass }
+            _ => .Pass
+        }
+    })
+    v.on_wheel(.Every, { move _e => cx.keep(id, .Turned(.Scrolls)) })
+}
+
+/// How near its top a list asks for what comes before it, and how near its end for what comes after: so far that it is there
+/// before the end is.
+const LIST_NEAR: f32 = 1200.0
+
+/// `list` with more before its first row than it was given: `early` is sent, at every turn of the wheel, when it is scrolled near
+/// there.
+@inline
+pub fn list_early<Msg: std.Clone>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, l: List, move early: Msg, id_of: |u64| -> u64, row: |mut ui.View<Ev<Msg>>, u64| -> ()) {
+    let id = list_rows(mut v, cx, key, count, l, { i => id_of(i) }, { mut v, i => row(mut v, i) })
+    asks_more(mut v, cx, id, move early, .Early)
+}
+
+/// `list` with more after its last row than it was given: `late` is sent, at every turn of the wheel, when it is scrolled near
+/// there.
+@inline
+pub fn list_late<Msg: std.Clone>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, l: List, move late: Msg, id_of: |u64| -> u64, row: |mut ui.View<Ev<Msg>>, u64| -> ()) {
+    let id = list_rows(mut v, cx, key, count, l, { i => id_of(i) }, { mut v, i => row(mut v, i) })
+    asks_more(mut v, cx, id, move late, .Late)
+}
+
+priv fn asks_more<Msg: std.Clone>(mut v: ui.View<Ev<Msg>>, cx: Cx, id: ui.Id, move more: Msg, where: Turned) {
+    v.on_wheel(.Every, { move _e => .Both { keep: cx.act(id, .Turned(where)), msg: more.clone() } })
+}
+
+/// Whether a turn of the wheel by `dy` brings list `id` near the end where there is more.
+priv fn Kept.nears(k: Kept, id: ui.Id, where: Turned, dy: f32) -> bool {
+    match where {
+        .Early => dy < 0.0 && k.above(id) + dy <= LIST_NEAR
+        .Late => dy > 0.0 && ui.engine.points(k.to_go(id)) - dy <= LIST_NEAR
+        .Scrolls | .Slides | .Block(_) => false
+    }
+}
+
+/// The event `ev` once it is known how far the wheel turned.
+fn Kept.turned<Msg: std.Clone>(k: Kept, ev: Ev<Msg>, e: ui.InputEvent) -> Option<Ev<Msg>> {
+    let a = match ev { .Keep(a) => a, .Both { keep, .. } => keep, _ => { return .None } }
+    // What the pointer does to a zoomed picture goes in whole.
+    let whole: Option<Value> = match a.to { .Zoom(.Point(_)) => .Some(.Zoom(.Point(e.clone()))), .PageSize(.By(_)) => .Some(.PageSize(.By(zoom_turn(e)))), _ => .None }
+    if whole is .Some(to) { return .Some(.Keep(Act { part: a.part, id: a.id, to: to.clone() })) }
+    let .Turned(what) = a.to else { return .None }
+    let .Wheel { dx, dy, .. } = e.kind else { return .None }
+    let to: Value = match what {
+        .Slides => .Slide(Slid { x: ui.engine.units(dx), y: ui.engine.units(dy) })
+        .Block(n) => .SlideBlock(n, dx)
+        .Scrolls | .Early | .Late => .Scroll(ui.engine.units(dy))
+    }
+    let keep = Act { part: a.part, id: a.id, to: move to }
+    if ev is .Both { msg, .. } && k.nears(ui.Id { bits: a.id }, what, dy) { return .Some(.Both { keep: move keep, msg: msg.clone() }) }
+    .Some(.Keep(move keep))
+}
+
+@inline
+priv fn list_rows<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, l: List, id_of: |u64| -> u64, row: |mut ui.View<Ev<Msg>>, u64| -> ()) -> ui.Id {
+    let id = v.scope_id().child(key)
+    let at = cx.kept.window(id, count, l, cx.frame.h)
+    if !cx.kept.holds(id, count, l) {
+        let ids: Vec<u64> = []
+        for i in 0..count { ids.push(id_of(i)) }
+        v.msgs.push(cx.keep(id, .Rows(Rows { ids: move ids, list: l })))
+    }
+    let style = v.style(ui.Style { no_bar: l.no_bar, soft: soft_edge(l.soft) })
+    let g = v.open_list(key, ui.Box { style, h: .Fill }, at)
+    v.name(key, if l.plain { .Group } else { .List }, "", 0)
+    for i in at.first..at.end { row(mut v, i) }
+    v.end(move g)
+    id
+}
+
+/// `count` rows of one height among other things that scroll together, such as the sidebar's tabs: only those near the
+/// window are drawn, with room left for the rest. `list` is for rows of unlike heights that scroll by themselves.
+/// Put it straight in a `scroll`, never inside a part.
+@inline
+pub fn run<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, row_h: f32, gap: Space, row: |mut ui.View<Ev<Msg>>, u64| -> ()) {
+    let g = cx.theme.space(gap)
+    let r = Run { count, row_h, gap: g }
+    let id = v.scope_id().child(key)
+    let (first, end) = cx.kept.near(id, r, cx.frame.h)
+    v.msgs.push(cx.keep(id, .Run(r)))
+    let all = v.open_col(key, ui.Box { w: .Fill, h: .Hug, gap: g })
+    v.name(key, .Group, "", 0)
+    if first > 0 { v.spacer("$key-above", .Fill, .Fixed { pt: r.tall(first) }) }
+    for i in first..end { row(mut v, i) }
+    if end < count { v.spacer("$key-below", .Fill, .Fixed { pt: r.tall(count - end) }) }
+    v.end(move all)
+}
+
+@derive(Copy, Eq)
+struct Run { count: u64, row_h: f32, gap: f32 }
+
+/// The rows a run draws, also past its last: one that comes there is drawn at once.
+@derive(Copy)
+struct Shown { id: ui.Id, first: u64, end: u64 }
+
+/// Rows are drawn and let go this many at a time, so that not every scrolled point draws again.
+const RUN_STEP: u64 = 8
+
+/// How tall `n` of its rows are.
+priv fn Run.tall(r: Run, n: u64) -> f32 { n.to_f32() * (r.row_h + r.gap) - r.gap }
+
+/// The rows that would be near a window `h` tall while the first stands at `y`, however many there are.
+priv fn Run.at(r: Run, y: f32, h: f32) -> (u64, u64) {
+    let each = std.f32.max(r.row_h + r.gap, 1.0)
+    let above = std.f32.max((0.0 - LIST_OVER - y) / each, 0.0).to_u64()
+    let below = std.f32.max((h + LIST_OVER - y) / each, 0.0).to_u64() + 1
+    (above / RUN_STEP * RUN_STEP, (below + RUN_STEP - 1) / RUN_STEP * RUN_STEP)
+}
+
+/// Those of them that it has.
+priv fn Run.has(r: Run, first: u64, end: u64) -> (u64, u64) {
+    let from = std.num.min(first, r.count)
+    (from, std.num.max(from, std.num.min(end, r.count)))
+}
+
+fn Kept.near(k: Kept, id: ui.Id, r: Run, h: f32) -> (u64, u64) {
+    for s in k.runs { if s.id == id { return r.has(s.first, s.end) } }
+    let (first, end) = r.at(0.0, h)
+    r.has(first, end)
+}
+
+/// After layout: which rows of each run are near the window now. True when others were drawn.
+priv fn Kept.take_runs<Msg>(mut k: Kept, scene: ui.Scene<Ev<Msg>>, runs: Vec<(ui.Id, Run)>) -> bool {
+    let again = false
+    let next: Vec<Shown> = []
+    for r in runs {
+        let .Some(box) = scene.rect_of(r.0) else { continue }
+        let (first, end) = r.1.at(box.y, scene.slab.v.vh)
+        if k.near(r.0, r.1, scene.slab.v.vh) != r.1.has(first, end) { again = true }
+        next.push(Shown { id: r.0, first, end })
+    }
+    k.runs = move next
+    again
+}
+
+/// What a list is of, as its draw saw it.
+@derive(Eq, Hash, Show)
+struct Rows { ids: Vec<u64>, list: List }
+
+/// A list's scroll place and row heights.
+/// `folded`: rows went, or came between others, and it was not scrolled since.
+/// `aim`: the row the wheel moved, and where it stands from the top now, until the rows it came by are measured.
+/// `rest`: the rows in view and how far under the top each stood when nothing moved any more. `blank`: the room under the last
+/// row of a list read at its end, left by what went there, so that the rest stays where it was; what comes next takes it.
+struct Roll { rows: ui.VList, ids: Vec<u64>, list: List, stuck: bool, id: ui.Id, turns: u64 = 0, folded: bool = false, aim: Option<(u64, i64)> = .None, freed: bool = false, rest: Vec<(u64, i64)> = [], blank: i64 = 0, wide: f32 = 0.0 }
+
+/// Whether rows went from list `key`, which now has `count`, or came, above one that stays: what the rows below may
+/// glide to their new places for. Never while it scrolls. Ask where the list is drawn, before it.
+pub fn list_folded<Msg>(v: ui.View<Ev<Msg>>, cx: Cx, key: str, count: u64, id_of: |u64| -> u64) -> bool {
+    let .Some(n) = cx.kept.roll(v.scope_id().child(key).bits) else { return false }
+    let r = cx.kept.rolls[n]
+    if r.ids.len() == count { r.folded } else { r.folds_to(count, id_of) }
+}
+
+/// The last row that stays has another number of rows over it. A list read at its end holds its place when more comes before all of
+/// it, so there they are counted from its first row that stays.
+fn Roll.folds_to(r: Roll, count: u64, id_of: |u64| -> u64) -> bool {
+    if count == r.ids.len() { return false }
+    let (was, now): (u64, u64) = if r.list.at_end { r.first_kept(count, { i => id_of(i) }) } else { (0, 0) }
+    for k in 0..count {
+        let id = id_of(count - 1 - k)
+        if r.ids.find_index(|was: u64| -> bool { was == id }) is .Some(at) { return at + now != count - 1 - k + was }
+    }
+    false
+}
+
+/// Where its first row that stays was and where it is now, other than the one that says what came before.
+fn Roll.first_kept(r: Roll, count: u64, id_of: |u64| -> u64) -> (u64, u64) {
+    let from: u64 = if r.list.led { 1 } else { 0 }
+    for was in from..r.ids.len() {
+        for now in 0..count { if id_of(now) == r.ids[was] { return (was, now) } }
+    }
+    (0, 0)
+}
+
+/// How many times list `id` was scrolled, by the person or by following its end. A row that grows is no scroll.
+fn Kept.scrolls(k: Kept, id: ui.Id) -> u64 { if k.roll(id.bits) is .Some(n) { k.rolls[n].turns } else { 0 } }
+
+priv fn Kept.roll(k: Kept, id: u64) -> Option<u64> { k.rolls.find_index(|r: Roll| -> bool { r.id.bits == id }) }
+
+fn Kept.holds(k: Kept, id: ui.Id, count: u64, l: List) -> bool {
+    let .Some(at) = k.roll(id.bits) else { return false }
+    let r = k.rolls[at]
+    r.list == l && r.ids.len() == count
+}
+
+/// The rows to draw now; before the list was ever laid, a windowful at the end it opens at.
+fn Kept.window(k: Kept, id: ui.Id, count: u64, l: List, h: f32) -> ui.ListAt {
+    let whole = ((h / std.f32.max(l.row_h, 1.0)).to_u64() + 1)
+    if k.roll(id.bits) is .Some(n) && k.rolls[n].ids.len() > 0 {
+        let at = k.rolls[n].rows.shown()
+        // Rows came or went and are not laid yet: a windowful, so that none that stays in view is left out and can't glide.
+        if k.rolls[n].ids.len() != count && at.first < count { return ui.ListAt { end: std.num.min(std.num.max<u64>(at.end, at.first + whole), count), count, ..at } }
+        // The foot counts as one more row, which nobody draws.
+        if at.end <= count + 1 { return ui.ListAt { end: std.num.min(at.end, count), count, ..at } }
+    }
+    let first = if l.at_end && count > whole { count - whole } else { 0 }
+    ui.ListAt { first, end: std.num.min<u64>(first + whole, count), anchor: first, top: 0.0, sticky: .None, count }
+}
+
+/// Takes the rows a draw declared: a row that stays keeps its height, and the row at the top its place. A list that stands at its
+/// very top stays there, so that what comes first is seen; one read at its end (a chat) takes what came before without moving.
+fn Kept.take_rows(mut k: Kept, id: ui.Id, r: Rows) -> bool {
+    if k.holds(id, r.ids.len(), r.list) { return false }
+    let known = Map.new<u64, i64>()
+    let top: Option<(u64, i64)> = .None
+    let stuck = r.list.at_end
+    let view: i64 = 0
+    let sought: Option<u64> = .None
+    let turns: u64 = 0
+    let folded = false
+    let freed = false
+    let rest: Vec<(u64, i64)> = []
+    let (blank, wide): (i64, f32) = (0, 0.0)
+    let aim: Option<(u64, i64)> = .None
+    let was = k.roll(id.bits)
+    if was is .Some(n) {
+        let old = k.rolls[n]
+        rest = old.rest.clone()
+        if r.list.at_end { blank = old.blank }
+        wide = old.wide
+        if r.list.at_end { aim = old.aim }
+        for i in 0..old.ids.len() { known.insert(old.ids[i], old.rows.rows.height(i)) }
+        if old.anchored() && (r.list.at_end || old.rows.offset() > 0) { top = .Some((old.ids[old.rows.anchor.row], old.rows.anchor.within)) }
+        freed = r.list.held != old.list.held
+        stuck = old.stuck && !freed
+        view = old.rows.view
+        turns = old.turns
+        sought = old.list.reveal
+        folded = old.folds_to(r.ids.len(), |i: u64| -> u64 { r.ids[i] })
+    }
+    let guess = ui.engine.units(r.list.row_h)
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    let anchor: Option<ui.Anchor> = .None
+    for i in 0..r.ids.len() {
+        heights.push(known.get_cloned(r.ids[i]) ?? guess)
+        heads.push(false)
+        if top is .Some(t) && t.0 == r.ids[i] { anchor = .Some(ui.Anchor { row: i, within: t.1 }) }
+    }
+    // The row at the top went: the next one that stays has its place, or the one before when none after it does.
+    if anchor is .None && top is .Some(_) && was is .Some(n) {
+        let place = Map.new<u64, u64>()
+        for i in 0..r.ids.len() { place.insert(r.ids[i], i) }
+        let (ids, at) = (k.rolls[n].ids.clone(), k.rolls[n].rows.anchor.row)
+        for i in 1..ids.len() {
+            let one = if at + i < ids.len() { at + i } else { ids.len() - 1 - i }
+            if place.get_cloned(ids[one]) is .Some(row) { anchor = .Some(ui.Anchor { row, within: 0 }); break }
+        }
+    }
+    if r.list.foot() > 0.0 {
+        heights.push(ui.engine.units(r.list.foot()) + blank)
+        heads.push(false)
+    }
+    let rows = ui.VList.from(r.ids.len() + 1, 0, heights, heads, 0.0, LIST_OVER)
+    rows.view = view
+    if anchor is .Some(a) { rows.anchor = a }
+    let roll = Roll { rows: move rows, ids: r.ids.clone(), list: r.list, stuck, id, turns, freed, rest: move rest, blank, wide, aim }
+    if !roll.keep_aim() { roll.hold() }
+    if r.list.reveal is .Some(i) && sought != .Some(i) { roll.reveal(i) }
+    roll.settle()
+    roll.folded = folded
+    if was is .Some(n) { k.rolls[n] = move roll } else { k.rolls.push(move roll) }
+    true
+}
+
+/// Whether a row stands at the top, and not the foot.
+fn Roll.anchored(r: Roll) -> bool { r.rows.anchor.row < r.ids.len() }
+
+/// Scrolls as little as it takes to show row `i` whole.
+fn Roll.reveal(mut r: Roll, i: u64) {
+    if i >= r.ids.len() { return }
+    let end = r.rows.rows.top(i) + r.rows.rows.height(i)
+    let top = std.num.max<i64>(r.rows.rows.top(i) - ui.engine.units(r.list.covered), 0)
+    let at = r.rows.offset()
+    if top < at { let _ = r.turn(top) } else if end > at + r.rows.view { let _ = r.turn(end - r.rows.view) }
+    r.stuck = r.list.at_end && r.ends()
+    r.rest = []
+}
+
+/// Puts what was in view back where it stood, in a list read at its end: the first row that stays, and at its end the last one, where
+/// what went over that is taken up. What went from under it leaves its room blank.
+fn Roll.hold(mut r: Roll) {
+    if !r.list.at_end { return }
+    let first: Option<i64> = .None
+    let last: i64 = 0
+    for (id, y) in r.rest {
+        let .Some(i) = r.ids.find_index(|x: u64| -> bool { x == id }) else { continue }
+        if (i == 0 && r.list.led) || i + r.list.tail >= r.ids.len() { continue }
+        last = r.rows.rows.top(i) - y
+        if first is .None { first = .Some(last) }
+    }
+    let .Some(to) = first else { r.leave(0); return }
+    let most = r.rows.rows.total() - r.blank - r.rows.view
+    if r.stuck { to = std.num.min<i64>(last, std.num.max<i64>(to, most)) }
+    r.leave(if to > 0 { to - most } else { 0 })
+    if !r.stuck { let _ = r.rows.scroll_to(to) }
+}
+
+/// Leaves `blank` under the last row.
+fn Roll.leave(mut r: Roll, blank: i64) {
+    let to = if r.list.foot() > 0.0 { std.num.max<i64>(blank, 0) } else { 0 }
+    if to == r.blank { return }
+    r.blank = to
+    let _ = r.rows.rows.set(r.ids.len(), ui.engine.units(r.list.foot()) + to)
+}
+
+/// After a scroll: what of the blank went out of sight is gone.
+fn Roll.trim(mut r: Roll) {
+    if r.blank > 0 { r.leave(std.num.min<i64>(r.blank, r.rows.offset() + r.rows.view - (r.rows.rows.total() - r.blank))) }
+}
+
+/// Notes where what is in view stands.
+fn Roll.note(mut r: Roll) {
+    r.rest.clear()
+    if !r.list.at_end { return }
+    let at = r.rows.offset()
+    for i in r.rows.anchor.row..r.ids.len() {
+        let y = r.rows.rows.top(i) - at
+        if y >= r.rows.view { break }
+        r.rest.push((r.ids[i], y))
+    }
+}
+
+/// Scrolls to `to`, or as near as its rows allow.
+fn Roll.turn(mut r: Roll, to: i64) -> bool {
+    if !r.rows.scroll_to(to) { return false }
+    r.turns += 1
+    r.folded = false
+    true
+}
+
+fn Roll.ends(r: Roll) -> bool { r.rows.offset() + r.rows.view >= r.rows.rows.total() }
+
+/// How much of list `id` is above what shows.
+fn Kept.above(k: Kept, id: ui.Id) -> f32 { if k.roll(id.bits) is .Some(n) { ui.engine.points(k.rolls[n].rows.offset()) } else { 0.0 } }
+
+/// The row at the top of list `key`: which it is, how much of it went over the top, and how much is left.
+pub fn list_over<Msg>(v: ui.View<Ev<Msg>>, cx: Cx, key: str) -> Option<(u64, f32, f32)> {
+    let .Some(n) = cx.kept.roll(v.scope_id().child(key).bits) else { return .None }
+    let r = cx.kept.rolls[n]
+    if !r.anchored() { return .None }
+    let at = r.rows.anchor
+    .Some((at.row, ui.engine.points(at.within), ui.engine.points(r.rows.rows.height(at.row) - at.within)))
+}
+
+/// How far list `id` is from its end.
+fn Kept.to_go(k: Kept, id: ui.Id) -> i64 {
+    let .Some(n) = k.roll(id.bits) else { return 0 }
+    let r = k.rolls[n].rows
+    r.rows.total() - r.view - r.offset()
+}
+
+/// How tall the room of list `id` is.
+fn Kept.room_of(k: Kept, id: ui.Id) -> f32 { if k.roll(id.bits) is .Some(n) { ui.engine.points(k.rolls[n].rows.view) } else { 0.0 } }
+
+/// Shows the end of list `id`, and stays there.
+fn Kept.go_to_end(mut k: Kept, id: u64) -> bool {
+    let .Some(n) = k.roll(id) else { return false }
+    k.rolls[n].stuck = k.rolls[n].list.at_end
+    k.rolls[n].leave(0)
+    k.rolls[n].rest = []
+    let end = k.rolls[n].rows.rows.total()
+    k.rolls[n].turn(end)
+}
+
+/// Stays at the end while it is there, and inside the content always.
+fn Roll.settle(mut r: Roll) -> bool { r.turn(if r.stuck { r.rows.rows.total() } else { r.rows.offset() }) }
+
+/// The wheel moved over list `id`.
+fn Kept.scroll(mut k: Kept, id: u64, by: i64) -> bool {
+    for r in mut k.rolls {
+        if r.id.bits != id { continue }
+        let to = r.rows.offset() + by
+        let row = if r.list.led && r.rows.anchor.row == 0 { 1 } else { r.rows.anchor.row }
+        r.aim = if row < r.ids.len() { .Some((r.ids[row], r.rows.rows.top(row) - to)) } else { .None }
+        let moved = r.turn(to)
+        r.trim()
+        r.note()
+        r.stuck = r.list.at_end && r.ends()
+        return moved
+    }
+    false
+}
+
+/// Rows the wheel passed were guessed at and are measured now: it still moves by as much as it was turned.
+/// So it does when rows come in that same frame. False when it was not turned.
+fn Roll.keep_aim(mut r: Roll) -> bool {
+    let .Some(aim) = r.aim else { return false }
+    let .Some(i) = r.ids.find_index(|id: u64| -> bool { id == aim.0 }) else { return false }
+    let _ = r.rows.scroll_to(r.rows.rows.top(i) - aim.1)
+    r.trim()
+    r.stuck = r.list.at_end && r.ends()
+    true
+}
+
+/// Brings back what is scrolled past its end, which came nearer: a section folded, or rows went.
+priv fn hold_scrolls<Msg>(mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    let moved = false
+    for h in scene.slab.out.hits {
+        if !(h.kind is .Scroll) { continue }
+        let i = h.node.to_u64()
+        let height = ui.engine.scroll_viewport_h(scene.slab.v.decl, i, scene.slab.laid.target[i])
+        if height <= 0.0 { continue }
+        let most = std.f32.max(ui.engine.content_h_laid(scene.slab.v.decl, i, scene.slab.laid.target) - height, 0.0)
+        if scene.eph.scroll_of(h.id) > most && scene.eph.scroll_by(h.id, 0.0, most, scene.now_ns) { moved = true }
+    }
+    moved
+}
+
+/// A scroll with something in it: where its window is, how far it has gone, and how far it goes.
+@derive(Copy, Eq)
+struct Around { id: ui.Id, room: ui.Rect, at: f32, most: f32 }
+
+/// The scroll `node` stands in.
+fn scroll_around<Msg>(scene: ui.Scene<Ev<Msg>>, node: u64) -> Option<Around> {
+    for h in scene.slab.out.hits {
+        if !(h.kind is .Scroll) { continue }
+        let i = h.node.to_u64()
+        let up = node
+        // What hangs in a float ends at its root, whose parent is no node.
+        while up > i && up < scene.slab.v.decl.len() { up = scene.slab.v.decl.parent[up].to_u64() }
+        if up != i { continue }
+        let .Some(room) = scene.rect_of(h.id) else { continue }
+        let height = ui.engine.scroll_viewport_h(scene.slab.v.decl, i, scene.slab.laid.target[i])
+        let most = std.f32.max(ui.engine.content_h_laid(scene.slab.v.decl, i, scene.slab.laid.target) - height, 0.0)
+        return .Some(Around { id: h.id, room: ui.Rect.new(room.x, room.y, room.w, height), at: scene.eph.scroll_of(h.id), most })
+    }
+    .None
+}
+
+/// Scrolls what `node` stands in as little as it takes to show all of `r`.
+fn show_in_scroll<Msg>(mut scene: ui.Scene<Ev<Msg>>, node: u64, r: ui.Rect) {
+    let .Some(a) = scroll_around(scene, node) else { return }
+    let by = if r.y < a.room.y { r.y - a.room.y } else { std.f32.max(r.bottom() - a.room.bottom(), 0.0) }
+    if by != 0.0 && scene.eph.scroll_by(a.id, by, a.most, scene.now_ns) { scene.invalidate() }
+}
+
+/// After layout: takes the rows declared, the height of the list and of each row it laid. True when
+/// something is not where it was drawn, so the frame is drawn once more before anyone sees it.
+fn Kept.laid<Msg>(mut k: Kept, mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    let again = false
+    let spots: Vec<(ui.Id, Spot)> = []
+    let runs: Vec<(ui.Id, Run)> = []
+    let berths: Vec<(ui.Id, Berth)> = []
+    let webs: Vec<(ui.Id, u64)> = []
+    let rooms: Vec<(ui.Id, u64)> = []
+    let (floors, stacks): (Vec<ui.Id>, Vec<u64>) = ([], [])
+    let thumbs: Vec<(ui.Id, u64)> = []
+    let folds: Vec<(Folding, u64)> = []
+    // The messages of the frame just drawn: the engine moves them here for routing.
+    if scene.routing.current is .Some(block) {
+        for m in scene.bindings[block].msgs {
+            if m is .Keep(a) && a.to is .Rows(r) && k.take_rows(ui.Id { bits: a.id }, r) { again = true }
+            if m is .Keep(a) && a.to is .Berth(b) { berths.push((ui.Id { bits: a.id }, b.clone())) }
+            if m is .Keep(a) && a.to is .Pull(p) && p.kind == .Rest { k.pulled(p) }
+            if m is .Keep(a) && a.to is .Run(r) { runs.push((ui.Id { bits: a.id }, r)) }
+            if m is .Keep(a) && a.to is .Thumb { thumbs.push((ui.Id { bits: a.id }, a.part)) }
+            if m is .Keep(a) && a.to is .Fold(f) { folds.push((f, a.part)) }
+            if m is .Keep(a) && a.to is .Room { rooms.push((ui.Id { bits: a.id }, a.part)) }
+            if m is .Keep(a) && a.to is .Floor { floors.push(ui.Id { bits: a.id }) }
+            if m is .Keep(a) && a.to is .Stack { stacks.push(a.part) }
+            if m is .Keep(a) && a.to is .Web(_) { webs.push((ui.Id { bits: a.id }, a.part)) }
+            if m is .Keep(a) && a.to is .Place(s) { spots.push((ui.Id { bits: a.id }, s.clone())) }
+        }
+    }
+    for r in mut k.rolls {
+        let .Some(node) = scene.slab.v.decl.find(r.id) else { continue }
+        let room = scene.slab.laid.target[node.to_u64()]
+        let view = ui.engine.units(room.h)
+        // Its words wrap anew: nothing of it went.
+        if r.wide != room.w { r.wide = room.w; r.rest = [] }
+        let sized = r.rows.view != view
+        if sized {
+            // What stands at the foot goes down with it.
+            if r.stuck && r.blank == 0 && view > r.rows.view { r.rest = [(at.0, at.1 + view - r.rows.view) for at in r.rest] }
+            r.rows.view = view
+        }
+        let measured = r.rows.measured(scene.slab.v.decl, scene.slab.laid, node)
+        if !measured { r.aim = .None }
+        if (measured || sized) && !r.keep_aim() && !r.rest.is_empty() { r.hold() }
+        if measured || sized { again = true }
+        if r.freed {
+            // It all still fits: nothing went out of sight, and what comes next is followed.
+            r.freed = false
+            r.stuck = r.list.at_end && r.ends()
+        }
+        if r.settle() { again = true } else if !measured && !sized { r.note() }
+    }
+    if hold_scrolls(mut scene) { again = true }
+    k.take_zooms(scene)
+    k.take_sizes(scene)
+    if k.take_thumbs(scene, thumbs) { again = true }
+    if k.take_folds(scene, folds) { again = true }
+    if k.take_runs(scene, runs) { again = true }
+    if k.take_webs(scene, webs) { again = true }
+    if k.take_rooms(scene, rooms) { again = true }
+    if k.take_lift(scene, floors, stacks) { again = true }
+    if k.take_berths(scene, move berths) { again = true }
+    k.shown = k.hand.clone()
+    if k.hand is .Some(_) { k.see_scroll(scene) }
+    if k.settle_code(scene) { again = true }
+    if k.place(mut scene, spots) { again = true }
+    if k.settle_strips(scene) { again = true }
+    if k.show_matches(mut scene) { again = true }
+    if k.keep_feet(mut scene) { again = true }
+    if k.take_stays(mut scene) { again = true }
+    if k.take_tips(scene) { again = true }
+    again
+}

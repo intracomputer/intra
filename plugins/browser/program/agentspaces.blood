@@ -1,0 +1,358 @@
+/// Agents' Spaces: which agent each tab belongs to. The plug-in's data holds them too, so a program
+/// that starts again still knows (#2108). A tab gets another id when it sleeps and when the browser starts again, but
+/// keeps its name (`kept`), and by that it is its agent's again.
+namespace program
+
+struct Space { name: str, owner: str, tabs: Vec<str>, isolated: bool, keep_data: bool, profile: str }
+
+/// The page an agent's tab showed when the tabs were last read, kept after it closed.
+struct Showed { tab: str, url: str }
+
+const SHOWED_KEPT: u64 = 500
+
+/// A tab that is or was an agent's, by the name it keeps. An agent's tab never becomes the person's.
+struct Named { kept: str, space: str, owner: str }
+
+const NAMED_KEPT: u64 = 500
+
+/// The Spaces in the order they were made, and the agents' opens on their way to the shell.
+struct Spaces { all: Vec<Space>, opening: Vec<u64>, opened: u64, showed: Vec<Showed>, named: Vec<Named> }
+
+const KEPT_SPACES: str = "agent-spaces"
+
+fn space_doc(space: Space, name: str) -> std.json.Value {
+    object([(name.clone(), js(space.name)), ("tabs", texts(space.tabs)), ("isolated", jb(space.isolated)), ("keepData", jb(space.keep_data)), ("profile", js(space.profile))])
+}
+
+/// Reads the kept Spaces back before the first call is judged. When they can't be read the next call
+/// asks again, and nothing is written over them.
+fn recall_spaces(kept: Kept) needs { intra.Hub } {
+    kept.spaces_saved.with_mutex { mut saved => if saved.is_none() { saved = load_spaces(kept) } }
+}
+
+fn load_spaces(kept: Kept) -> Option<str> needs { intra.Hub } {
+    let .Ok(answer) = try hub("data.get", object([("key", js(KEPT_SPACES))])) else { return .None }
+    let list = items_at(answer, "value")
+    kept.spaces.with_mutex { mut spaces => {
+        // Its profile is not read back: one from the days of several names one that is gone (#1612).
+        for one in list {
+            let name = text_at(one, "name")
+            let owner = text_at(one, "owner")
+            if name.is_empty() || owner.is_empty() { continue }
+            for one_kept in items_at(one, "kept") { if one_kept.as_str() is .Some(kept_name) { note_named(mut spaces, kept_name, name, owner) } }
+            if space_at(spaces, name).is_some() || items_at(one, "tabs").is_empty() { continue }
+            let tabs: Vec<str> = []
+            for tab in items_at(one, "tabs") {
+                if tab.as_str() is .Some(id) && holder_at(spaces, id).is_none() { tabs.push(id) }
+            }
+            spaces.all.push(Space { name, owner, tabs, isolated: bool_at(one, "isolated"), keep_data: bool_at(one, "keepData"), profile: "work" })
+        }
+    } }
+    .Some(list_of(list).encode())
+}
+
+/// The Spaces that hold a tab, and those a tab that may come back was in.
+fn Spaces.to_keep(spaces: Spaces) -> std.json.Value {
+    let all = spaces.all.filter { space => !space.tabs.is_empty() }
+    for one in spaces.named { if !all.any({ space => space.name == one.space && space.owner == one.owner }) { all.push(Space { name: one.space.clone(), owner: one.owner.clone(), ..no_space() }) } }
+    list_of(all.map { space =>
+        let names = spaces.named.filter({ one => one.space == space.name && one.owner == space.owner }).map { one => one.kept.clone() }
+        with(with(space_doc(space, "name"), "owner", js(space.owner)), "kept", texts(names))
+    })
+}
+
+/// Keeps them, after a call that changed them.
+fn keep_spaces(kept: Kept) needs { intra.Hub } {
+    kept.spaces_saved.with_mutex { mut saved => {
+        if saved is .Some(last) {
+            let now = kept.spaces.with_mutex { mut spaces => spaces.to_keep() }
+            let text = now.encode()
+            if text != last && (try hub("data.set", object([("key", js(KEPT_SPACES)), ("value", now)]))).is_ok() { saved = .Some(text) }
+        }
+    } }
+}
+
+/// Who owns what a call makes: the person, a chat (its next run is still that chat), another agent, or
+/// a plug-in. "" for a caller nobody named: it owns nothing.
+fn holder_of(call: intra.Call) -> str {
+    let .Some(caller) = call.caller else { return "" }
+    match caller.kind {
+        "person" => "person",
+        "plugin" if !caller.id.is_empty() => "plugin:${caller.id}",
+        "agent" if !caller.thread.is_empty() => "chat:${caller.thread}",
+        "agent" if !caller.id.is_empty() => "agent:${caller.id}",
+        _ => "",
+    }
+}
+
+fn is_agent(call: intra.Call) -> bool { if call.caller is .Some(caller) { caller.kind == "agent" } else { false } }
+
+/// The Space an agent works in when it names none: one per chat or agent, and one more for each other
+/// profile it asks for, which a Space can't change.
+fn own_space(call: intra.Call, profile: str) -> str {
+    let holder = holder_of(call)
+    if holder.is_empty() { return "" }
+    let digest = std.crypto.sha256(std.bytes.of_str(holder).view_of())
+    let name = if holder.starts_with("chat:") { "chat-" } else { "agent-" }
+    for i in 0..6 { name.push(hex_of(digest[i]).lower()) }
+    if profile.is_empty() || profile == "work" { name } else { "$name-$profile" }
+}
+
+fn space_at(spaces: Spaces, name: str) -> Option<u64> { spaces.all.find_index { space => space.name == name } }
+
+/// The Space that holds a tab.
+fn holder_at(spaces: Spaces, tab: str) -> Option<u64> { spaces.all.find_index { space => space.tabs.contains(tab) } }
+
+fn held_by_agent(kept: Kept, tab: str) -> bool { kept.spaces.with_mutex { mut spaces => holder_at(spaces, tab).is_some() } }
+
+/// Lowercase letters, digits and hyphens, up to 40, no hyphen first: a person reads it in the sidebar.
+fn is_space_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 || name.starts_with("-") { return false }
+    std.text.skip_bytes(name, 0, |byte| std.text.is_ascii_lower(byte) || std.text.is_ascii_digit(byte) || byte == '-') == name.len()
+}
+
+fn refuse_name(route: str, name: str) -> intra.Refusal {
+    intra.bad_input("$route: space name ${std.json.encode(name)} is not a name (lowercase letters, digits and hyphens, up to 40 characters)")
+}
+
+fn no_space() -> Space { Space { name: "", owner: "", tabs: [], isolated: false, keep_data: false, profile: "work" } }
+
+fn others_space(route: str, name: str) -> intra.Refusal { refuse(-32003, "$route: agent space ${std.json.encode(name)} belongs to another agent") }
+
+// --- the tabs a page opened ----------------------------------------------------------------------
+
+/// A tab an agent's page opened joins the Space of the page it came from, so it is that agent's and
+/// never in the person's list (#2109). Every read of the shell's tabs comes through here first. True when one did.
+fn adopt(kept: Kept, answer: std.json.Value) -> bool {
+    let known = pages(answer)
+    let joined = kept.spaces.with_mutex { mut spaces => spaces.take_in(known, answer) }
+    if joined { kept.news.tell() }
+    joined
+}
+
+fn Spaces.take_in(mut spaces: Spaces, known: Vec<std.json.Value>, answer: std.json.Value) -> bool {
+    if spaces.all.is_empty() && spaces.named.is_empty() { return false }
+    let joined = false
+    for tab in items_at(answer, "tabs") {
+        let id = text_at(tab, "id")
+        if id.is_empty() || holder_at(spaces, id).is_some() { continue }
+        if spaces.named.find_index({ one => one.kept == text_at(tab, "kept") }) is .Some(n) {
+            let was = spaces.named[n].clone()
+            if spaces.all.find_index({ space => space.name == was.space && space.owner == was.owner }) is .Some(i) { spaces.all[i].tabs.push(id) } else {
+                // Another agent may have made one of that name since.
+                spaces.all.push(Space { name: if space_at(spaces, was.space).is_some() { "${was.space}-2" } else { was.space }, owner: was.owner, tabs: [id], ..no_space() })
+            }
+            joined = true
+            continue
+        }
+        let from = text_at(tab, "opener")
+        for _ in 0..known.len() {
+            if from.is_empty() { break }
+            if holder_at(spaces, from) is .Some(i) {
+                spaces.all[i].tabs.push(id.clone())
+                joined = true
+                break
+            }
+            from = if with_id(known, from) is .Some(page) { text_at(page, "opener") } else { "" }
+        }
+    }
+    for tab in items_at(answer, "tabs") {
+        let .Some(i) = holder_at(spaces, text_at(tab, "id")) else { continue }
+        note_showed(mut spaces, text_at(tab, "id"), text_at(tab, "url"))
+        let (space, owner) = (spaces.all[i].name.clone(), spaces.all[i].owner.clone())
+        if note_named(mut spaces, text_at(tab, "kept"), space, owner) { joined = true }
+    }
+    joined
+}
+
+/// True when it is a new one. Of too many the oldest goes.
+fn note_named(mut spaces: Spaces, kept: str, space: str, owner: str) -> bool {
+    if kept.is_empty() || spaces.named.any({ one => one.kept == kept }) { return false }
+    if spaces.named.len() >= NAMED_KEPT { let _ = try spaces.named.remove(0) }
+    spaces.named.push(Named { kept: kept.clone(), space: space.clone(), owner: owner.clone() })
+    true
+}
+
+/// What the browser itself says of its tabs, as it happens. One it no longer has in a list may only be newer than
+/// the list, so only its word that a tab closed drops one.
+fn hear_tabs(kept: Kept, name: str, data: std.json.Value) needs { intra.Hub } {
+    let changed = match name {
+        "snapshot" => adopt(kept, data),
+        "tab.updated" => if at(data, "tab") is .Some(tab) { adopt(kept, object([("tabs", list_of([tab.to_owned()]))])) } else { false },
+        "tab.removed" => {
+            nobody_in(kept, text_at(data, "tab"))
+            leave_space(kept, text_at(data, "tab"), "person")
+        },
+        _ => false,
+    }
+    if changed { keep_spaces(kept) }
+}
+
+fn note_showed(mut spaces: Spaces, tab: str, url: str) {
+    if spaces.showed.find_index({ one => one.tab == tab }) is .Some(i) {
+        spaces.showed[i].url = url.clone()
+        return
+    }
+    if spaces.showed.len() >= SHOWED_KEPT { let _ = try spaces.showed.remove(0) }
+    spaces.showed.push(Showed { tab: tab.clone(), url: url.clone() })
+}
+
+/// The shell's tabs, with those an agent's page opened given to that agent.
+fn read_tabs(kept: Kept, limit_ms: u64) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let answer = hub_within("browser-native.tabs", nothing(), limit_ms)?
+    let _ = adopt(kept, answer)
+    answer
+}
+
+// --- browser.space-list ----------------------------------------------------------------------------
+
+/// The caller's Spaces, every one for the person. A tab can be in the shell's list before its Space is
+/// here, so the opens that began earlier are waited for, a second at most.
+fn space_list(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, intra.Own, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let watch = given_bool(asked.input, "watch")?
+    let last = kept.spaces.with_mutex { mut spaces => spaces.opened }
+    let until = tick() + 1_000
+    while tick() < until {
+        if !kept.spaces.with_mutex({ mut spaces => spaces.opening.find_index({ seq => seq <= last }).is_some() }) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    if (try read_tabs(kept, 10_000)).ok() is .Some(answer) && at(answer, "tabs").is_some() { prune(kept, answer) }
+    if watch { keep_telling(kept, asked, "spaces.changed", mut out, || spaces_now(kept, asked)) } else { spaces_now(kept, asked) }
+}
+
+fn spaces_now(kept: Kept, asked: Asked) -> std.json.Value {
+    let holder = holder_of(asked.call)
+    let shown = kept.spaces.with_mutex { mut spaces => spaces.all.filter { space => !space.tabs.is_empty() && (asked.person || (!holder.is_empty() && space.owner == holder)) } }
+    object([("spaces", list_of(shown.map { space => {
+        let one = space_doc(space, "name")
+        if asked.person { with(one, "owner", js(space.owner)) } else { one }
+    } }))])
+}
+
+/// Drops the tabs the browser no longer has, and the Spaces that leaves empty. A Space an open in
+/// flight just made has no tab yet and stays.
+fn prune(kept: Kept, answer: std.json.Value) {
+    let live = items_at(answer, "tabs").map { tab => text_at(tab, "id") }
+    kept.spaces.with_mutex { mut spaces => {
+        let left: Vec<Space> = []
+        for space in spaces.all {
+            let tabs = space.tabs.filter { tab => live.contains(tab) }
+            if !tabs.is_empty() || space.tabs.is_empty() { left.push(Space { tabs, ..space.clone() }) }
+        }
+        spaces.all = left.clone()
+    } }
+}
+
+// --- the guard --------------------------------------------------------------------------------------
+
+/// What an open states about its Space.
+struct SpaceAsk { name: str, isolated: Option<bool>, keep_data: Option<bool>, profile: str }
+
+fn no_owner(route: str) -> intra.Refusal { refuse(-32003, "$route: no caller is named, so it owns no Space") }
+
+/// The Space an open lands in. An agent's new one is made here, not when its tab is recorded: another
+/// agent asking for the same name in between is refused.
+fn check_open(kept: Kept, asked: Asked, ask: SpaceAsk) -> Space fails { intra.Refusal } {
+    let route = asked.route
+    let holder = holder_of(asked.call)
+    if holder.is_empty() { fail no_owner(route) }
+    let isolated = ask.isolated ?? false
+    let keep_data = ask.keep_data ?? false
+    if (isolated || keep_data) && ask.name.is_empty() { fail intra.bad_input("$route: isolated and keepData need a space (they describe the Space, not one tab)") }
+    let held = kept.spaces.with_mutex { mut spaces => if space_at(spaces, ask.name) is .Some(i) { Option.Some(spaces.all[i].clone()) } else { Option.None } }
+    let holds_isolated = if held is .Some(space) { space.isolated } else { false }
+    if keep_data && !isolated && !holds_isolated {
+        fail intra.bad_input("$route: keepData needs isolated (a Space that shares the person's profile has nothing of its own to keep)")
+    }
+    if ask.name.is_empty() { return no_space() }
+    if !is_space_name(ask.name) { fail refuse_name(route, ask.name) }
+    let new = Space { name: ask.name.clone(), owner: holder, tabs: [], isolated, keep_data, profile: or_else(ask.profile, "work") }
+    // Looked up again as it is made, so two callers can't both make it.
+    let space = if asked.person { held ?? new } else {
+        kept.spaces.with_mutex { mut spaces => {
+            if space_at(spaces, ask.name) is .Some(i) { spaces.all[i].clone() } else {
+                spaces.all.push(new.clone())
+                new.clone()
+            }
+        } }
+    }
+    if !asked.person && space.owner != new.owner { fail others_space(route, ask.name) }
+    if (ask.isolated ?? space.isolated) != space.isolated || (ask.keep_data ?? space.keep_data) != space.keep_data || or_else(ask.profile, space.profile) != space.profile {
+        fail intra.bad_input("$route: agent space ${std.json.encode(ask.name)} was created with different isolated/keepData/profile; they are decided when a Space is created")
+    }
+    space
+}
+
+/// Refuses a tab in another agent's Space.
+fn check_tab(kept: Kept, asked: Asked, tab: str) fails { intra.Refusal } {
+    let holder = holder_of(asked.call)
+    if holder.is_empty() { fail no_owner(asked.route) }
+    let held = kept.spaces.with_mutex { mut spaces => if holder_at(spaces, tab) is .Some(i) { spaces.all[i].clone() } else { no_space() } }
+    if !asked.person && !held.name.is_empty() && held.owner != holder {
+        fail refuse(-32003, "${asked.route}: this tab is in agent space ${std.json.encode(held.name)}; an agent drives only its own space's tabs")
+    }
+}
+
+/// The Space a caller may end; one with no name when there is none.
+fn check_end(kept: Kept, asked: Asked, name: str) -> Space fails { intra.Refusal } {
+    let holder = holder_of(asked.call)
+    if holder.is_empty() { fail no_owner("browser.space-close") }
+    if !is_space_name(name) { fail intra.bad_input("browser.space-close: name is not a space name") }
+    let held = kept.spaces.with_mutex { mut spaces => if space_at(spaces, name) is .Some(i) { spaces.all[i].clone() } else { no_space() } }
+    if !held.name.is_empty() && !asked.person && held.owner != holder { fail others_space("browser.space-close", name) }
+    held
+}
+
+// --- what holds what ---------------------------------------------------------------------------------
+
+/// Records the tab an open brought. One already in a Space stays there, and the person's own open into
+/// an agent's Space is not the agent's.
+fn put_tab(kept: Kept, asked: Asked, tab: str, space: Space) fails { intra.Refusal } {
+    let holder = holder_of(asked.call)
+    if holder.is_empty() { fail no_owner("browser.space-tab") }
+    let taken = kept.spaces.with_mutex { mut spaces => {
+        if holder_at(spaces, tab).is_some() { false } else if space_at(spaces, space.name) is .Some(i) {
+            if spaces.all[i].owner == holder { spaces.all[i].tabs.push(tab.clone()) }
+            spaces.all[i].owner != holder
+        } else {
+            spaces.all.push(Space { owner: holder.clone(), tabs: [tab.clone()], ..space.clone() })
+            false
+        }
+    } }
+    kept.news.tell()
+    if taken && !asked.person { fail others_space("browser.space-tab", space.name) }
+}
+
+/// Forgets a closed tab, and its Space when that was the last. Another agent's stays.
+fn drop_tab(kept: Kept, call: intra.Call, tab: str) { let _ = leave_space(kept, tab, holder_of(call)) }
+
+/// True when `holder` may, and it was in a Space.
+fn leave_space(kept: Kept, tab: str, holder: str) -> bool {
+    let gone = kept.spaces.with_mutex { mut spaces => {
+        if holder_at(spaces, tab) is .Some(i) && (holder == "person" || spaces.all[i].owner == holder) {
+            let tabs = spaces.all[i].tabs.filter { held => held != tab }
+            if tabs.is_empty() { let _ = try spaces.all.remove(i) } else { spaces.all[i].tabs = tabs.clone() }
+            true
+        } else { false }
+    } }
+    if gone { kept.news.tell() }
+    gone
+}
+
+/// Ends a Space an open made and brought no tab to.
+fn drop_empty(kept: Kept, call: intra.Call, name: str) {
+    let holder = holder_of(call)
+    kept.spaces.with_mutex { mut spaces => {
+        if space_at(spaces, name) is .Some(i) && spaces.all[i].tabs.is_empty() && (holder == "person" || spaces.all[i].owner == holder) { let _ = try spaces.all.remove(i) }
+    } }
+}
+
+/// The tabs in the caller's own Spaces, the oldest first.
+fn own_tabs(kept: Kept, call: intra.Call) -> Vec<str> {
+    let holder = holder_of(call)
+    let out: Vec<str> = []
+    if holder.is_empty() { return out }
+    let own = kept.spaces.with_mutex { mut spaces => spaces.all.filter { space => space.owner == holder } }
+    for space in own { out.append_cloned(space.tabs) }
+    out
+}

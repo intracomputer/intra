@@ -1,0 +1,365 @@
+/// The Providers page: the agents on this Mac and their accounts, one provider for each account.
+namespace settings
+
+@derive(kit.Takes)
+pub enum ProvidersMsg {
+    Followed(kit.Answer)
+    Refresh
+    Listed(kit.Answer)
+    Beat(kit.Answer)
+    Remove(str)
+    /// The dialog's own Remove.
+    Submit
+    Removed(kit.Answer)
+    /// Opens the dialog that adds one.
+    Add
+    /// The provider picked in it, by its kind.
+    Pick(str)
+    Next
+    Back
+    Added(kit.Answer)
+    Edit(str)
+    SignIn(str)
+    Label(ui.InputEvent)
+    Folder(ui.InputEvent)
+    LabelPasted(kit.Answer)
+    FolderPasted(kit.Answer)
+    Advanced
+    Color(kit.ColorMove)
+    /// Opens the mixer of a colour of one's own.
+    Mix
+    Hex(ui.InputEvent)
+    HexPasted(kit.Answer)
+    Code(ui.InputEvent)
+    CodePasted(kit.Answer)
+    CodeEye
+    CodeSent(kit.Answer)
+    SignInSubmit
+    /// The page once more.
+    SignInAgain
+    Page(kit.Answer)
+    Opened(kit.Answer)
+    Saved(kit.Answer)
+    SignInClose
+    /// The terminal in the dialog.
+    Shell(kit.Ev<panel.ShellMsg>)
+    Checked(kit.Answer)
+    /// The page of an agent's maker.
+    Get(str)
+    Install(str)
+    Installed(kit.Answer)
+}
+
+pub struct Providers {
+    /// Whose page it is. The chat has one too, for its own dialog: each draws what it opened itself.
+    priv at: str = ""
+    pub list: kit.Data<hub.ProvidersSnapshot> = kit.Data.new<hub.ProvidersSnapshot>()
+    /// The account the dialog asks about.
+    pub leaving: Option<Leaving> = .None
+    /// The dialog that adds, signs in or edits. Told apart from one that is closed by `cx.open`.
+    pub sign: SignIn = SignIn { to: .Edit, provider: "", label: kit.line("") }
+    /// Where an agent's own program signs it in: one, or none.
+    pub shells: Vec<kit.Slot<panel.Shell, panel.ShellMsg>> = []
+    /// The agent being installed or updated, or that could not be.
+    pub putting: Option<Putting> = .None
+    /// Beats since the list was asked for, the first at once. At the second nothing came, and nothing will.
+    priv beats: u64 = 0
+}
+
+pub fn Providers.new(at: str) -> Providers { Providers { at: at.clone() } }
+
+/// An account on its way out.
+@derive(Eq)
+pub struct Leaving { pub id: str, pub busy: bool = false, pub refused: str = "" }
+
+/// An agent on its way to this Mac, or its newer version.
+@derive(Eq)
+pub struct Putting { pub id: str, pub busy: bool = true, pub refused: str = "" }
+
+const WAIT_MS: u64 = 10_000
+const REMOVE: str = "account-remove"
+pub const NOT_ANSWERING: str = "Intra's agents program isn't answering."
+
+impl kit.Screen<ProvidersMsg> for Providers {
+    fn draw(s: Providers, cx: kit.Cx, mut v: ui.View<kit.Ev<ProvidersMsg>>) { providers_page(s, cx, mut v) }
+    fn over(s: Providers, cx: kit.Cx, mut v: ui.View<kit.Ev<ProvidersMsg>>) { 
+        if cx.open(REMOVE) is .Some(_) { remove_dialog(s, cx, mut v) }
+        if cx.open(SIGN_IN) == .Some(s.at.clone()) { sign_in_dialog(s.sign, s.shells, cx, mut v) }
+        if cx.open(MIX) == .Some(s.at.clone()) { kit.color_mixer(mut v, cx, MIX, "sign-in-colors", s.sign.color, ProvidersMsg.Color, ProvidersMsg.Hex) }
+    }
+    fn children(mut s: Providers, mut c: kit.Children<ProvidersMsg>) {
+        for at in mut s.shells { c.at(mut at, ProvidersMsg.Shell) }
+        c.line(mut s.sign.label, LABEL)
+        c.line(mut s.sign.folder, FOLDER)
+        c.line(mut s.sign.code, CODE)
+        c.line(mut s.sign.color.hex, "$MIX-hex", .Sm)
+    }
+    fn reads(s: Providers, mut r: kit.Reads<ProvidersMsg>) {
+        r.follow(hub.providers_list(), ProvidersMsg.Followed)
+        if s.list.waiting() { r.every(WAIT_MS, ProvidersMsg.Beat) }
+    }
+    fn on(mut s: Providers, msg: ProvidersMsg, mut out: kit.Out<ProvidersMsg>) {
+        match msg {
+            .Followed(a) | .Listed(a) => {
+                let _ = hub.take(mut s.list, a)
+                s.heard(mut out)
+            }
+            .Refresh => {
+                s.list.refused = .None
+                s.beats = 0
+                out.ask(hub.providers_list(), ProvidersMsg.Listed)
+            }
+            .Beat(_) => {
+                s.beats += 1
+                if s.beats > 1 && s.list.waiting() { s.list.refused = .Some(kit.Refused { code: "late", message: NOT_ANSWERING }) }
+            }
+            .Remove(id) => {
+                if s.leaving is .Some(l) && l.busy { return }
+                s.leaving = .Some(Leaving { id: id.clone() })
+                out.open(REMOVE, id)
+            }
+            .Submit => {
+                let .Some(l) = s.leaving else { return }
+                if l.busy { return }
+                let id = l.id.clone()
+                out.ask(hub.providers_remove(.{ provider: id.clone() }), ProvidersMsg.Removed)
+                s.leaving = .Some(Leaving { id, busy: true })
+            }
+            .Removed(a) => {
+                let .Some(l) = s.leaving.take() else { return }
+                if a is .Failed { message, .. } {
+                    s.leaving = .Some(Leaving { id: l.id, refused: if message.is_empty() { "Couldn't remove it. Try again." } else { message.clone() } })
+                } else { out.close(REMOVE) }
+            }
+            .Add => {
+                s.sign = SignIn.add(s.kinds())
+                out.open(SIGN_IN, s.at)
+            }
+            .Pick(kind) => if s.sign.to == .Choose { s.sign.kind = kind.clone() }
+            .Next => s.next(mut out)
+            .Back => if s.sign.to == .Add && s.sign.phase == .Form {
+                s.sign.to = .Choose
+                s.sign.refused = ""
+            }
+            .Added(a) => {
+                // It was left while it was on its way: the list has it, signed out.
+                if s.sign.phase != .Saving { return }
+                let made = a.read<hub.ProvidersAddOutput>() catch { r => { s.sign.refuse(r.message); return } }
+                // Somebody is signed in in the folder they named.
+                if made.provider.signed_in == .Some(true) { s.sign.phase = .Form; out.close(SIGN_IN); return }
+                s.sign = SignIn.of(.In, made.provider)
+                s.sign.fresh = true
+            }
+            .Edit(id) => {
+                let .Some(p) = s.find(id) else { return }
+                s.sign = SignIn.of(.Edit, p)
+                out.open(SIGN_IN, s.at)
+                out.focus(LABEL)
+            }
+            .SignIn(id) => s.sign_in(id, mut out)
+            .Label(e) => if kit.typed(mut s.sign.label, e, mut out, ProvidersMsg.LabelPasted) { s.go(mut out) }
+            .LabelPasted(a) => kit.paste(mut s.sign.label, a)
+            .Advanced => {
+                s.sign.advanced = !s.sign.advanced
+                if s.sign.advanced { out.focus(FOLDER) }
+            }
+            .Folder(e) => if kit.typed(mut s.sign.folder, e, mut out, ProvidersMsg.FolderPasted) { s.go(mut out) }
+            .FolderPasted(a) => kit.paste(mut s.sign.folder, a)
+            .Color(m) => s.sign.color.on(m)
+            .Mix => out.open(MIX, s.at)
+            .Hex(e) => s.sign.color.typed_hex(e, mut out, ProvidersMsg.HexPasted)
+            .HexPasted(a) => s.sign.color.pasted_hex(a)
+            .Code(e) => if kit.typed(mut s.sign.code, e, mut out, ProvidersMsg.CodePasted) { s.go(mut out) }
+            .CodePasted(a) => kit.paste(mut s.sign.code, a)
+            .CodeEye => s.sign.code.hide(!s.sign.code.rules.secret)
+            .CodeSent(a) => { if a is .Failed { message, .. } { if s.sign.phase == .Checking { s.sign.refuse(message) } } }
+            .SignInSubmit => s.go(mut out)
+            .SignInAgain => { if s.sign.phase == .Waiting { out.ask(s.sign.page(), ProvidersMsg.Page) } }
+            .Page(a) => {
+                // It was left while the page was on its way.
+                if s.sign.phase != .Starting && s.sign.phase != .Waiting { return }
+                let page = a.read<hub.ProvidersSignInOutput>() catch { r => { s.sign.refuse(r.message); return } }
+                s.sign.phase = .Waiting
+                if !s.sign.codeless { out.focus(CODE) }
+                out.outside(kit.page_outside(page.url), ProvidersMsg.Opened)
+            }
+            .Opened(a) => if a is .Failed { .. } {
+                if !s.sign.under_way() { return }
+                out.tell(hub.providers_sign_in_cancel())
+                s.sign.refuse(NO_PAGE)
+            }
+            .Saved(a) => { if a is .Failed { message, .. } { s.sign.refuse(message) } else { out.close(SIGN_IN) } }
+            .Shell(ev) => {
+                if ev is .Say(.Over) { s.look_again(mut out); return }
+                if !s.shells.is_empty() { s.shells[0].on(ev, mut out, ProvidersMsg.Shell) }
+            }
+            .Checked(a) => {
+                if s.sign.line.is_empty() || s.sign.phase != .Checking { return }
+                let now = a.read<hub.ProvidersCheckOutput>() catch { r => { s.sign.refuse(r.message); return } }
+                if now.provider.signed_in == .Some(false) { s.sign.refuse("${now.provider.name} isn't signed in yet."); return }
+                s.sign.phase = .Form
+                out.close(SIGN_IN)
+            }
+            .SignInClose => {
+                if !s.sign.line.is_empty() {
+                    // Who leaves may have signed in all the same.
+                    if s.sign.phase == .Waiting { s.look_again(mut out) }
+                    s.sign.phase = .Form
+                    out.close(SIGN_IN)
+                    return
+                }
+                // None was started for one whose sign-in is skipped.
+                if s.sign.under_way() || (s.sign.to == .In && !s.sign.refused.is_empty()) { out.tell(hub.providers_sign_in_cancel()) }
+                s.sign.phase = .Form
+                s.sign.code = kit.secret("")
+                out.close(SIGN_IN)
+            }
+            .Get(id) => {
+                let .Some(p) = s.find(id) else { return }
+                if p.site is .Some(page) { out.tell_outside(kit.page_outside(page)) }
+            }
+            .Install(id) => {
+                if s.putting is .Some(p) && p.busy { return }
+                s.putting = .Some(Putting { id: id.clone() })
+                out.ask(hub.providers_install(.{ provider: id.clone(), confirmed: true }), ProvidersMsg.Installed)
+            }
+            .Installed(a) => {
+                let .Some(p) = s.putting.take() else { return }
+                if a is .Failed { message, .. } { s.putting = .Some(Putting { id: p.id, busy: false, refused: if message.is_empty() { (if s.find(p.id) is .Some(one) && there(one) { "Couldn't update it." } else { models.NOT_PUT }).clone() } else { message.clone() } }) }
+            }
+        }
+    }
+}
+
+/// Opens on its page at once.
+priv fn Providers.sign_in(mut s: Providers, id: str, mut out: kit.Out<ProvidersMsg>) {
+    let .Some(p) = s.find(id) else { return }
+    s.sign = SignIn.of(.In, p)
+    if !s.sign.line.is_empty() {
+        s.sign.phase = .Waiting
+        out.open(SIGN_IN, s.at)
+        let name = "sign-in_${s.at}_${code.provider_kind(id)}"
+        let shell = kit.Slot.new("shell:$name", panel.Shell.doing(name, s.sign.line))
+        shell.on(.Say(panel.ShellMsg.Restart), mut out, ProvidersMsg.Shell)
+        s.shells = [move shell]
+        return
+    }
+    s.sign.phase = .Starting
+    out.open(SIGN_IN, s.at)
+    out.ask(s.sign.page(), ProvidersMsg.Page)
+}
+
+/// The terminal is done with: it goes, and the agent is asked who is signed in.
+priv fn Providers.look_again(mut s: Providers, mut out: kit.Out<ProvidersMsg>) {
+    for at in s.shells { out.tell(hub.terminal_close(.{ id: at.screen.sid.clone() })) }
+    s.shells = []
+    if s.sign.phase != .Waiting { return }
+    s.sign.phase = .Checking
+    out.ask(hub.providers_check(.{ provider: s.sign.provider.clone() }), ProvidersMsg.Checked)
+}
+
+/// Past the choice: to what one more account is named, or to signing in to the one there is when nobody has.
+priv fn Providers.next(mut s: Providers, mut out: kit.Out<ProvidersMsg>) {
+    if s.sign.to != .Choose { return }
+    let .Some(k) = s.sign.picked() else { return }
+    if !k.takes { return }
+    if !k.added { s.sign_in(k.id.clone(), mut out); return }
+    s.sign.details(k, s.free_name(k.name))
+    out.focus(LABEL)
+}
+
+/// "Codex 2", or the first number no account has.
+priv fn Providers.free_name(s: Providers, base: str) -> str {
+    let n: u64 = 2
+    let .Some(l) = s.list.value else { return "$base $n" }
+    while l.providers.any(|p: hub.Provider| -> bool { p.name == "$base $n" }) { n += 1 }
+    "$base $n"
+}
+
+priv fn Providers.go(mut s: Providers, mut out: kit.Out<ProvidersMsg>) {
+    if !s.sign.ready() { return }
+    s.sign.refused = ""
+    if !s.sign.line.is_empty() {
+        if s.sign.phase == .Waiting { s.look_again(mut out) } else { s.sign_in(s.sign.provider.clone(), mut out) }
+        return
+    }
+    if s.sign.to == .Add {
+        if s.sign.label.text.trim().is_empty() { s.sign.refused = NO_NAME; return }
+        s.sign.phase = .Saving
+        out.ask(s.sign.adds(), ProvidersMsg.Added)
+        return
+    }
+    if s.sign.phase == .Waiting {
+        out.ask(hub.providers_sign_in_code(.{ code: s.sign.code.text.trim().clone() }), ProvidersMsg.CodeSent)
+        s.sign.code = kit.secret("")
+        s.sign.phase = .Checking
+    } else if s.sign.to == .Edit {
+        s.sign.phase = .Saving
+        out.ask(s.sign.saves(), ProvidersMsg.Saved)
+    } else {
+        s.sign.phase = .Starting
+        s.sign.told = false
+        out.ask(s.sign.page(), ProvidersMsg.Page)
+    }
+}
+
+/// What the list says of the sign-in under way: it is over once nothing more is said of it, after a code was sent or,
+/// where the page ends it, after it was told.
+priv fn Providers.heard(mut s: Providers, mut out: kit.Out<ProvidersMsg>) {
+    if !s.sign.under_way() || !s.sign.line.is_empty() { return }
+    let .Some(l) = s.list.value else { return }
+    let .Some(now) = l.sign_in else {
+        if s.sign.phase == .Checking || (s.sign.phase == .Waiting && s.sign.codeless && s.sign.told) {
+            s.sign.phase = .Form
+            out.close(SIGN_IN)
+        }
+        return
+    }
+    let (step, why) = (now.step, now.message.clone() ?? "")
+    if step != .Failed { s.sign.told = true }
+    if step == .Checking && s.sign.phase == .Waiting && s.sign.codeless { s.sign.phase = .Checking }
+    if step == .Failed && s.sign.phase != .Starting { s.sign.refuse(why) }
+}
+
+pub fn Providers.find(s: Providers, id: str) -> Option<view hub.Provider> {
+    let .Some(l) = s.list.value else { return .None }
+    let .Some(i) = l.providers.find_index(|p: hub.Provider| -> bool { p.id == id }) else { return .None }
+    l.providers.get_view(i)
+}
+
+/// The providers an account can be of, each once.
+fn Providers.kinds(s: Providers) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    let .Some(l) = s.list.value else { return out }
+    for p in l.providers {
+        let kind = code.provider_kind(p.id)
+        let added = there(p) && p.signed_in != .Some(false)
+        let takes = code.takes_account(p)
+        if out.find_index(|k: Kind| -> bool { k.kind == kind }) is .Some(at) {
+            // Somebody is signed in to another of its accounts.
+            if added && !out[at].added { out[at] = Kind { added, takes, id: p.id.clone(), ..out[at].clone() } }
+        } else { out.push(Kind { kind, id: p.id.clone(), name: kind_name(kind, p.name), added, takes, there: there(p) }) }
+    }
+    out
+}
+
+priv fn there(p: hub.Provider) -> bool { p.installed != .Some(false) }
+
+/// Whether its account is still being looked at.
+pub fn checking(p: hub.Provider) -> bool { there(p) && p.ready == .Some(false) && p.signed_in is .None }
+
+/// The line under a provider's name.
+pub fn provider_words(p: hub.Provider) -> str {
+    if checking(p) { return "Checking your account…" }
+    if p.sign_in_line is .Some(_) { return "Not signed in" }
+    if p.message is .Some(m) && !m.is_empty() { return m.clone() }
+    let out: Vec<str> = []
+    if p.email is .Some(t) && !t.is_empty() { out.push(t.clone()) }
+    if p.plan is .Some(t) && !t.is_empty() { out.push(t.clone()) }
+    if p.version is .Some(v) && !v.is_empty() { out.push("v$v") }
+    if out.len() > 0 { return std.text.join(out, " · ") }
+    if !there(p) { "Not installed" }
+    else if p.ready ?? true { "Ready" }
+    else if p.signed_in == .Some(true) { "Signed in" }
+    else { "Installed · not signed in" }
+}

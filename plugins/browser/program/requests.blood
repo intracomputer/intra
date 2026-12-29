@@ -1,0 +1,139 @@
+/// What a page asked the network for, told to a script as one list. The browser cuts it down first
+/// (intra_page_requests.cc): no long secret, nothing a page sent and no request of a page with a password
+/// ever comes here. This side joins its events to requests, and keeps back what this caller may not
+/// see: a locked site's, those from before it worked in the tab, and short secrets (codes.blood).
+namespace program
+
+const REQUESTS_KEPT: u64 = 300
+const WITHHELD: str = "made while the page held a password, or by a site locked from agents"
+
+/// One event of the browser's, put to the request it is about.
+fn hear_request(mut page: WatchedPage, method: str, params: std.json.Value) {
+    let id = text_at(params, "requestId")
+    if id.is_empty() { return }
+    if bool_at(params, "withheld") {
+        page.requests = page.requests.filter { one => text_at(one, "id") != id }
+        page.requests.push(object([("id", js(id)), ("withheld", js(WITHHELD))]))
+        return
+    }
+    let place = page.requests.find_index { one => text_at(one, "id") == id }
+    if place is .Some(i) && at(params, "redirectResponse") is .Some(answer) {
+        // The one that was sent on ends here, under a name of its own: the next has its id.
+        let hops = page.requests.filter({ one => text_at(one, "id").starts_with("$id.hop") }).len()
+        page.requests[i] = timed(with(answered(page.requests[i], answer), "id", js("$id.hop${hops + 1}")), params)
+        place = .None
+    }
+    if place.is_none() {
+        page.requests.push(object([("id", js(id))]))
+        if page.requests.len() > REQUESTS_KEPT { let _ = try page.requests.remove(0) }
+        place = .Some(page.requests.len() - 1)
+    }
+    let .Some(i) = place else { return }
+    let one = page.requests[i].clone()
+    match method {
+        "Network.requestWillBeSent" => {
+            let sent = under(params, "request")
+            one = with(with(one, "method", js(text_at(sent, "method"))), "url", js(text_at(sent, "url")))
+            one = with(with(one, "type", js(text_at(params, "type").lower())), "page", js(text_at(params, "documentURL")))
+            one = with(one, "startedAtMs", jn(((number_at(params, "wallTime") ?? 0.0) * 1000.0).to_i64()))
+            one = with(one, "from", under(params, "timestamp"))
+            if bool_at(sent, "hasPostData") { one = with(one, "sentBody", jb(true)) }
+            one = with(one, "requestHeaders", joined(under(one, "requestHeaders"), under(sent, "headers")))
+        },
+        "Network.requestWillBeSentExtraInfo" => { one = with(one, "requestHeaders", joined(under(one, "requestHeaders"), under(params, "headers"))) },
+        "Network.responseReceived" => { one = answered(one, under(params, "response")) },
+        "Network.responseReceivedExtraInfo" => { one = with(one, "headers", joined(under(one, "headers"), under(params, "headers"))) },
+        "Network.loadingFinished" => { one = with(timed(one, params), "bytes", jn((number_at(params, "encodedDataLength") ?? 0.0).to_i64())) },
+        "Network.loadingFailed" => {
+            let why = or_else(or_else(text_at(params, "corsError"), text_at(params, "blockedReason")), text_at(params, "errorText"))
+            one = with(timed(one, params), "failed", js(or_else(why, "failed")))
+        },
+        _ => {},
+    }
+    page.requests[i] = one
+}
+
+fn answered(one: std.json.Value, response: std.json.Value) -> std.json.Value {
+    let out = with(with(one, "status", jn(int_at(response, "status"))), "mimeType", js(text_at(response, "mimeType")))
+    if bool_at(response, "fromDiskCache") { out = with(out, "cached", jb(true)) }
+    with(out, "headers", joined(under(out, "headers"), under(response, "headers")))
+}
+
+/// How long it took, once it is over.
+fn timed(one: std.json.Value, params: std.json.Value) -> std.json.Value {
+    let took = (number_at(params, "timestamp") ?? 0.0) - (number_at(one, "from") ?? 0.0)
+    with(one, "ms", jn((std.num.max<f64>(took, 0.0) * 1000.0).round().to_i64()))
+}
+
+/// The headers of both; the later one's word counts.
+fn joined(before: std.json.Value, more: std.json.Value) -> std.json.Value {
+    let out = if before.is_object() { before.clone() } else { nothing() }
+    if more is .Object { keys, values } { for i in 0..keys.len() { out = with(out, keys[i], values[i]) } }
+    out
+}
+
+fn number_at(value: std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = at(value, key) else { return .None }
+    if found.as_i64() is .Some(whole) { .Some(whole.to_f64()) } else { found.as_f64() }
+}
+
+/// The object with only these of its fields.
+fn only(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys { if at(value, key) is .Some(found) { out.push(key, found) } }
+    out.finish()
+}
+
+/// The requests this caller may know of, with their headers. The page is asked for its news first,
+/// and refuses while it holds a password.
+fn told_requests(kept: Kept, steps: Steps, tab: str, mut out: intra.Stream) -> Vec<std.json.Value> needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    if is_taken_over(kept, tab) { fail refuse(STEP_FAILED, "the person has this tab: what it asks for now is not told") }
+    watch_page(kept, steps, tab, mut out)?
+    let _ = devtools_step(kept, steps, tab, "Network.enable", nothing(), mut out)?
+    let answer = call_step(kept, steps, "devtools", object([("tab", js(tab)), ("awake", jb(true)), ("requests", jb(true))]), mut out)?
+    hear_page(kept, tab, answer)
+    if at(answer, "error") is .Some(error) && error.is_str() { fail refuse(STEP_FAILED, text_at(answer, "error")) }
+    let page = watched_page(kept, tab)
+    let holder = holder_of(steps.asked.call)
+    let since = if page.takers.find_index({ one => one.holder == holder }) is .Some(i) { std.num.max<i64>(page.takers[i].since, page.left) } else { now_ms() }
+    let hosts = all_locked(kept, steps.asked.route)?
+    page.requests.filter({ one => !text_at(one, "withheld").is_empty()
+        || (!text_at(one, "url").is_empty() && int_at(one, "startedAtMs") >= since && locked_by(hosts, text_at(one, "url")).is_none() && locked_by(hosts, text_at(one, "page")).is_none()) })
+        .map { one =>
+            let told = with(with(one, "requestHeaders", without_locked(hosts, under(one, "requestHeaders"))), "headers", without_locked(hosts, under(one, "headers")))
+            if at(told, "url").is_some() { with(told, "url", js(request_address(text_at(told, "url")))) } else { told }
+        }
+}
+
+/// Headers that name an address, which may be one on a locked site, or have a code in it.
+fn without_locked(hosts: Vec<str>, headers: std.json.Value) -> std.json.Value {
+    let out = headers.clone()
+    for name in ["location", "content-location", "referer", "origin", "access-control-allow-origin"] {
+        let url = text_at(headers, name)
+        if !url.is_empty() { out = with(out, name, js(if locked_by(hosts, url).is_some() { NOT_TOLD } else { request_address(url) })) }
+    }
+    out
+}
+
+/// The list, a line's worth for each.
+fn requests_step(kept: Kept, steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let told = told_requests(kept, steps, text_at(input, "tab"), mut out)?
+    object([("requests", list_of(told.map { one => only(one, ["id", "method", "url", "type", "status", "startedAtMs", "ms", "bytes", "mimeType", "cached", "sentBody", "failed", "withheld"]) }))])
+}
+
+/// One request with its headers and, when it has one, the text that came.
+fn response_step(kept: Kept, steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let tab = text_at(input, "tab")
+    let id = text_at(input, "id")
+    let told = told_requests(kept, steps, tab, mut out)?
+    let .Some(i) = told.find_index({ one => text_at(one, "id") == id }) else { fail intra.bad_input("no request ${std.json.encode(id)} on this page: page.requests() lists them") }
+    if !text_at(told[i], "withheld").is_empty() { fail refuse(-32003, "this request is not told: it was $WITHHELD") }
+    let one = without(without(told[i], "from"), "page")
+    if at(one, "status").is_none() || at(one, "failed").is_some() || id.contains(".hop") { return with(one, "body", .Null) }
+    let answer = call_step(kept, steps, "devtools", object([("tab", js(tab)), ("awake", jb(true)), ("method", js("Network.getResponseBody")), ("params", object([("requestId", js(id))]))]), mut out)?
+    hear_page(kept, tab, answer)
+    if at(answer, "error") is .Some(error) && error.is_str() { return with(with(one, "body", .Null), "noBody", js(text_at(answer, "error"))) }
+    let read = under(answer, "result")
+    one = with(one, "body", js(body_told(text_at(read, "body"))))
+    if bool_at(read, "cut") { with(one, "cut", jb(true)) } else { one }
+}

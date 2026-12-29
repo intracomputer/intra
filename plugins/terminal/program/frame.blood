@@ -1,0 +1,130 @@
+/// Draws the visible grid as the contract's runs: neighbouring cells of one style are one run.
+namespace program
+
+@derive(Copy, Eq)
+priv struct Ink { fg: vt.Color, bg: vt.Color, bold: bool, italic: bool, underlined: bool }
+
+priv fn ink_of(style: vt.Style) -> Ink {
+    let reversed = style.has_attr(vt.ATTR_REVERSE)
+    let fg = if reversed { style.bg() } else { style.fg() }
+    let bg = if reversed { style.fg() } else { style.bg() }
+    Ink {
+        fg: if style.has_attr(vt.ATTR_HIDDEN) { bg } else { fg },
+        bg,
+        bold: style.has_attr(vt.ATTR_BOLD),
+        italic: style.has_attr(vt.ATTR_ITALIC),
+        underlined: !(style.underline() is .None),
+    }
+}
+
+/// Cells of a row with the same key have the same style.
+priv fn style_key(cell: vt.Cell) -> u64 {
+    let tag = cell.tag_bits()
+    if tag == vt.TAG_CODEPOINT || tag == vt.TAG_GRAPHEME { cell.style_id().to_u64() } else { cell.raw() | (1u64 << 63) }
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, color: vt.Color) {
+    match color {
+        .Default => {},
+        .Indexed(n) => {
+            out.push_byte('i')
+            out.push_u64(n.to_u64())
+        },
+        .Rgb { r, g, b } => {
+            out.push_byte('#')
+            for part in [r, g, b] {
+                out.push_byte(HEX[(part >> 4).to_u64()])
+                out.push_byte(HEX[(part & 15).to_u64()])
+            }
+        },
+    }
+}
+
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+priv fn open_run(mut out: std.bytes.Bytes, ink: Ink) {
+    out.push_str("{\"fg\":\"")
+    push_color(mut out, ink.fg)
+    out.push_str("\",\"bg\":\"")
+    push_color(mut out, ink.bg)
+    out.push_str("\",\"a\":\"")
+    if ink.bold { out.push_byte('b') }
+    if ink.italic { out.push_byte('i') }
+    if ink.underlined { out.push_byte('u') }
+    out.push_str("\",\"t\":\"")
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, char: u32) {
+    if char < 32 {
+        out.push_byte(' ')
+    } else {
+        if char == 34 || char == 92 { out.push_byte('\\') }
+        let _ = out.push_scalar(char)
+    }
+}
+
+/// A cell's character, without the marks combined with it: the kit's Terminal gives each a cell.
+priv fn char_at(term: vt.Terminal, row: u64, col: u64, cell: vt.Cell) -> u32 {
+    if cell.tag_bits() != vt.TAG_GRAPHEME { return cell.codepoint() }
+    for char in term.grapheme_at(row, col).chars() { return char }
+    0
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, term: vt.Terminal, row: u64, cols: u64) {
+    let key: u64 = 0
+    let ink: Option<Ink> = .None
+    for col in 0..cols {
+        let cell = term.cell(row, col)
+        let width = cell.width_bits()
+        if width == vt.WIDE_TAIL || width == vt.WIDE_HEAD { continue }
+        let next = style_key(cell)
+        if ink is .None || next != key {
+            key = next
+            let now = ink_of(term.style_at(row, col))
+            if ink != .Some(now) {
+                if ink is .Some(_) { out.push_str("\"},") }
+                open_run(mut out, now)
+                ink = .Some(now)
+            }
+        }
+        push_char(mut out, char_at(term, row, col, cell))
+    }
+    if ink is .Some(_) { out.push_str("\"}") }
+}
+
+priv fn push_cursor(mut out: std.bytes.Bytes, term: vt.Terminal, rows: u64) {
+    let cursor = term.cursor()
+    let row = cursor.row + term.viewport_offset()
+    let visible = cursor.visible && term.modes().cursor_visible && row < rows
+    // On a wide character's second half, it stands on the first.
+    let col = if visible && cursor.col > 0 && term.cell(row, cursor.col).width_bits() == vt.WIDE_TAIL { cursor.col - 1 } else { cursor.col }
+    let shape = match cursor.shape {
+        .Block => "block",
+        .Underline => "underline",
+        .Bar => "beam",
+    }
+    out.push_str("{\"row\":${if visible { row } else { 0u64 }},\"col\":${if visible { col } else { 0u64 }},\"shape\":\"$shape\",\"blink\":${cursor.blink},\"visible\":$visible}")
+}
+
+fn frame_of(term: vt.Terminal) -> str {
+    let size = term.size()
+    let out = std.bytes.Bytes.with_capacity(size.rows * (size.cols + 64) + 256)
+    out.push_str("{\"cols\":${size.cols},\"rows\":${size.rows},\"lines\":[")
+    for row in 0..size.rows {
+        if row > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        push_row(mut out, term, row, size.cols)
+        out.push_byte(']')
+    }
+    out.push_str("],\"wrapped\":[")
+    let any = false
+    for row in 0..size.rows {
+        if !term.row_wrapped(row) { continue }
+        out.push_str(if any { ",$row" } else { "$row" })
+        any = true
+    }
+    out.push_str("],\"cursor\":")
+    push_cursor(mut out, term, size.rows)
+    out.push_str(",\"alt\":${term.is_alt_screen()},\"appCursor\":${term.modes().app_cursor},\"history\":${term.scrollback_len()},\"offset\":${term.viewport_offset()}}")
+    out.to_str() ?? "null"
+}

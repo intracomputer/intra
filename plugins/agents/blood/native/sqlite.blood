@@ -1,0 +1,143 @@
+/// The Mac's own SQLite.
+namespace native
+
+pub shareable extern service Sqlite {
+    priv fn open(path: std.ffi.CStr, mut db: Option<std.ffi.Ptr<u8>>, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    priv fn close(db: std.ffi.Ptr<u8>) -> i32 = "sqlite3_close_v2";
+    priv fn prepare(db: std.ffi.Ptr<u8>, @ptr sql: [u8], len: i32, mut stmt: Option<std.ffi.Ptr<u8>>, mut tail: u64) -> i32 = "sqlite3_prepare_v2";
+    priv fn exec(db: std.ffi.Ptr<u8>, sql: std.ffi.CStr, each: u64, arg: u64, error: u64) -> i32 = "sqlite3_exec";
+    priv fn step(stmt: std.ffi.Ptr<u8>) -> i32 = "sqlite3_step";
+    priv fn reset(stmt: std.ffi.Ptr<u8>) -> i32 = "sqlite3_reset";
+    priv fn clear(stmt: std.ffi.Ptr<u8>) -> i32 = "sqlite3_clear_bindings";
+    priv fn finalize(stmt: std.ffi.Ptr<u8>) -> i32 = "sqlite3_finalize";
+    priv fn bind_text(stmt: std.ffi.Ptr<u8>, i: i32, @ptr text: [u8], len: i32, free: i64) -> i32 = "sqlite3_bind_text";
+    priv fn bind_int(stmt: std.ffi.Ptr<u8>, i: i32, n: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn bind_real(stmt: std.ffi.Ptr<u8>, i: i32, n: f64) -> i32 = "sqlite3_bind_double";
+    priv fn bind_null(stmt: std.ffi.Ptr<u8>, i: i32) -> i32 = "sqlite3_bind_null";
+    priv fn columns(stmt: std.ffi.Ptr<u8>) -> i32 = "sqlite3_column_count";
+    priv fn kind(stmt: std.ffi.Ptr<u8>, i: i32) -> i32 = "sqlite3_column_type";
+    priv fn int(stmt: std.ffi.Ptr<u8>, i: i32) -> i64 = "sqlite3_column_int64";
+    priv fn real(stmt: std.ffi.Ptr<u8>, i: i32) -> f64 = "sqlite3_column_double";
+    priv fn text(stmt: std.ffi.Ptr<u8>, i: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text";
+    priv fn bytes(stmt: std.ffi.Ptr<u8>, i: i32) -> i32 = "sqlite3_column_bytes";
+    priv fn message(db: std.ffi.Ptr<u8>) -> std.ffi.CStr = "sqlite3_errmsg";
+    priv fn changes(db: std.ffi.Ptr<u8>) -> i64 = "sqlite3_changes64";
+    priv fn copy(@ptr mut into: [u8], from: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memcpy";
+}
+
+/// What SQLite answered instead: its result code and its words.
+pub struct SqlError { pub code: i32, pub message: str }
+
+/// One bound value or one column of a row.
+@derive(std.Eq, std.Show)
+pub enum Sql { Null, Int(i64), Real(f64), Text(str) }
+
+/// An open database. One thread at a time uses it; close it with `Db.close`.
+pub linear struct Db {
+    priv at: std.ffi.Ptr<u8>,
+    /// The statements that rest, by their words: to read the words again cost a third of a write.
+    priv ready: std.sync.Shared<std.sync.Mutex<Map<str, std.ffi.Ptr<u8>>>>,
+}
+
+/// More words than the store has; past it they are read anew.
+priv const MOST_READY: u64 = 512
+
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+/// READWRITE | CREATE | FULLMUTEX: the handle may move between threads.
+priv const OPEN_FLAGS: i32 = 65542
+
+priv fn wrong(db: std.ffi.Ptr<u8>, code: i32) -> SqlError needs { Sqlite } {
+    SqlError { code, message: Sqlite.message(db).to_str() ?? "sqlite error $code" }
+}
+
+pub fn Db.open(path: str) -> Db needs { Sqlite } fails { SqlError } {
+    let at: Option<std.ffi.Ptr<u8>> = .None
+    let code = provide { std.mem.Arena } { Sqlite.open(std.ffi.CStr.from_str(path) ?? c"", mut at, OPEN_FLAGS, 0) }
+    let .Some(db) = at else { fail SqlError { code, message: "out of memory" } }
+    if code != 0 {
+        let error = wrong(db, code)
+        let _ = Sqlite.close(db)
+        fail error
+    }
+    Db { at: db, ready: std.sync.Shared.new_mutex(Map.new()) }
+}
+
+pub fn Db.close(move db: Db) needs { Sqlite } {
+    let Db { at, ready } = move db
+    ready.release_mutex_with { move all => all.for_each { _, stmt => let _ = Sqlite.finalize(stmt) } }
+    let _ = Sqlite.close(at)
+}
+
+/// Rows the last statement changed.
+pub fn Db.changes(db: Db) -> i64 needs { Sqlite } { Sqlite.changes(db.at) }
+
+priv fn column(stmt: std.ffi.Ptr<u8>, i: i32) -> Sql needs { Sqlite } {
+    match Sqlite.kind(stmt, i) {
+        1 => .Int(Sqlite.int(stmt, i)),
+        2 => .Real(Sqlite.real(stmt, i)),
+        5 => .Null,
+        _ => {
+            let from = Sqlite.text(stmt, i)
+            let n = Sqlite.bytes(stmt, i).to_u64()
+            let out: Vec<u8> = Vec.filled(n, 0u8)
+            if from is .Some(p) && n > 0 { let _ = Sqlite.copy(mut out.items.slice_mut(0, n), p, std.ffi.CSize.from_u64(n)) }
+            .Text(std.text.from_utf8(out) ?? "")
+        },
+    }
+}
+
+/// The statement of these words, out of those that rest while it is used; none for words that say nothing.
+priv fn Db.take(db: Db, sql: str) -> Option<std.ffi.Ptr<u8>> needs { Sqlite } fails { SqlError } {
+    let kept = db.ready.with_mutex { mut all => all.remove(sql) }
+    if kept.is_some() { return kept }
+    let at: Option<std.ffi.Ptr<u8>> = .None
+    let tail: u64 = 0
+    let code = Sqlite.prepare(db.at, sql, sql.len().to_i32(), mut at, mut tail)
+    if code != 0 { fail wrong(db.at, code) }
+    at
+}
+
+/// Lets a statement rest: it holds no lock and none of what was bound.
+priv fn Db.rest(db: Db, sql: str, stmt: std.ffi.Ptr<u8>) needs { Sqlite } {
+    let _ = Sqlite.reset(stmt)
+    let _ = Sqlite.clear(stmt)
+    let kept = db.ready.with_mutex { mut all =>
+        let room = all.len() < MOST_READY && !all.contains(sql)
+        if room { all.insert(sql.clone(), stmt) }
+        room
+    }
+    if !kept { let _ = Sqlite.finalize(stmt) }
+}
+
+/// Runs one statement with `args` bound in order and answers its rows.
+pub fn Db.rows(db: Db, sql: str, args: Vec<Sql>) -> Vec<Vec<Sql>> needs { Sqlite } fails { SqlError } {
+    let out: Vec<Vec<Sql>> = []
+    let .Some(stmt) = db.take(sql)? else { return out }
+    defer { db.rest(sql, stmt) }
+    for n in 0..args.len() {
+        let i = n.to_i32() + 1
+        let code = match args[n] {
+            .Null => Sqlite.bind_null(stmt, i),
+            .Int(v) => Sqlite.bind_int(stmt, i, v),
+            .Real(v) => Sqlite.bind_real(stmt, i, v),
+            .Text(v) => Sqlite.bind_text(stmt, i, v, v.len().to_i32(), -1),
+        }
+        if code != 0 { fail wrong(db.at, code) }
+    }
+    loop {
+        let code = Sqlite.step(stmt)
+        if code == DONE { break }
+        if code != ROW { fail wrong(db.at, code) }
+        let row: Vec<Sql> = []
+        for i in 0..Sqlite.columns(stmt) { row.push(column(stmt, i)) }
+        out.push(move row)
+    }
+    out
+}
+
+/// Every statement of a script, in order.
+pub fn Db.script(db: Db, sql: str) needs { Sqlite } fails { SqlError } {
+    let code = provide { std.mem.Arena } { Sqlite.exec(db.at, std.ffi.CStr.from_str(sql) ?? c"", 0, 0, 0) }
+    if code != 0 { fail wrong(db.at, code) }
+}

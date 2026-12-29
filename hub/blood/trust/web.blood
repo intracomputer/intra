@@ -1,0 +1,145 @@
+/// The hub's own calls to a server's sign-in. The Mac's curl speaks TLS; an address, a key or a token goes to it on its
+/// input, never in its arguments, which every program of this Mac can read.
+namespace trust
+
+/// Where a sign-in may travel: over https, or in the clear to this Mac alone.
+pub struct Address { pub secure: bool, pub origin: str, pub path: str }
+
+/// None: it may not travel there, or it could be read as another address than it looks like.
+fn safe_address(text: str) -> Option<Address> {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= ' ' || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' { return .None }
+    }
+    let at = text.find("://") catch { _ => return .None }
+    let scheme = std.text.lower(text[0..at])
+    if scheme != "https" && scheme != "http" { return .None }
+    let rest = text[at + 3..text.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let host = std.text.lower(rest[0..end])
+    let name = host_in(host) ?? return .None
+    if scheme == "http" && !is_this_mac(name) { return .None }
+    let to = end
+    while to < rest.len() && rest.byte(to) != '?' && rest.byte(to) != '#' { to += 1 }
+    .Some(Address { secure: scheme == "https", origin: "$scheme://$host", path: rest[end..to].clone() })
+}
+
+/// The host of `host[:port]`. A name before it ("user@") is refused: it is there to be taken for the host.
+priv fn host_in(text: str) -> Option<str> {
+    let end: u64 = 0
+    if text.starts_with("[") {
+        end = (text.find("]") catch { _ => return .None }) + 1
+        for i in 1..end - 1 { if !contracts.is_hex(text.byte(i)) && text.byte(i) != ':' { return .None } }
+    } else {
+        while end < text.len() && text.byte(end) != ':' {
+            let c = text.byte(end)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_') { return .None }
+            end += 1
+        }
+    }
+    if end < text.len() {
+        if text.byte(end) != ':' || end + 1 == text.len() || text.len() - end > 6 { return .None }
+        for i in end + 1..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    }
+    if end == 0 { .None } else { .Some(text[0..end].clone()) }
+}
+
+priv fn is_this_mac(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || part.len() > 1 && part.starts_with("0") { return false }
+        if (std.num.parse_u64(part) catch { _ => return false }) > 255 { return false }
+    }
+    true
+}
+
+/// `body` with none: a GET.
+struct Asking { url: str, kind: str = "", body: str = "", seconds: u64 = 10 }
+pub struct Reply { pub status: u64, pub body: str }
+/// Why no answer came, in words that hold nothing of what was sent.
+pub struct WebError { pub what: str }
+
+priv const LONGEST_REPLY: u64 = 1_048_576
+
+/// Asks, and follows a redirect only to where a sign-in may travel. What was posted is posted again only when the
+/// server says so (307, 308).
+fn ask_web(asking: Asking) -> Reply needs { intra.Processes, contracts.Here, std.sys.Net } fails { WebError } {
+    let url = asking.url.clone()
+    for _ in 0..10 {
+        let .Some(to) = safe_address(url) else { fail WebError { what: "the server sends a sign-in to an address that is not https" } }
+        let (reply, next) = ask_once(url, asking, to.secure)?
+        let again = reply.status == 307 || reply.status == 308 || asking.body.is_empty() && (reply.status == 301 || reply.status == 302 || reply.status == 303)
+        if !again || next.is_empty() { return reply }
+        url = next
+    }
+    fail WebError { what: "too many redirects" }
+}
+
+/// The answer, and where it sends on.
+priv fn ask_once(url: str, asking: Asking, secure: bool) -> (Reply, str) needs { intra.Processes, contracts.Here, std.sys.Net } fails { WebError } {
+    let args: Vec<str> = ["-q", "-s", "-g", "--proto", "=https,http", "--max-time", "${asking.seconds}", "--max-filesize", "$LONGEST_REPLY", "-A", "Intra", "-w", "\n%{http_code} %{redirect_url}", "-K", "-"]
+    let config = "url = ${curl_text(url)}\nheader = \"Accept: application/json\"\n"
+    if !asking.body.is_empty() { config.push("header = \"Content-Type: ${asking.kind}\"\nheader = \"Expect:\"\ndata-binary = ${curl_text(asking.body)}\n") }
+    // To this Mac it goes straight, not through a proxy that would read it.
+    if !secure { config.push("noproxy = \"*\"\n") }
+    let child = intra.Processes.start(intra.Start { program: "/usr/bin/curl", args, cwd: "/", env: proxies() }) catch { _ => fail WebError { what: "curl did not start" } }
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(config))
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let n = std.sys.Net.send_from(child.io, bytes, sent) ?? 0
+        if n == 0 { break }
+        sent += n
+    }
+    let _ = try std.sys.Net.shutdown_write(child.io)
+    let got = std.bytes.Bytes.new()
+    while got.len() <= LONGEST_REPLY + 65_536 { if (std.sys.Net.recv_upto(child.io, mut got, 65_536) ?? 0) == 0 { break } }
+    let code = if got.len() > LONGEST_REPLY + 65_536 { intra.Processes.reap(move child) } else { intra.Processes.finish(move child) }
+    if code != 0 { fail WebError { what: if code == 28 { "it did not answer in time" } else { "it could not be reached (curl $code)" } } }
+    let text = std.text.from_utf8_slice(got.view_of()) catch { _ => fail WebError { what: "its answer is not text" } }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) != '\n' { end -= 1 }
+    let last = text[end..text.len()].clone()
+    let space = last.find(" ") catch { _ => fail WebError { what: "it gave no answer" } }
+    let status = std.num.parse_u64(last[0..space]) ?? 0
+    if status == 0 || end == 0 { fail WebError { what: "it gave no answer" } }
+    (Reply { status, body: text[0..end - 1].clone() }, last[space + 1..last.len()].clone())
+}
+
+/// A value of curl's config file.
+priv fn curl_text(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\"" }
+
+/// The proxies the hub was started with.
+priv fn proxies() -> Vec<str> needs { contracts.Here } {
+    let out: Vec<str> = []
+    for it in contracts.Here.setup().environment {
+        let name = std.text.lower(it.split("=")[0])
+        if name == "https_proxy" || name == "http_proxy" || name == "all_proxy" || name == "no_proxy" { out.push(it.clone()) }
+    }
+    out
+}
+
+/// `name=value&…`, for an address or a form.
+fn form_of(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, name, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Form)
+    }
+    out
+}
+
+/// The first value of `name` in a query; "" with none.
+fn query_value(query: str, name: str) -> str {
+    for part in query.split("&") {
+        if !part.starts_with("$name=") { continue }
+        let out = ""
+        std.enc.push_percent_decode_form_lossy(mut out, part[name.len() + 1..part.len()])
+        return out
+    }
+    ""
+}

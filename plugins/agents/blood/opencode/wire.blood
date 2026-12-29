@@ -1,0 +1,98 @@
+/// OpenCode 2's own HTTP routes, and the stream of what happens there.
+namespace opencode
+
+/// What the server answered instead: its status, or none when it could not be reached.
+struct Refused { detail: str, status: u64 = 0, timed_out: bool = false }
+
+/// One thing that happened. `readable` false: a turn started or ended in a shape we don't know.
+struct Happened {
+    kind: str,
+    session: str,
+    data: std.json.Value,
+    created: i64,
+    /// The folder it is about, when it names one.
+    directory: str,
+    readable: bool,
+}
+
+shareable service Wire {
+    /// One call. `path` has its query; `body` is JSON or empty; `ms` 0 waits as long as it takes.
+    fn ask(at: Connection, method: http.Method, path: str, body: str, ms: u64) -> std.json.Value fails { Refused };
+    /// One message of a session, and the `cursor` to those beside it. `which` is the query.
+    fn message_page(at: Connection, session: str, which: str) -> std.json.Value fails { Refused };
+}
+
+fn request(at: Connection, method: http.Method, path: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let login = std.enc.base64_str(std.bytes.of_str("opencode:${at.password}"), .Standard)
+    http.ClientRequest.new(method, "${at.url}$path").with_header("authorization", "Basic $login")?
+}
+
+/// How long a request the server answers from memory may take.
+const REPLY_MS: u64 = 10_000
+
+const ANSWER_BYTES: u64 = 64_000_000
+
+layer Wire.Http: Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn ask(at: Connection, method: http.Method, path: str, body: str, ms: u64) -> std.json.Value fails { Refused } {
+        let whole = answer_of(at, method, path, body, ms)?
+        // What a route answers is in `data`, or is the whole body.
+        if whole.get_view("data") is .Some(_) { piece(whole, "data") } else { whole }
+    }
+    fn message_page(at: Connection, session: str, which: str) -> std.json.Value fails { Refused } {
+        answer_of(at, .Get, "/api/session/$session/message?$which&limit=1", "", REPLY_MS)?
+    }
+}
+
+fn answer_of(at: Connection, method: http.Method, path: str, body: str, ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Refused } {
+    let route = path[..path.find("?") ?? path.len()].clone()
+    let answer = try {
+        let asked = request(at, method, path)?
+            .with_max_response_bytes(ANSWER_BYTES)
+            .with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: ms, idle_ms: ms })
+        if !body.is_empty() { asked = asked.with_header("content-type", "application/json")?.with_json_body(body) }
+        provide { std.sys.TlsRoots.Live, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            http.Client.execute(asked)?
+        }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Refused { detail: "$route: the request could not be written" },
+        http.ClientError.Request { kind, .. } => fail Refused { detail: "$route: the server did not answer", timed_out: kind is .Timeout { .. } },
+        http.ClientError.Response { status, .. } => fail Refused { detail: "$route: the answer could not be read", status: status.to_u64() },
+    }
+    let said = std.text.from_utf8_lossy(answer.body).trim()
+    if !answer.is_ok() { fail Refused { detail: "$route answered HTTP ${answer.status}: $said", status: answer.status.to_u64() } }
+    if said.is_empty() { return .Null }
+    try { std.json.Value.parse(said)? } catch { _ => fail Refused { detail: "$route: the answer is not JSON" } }
+}
+
+fn Refused.is_gone(refused: Refused) -> bool { refused.status == 404 || refused.detail.contains("NotFound") || refused.detail.contains("not found") }
+
+/// It said no, so nothing was started.
+fn Refused.is_clear(refused: Refused) -> bool {
+    refused.status == 400 || refused.status == 401 || refused.status == 409 || refused.detail.contains("InvalidRequestError") || refused.detail.contains("CommandNotFoundError") || refused.detail.contains("SkillNotFoundError")
+}
+
+fn encoded(part: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, part, .Component)
+    out
+}
+
+/// A route that answers for one folder.
+fn in_folder(path: str, directory: str) -> str { "$path?location%5Bdirectory%5D=${encoded(directory)}" }
+
+/// None for what says nothing to us, or can't be read at all.
+fn happened(line: str) -> Option<Happened> {
+    let whole = try { std.json.Value.parse(line)? } catch { _ => return .None }
+    let kind = text_at(whole, "type") ?? { return .None }
+    let session = text_at(whole, if kind == "form.created" { "data.form.sessionID" } else { "data.sessionID" }) ?? ""
+    let turn = kind.starts_with("session.execution.")
+    if turn && session.is_empty() { return .None }
+    let has_error = match find(whole, "data.error") { .Some(error) => error.is_object(), .None => false }
+    let readable = kind != "session.execution.failed" || has_error
+    .Some(Happened {
+        kind, session, readable,
+        data: piece(whole, "data"),
+        created: int_at(whole, "created") ?? 0,
+        directory: text(whole, "location.directory"),
+    })
+}

@@ -1,0 +1,85 @@
+/// `thread.merge_back`: what was said in a fork goes back to the chat it came from. Nothing runs for it: a pending
+/// transfer waits on that chat, and its next message is told what the fork did. T3's `dispatchThreadMergeBack`.
+namespace core
+
+fn plan_merge_back(c: contracts.ThreadMergeBackCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let from = contracts.Threads.records(c.source_thread_id, [.Runs, .Attempts, .ProviderThreads, .ProviderTurns, .Checkpoints, .ContextTransfers], contracts.RecordFilter {})?
+    let to = contracts.Threads.records(c.target_thread_id, [.Runs, .ContextTransfers], contracts.RecordFilter {})?
+    if !(from.thread.lineage.relationship_to_parent is .Some(.Fork)) || from.thread.lineage.parent_thread_id != Option.Some(c.target_thread_id.clone()) { fail refused("Thread ${c.source_thread_id} is not a fork of ${c.target_thread_id}.") }
+    if from.thread.deleted_at is .Some(_) { fail refused("Thread ${c.source_thread_id} was deleted.") }
+    if to.thread.deleted_at is .Some(_) || to.thread.archived_at is .Some(_) { fail refused("Thread ${c.target_thread_id} is archived or deleted.") }
+    // A queued message can't be told it, and one that waits would stand in the way of the chat's own.
+    if to.runs.any({ r => is_active(r.status) || r.status is .Queued }) { fail refused("Finish or stop the target thread's active work and clear its queue before merging back.") }
+    let pending = merges_waiting(to)
+    if pending.any({ t => t.source_thread_id != c.source_thread_id }) { fail refused("Thread ${c.target_thread_id} already has pending context from another side chat or fork. Send a message there first.") }
+    let .Some(run) = run_at(from, c.source_point) else { fail refused("No stable source run was found for merge-back.") }
+    if !(run.status is .Completed | .Waiting) { fail refused("Merge-back source run ${run.id} is ${word_of(run.status)}; only provider-finished runs are supported.") }
+    let forked: Option<contracts.ContextTransfer> = .None
+    for t in from.context_transfers { if t.r#type is .Fork && t.source_thread_id == c.target_thread_id && t.target_thread_id == c.source_thread_id { forked = .Some(t.clone()) } }
+    let .Some(fork_transfer) = forked else { fail refused("No fork transfer exists between ${c.target_thread_id} and ${c.source_thread_id}.") }
+    let now = (c.created_at ?? contracts.now()).clone()
+    let about = about_instance(run.provider_instance_id)
+    let has_thread = from.provider_threads.any({ t => Option.Some(t.id.clone()) == run.provider_thread_id })
+    let made = contracts.ContextTransfer {
+        status: .Pending, consumed_at: .None, base_point: .Some(fork_transfer.source_point.clone())
+        error: if has_thread { .None } else { .Some("Source merge-back run has no provider thread.") }
+        ..transfer(.MergeBack, point_of(from, run), c.target_thread_id, .Some(run.provider_instance_id.clone()), to.thread.model_selection.instance_id, .None, c.created_by, now)?
+    }
+    for old in pending { plan.add(c.target_thread_id, about, now, .ContextTransferUpdated(superseded(old, made.id, now)))? }
+    plan.add(c.target_thread_id, about, now, .ContextTransferCreated(made))?
+}
+
+fn superseded(old: contracts.ContextTransfer, by: str, now: str) -> contracts.ContextTransfer {
+    contracts.ContextTransfer { status: .Superseded, error: .Some("Superseded by merge-back transfer $by."), updated_at: now.clone(), ..old.clone() }
+}
+
+/// What forks gave back that no message of the thread was told yet.
+fn merges_waiting(seen: contracts.ThreadProjection) -> Vec<contracts.ContextTransfer> {
+    seen.context_transfers.filter({ t => t.r#type is .MergeBack && t.status is .Pending && t.target_thread_id == seen.thread.id })
+}
+
+fn merges_of(thread_id: str) -> Vec<contracts.ContextTransfer> needs { contracts.Threads } fails { contracts.StoreError } {
+    merges_waiting(contracts.Threads.records(thread_id, [.ContextTransfers], contracts.RecordFilter { context_transfer_statuses: .Some([.Pending]) })?)
+}
+
+/// What a fork gave back, as the run that is told it has it.
+struct Merged { handoff: contracts.ContextHandoff, transfer: contracts.ContextTransfer, source: contracts.Run }
+
+/// What the run of a thread's next message is told of its fork: all of the fork's own runs, up to the one it was merged at.
+fn merged_context(thread_id: str, target: contracts.ProviderThread, run_id: str, now: str) -> Option<Merged> needs { contracts.Threads, std.sys.Random } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let waiting = merges_of(thread_id)?
+    if waiting.is_empty() { return .None }
+    let given = waiting[waiting.len() - 1].clone()
+    let from = contracts.Threads.records(given.source_thread_id, [.Runs, .ProviderThreads], contracts.RecordFilter {})?
+    let .Some(source) = from.runs.find({ r => Option.Some(r.id.clone()) == given.source_point.run_id }) else { fail refused("Pending merge-back transfer ${given.id} has no resolvable source run.") }
+    let .Some(owner) = from.provider_threads.find({ t => Option.Some(t.id.clone()) == source.provider_thread_id }) else { fail refused("Pending merge-back transfer ${given.id} has no resolvable source provider thread.") }
+    let covered = from.runs.filter({ r => r.ordinal <= source.ordinal && (was_told(r) || r.status is .Waiting) })
+    let first = source.ordinal
+    for r in covered { first = std.num.min(first, r.ordinal) }
+    let messages: Vec<contracts.HistoricalMessage> = []
+    for item in contracts.Threads.history(from.thread.id, .Some([r.id.clone() for r in covered]))? {
+        if past_message(item, covered.find({ r => item.base.run_id is .Some(id) && id == r.id })) is .Some(m) { messages.push(m) }
+    }
+    let coverage = coverage_of(from.thread.id, first, source.ordinal, messages)
+    let told = select_history(messages, coverage, [], MOST_TOLD)
+    let handoff = contracts.ContextHandoff {
+        id: contracts.new_id("context-handoff", ["run", run_id.clone(), "merge"])?, transfer_id: .Some(.Some(given.id.clone())), thread_id: thread_id.clone(), target_run_id: run_id.clone(),
+        from_provider_thread_ids: [owner.id.clone()], to_provider_thread_id: target.id.clone(), covered_run_ordinals: contracts.ContextHandoffCoveredRunOrdinals { from: first, to: source.ordinal },
+        strategy: .ForkDeltaSummary, status: .Ready, summary_message_id: .None, summary_text: told.context.clone(),
+        history: .Some(contracts.ContextHandoffHistory { messages: told.messages, coverage, omitted_items: told.omitted.len(), omitted_item_ids: .Some(told.omitted) }),
+        delivery: .None, detail_in_turn_item: .None, created_by_provider_instance_id: .None, created_at: now.clone(), updated_at: now.clone(),
+    }
+    let transfer = contracts.ContextTransfer {
+        target_provider_instance_id: .Some(target.provider_instance_id.clone()), target_run_id: .Some(run_id.clone()), status: .Consumed,
+        resolution: .Some(.ForkDeltaContext { context_handoff_id: handoff.id.clone() }), error: .None, updated_at: now.clone(), consumed_at: .Some(now.clone()), ..given
+    }
+    .Some(Merged { handoff, transfer, source })
+}
+
+/// The rows of it. `shown`: nothing else was handed over, so the chat has a line that says this was.
+fn plan_merged(run: contracts.Run, merged: Merged, shown: bool, ordinal: u64, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let about = about_run(run)
+    plan.add(run.thread_id, about, now, .ContextHandoffUpdated(merged.handoff.clone()))?
+    plan.add(run.thread_id, about, now, .ContextTransferUpdated(merged.transfer.clone()))?
+    if shown { plan.add(run.thread_id, about, now, .TurnItemUpdated(handoff_line(run, merged.handoff, [merged.source.clone()], "Merge-back context", ordinal, now)))? }
+}

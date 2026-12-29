@@ -1,0 +1,111 @@
+/// What the core and the app ask of fx.
+namespace fx
+
+pub layer FxDriver: contracts.FxDriver needs { Heard, acp.Connections, acp.Agent, intra.Processes, contracts.Environment, contracts.AgentTools, contracts.Attachments, contracts.Folders, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn capabilities(instance_id: str) -> contracts.ProviderCapabilities fails { contracts.AdapterError } { acp.capabilities(DRIVER) }
+
+    /// A turn says its own model and options.
+    fn transition(instance_id: str, current: contracts.ModelSelection, target: contracts.ModelSelection) -> contracts.SelectionTransition fails { contracts.AdapterError } { .ApplyOnNextTurn }
+
+    fn needs_own_turn(instance_id: str, text: str, provider_thread_id: str) -> bool { false }
+
+    fn open(instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        let session = acp.open(DRIVER, instance_id, input)?
+        // What is known is of the process before.
+        Heard.forget(input.provider_session_id)
+        session
+    }
+
+    fn call(provider_session_id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } {
+        match call {
+            .StartTurn { input } | .ResumeTurn { input } => {
+                try { choose_model(provider_session_id, input)? } catch {
+                    trouble => fail contracts.AdapterError {
+                        driver: DRIVER, fault: .TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: true }, cause: .Some(trouble.words.clone()),
+                    },
+                }
+            },
+            _ => {},
+        }
+        let answer = acp.answer_call(DRIVER, provider_session_id, call)?
+        if call is .EnsureThread { .. } { Heard.on_default(provider_session_id, true) }
+        answer
+    }
+
+    fn close(provider_session_id: str) { acp.Connections.end(provider_session_id, .None); Heard.forget(provider_session_id) }
+}
+
+/// A model of one of its backends, as `backend:model`. Without one: of the backend the chat is on.
+struct Choice { backend: Option<str>, model: str }
+
+/// The model that stands for what fx itself would begin with.
+const DEFAULT: str = "default"
+
+fn choice_of(asked: str, backends: Vec<str>) -> Choice {
+    let at = (try asked.find(":")).ok() ?? 0
+    if at > 0 && backends.contains(asked[0..at]) { return Choice { backend: .Some(asked[0..at].clone()), model: asked[at + 1..asked.len()].clone() } }
+    Choice { backend: .None, model: asked.clone() }
+}
+
+/// Puts the chat on the model of the turn. Which models there are depends on the backend, so that comes first.
+fn choose_model(session: str, input: contracts.AdapterTurnInput) needs { Heard, acp.Connections, acp.Agent, intra.Processes, contracts.Environment, contracts.Folders, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { acp.Trouble } {
+    // The common driver says so.
+    if acp.Connections.step(session, .Busy) is .Some(.Flag { on }) && on { return }
+    let options = acp.offered(session)?
+    let backends = acp.setting_of(options, "provider")
+    let asked = input.model_selection.model.trim()
+    let by_default = asked.is_empty() || asked == DEFAULT
+    if by_default && Heard.is_on_default(session) { return }
+    let known: Vec<str> = match backends { .Some(one) => [choice.value.clone() for choice in one.choices], .None => [] }
+    let wanted = if by_default { default_in(input.runtime_policy.cwd ?? contracts.Folders.scratch()) } else { Option.Some(choice_of(asked, known)) }
+    let .Some(choice) = wanted else { return }
+    let before: Option<acp.Setting> = .None
+    if choice.backend is .Some(backend) && backends is .Some(setting) && setting.now != backend {
+        // Its status can name one that this chat isn't offered.
+        if !known.contains(backend) { return }
+        acp.set(DRIVER, session, setting, backend)?
+        before = .Some(setting.clone())
+    }
+    try {
+        if acp.setting_of(acp.offered(session)?, "model") is .Some(models) && models.now != choice.model {
+            if by_default && !models.choices.any({ one => one.value == choice.model }) { fail acp.Trouble { words: "fx's default model isn't there on its own backend. Pick another one." } }
+            acp.set(DRIVER, session, models, choice.model)?
+        }
+    } catch {
+        trouble => {
+            // The chat stays where it was.
+            if before is .Some(old) && acp.setting_of(acp.offered(session)?, "provider") is .Some(setting) {
+                let _ = try acp.set(DRIVER, session, setting, old.now)
+                if acp.setting_of(options, "model") is .Some(model) && acp.setting_of(acp.offered(session)?, "model") is .Some(models) { let _ = try acp.set(DRIVER, session, models, model.now) }
+            }
+            fail trouble.clone()
+        },
+    }
+    Heard.on_default(session, by_default)
+}
+
+const IN_FOLDER: str = "cd \"$$1\" && exec \"$$2\" status --json"
+
+/// What fx would begin a chat with in this folder, which can have settings of its own.
+fn default_in(folder: str) -> Option<Choice> needs { acp.Connections, intra.Processes, contracts.Environment, contracts.Folders, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let program = find_fx()?
+    let said = acp.printed(started_with("/bin/sh", ["-c", IN_FOLDER, "run", folder.clone(), program], "/", []), ANSWER_MS)?
+    let status = std.json.Value.parse(said.text.trim()) catch { _ => return .None }
+    let model = acp.said_in(status, "model")?
+    .Some(Choice { backend: .Some(backend_of(status)), model })
+}
+
+pub layer FxCli: contracts.FxCli needs { Catalog } {
+    fn providers() -> Vec<contracts.Provider> { Catalog.want(); [provider_of(Catalog.seen())] }
+
+    fn check_sign_in(id: str) -> Option<bool> { Catalog.look(); provider_of(Catalog.seen()).signed_in }
+}
+
+fn provider_of(seen: Seen) -> contracts.Provider {
+    let installed = seen.program is .Some(_)
+    contracts.Provider {
+        id: DRIVER, instance_id: DRIVER, driver: DRIVER, name: NAME, color: .None, installed, version: seen.version.clone(), models: seen.models.clone(), effort_option: acp.EFFORT,
+        signed_in: if installed { seen.signed_in } else { .Some(false) }, signs_in: false, sign_in_line: "fx login", checking: installed && seen.read_ms is .None,
+        folder: .None, email: .None, plan: .None, message: if installed { seen.message.clone() } else { .Some(MISSING) }, site: .Some(SITE),
+    }
+}

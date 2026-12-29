@@ -1,0 +1,91 @@
+/// A chat settles by itself once its pull request is merged, or after a week in which nothing happened in
+/// it. T3's `ThreadSettlementService.ts`, with its defaults.
+namespace core
+
+priv const FIRST_LOOK_MS: u64 = 60_000
+priv const LOOK_MS: u64 = 300_000
+priv const QUIET_MS: i64 = 604_800_000
+
+/// How many chats Code is asked about at once.
+priv const CHATS_AT_ONCE: u64 = 50
+
+bundle Settling = { contracts.PullRequests, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+
+/// Until the program stops.
+fn settle_finished() needs { Settling } {
+    let wait = FIRST_LOOK_MS
+    while !Lifetime.wait_stop(wait) {
+        wait = LOOK_MS
+        try { settle_once()? } catch { failure => report("no chat was settled by itself", failure) }
+    }
+}
+
+struct Quiet { thread_id: str, since: str, pulls: contracts.ChatPulls }
+
+fn settle_once() needs { Settling } fails { contracts.StoreError } {
+    let week_ago = contracts.stored_time(std.time.Timestamp { ns: std.sys.Clock.wall().ns - QUIET_MS * 1_000_000 })
+    let left: Vec<Quiet> = []
+    for shell in contracts.Threads.shells()? {
+        let .Some(since) = quiet_shell(shell)? else { continue }
+        if since < week_ago { settle_quiet(shell.id, since); continue }
+        let .Some(project) = contracts.Projects.project(shell.project_id, false)? else { continue }
+        let cwd = (shell.worktree_path ?? project.workspace_root).clone()
+        let urls = [link.url.clone() for link in (contracts.Threads.thread(shell.id)?.and_then({ move t => t.pull_requests.clone() }) ?? [])]
+        left.push(Quiet { thread_id: shell.id.clone(), since, pulls: contracts.ChatPulls { thread_id: shell.id.clone(), cwd, urls } })
+    }
+    let from: u64 = 0
+    while from < left.len() {
+        let some = left.slice(from, std.num.min(from + CHATS_AT_ONCE, left.len()))
+        from += some.len()
+        let merged = contracts.PullRequests.merged([q.pulls.clone() for q in some]) catch { contracts.PullRequestsUnread { reason } => {
+            std.sys.Stdio.eprintln("agents: which pull requests are merged could not be read: $reason")
+            return
+        } }
+        for one in merged {
+            let .Some(chat) = some.find({ q => q.thread_id == one.thread_id }) else { continue }
+            // The person went on with it after the merge: it is about something else by now.
+            if merged_after(one.at, last_word(chat.thread_id)?) { settle_quiet(chat.thread_id, chat.since) }
+        }
+    }
+}
+
+fn settle_quiet(thread_id: str, since: str) needs { Settling } {
+    try {
+        let _ = dispatch(.ThreadSettle(contracts.ThreadSettleCommand { command_id: contracts.new_id("command", ["settle", thread_id.clone()])?, thread_id: thread_id.clone(), quiet_since: .Some(since.clone()) }), .None)?
+    } catch { _ => std.sys.Stdio.eprintln("agents: chat $thread_id was not settled by itself") }
+}
+
+fn quiet_since(thread_id: str) -> Option<str> needs { contracts.Threads, std.sys.Clock } fails { contracts.StoreError } {
+    let .Some(shell) = contracts.Threads.shell(thread_id)? else { return .None }
+    quiet_shell(shell)?
+}
+
+/// Since when nothing happened in a chat that may settle by itself. None: it works, waits for something,
+/// sleeps until a time, or is no chat of the list.
+fn quiet_shell(shell: contracts.ThreadShell) -> Option<str> needs { contracts.Threads, std.sys.Clock } fails { contracts.StoreError } {
+    if shell.archived_at is .Some(_) || shell.settled_override is .Some(.Settled) { return .None }
+    if shell.lineage.relationship_to_parent is .Some(.Subagent) || shell.lineage.side_chat == .Some(true) { return .None }
+    if shell.active_run_id is .Some(_) || shell.pending_runtime_request is .Some(_) || !shell.pending_background_tasks.is_empty() { return .None }
+    let now = contracts.now()
+    if (shell.snoozed_until ?? .None) is .Some(until) && until > now { return .None }
+    let .Some(thread) = contracts.Threads.thread(shell.id)? else { return .None }
+    if !contracts.watched_in(thread).is_empty() { return .None }
+    if !contracts.Threads.records(shell.id, [.Runs], contracts.RecordFilter { run_statuses: .Some([.Queued]) })?.runs.is_empty() { return .None }
+    let since = shell.created_at.clone()
+    for at in [shell.latest_run_completed_at.clone(), (thread.unsettled_at ?? .None).clone(), (thread.last_snooze_wake_at ?? .None).clone(), (shell.snoozed_until ?? .None).clone()] {
+        if at is .Some(later) && later > since { since = later.clone() }
+    }
+    .Some(since)
+}
+
+/// When the person last wrote in it or took it back.
+fn last_word(thread_id: str) -> str needs { contracts.Threads } fails { contracts.StoreError } {
+    let seen = contracts.Threads.records(thread_id, [.Messages], contracts.RecordFilter { message_roles: .Some([.User]) })?
+    let last = seen.thread.created_at.clone()
+    if (seen.thread.unsettled_at ?? .None) is .Some(at) && at > last { last = at.clone() }
+    for m in seen.messages { if m.created_by is .User && m.notification is .None && m.scheduled_task_id is .None && m.created_at > last { last = m.created_at.clone() } }
+    last
+}
+
+/// GitHub writes its times without the fraction ours have.
+fn merged_after(merged: str, last: str) -> bool { contracts.stored_time(std.time.parse_rfc3339(merged) catch { _ => return false }) >= last }

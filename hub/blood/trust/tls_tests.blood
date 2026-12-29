@@ -1,0 +1,70 @@
+namespace trust
+
+/// What curl says to a listener that answers "HTTP/1.1 200 OK" to whatever it is sent.
+priv fn curl(port: u16, more: Vec<str>) -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["-sk", "-m", "5", "-w", "|%{http_code}|%{exitcode}"]
+    for a in more { args.push(a.replace("PORT", "$port")) }
+    let ran = std.sys.run_bytes(std.sys.Command { program: "/usr/bin/curl", args: args.clone(), cwd: "/", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 1_000_000) catch { _ => return "curl did not run" }
+    std.text.from_utf8_slice(ran.stdout) ?? ""
+}
+
+/// Serves until `of` connections have ended; answers how many got as far as sending a request.
+priv fn serve(from: std.os.Fd, to: i32, of: u64) -> u64 needs { Tls, std.sys.Net } {
+    let handles: Map<u64, u64> = Map.new()
+    let number: u64 = 0
+    let asked: u64 = 0
+    let ended: u64 = 0
+    while ended < of {
+        let .Some(told) = next_told(from) else { return asked }
+        if told.kind == ARRIVED {
+            number += 1
+            handles.insert(number, told.it)
+            Tls.start(told.it, number, to)
+            continue
+        }
+        let it = handles.lookup(told.number) ?? 0
+        if told.kind == CHANGED && told.it == READY { Tls.receive(it, told.number, to) }
+        if told.kind == CHANGED && told.it == FAILED { Tls.cancel(it, false) }
+        if told.kind == CHANGED && told.it == CANCELLED {
+            Tls.release(it)
+            ended += 1
+        }
+        if told.kind == RECEIVED {
+            let got = Tls.take(told.it)
+            if got.len() > 0 && Tls.peer(it).starts_with("127.0.0.1:") {
+                asked += 1
+                Tls.send(it, told.number, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"), true, to)
+            } else { Tls.cancel(it, false) }
+        }
+        if told.kind == SENT { Tls.cancel(it, false) }
+    }
+    asked
+}
+
+test "TLS 1.3 is answered, and an older TLS or none never reaches a route" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Keys, Network } { provide { Tls.Mac } {
+        let made = make_certificate(std.sys.Clock.wall())?
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move ours)
+        defer std.sys.Net.close_quiet(move theirs)
+        let to = theirs.borrow().raw_fd()
+        let at = Tls.listen("127.0.0.1", 0, Mac.identity(made.der, made.key)?, to)?
+        defer Tls.stop(at)
+        assert at.port != 0
+        // A taken port is said at once.
+        let again: Option<Listening> = try Tls.listen("127.0.0.1", at.port, Mac.identity(made.der, made.key)?, to)
+        assert again.is_none()
+        scope {
+            let new = fork { curl(at.port, ["https://127.0.0.1:PORT/x"]) }
+            let old = fork { curl(at.port, ["--tls-max", "1.2", "https://127.0.0.1:PORT/x"]) }
+            let bare = fork { curl(at.port, ["http://127.0.0.1:PORT/x"]) }
+            let asked = serve(ours, to, 3)
+            assert std.tasks.Task.join_ok(move new) == "hi|200|0"
+            let old = std.tasks.Task.join_ok(move old)
+            assert old.starts_with("|000|") && !old.ends_with("|28")
+            let bare = std.tasks.Task.join_ok(move bare)
+            assert bare.starts_with("|000|") && !bare.ends_with("|28")
+            assert asked == 1
+        }
+    } }
+}

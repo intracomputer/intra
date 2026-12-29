@@ -1,0 +1,133 @@
+/// The app of an MCP server's tool, with a CLI that has one server, `board`, and asks before it runs what an app calls.
+namespace claude
+
+/// It hosts apps when the folder has a file `new`; without it, it is an older one.
+priv const HOST: str = """
+    import json, os, sys
+    folder = sys.argv[1]
+    skills = ["mcp_tool_ui_meta_v1", "mcp_read_resource_v1", "mcp_call_result_not_for_model_v1"] + (["mcp_call_check_permissions_v1"] if os.path.exists(folder + "/new") else [])
+    tools = [{"name": "show.board", "annotations": {"readOnly": True}, "_meta": {"ui": {"resourceUri": "ui://board/show"}}}, {"name": "move"}, {"name": "refresh.it"}, {"name": "refresh_it"}]
+    servers = [{"name": "my board", "status": "connected", "tools": tools}, {"name": "other", "status": "connected", "tools": [{"name": "plain"}]}]
+    waits = {}
+    def say(frame): print(json.dumps(frame), flush=True)
+    def answer(id, response): say({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": response}})
+    for line in sys.stdin:
+        asked = json.loads(line)
+        if asked["type"] == "user":
+            say({"type": "system", "subtype": "init", "capabilities": skills})
+            for id, name, input in [("t1", "mcp__my_board__show_board", {"week": 5}), ("t2", "mcp__other__plain", {})]:
+                say({"type": "assistant", "uuid": "u" + id, "message": {"id": "m" + id, "role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
+                say({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "Three cards"}]}, "tool_use_result": {"content": "Three cards", "structuredContent": {"cards": 3}, "_meta": {"seen": True}}})
+            say({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": ""})
+        elif asked["type"] == "control_response":
+            call, word = waits.pop(asked["response"]["request_id"]), asked["response"]["response"]
+            if word["behavior"] == "allow":
+                open(folder + "/ran", "a").write(call["request"]["tool"] + " " + json.dumps(word["updatedInput"]) + chr(10))
+                answer(call["request_id"], {"content": [{"type": "text", "text": "Done"}]})
+            else:
+                say({"type": "control_response", "response": {"subtype": "error", "request_id": call["request_id"], "error": "The tool did not run: " + word["message"]}})
+        else:
+            request = asked["request"]
+            if request["subtype"] == "mcp_status": answer(asked["request_id"], {"mcpServers": servers})
+            elif request["subtype"] == "mcp_read_resource": answer(asked["request_id"], {"contents": [{"uri": request["uri"], "text": "<p>" + request["serverName"] + "</p>"}]})
+            elif request["subtype"] == "mcp_call":
+                assert request["check_permissions"] and request["result_not_for_model"]
+                if request["arguments"].get("denied"):
+                    say({"type": "control_response", "response": {"subtype": "error", "request_id": asked["request_id"], "error": "The tool did not run: a rule denies it."}})
+                    continue
+                waits["p" + asked["request_id"]] = asked
+                say({"type": "control_request", "request_id": "p" + asked["request_id"], "request": {"subtype": "can_use_tool", "tool_name": request["tool"], "input": request["arguments"], "tool_use_id": "toolu_app", "checked_call_ask_only": not request["arguments"].get("ruled")}})
+            else: answer(asked["request_id"], {"capabilities": skills})
+    """
+
+fn hosts_apps(folder: str, new: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$folder/host.py", HOST)?
+    if new { std.sys.write_text("$folder/new", "")? }
+    cli(folder, "exec /usr/bin/python3 '$folder/host.py' '$folder'")?
+}
+
+fn Chat.app(c: Chat, server: str, move ask: contracts.AppAsk) -> str needs { contracts.ClaudeDriver } {
+    let said = try { contracts.ClaudeDriver.call(c.session, .App { input: contracts.AdapterAppInput { provider_thread: c.thread.clone(), server: server.clone(), ask } })? } catch { error => return error.message() }
+    match said { .App { json } => json, .AppNeedsYes => "needs a yes", _ => "" }
+}
+
+fn Chat.run(c: Chat, tool: str, arguments: str, allowed: bool) -> str needs { contracts.ClaudeDriver } { c.app("my board", .Call { tool: tool.clone(), arguments: contracts.Any { text: arguments.clone() }, allowed }) }
+
+test "a tool's app is told with its row, and its calls run as the person's own rules let them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = hosts_apps(at, true)?
+        provide { contracts.Environment.At(environment_of(binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                let chat = open_chat(at, .ApprovalRequired)?
+                // No turn yet, so no app was shown.
+                assert chat.app("my board", .Tools) == contracts.AdapterError { driver: DRIVER, fault: .SessionStopped }.message()
+                chat.start("Show the board")?
+                let app: Option<contracts.TurnItem> = .None
+                while app.is_none() {
+                    let .Some(heard) = contracts.AdapterEvents.next() else { break }
+                    if heard.said is .Event { event } && event is .TurnItemUpdated { turn_item, .. } && turn_item.app().is_some() { app = .Some(turn_item.clone()) }
+                }
+                let .Some(item) = app else { assert false; return }
+                assert item.app() == .Some(contracts.McpApp { server: "my board", tool: "show.board", uri: "ui://board/show" })
+                assert item.base.status is .Completed
+                let .DynamicTool(row) = item.kind else { assert false; return }
+                let output = if row.output is .Some(text) { text.text } else { "" }
+                assert output.contains("[{\"type\":\"text\",\"text\":\"Three cards\"}]") && output.contains("\"cards\":3") && output.contains("\"seen\":true")
+
+                let tools = chat.app("my board", .Tools)
+                assert tools.contains("\"name\":\"show.board\"") && tools.contains("\"readOnlyHint\":true") && !tools.contains("plain")
+                assert chat.app("my board", .Read { uri: "ui://board/show" }).contains("<p>my board</p>")
+                assert chat.app("gone", .Tools).contains("gone is not connected")
+
+                // One that only reads runs without a word; one the person said yes to runs too.
+                assert chat.run("show.board", "{\"week\":6}", false).contains("Done")
+                assert chat.run("move", "{\"id\":7}", true).contains("Done")
+                // A rule of the person's own asks before the first, and denies the second whatever was said.
+                assert chat.run("show.board", "{\"ruled\":true}", false) == "needs a yes"
+                assert chat.run("show.board", "{\"ruled\":true}", true).contains("Done")
+                assert chat.run("move", "{\"denied\":true}", true).contains("a rule denies it")
+                // Two tools with one name in the CLI: neither.
+                assert chat.run("refresh.it", "{}", true).contains("same name")
+                assert std.sys.Fs.read_text("$at/ran")? == "mcp__my_board__show_board {\"week\": 6}\nmcp__my_board__move {\"id\": 7}\nmcp__my_board__show_board {\"ruled\": true}\n"
+            }
+        }
+    }
+}
+
+test "a CLI that would not check an app's call is not asked to run one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let binary = hosts_apps(at, false)?
+        provide { contracts.Environment.At(environment_of(binary)), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                let chat = open_chat(at, .FullAccess)?
+                chat.start("Show the board")?
+                assert turn_seen().turn == "completed"
+                assert chat.run("move", "{}", true).contains("Update it")
+                assert chat.app("my board", .Read { uri: "ui://board/show" }).contains("<p>my board</p>")
+                assert !std.sys.Fs.exists("$at/ran")?
+            }
+        }
+    }
+}
+
+test "the CLI's name for a server's tools, and servers that could be taken for one another" {
+    assert tool_prefix("my board") == "mcp__my_board__" && tool_prefix("claude.ai My  Board") == "mcp__claude_ai_My_Board__" && name_part("é😀-a.b") == "___-a_b"
+    let near = std.json.Value.parse("[{\"name\":\"a\"},{\"name\":\"a__b\"},{\"name\":\"c\"}]")?
+    assert is_unclear(near, "a") && is_unclear(near, "a__b") && !is_unclear(near, "c")
+}

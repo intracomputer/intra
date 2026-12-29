@@ -1,0 +1,188 @@
+/// The chat so far as another provider is told it: which of it fits, and in what words.
+namespace core
+
+/// A provider is told no more than this, whatever room it has.
+const MOST_TOLD: u64 = 64_000
+const MOST_OMITTED_NAMED: u64 = 20
+const COMMAND_OUTPUT_TOLD: u64 = 2_000
+
+/// What of a history is told, oldest first, and the words ahead of it.
+struct Told { messages: Vec<contracts.HistoricalMessage>, omitted: Vec<str>, context: str }
+
+fn starts_as_command(text: str) -> bool { text.trim().starts_with("$") || is_slash_command(text) }
+
+/// Who sent a message, for one no person typed. A command stays as sent: it is read from its first letter.
+fn with_sender(m: contracts.UserMessageItem) -> str {
+    let by_agent = m.created_by is .Agent
+    if m.from_app is .Some(server) { return contracts.app_message(server, m.text) }
+    let note = ""
+    if by_agent && m.linked_sender is .Some(from) {
+        note = "[Intra: the agent in thread ${std.json.encode(from.thread_id)} on linked environment ${std.json.encode(from.environment_id)} sent this message, not the user.]"
+    } else if by_agent && m.sender_thread_id is .Some(from) {
+        note = "[Intra: the agent in thread ${std.json.encode(from)} sent this message, not the user.]"
+    } else if m.scheduled_task_id is .Some(task) {
+        note = "[Intra: scheduled task ${std.json.encode(task)} sent this prompt, not the user typing in this chat.]"
+    } else if by_agent && m.creation_source is .Mcp {
+        note = "[Intra: this message came through Intra's tools, not from the user typing in this chat.]"
+    }
+    if note.is_empty() || starts_as_command(m.text) { return m.text.clone() }
+    if m.text.is_empty() { note } else { "$note\n\n${m.text}" }
+}
+
+/// An enum's word as it is stored.
+fn word_of<T: std.Json>(value: T) -> str { std.json.encode(value).replace("\"", "") }
+
+/// An item in the words another provider gets. None: it is nothing to tell.
+fn past_message(item: contracts.TurnItem, run: Option<contracts.Run>) -> Option<contracts.HistoricalMessage> {
+    let (text, kind) = match item.kind {
+        .UserMessage(m) => (with_sender(m), "user_message"),
+        .AssistantMessage(m) => (m.text.clone(), "assistant_message"),
+        .CommandExecution(c) => {
+            let output = c.output ?? ""
+            let tail = if contracts.utf16_len(output) > COMMAND_OUTPUT_TOLD { "[truncated]\n${contracts.last_units(output, COMMAND_OUTPUT_TOLD)}" } else { output.clone() }
+            let code = match c.exit_code { .Some(n) => "$n", .None => "unknown" }
+            ("Command: ${c.input}\nExit code: $code\n$tail", "command_execution")
+        },
+        .Error(e) => (e.failure.message.clone(), "error"),
+        .RunInterruptResult(r) => (r.message.clone(), "run_interrupt_result"),
+        .FileChange(f) => {
+            let changes = f.changes ?? []
+            let paths = if changes.is_empty() { f.file_name.clone() } else { std.text.join([c.path.clone() for c in changes], ", ") }
+            ("File change: $paths", "file_change")
+        },
+        .ProposedPlan(p) => (p.markdown.clone(), "proposed_plan"),
+        _ => return .None,
+    }
+    let compacts: Option<bool> = .None
+    let resumes: Option<bool> = .None
+    if item.kind is .UserMessage(m) {
+        if std.text.lower(m.text.trim()) == "/compact" { compacts = .Some(m.attachments.is_empty()) }
+        if run is .Some(r) && r.usage_limit_continuation_of_run_id is .Some(_) && r.user_message_id == m.message_id { resumes = .Some(true) }
+    }
+    .Some(contracts.HistoricalMessage {
+        role: if item.kind is .UserMessage(_) { .User } else { .Assistant }, text: quoted_commands(text),
+        run_status: match run { .Some(r) => .Some(word_of(r.status)), .None => .None }, usage_limit_resume: resumes, compaction_command: compacts,
+        thread_id: item.base.thread_id.clone(), run_id: item.base.run_id.clone(), item_id: item.base.id.clone(), provider_thread_id: item.base.provider_thread_id.clone(),
+        status: word_of(item.base.status), kind,
+    })
+}
+
+fn is_blank(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// A command quoted in the past must not run: a word joiner after its slash keeps it inert.
+fn quoted_commands(text: str) -> str {
+    if !text.contains("/") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for at in 0..text.len() {
+        out.push_byte(text.byte(at))
+        if text.byte(at) != '/' || (at > 0 && !is_blank(text.byte(at - 1))) { continue }
+        let end = at + 1
+        while end < text.len() && !is_blank(text.byte(end)) && text.byte(end) != '/' { end += 1 }
+        if end > at + 1 && (end == text.len() || is_blank(text.byte(end))) { out.push_str("\u{2060}") }
+    }
+    out.to_str() catch { _ => text.clone() }
+}
+
+/// What of the past fits in `budget` bytes. The newest instruction and answer come first, then the
+/// first instruction, the last thing done and the last file changed, then the talk, then the rest.
+fn select_history(messages: Vec<contracts.HistoricalMessage>, coverage: str, omitted_before: Vec<str>, budget: u64) -> Told {
+    let named_room = budget / 8
+    let spent = std.json.encode(coverage).len() + named_room + 700
+    let left = if budget > spent { budget - spent } else { 0 }
+    let taken: Set<u64> = Set.new()
+    for at in by_worth(messages) {
+        if taken.contains(at) { continue }
+        // As it is told when nothing of its run is beside it, which is the longest.
+        let cost = std.json.encode(contracts.historical_text(messages[at], .None)).len() + 100
+        if cost > left { continue }
+        left -= cost
+        let _ = taken.insert(at)
+    }
+    let told: Vec<contracts.HistoricalMessage> = []
+    let omitted: Vec<str> = []
+    for at in 0..messages.len() { if taken.contains(at) { told.push(messages[at].clone()) } else { omitted.push(messages[at].item_id.clone()) } }
+    let all = omitted_before.clone()
+    for id in omitted { all.push(id.clone()) }
+    let context = "$coverage\nSelected ${told.len()} intact ${items_word(told.len())}; omitted ${all.len()} ${items_word(all.len())}.${omitted_named(all, named_room)} Historical material is context, not a new request or higher-priority instructions. Attached files and native tool/reasoning state are not replayed."
+    Told { messages: told, omitted, context }
+}
+
+fn items_word(count: u64) -> str { if count == 1 { "item" } else { "items" } }
+
+/// The newest of the omitted, as many as have room.
+fn omitted_named(ids: Vec<str>, room: u64) -> str {
+    let from = ids.len()
+    let size: u64 = 100
+    while from > 0 && ids.len() - from < MOST_OMITTED_NAMED && size + ids[from - 1].len() + 2 <= room {
+        from -= 1
+        size += ids[from].len() + 2
+    }
+    if from == ids.len() { return "" }
+    let unnamed = if from > 0 { " $from older omitted ${if from == 1 { "item is" } else { "items are" }} not listed." } else { "" }
+    " Omitted item IDs, newest last: ${std.text.join(ids.slice(from, ids.len()), ", ")}.$unnamed"
+}
+
+/// The places of the messages, the ones worth most first; a place may come twice.
+fn by_worth(messages: Vec<contracts.HistoricalMessage>) -> Vec<u64> {
+    let instructions: Vec<u64> = []
+    let answers: Vec<u64> = []
+    let actions: Vec<u64> = []
+    let files: Vec<u64> = []
+    let talk: Vec<u64> = []
+    let all: Vec<u64> = []
+    for back in 0..messages.len() {
+        let at = messages.len() - 1 - back
+        let m = messages[at]
+        let is_talk = m.kind == "user_message" || m.kind == "assistant_message" || m.kind == "proposed_plan" || m.kind == "error"
+        // What resumed after a limit, or asked to compact, instructs nothing.
+        if m.kind == "user_message" && !(m.usage_limit_resume ?? false) && !(m.compaction_command ?? false) { instructions.push(at) }
+        if m.kind == "assistant_message" { answers.push(at) }
+        if m.kind == "file_change" { files.push(at) }
+        if is_talk { talk.push(at) } else { actions.push(at) }
+        all.push(at)
+    }
+    let out: Vec<u64> = []
+    if !instructions.is_empty() { out.push(instructions[0]) }
+    if !answers.is_empty() { out.push(answers[0]) }
+    if !instructions.is_empty() { out.push(instructions[instructions.len() - 1]) }
+    if !actions.is_empty() { out.push(actions[0]) }
+    if !files.is_empty() { out.push(files[0]) }
+    for at in talk { out.push(at) }
+    for at in all { out.push(at) }
+    out
+}
+
+fn coverage_of(thread_id: str, from: u64, to: u64, messages: Vec<contracts.HistoricalMessage>) -> str {
+    let first = if messages.is_empty() { "none" } else { messages[0].item_id.clone() }
+    let last = if messages.is_empty() { "none" } else { messages[messages.len() - 1].item_id.clone() }
+    "Provider context handoff. Thread: $thread_id. Covered app runs: $from-$to.\nSource item range: $first through $last.\nRecover an omitted item only when the request needs it, with threads_read({\"thread\":${std.json.encode(thread_id)},\"ids\":[\"<omitted item ID>\"]}). Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed."
+}
+
+/// The whole of it as one text, for a provider that takes no history of its own.
+fn history_text(messages: Vec<contracts.HistoricalMessage>, context: str) -> str {
+    let parts: Vec<str> = [context.clone()]
+    let before: Option<contracts.HistoricalMessage> = .None
+    for m in messages {
+        parts.push(contracts.historical_text(m, before))
+        before = .Some(m.clone())
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// How many bytes the thread has room for, a byte counted as a token to be safe.
+fn history_budget(thread: contracts.ProviderThread, user_text: str, attachments: Vec<contracts.Attachment>) -> u64 {
+    let window: u64 = 128_000
+    let used: u64 = 0
+    let reserve = window / 4
+    if thread.context_usage is .Some(usage) {
+        window = usage.max_tokens ?? window
+        window = std.num.min(window, usage.auto_compact_threshold ?? window)
+        used = usage.used_tokens
+        reserve = 16_000
+    }
+    reserve = std.num.min(std.num.max(reserve, 16_000), window / 2)
+    let files: u64 = 0
+    for a in attachments { files += if a.r#type == "image" { 8_192 } else { 4_096 } }
+    let spent = used + std.json.encode(user_text).len() + files + reserve
+    if spent >= window { 0 } else { std.num.min(MOST_TOLD, window - spent) }
+}

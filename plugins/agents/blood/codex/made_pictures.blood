@@ -1,0 +1,80 @@
+/// The pictures Codex makes: a row for each, and in the turn's answer once it is over.
+namespace codex
+
+const UNSHOWN: str = "The picture could not be shown."
+
+/// Whether Codex made a picture whose file the app doesn't show.
+fn made_unshown(item: std.json.Value) -> bool needs { std.sys.Fs } {
+    if text_in(item, "type") != .Some("imageGeneration") { return false }
+    contracts.unless_blank(text_in(item, "savedPath")) is .Some(path) && !contracts.is_shown_file(path)
+}
+
+/// The item without its file, and marked so: neither its row nor the answer names it.
+fn without_picture(frame: std.json.Value) -> std.json.Value {
+    let said = in_it(frame, "params")
+    let item = with_field(with_field(in_it(said, "item"), "savedPath", .Null), "unshown", .Bool { value: true })
+    with_field(frame, "params", with_field(said, "item", item))
+}
+
+fn with_field(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let (names, held): (Vec<str>, Vec<std.json.Value>) = ([], [])
+    for i in 0..keys.len() { if keys[i] != key { names.push(keys[i].clone()); held.push(values[i].clone()) } }
+    names.push(key.clone())
+    held.push(value.clone())
+    .Object { keys: names.items, values: held.items }
+}
+
+fn Session.tell_made_picture(mut s: Session, t: u64, item: std.json.Value, status: contracts.TurnItemStatus, at: str) {
+    let id = text_in(item, "id") ?? ""
+    let base = s.base(t, id, status, at)
+    base.title = .Some("Generate image")
+    let input = Obj {}
+    input.put_some("prompt", text_in(item, "revisedPrompt"))
+    if in_it(item, "transparentBackground").as_bool() is .Some(clear) { input.raw("transparent_background", if clear { "true" } else { "false" }) }
+    // Never `result`, the picture itself: its file is told.
+    let output: Option<contracts.Any> = .None
+    if is_over(status) {
+        let said = Obj {}
+        said.put("status", if status is .Completed | .Failed { text_in(item, "status") ?? "" } else { "cancelled" })
+        said.put_some("savedPath", text_in(item, "savedPath"))
+        if in_it(item, "failure").is_object() { said.raw("failure", in_it(item, "failure").encode()) }
+        else if in_it(item, "unshown").as_bool() == .Some(true) && status is .Completed { said.raw("failure", "{\"message\":${std.json.encode(UNSHOWN)}}") }
+        output = .Some(contracts.Any { text: said.done() })
+    }
+    s.tell_step(t, id, .ToolCall, move base, .DynamicTool(contracts.DynamicToolItem {
+        tool_name: .Some(contracts.MADE_PICTURE), viewed_image_path: .None, input: contracts.Any { text: input.done() }, output, output_omitted: .None,
+    }), false)
+}
+
+fn Session.picture_made(mut s: Session, t: u64, item: std.json.Value, id: str) {
+    // A stop already ended its row.
+    if s.turns[t].interrupting { return }
+    let failed = text_in(item, "status") == .Some("failed") || in_it(item, "failure").is_object()
+    let now = s.now.clone()
+    s.tell_made_picture(t, item, if failed { .Failed } else { .Completed }, now)
+    if !failed && text_in(item, "status") == .Some("completed") && contracts.unless_blank(text_in(item, "savedPath")) is .Some(path) { s.turns[t].made.push((id.clone(), path)) }
+    if s.turns[t].settled { s.show_made(t) }
+    for i in 0..s.turns[t].drawing.len() { if text_in(s.turns[t].drawing[i], "id") == .Some(id.clone()) { let _ = s.turns[t].drawing.try_remove(i); break } }
+    s.release(t)
+}
+
+/// Puts the pictures made into the turn's last answer, or into one of their own when it gave none.
+fn Session.show_made(mut s: Session, t: u64) {
+    let made = std.mem.replace(mut s.turns[t].made, [])
+    if made.is_empty() { return }
+    let before = s.turns[t].answer.clone() ?? Answered { item: "generated-image-message:${made[0].0}", text: "", broken: false }
+    let text = contracts.with_pictures(before.text, [one.1.clone() for one in made])
+    if text == before.text { return }
+    // An answer that was whole stays so, however the turn ended.
+    let broken = s.turns[t].broken
+    s.turns[t].broken = before.broken
+    s.tell_answer(t, before.item, text, true)
+    s.turns[t].broken = broken
+    s.turns[t].answer = .Some(Answered { text, ..before })
+}
+
+/// Ends the rows of the pictures that will not come.
+fn Session.stop_drawing(mut s: Session, t: u64, at: str) {
+    for item in std.mem.replace(mut s.turns[t].drawing, []) { s.tell_made_picture(t, item, .Cancelled, at) }
+}

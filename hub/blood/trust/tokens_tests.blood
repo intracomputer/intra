@@ -1,0 +1,128 @@
+namespace trust
+
+/// `state`'s part of the hub, over a test's own folder. A file named "full" there makes every save fail.
+layer Shelf(root: str): contracts.Kept needs { std.sys.Fs } {
+    fn read(path: str) -> Option<Vec<u8>> fails { contracts.KeptError } {
+        try { .Some(std.sys.Fs.read(path)?) } catch { error => if error.kind == .NotFound { .None } else { fail contracts.KeptError { path: path.clone(), cause: "unreadable" } } }
+    }
+    fn replace(path: str, bytes: [u8]) fails { contracts.KeptError } {
+        if std.sys.Fs.exists("$root/full") ?? false { fail contracts.KeptError { path: path.clone(), cause: "no space left on device" } }
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+            std.sys.Fs.write(path, bytes.to_vec())?
+        } catch { _ => fail contracts.KeptError { path: path.clone(), cause: "not written" } }
+    }
+    fn quarantine(path: str) -> str fails { contracts.KeptError } {
+        std.sys.Fs.rename(path, "$path.corrupt-1") catch { _ => fail contracts.KeptError { path: path.clone(), cause: "not moved" } }
+        "$path.corrupt-1"
+    }
+    fn data_folder(plugin: str) -> str fails { contracts.KeptError } { "$root/$plugin" }
+}
+
+/// What the hub said, one line after another, in "log" there.
+layer Diary(root: str): contracts.Log needs { std.sys.Fs } {
+    fn line(text: str) {
+        let before = std.sys.Fs.read_text("$root/log") catch { _ => "" }
+        let _ = try std.sys.write_text("$root/log", "$before$text\n")
+    }
+}
+
+/// Always a test's hub: no dialog is ever shown.
+fn setup_in(root: str) -> contracts.Setup { contracts.Setup { root: root.clone(), url: "http://127.0.0.1:1", port: 1, walk: true } }
+fn with_token(token: str) -> contracts.Presented { contracts.Presented { entry: .Local, authorization: "Bearer $token" } }
+priv fn whose(it: contracts.Presented) -> Option<Who> needs { Tokens } { if Tokens.known(it) is .Some(known) { .Some(known.who.clone()) } else { .None } }
+
+test "a token opens for its holder, and nothing else does" {
+    provide { std.sys.Host, Keys } {
+        let dir = std.r#test.TempDir.with_prefix("tokens")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { Shelf(dir.path()), Diary(dir.path()), contracts.Here.At(setup_in(dir.path())) } { provide { Tokens.Live } {
+            let person = Tokens.person()
+            assert person.len() == 64
+            assert whose(with_token(person)) == .Some(.Person)
+            let agent = Tokens.add(.Agent { id: "agent-1", browser: false, thread: "" })?
+            assert agent.len() == 64 && agent != person
+            assert whose(with_token(agent)) == .Some(.Agent { id: "agent-1", browser: false, thread: "" })
+            assert whose(contracts.Presented { entry: .Local }).is_none()
+            for wrong in ["", "x", person[0..63].clone(), "${person}0"] { assert whose(with_token(wrong)).is_none() }
+            // Without its word it is no token.
+            assert whose(contracts.Presented { entry: .Local, authorization: person.clone() }).is_none()
+            Tokens.end(agent)
+            assert whose(with_token(agent)).is_none()
+            Tokens.end(person)
+            assert whose(with_token(person)) == .Some(.Person)
+        } }
+    }
+}
+
+test "a handle is one program's, for one open call, on the sets it uses" {
+    provide { std.sys.Host, Keys } {
+        let dir = std.r#test.TempDir.with_prefix("tokens")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { Shelf(dir.path()), Diary(dir.path()), contracts.Here.At(setup_in(dir.path())) } { provide { Tokens.Live } {
+            let plain = Tokens.known(with_token(Tokens.add(.Agent { id: "agent-1", browser: false, thread: "" })?)).unwrap_or(Known { who: .Person, subject: 0 })
+            let handle = Tokens.open(plain.subject, "board", ["code"])?
+            assert handle.len() == 64
+            // An agent's call stays an agent's.
+            assert Tokens.claim(handle, "board", "code")?.who is .Agent { .. }
+            assert (try Tokens.claim(handle, "code", "code")).is_err()
+            assert (try Tokens.claim(handle, "board", "threads")).is_err()
+            assert (try Tokens.claim("x", "board", "code")).is_err()
+            Tokens.close(handle)
+            assert (try Tokens.claim(handle, "board", "code")).is_err()
+            // A caller whose token ended takes its open calls with it.
+            let phone = Tokens.add(.Device { id: "device-1" })?
+            let other = Tokens.add(.Device { id: "device-2" })?
+            let subject = (Tokens.known(with_token(phone)) ?? plain).subject
+            let of_phone = Tokens.open(subject, "board", ["code"])?
+            assert Tokens.claim(of_phone, "board", "code")?.who is .Device { .. }
+            Tokens.end_device("device-1")
+            assert whose(with_token(phone)).is_none() && whose(with_token(other)).is_some()
+            assert (try Tokens.claim(of_phone, "board", "code")).is_err()
+            let again: Option<str> = try Tokens.open(subject, "board", ["code"])
+            assert again.is_none()
+        } }
+    }
+}
+
+test "a plug-in has what its manifest lists, and one that is gone has nothing" {
+    provide { std.sys.Host, Keys } {
+        let dir = std.r#test.TempDir.with_prefix("tokens")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { Shelf(dir.path()), Diary(dir.path()), contracts.Here.At(setup_in(dir.path())) } { provide { Tokens.Live } {
+            Tokens.settle("board", ["board"], ["threads.read", "code.write", "code.write"])?
+            Tokens.settle("agents", ["threads"], ["code.read"])?
+            assert Tokens.reach("board").sets == ["board"] && Tokens.reach("board").permissions.contains("code.write")
+            // As the Go hub writes it.
+            assert std.sys.Fs.read_text("${dir.path()}/grants.json")? == "{\n  \"agents\": [\n    \"code.read\"\n  ],\n  \"board\": [\n    \"code.write\",\n    \"threads.read\"\n  ]\n}"
+            assert (try Tokens.settle("../x", [], [])).is_err()
+            let token = Tokens.add(.Plugin { id: "board" })?
+            // It ends even when that can't be saved, and says so.
+            std.sys.write_text("${dir.path()}/full", "")?
+            assert (try Tokens.drop("board")).is_err()
+            assert whose(with_token(token)).is_none() && Tokens.reach("board").sets.is_empty() && Tokens.reach("board").permissions.is_empty()
+            assert (try Tokens.settle("agents", ["threads"], ["code.write"])).is_err()
+            assert Tokens.reach("agents").permissions == ["code.read"]
+            std.sys.Fs.remove("${dir.path()}/full")?
+            Tokens.drop("board")?
+            assert !std.sys.Fs.read_text("${dir.path()}/grants.json")?.contains("board")
+        } }
+        // An unreadable file is kept, and the hub starts all the same.
+        std.sys.write_text("${dir.path()}/grants.json", "{ not json")?
+        provide { Shelf(dir.path()), Diary(dir.path()), contracts.Here.At(setup_in(dir.path())) } { provide { Tokens.Live } {
+            assert std.sys.Fs.read_text("${dir.path()}/grants.json.corrupt-1")? == "{ not json"
+            assert std.sys.Fs.read_text("${dir.path()}/log")?.contains("grants.json.corrupt-1")
+            assert Tokens.reach("board").permissions.is_empty()
+        } }
+    }
+}
+
+test "a hub that takes over keeps the person's token" {
+    provide { std.sys.Host, Keys } {
+        let dir = std.r#test.TempDir.with_prefix("tokens")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { Shelf(dir.path()), Diary(dir.path()), contracts.Here.At(contracts.Setup { handed_person: "handed", ..setup_in(dir.path()) }) } { provide { Tokens.Live } {
+            assert Tokens.person() == "handed" && whose(with_token("handed")) == .Some(.Person)
+        } }
+    }
+}

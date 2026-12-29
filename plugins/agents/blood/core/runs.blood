@@ -1,0 +1,66 @@
+namespace core
+
+/// Runs that still own their thread's provider turn.
+fn is_active(status: contracts.RunStatus) -> bool { status is .Preparing | .Starting | .Running | .Waiting }
+
+/// A command the provider carries out on itself, and that nothing may steer into.
+fn is_maintenance(text: str, attachments: Vec<contracts.Attachment>) -> bool {
+    if !attachments.is_empty() { return false }
+    let word = std.text.lower(text.trim())
+    word == "/compact" || word == "/logout"
+}
+
+/// Whether `run` ended after `other`; one that hasn't ended is after any that has.
+fn ran_after(run: contracts.Run, other: contracts.Run) -> bool {
+    let end = run.completed_at ?? "~"
+    let other_end = other.completed_at ?? "~"
+    if end == other_end { run.ordinal > other.ordinal } else { end > other_end }
+}
+
+/// The note on a prompt whose model isn't the one the thread last ran on.
+fn model_switch(seen: contracts.ThreadProjection, to: contracts.ModelSelection) -> Option<contracts.ModelSwitch> {
+    let shown: Set<str> = Set.new()
+    for item in seen.turn_items {
+        if item.kind is .UserMessage(m) {
+            let waiting = m.input_intent is .QueuedTurn && item.base.status is .Pending
+            let compaction = m.attachments.is_empty() && std.text.lower(m.text.trim()) == "/compact"
+            if !waiting && !compaction && !m.message_id.starts_with("async-answer:") { shown.insert(m.message_id.clone()) }
+        }
+    }
+    let last: Option<contracts.Run> = .None
+    for run in seen.runs {
+        if run.status is .RolledBack | .Queued { continue }
+        if !shown.contains(run.user_message_id) && run.context_handoff_id is .None { continue }
+        let later = match last { .Some(l) => ran_after(run, l), .None => true }
+        if later { last = .Some(run.clone()) }
+    }
+    let .Some(from) = last else { return .None }
+    if same_selection(from.model_selection, to) { return .None }
+    .Some(contracts.ModelSwitch { from: from.model_selection.clone(), to: to.clone() })
+}
+
+/// The same instance, model and options, in any order.
+fn same_selection(a: contracts.ModelSelection, b: contracts.ModelSelection) -> bool {
+    if a.instance_id != b.instance_id || a.model != b.model { return false }
+    let ours = a.options ?? []
+    let theirs = b.options ?? []
+    ours.len() == theirs.len() && ours.all({ o => theirs.contains(o) })
+}
+
+/// What a turn may do and where it runs: the thread's own modes, in its worktree or its project's
+/// folder. A project that can't be found fails it, so nothing runs in a wrong folder.
+fn runtime_policy(thread: contracts.AppThread) -> contracts.AdapterRuntimePolicy needs { contracts.Projects } fails { contracts.CommandError, contracts.StoreError } {
+    let cwd = match thread.worktree_path {
+        .Some(path) => path.clone(),
+        .None => {
+            let .Some(project) = contracts.Projects.project(thread.project_id, false)? else {
+                fail refused("Failed to resolve runtime policy for provider instance ${thread.provider_instance_id} in project ${thread.project_id}.")
+            }
+            project.workspace_root
+        },
+    }
+    contracts.AdapterRuntimePolicy {
+        runtime_mode: thread.runtime_mode, interaction_mode: thread.interaction_mode, cwd: .Some(cwd),
+        approval_policy: .None, sandbox_policy: .None, max_runtime_mode: .None, workspace: .None,
+    }
+}

@@ -1,0 +1,198 @@
+/// What Return does: a message to the open chat, or into the reply that runs there; and stopping that reply.
+namespace composer
+
+/// A message on its way, to be put back if it does not go.
+struct Going { id: str, thread: str, draft: code.Draft }
+
+/// A message to a chat the hub is still making, `thread` as it shows here: it stands there at once and goes as soon as the
+/// chat is there. `later`: it waits for the reply to end.
+struct Early { id: str, thread: str, text: str, draft: code.Draft, later: bool }
+
+const NOT_SENT: str = "Couldn't send that. Your text is back in the composer."
+const NOT_SENT_YET: str = "Couldn't send that. Your text comes back when you finish this edit."
+
+/// `n` as JavaScript's `toString(36)`: the ids of today's messages.
+fn base36(n: u64) -> str {
+    let out = ""
+    let left = n
+    loop {
+        let d = (left % 36).to_u32()
+        let next = ""
+        next.push_scalar(if d < 10 { 48 + d } else { 87 + d })
+        next.push(out)
+        out = move next
+        left /= 36
+        if left == 0 { return out }
+    }
+}
+
+fn Composer.has_words(s: Composer) -> bool { !s.field.text.trim().is_empty() }
+
+/// Sends what is written. A reply that runs takes it at its next step, files too; `later` it waits for the reply to end.
+fn Composer.submit(mut s: Composer, mut w: code.Shared, mut out: kit.Out<Msg>, later: bool = false) {
+    if s.rewriting(w) is .Some(_) { s.reword(mut w, mut out); return }
+    if s.waits_on(w, .Question) is .Some(_) {
+        s.say(mut w, mut out)
+        return
+    }
+    let files = draft_of(w, s.key).attachments
+    if !s.has_words() && s.shown.is_empty() || blocked(files) { return }
+    let text = linked(s.field.text, s.menus.picks)
+    if s.fresh {
+        let _ = s.start(mut w, text, files, mut out)
+        return
+    }
+    if w.place is .Starting(b) { s.send_early(mut w, b.thread.id.clone(), text, later) } else {
+        let whole = s.fold_comments(mut w, text)
+        if !s.send(mut w, whole, files, false, mut out, later) { return }
+    }
+    w.drafts.clear(s.key)
+    s.field.set("", [], 0)
+    w.trouble = .None
+}
+
+fn Composer.next_id(mut s: Composer, w: code.Shared, thread: str) -> str {
+    s.seq += 1
+    "$thread-${base36(std.num.max(w.now, 0).to_u64())}-q${s.seq}"
+}
+
+fn Composer.send_early(mut s: Composer, mut w: code.Shared, thread: str, text: str, later: bool) {
+    let id = s.next_id(w, thread)
+    let draft = draft_of(w, s.key)
+    w.outbox.add(thread, code.Outgoing { id: id.clone(), text: text.clone(), attachments: draft.attachments.clone(), lane: if later { .Queue } else { .Steer }, at: code.iso_of(w.now) })
+    s.early.push(Early { id, thread: thread.clone(), text: text.clone(), draft, later })
+}
+
+/// What was sent to the chat shown as `starting`, oldest first. It is on its way no more.
+fn Composer.take_early(mut s: Composer, mut w: code.Shared, starting: str) -> Vec<Early> {
+    let mine: Vec<Early> = []
+    let rest: Vec<Early> = []
+    for e in move std.mem.take(mut s.early) { if e.thread == starting { w.outbox.drop(starting, e.id); mine.push(e) } else { rest.push(e) } }
+    s.early = move rest
+    mine
+}
+
+/// The hub made the chat: what was sent to it before that goes now.
+fn Composer.send_kept(mut s: Composer, mut w: code.Shared, thread: str, all: Vec<Early>, mut out: kit.Out<Msg>) {
+    for e in all {
+        w.outbox.add(thread, code.Outgoing { id: e.id.clone(), text: e.text.clone(), attachments: e.draft.attachments.clone(), lane: if e.later { .Queue } else { .Steer }, at: code.iso_of(w.now) })
+        s.early.push(Early { thread: thread.clone(), ..e.clone() })
+    }
+    s.send_next(w, thread, mut out)
+}
+
+/// One at a time, so that they arrive in the order they were written in.
+fn Composer.send_next(mut s: Composer, w: code.Shared, thread: str, mut out: kit.Out<Msg>) {
+    let .Some(i) = s.early.find_index(|e: Early| -> bool { e.thread == thread }) else { return }
+    let .Some(e) = (try s.early.remove(i)).ok() else { return }
+    s.going.push(Going { id: e.id.clone(), thread: thread.clone(), draft: e.draft.clone() })
+    if !e.later { ask_steer(e.id, thread, e.text, e.draft.attachments, picked_mode(w, thread), mut out); return }
+    let m = s.message(w, thread, e.id, e.text, e.draft.attachments, false)
+    m.queue = .Some(true)
+    s.go_out(w, e.id, if s.own(w) is .Some(o) { o.choice.provider.clone() } else { "" }, m, mut out)
+}
+
+/// `mode`: what was picked there and is still on its way to the hub, for when the reply has ended by then.
+fn ask_steer(id: str, thread: str, text: str, files: [code.Attachment], mode: str, mut out: kit.Out<Msg>) {
+    out.ask_for(id, hub.threads_steer(hub.ThreadsSteerInput { thread_id: thread.clone(), text: text.clone(), attachments: wired(files), permission: from_word<hub.ThreadsSteerInputPermission>(mode), idempotency_key: .Some(id.clone()) }), Msg.Steered)
+}
+
+/// Sends `text` with `files` to the open chat, as that chat is set; `carries`: it is a plan to carry out.
+/// False when no chat is open.
+fn Composer.send(mut s: Composer, mut w: code.Shared, text: str, files: Vec<code.Attachment>, carries: bool, mut out: kit.Out<Msg>, later: bool = false) -> bool {
+    let .Chat(open) = w.place else { return false }
+    let thread = open.clone()
+    let id = s.next_id(w, thread)
+    // Words instead of a decision are a no, and what to do in its place.
+    let instead = s.waits_on(w, .Approval) is .Some(_)
+    if instead { s.decide(mut w, .Decline, mut out) }
+    let waits = s.running(w) && !instead && s.waiting(w) is .None
+    let steers = waits && !later
+    s.going.push(Going { id: id.clone(), thread: thread.clone(), draft: draft_of(w, s.key) })
+    w.outbox.add(thread, code.Outgoing { id: id.clone(), text: text.clone(), attachments: files.clone(), lane: if steers { .Steer } else if waits { .Queue } else { .Row }, at: code.iso_of(w.now) })
+    if steers {
+        ask_steer(id, thread, text, files, picked_mode(w, thread), mut out)
+    } else {
+        let m = s.message(w, thread, id, text, files, carries)
+        if waits { m.queue = .Some(true) }
+        let by = if s.own(w) is .Some(o) { o.choice.provider.clone() } else { "" }
+        s.go_out(w, id, by, m, mut out)
+    }
+    true
+}
+
+/// The message. A chat runs as the hub has it: only what was picked and is still on its way there goes along.
+fn Composer.message(s: Composer, w: code.Shared, thread: str, id: str, text: str, files: [code.Attachment], carries: bool) -> hub.ThreadsSendInput {
+    let asked = set_words(w, thread, w.set_of(thread) ?? code.Wishes {})
+    let own = permission_of_chat(w, thread)
+    let permission = if carries { code.carries(own) ?? own } else { asked.permission }
+    hub.ThreadsSendInput {
+        thread_id: thread.clone(), text: text.clone(), idempotency_key: .Some(id.clone()), attachments: wired(files)
+        provider: asked.provider.clone(), model: asked.model.clone(), reasoning: asked.reasoning.clone(), fast: asked.fast
+        permission: from_word<hub.ThreadsSendInputPermission>(permission)
+    }
+}
+
+/// A hub word as its enum; none for "".
+fn from_word<T: std.Json>(word: str) -> Option<T> {
+    if word.is_empty() { return .None }
+    let said = "\"$word\""
+    let .Some(got) = (try std.json.decode<T>(said)).ok() else { return .None }
+    // A word that is none of them is read as an unknown one, which is never sent.
+    if std.json.encode(got) == said { .Some(move got) } else { .None }
+}
+
+fn Composer.take_going(mut s: Composer, id: str) -> Option<Going> {
+    let .Some(i) = s.going.find_index(|g: Going| -> bool { g.id == id }) else { return .None }
+    (try s.going.remove(i)).ok()
+}
+
+/// The message did not go: it is written again, and why is said.
+fn put_back(mut w: code.Shared, g: Going, message: str) {
+    w.outbox.drop(g.thread, g.id)
+    w.drafts.give_back(g.thread, g.draft)
+    if w.open_id() == .Some(g.thread) { w.trouble = .Some(code.send_failure(message) ?? (if w.rewriting() is .Some(_) { NOT_SENT_YET } else { NOT_SENT })) }
+}
+
+fn Composer.sent(mut s: Composer, mut w: code.Shared, id: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Some(g) = s.take_going(id) else { return }
+    s.send_next(w, g.thread, mut out)
+    if a is .Failed { message, .. } {
+        put_back(mut w, g, message)
+        w.trouble_by = s.now(w).account
+        return
+    }
+    let run = if (try a.read<hub.ThreadsSendOutput>()).ok() is .Some(o) { o.run_id.clone() } else { "" }
+    w.confirm(g.thread, id, if run.is_empty() { id } else { run })
+    out.refresh("threads.invocations")
+}
+
+fn Composer.steered(mut s: Composer, mut w: code.Shared, id: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Some(g) = s.take_going(id) else { return }
+    s.send_next(w, g.thread, mut out)
+    if a is .Failed { message, .. } {
+        put_back(mut w, g, message)
+        w.trouble_by = s.now(w).account
+        return
+    }
+    let said = (try a.read<hub.ThreadsSteerOutput>()).ok()
+    // `run_id` is the reply it joined, known by the message that began it.
+    w.confirm(g.thread, id, if said is .Some(o) { o.message_id.clone() } else { id }, if said is .Some(o) && !o.steered { .Some(.Row) } else { .None })
+}
+
+fn Composer.stop(mut s: Composer, w: code.Shared, mut out: kit.Out<Msg>) {
+    // One that is still being made is stopped as soon as it is.
+    if w.place is .Starting(b) { s.stopping = b.thread.id.clone(); return }
+    let .Some(open) = s.chat(w) else { return }
+    let id = open.to_owned()
+    if s.stopping == id { return }
+    s.stopping = id.clone()
+    out.ask_for(id, w.stop_call(id), Msg.Stopped)
+}
+
+fn Composer.stopped(mut s: Composer, mut w: code.Shared, thread: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    if s.stopping == thread { s.stopping = "" }
+    // What a send said while the reply ran is over with it.
+    if a is .Failed { code, message, field } { w.unstopped = .Some(kit.Refused { code: code.clone(), message: message.clone(), field: field.clone() }); out.send(.Noted); return }
+    if s.chat(w) == .Some(thread) { w.trouble = .None }
+}

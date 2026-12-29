@@ -1,0 +1,340 @@
+/// The chats' script rooms as the program holds them: one child for each chat that runs scripts, its
+/// variables in it, ended with what breaks a limit, a stopped call, a closed chat or an idle hour.
+namespace program
+
+/// What a script may compute between two steps, and hold in memory with the engine.
+const SLICE_MS: u64 = 2_000
+const ROOM_MEMORY: u64 = 134_217_728
+/// How often a running script is looked at.
+const LOOK_NS: u64 = 20_000_000
+/// How long a chat's room waits for its next script before its variables go.
+const ROOM_IDLE_MS: u64 = 3_600_000
+/// The most a script may print; the rest is left out, and said so.
+const PRINTED: u64 = 60_000
+/// Two seconds, in the Mac's ticks: what an engine may tidy up after its last script.
+const IDLE_WORK: u64 = 48_000_000
+const ROOM_LINE: u64 = 16_777_216
+const GONE: str = "The variables of earlier scripts are gone."
+
+/// `worked` is what it had computed when its last script ended.
+linear struct Room { chat: str, thread: str, child: intra.Child, used: u64, worked: u64 }
+
+/// A child that runs, busy or not, so that it can be ended by whoever has a reason to.
+struct Running { pid: i32, thread: str }
+
+/// Those waiting for a script, the chats whose script runs now, and when each chat's first one was.
+linear struct Rooms { idle: Vec<Room>, busy: Vec<str>, since: Map<str, i64>, running: Vec<Running>, over: bool }
+
+shareable extern service Watch {
+    fn send(io: i32, bytes: [u8], flags: i32) -> i64 = "send";
+    fn set(io: i32, what: i32, ...value: i32) -> i32 = "fcntl";
+    fn usage(pid: i32, kind: i32, @ptr mut out: [u64]) -> i32 = "proc_pid_rusage";
+}
+
+fn new_rooms() -> Rooms { Rooms { idle: Vec.new_linear(), busy: [], since: Map.new(), running: [], over: false } }
+
+/// Forgotten before it is waited for: its pid may be another's right after.
+fn end_room(kept: Kept, move room: Room) needs { intra.Processes } {
+    let Room { child, .. } = move room
+    let pid = child.pid
+    kept.rooms.with_mutex { mut rooms => { rooms.running = rooms.running.filter { one => one.pid != pid } } }
+    let _ = intra.Processes.reap(move child)
+}
+
+fn end_rooms(move rooms: Rooms) needs { intra.Processes } {
+    let Rooms { idle, .. } = move rooms
+    idle.drain_with { move room => {
+        let Room { child, .. } = move room
+        let _ = intra.Processes.reap(move child)
+    } }
+}
+
+/// The program stops: every room ends now, also one in the middle of a script, and none starts.
+fn stop_rooms(kept: Kept) needs { intra.Processes } {
+    kept.rooms.with_mutex { mut rooms => {
+        rooms.over = true
+        for one in rooms.running { let _ = intra.Processes.signal(one.pid, 9) }
+    } }
+}
+
+fn run_script(kept: Kept, asked: Asked, mut out: intra.Stream) -> std.json.Value needs { std.tasks.Tasks, intra.Hub, Place, intra.Own, intra.Processes, Watch, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { intra.Refusal } {
+    let source = text_at(asked.input, "script")
+    if source.trim().is_empty() { fail intra.bad_input("browser.run: script is empty") }
+    let .Some(caller) = asked.call.caller else { fail refuse(-32003, "browser.run: no caller is named") }
+    let chat = if caller.thread.is_empty() { "${caller.kind} ${caller.id}" } else { caller.thread.clone() }
+    // A chat's scripts share its variables, so they run one after another.
+    while !kept.rooms.with_mutex({ mut rooms => claim_chat(mut rooms, chat) }) {
+        if !out.alive() { fail stopped() }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let answer = try run_in_room(kept, asked, chat, caller.thread, source, mut out)
+    kept.rooms.with_mutex { mut rooms => { rooms.busy = rooms.busy.filter { one => one != chat } } }
+    answer?
+}
+
+fn claim_chat(mut rooms: Rooms, chat: str) -> bool {
+    if rooms.busy.contains(chat) { return false }
+    rooms.busy.push(chat.clone())
+    true
+}
+
+fn run_in_room(kept: Kept, asked: Asked, chat: str, thread: str, source: str, mut out: intra.Stream) -> std.json.Value needs { std.tasks.Tasks, intra.Hub, Place, intra.Own, intra.Processes, Watch, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { intra.Refusal } {
+    let now = now_ms()
+    let since = kept.rooms.with_mutex { mut rooms => {
+        if rooms.since.get_cloned(chat) is .None { rooms.since.insert(chat.clone(), now) }
+        rooms.since.get_cloned(chat) ?? now
+    } }
+    let steps = new_steps(asked, since)
+    let room = match kept.rooms.with_mutex({ mut rooms => idle_room(mut rooms, chat) }) {
+        .Some(room) => room,
+        .None => start_room(kept, chat, thread, out.listener())?,
+    }
+    let done: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move done)
+    let pid = room.child.pid
+    let ran = scope {
+        let watch = fork { hold_memory(pid, done) }
+        let ran = try serve_room(kept, mut steps, room, source, mut out)
+        done.close()
+        if watch.join().ok() ?? true { std.Result<std.json.Value, intra.Refusal>.Err(refuse(STEP_FAILED, "the script took more than ${ROOM_MEMORY / 1_048_576} MB of memory. $GONE")) } else { ran }
+    }
+    room.used = tick()
+    room.worked = usage_of(room.child.pid).worked
+    let printed: Vec<str> = []
+    let error = ""
+    match ran {
+        .Ok(end) => {
+            printed = items_at(end, "printed").map { line => line.as_str() ?? "" }
+            error = text_at(end, "error")
+            if !text_at(end, "value").is_empty() { printed.push(text_at(end, "value")) }
+            if bool_at(end, "waits") {
+                error = "the script waits on something that never comes. $GONE"
+                end_recordings_of(kept, holder_of(asked.call))
+                end_room(kept, move room)
+            } else {
+                kept.rooms.with_mutex { mut rooms => rooms.idle.push_linear(move room) }
+            }
+        },
+        .Err(why) => {
+            error = why.message.clone()
+            end_recordings_of(kept, holder_of(asked.call))
+            end_room(kept, move room)
+        },
+    }
+    keep_undo(kept, steps)
+    error = cut_text(error)
+    if !error.is_empty() { printed.push("Error: $error") }
+    let answer = object([("text", js(cut_text(std.text.join(printed, "\n")))), ("where", js(whereabouts(steps))), ("did", js(told_steps(steps))), ("steps", texts(steps.did))])
+    if !error.is_empty() { answer = with(answer, "error", refused_script(steps, error)) }
+    if steps.image is .Some(image) { answer = with(answer, "image", image) }
+    answer
+}
+
+fn idle_room(mut rooms: Rooms, chat: str) -> Option<Room> {
+    for i in 0..rooms.idle.len_linear() {
+        if rooms.idle[i].chat == chat { return (try rooms.idle.remove(i)).ok() }
+    }
+    .None
+}
+
+/// This program again, with an empty environment and one socket. It says it is shut in before it is
+/// given anything; one that is not is ended, and no script runs.
+fn start_room(kept: Kept, chat: str, thread: str, caller: intra.Listener) -> Room needs { intra.Own, intra.Processes, Watch, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process } fails { intra.Refusal } {
+    let program = std.sys.Process.self_path() catch { why => fail refuse(-32004, "browser.run: ${said_of(why)}") }
+    let child = intra.Processes.start(intra.Start { program, args: [ROOM], cwd: "/", env: [] }) catch { _ => fail refuse(-32004, "browser.run: scripts could not be started") }
+    let room = Room { chat: chat.clone(), thread: thread.clone(), child: move child, used: tick(), worked: 0 }
+    let pid = room.child.pid
+    let over = kept.rooms.with_mutex { mut rooms => {
+        rooms.running.push(Running { pid, thread: thread.clone() })
+        rooms.over
+    } }
+    if over {
+        end_room(kept, move room)
+        fail refuse(-32004, "browser.run: the browser's program is stopping")
+    }
+    let ready = first_words(room, .Some(caller)) catch { why => {
+        end_room(kept, move room)
+        fail why
+    } }
+    if !bool_at(ready, "ready") {
+        end_room(kept, move room)
+        let open = std.text.join(items_at(ready, "open").map { one => one.as_str() ?? "" }, ", ")
+        fail refuse(-32004, "browser.run: scripts could not be shut in, so none runs ($open)")
+    }
+    room
+}
+
+/// What it says of itself once it is shut in. One that is gone before that was ended with its chat, or by the program's end.
+/// `caller`: it is no longer waited for once whoever asked is gone.
+fn first_words(room: Room, caller: Option<intra.Listener>) -> std.json.Value needs { intra.Own, intra.Processes, Watch, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    hear_room(room, 10_000, caller) catch { why => {
+        if why.message == room_ended().message || why.message == stopped().message { fail why.clone() }
+        fail refuse(-32004, "browser.run: scripts could not be started")
+    } }
+}
+
+/// Runs one script and takes its steps, until it says how it ended. What fails ends the room.
+fn serve_room(kept: Kept, mut steps: Steps, room: Room, source: str, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, intra.Processes, Watch, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    tell_room(room, object([("run", js(source))]), .Some(out.listener()))?
+    while true {
+        let said = hear_room(room, SLICE_MS, .Some(out.listener()))?
+        if at(said, "end") is .Some(end) { return end.to_owned() }
+        let answered = try {
+            if at(said, "step").is_some() {
+                let input = under(said, "input")
+                take_step(kept, mut steps, text_at(said, "step"), if input.is_str() { parsed(text_at(said, "input")) } else { input }, mut out)?
+            } else if at(said, "sleep").is_none() {
+                fail refuse(STEP_FAILED, "a script asks for a step or a wait, and nothing else")
+            } else {
+                sleep_step(steps, std.num.max<i64>(int_at(said, "sleep"), 0).to_u64(), room, out)?
+                "null"
+            }
+        }
+        if !out.alive() { fail stopped() }
+        match answered {
+            .Ok(text) => tell_room(room, object([("ok", js(text))]), .Some(out.listener()))?,
+            .Err(why) => tell_room(room, object([("no", js(why.message))]), .Some(out.listener()))?,
+        }
+    }
+    .Null
+}
+
+fn room_ended() -> intra.Refusal { refuse(STEP_FAILED, "the script's session ended. $GONE") }
+
+/// Under the same limits as hearing it: a room that doesn't read is no different from one that computes.
+fn tell_room(room: Room, line: std.json.Value, caller: Option<intra.Listener>) needs { intra.Own, intra.Processes, Watch, std.sys.Clock } fails { intra.Refusal } {
+    let bytes = std.bytes.of_str("${line.encode()}\n")
+    let from: u64 = 0
+    let started = tick()
+    // F_SETFL, O_NONBLOCK, on this end alone. MSG_DONTWAIT still waits for room on a Mac.
+    let _ = Watch.set(room.child.io.borrow().raw_fd(), 4, 4)
+    while from < bytes.len() {
+        let sent = Watch.send(room.child.io.borrow().raw_fd(), bytes.view_range(from, bytes.len()), 0)
+        if sent > 0 {
+            from += sent.to_u64()
+            continue
+        }
+        check_room(room, started, SLICE_MS, caller)?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+fn check_room(room: Room, from: u64, limit_ms: u64, caller: Option<intra.Listener>) needs { intra.Own, intra.Processes, Watch, std.sys.Clock } fails { intra.Refusal } {
+    if caller is .Some(there) && !there.there() { fail stopped() }
+    if intra.Processes.ended(room.child) { fail room_ended() }
+    if tick() - from > limit_ms { fail refuse(STEP_FAILED, "the script computed for more than ${SLICE_MS / 1000} seconds without a step. $GONE") }
+}
+
+/// Watches a room's memory until its script is done, whatever the room or the program does meanwhile. One
+/// that is over is ended at the next look, and the last look is when the script is done.
+fn hold_memory(pid: i32, done: std.sync.Channel<bool>) -> bool needs { intra.Processes, Watch } {
+    while true {
+        let last = !(done.recv_timeout(LOOK_NS) is .Err(.Timeout))
+        if usage_of(pid).memory > ROOM_MEMORY {
+            let _ = intra.Processes.signal(pid, 9)
+            return true
+        }
+        if last { return false }
+    }
+    false
+}
+
+/// Waits for something to read. False when nothing came in `limit_ns`.
+fn wait_readable(io: std.os.Fd, limit_ns: u64) -> bool needs { std.sys.Poll } {
+    let ready = try {
+        let poller = std.sys.Poll.open()?
+        let seen: Vec<std.sys.PollEvent> = []
+        let count = try {
+            std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.wait(mut poller, mut seen, .Some(limit_ns))?
+        } catch { _ => 1 }
+        std.sys.Poll.close(mut poller)?
+        count > 0
+    } catch { _ => true }
+    ready
+}
+
+/// The room's next line. It may compute this long for it, in this much memory, while its caller waits.
+fn hear_room(room: Room, limit_ms: u64, caller: Option<intra.Listener>) -> std.json.Value needs { intra.Own, intra.Processes, Watch, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let from = tick()
+    let line = std.bytes.Bytes.new()
+    while true {
+        if wait_readable(room.child.io, LOOK_NS) {
+            let got = std.sys.Net.recv_upto(room.child.io, mut line, 65_536) catch { _ => fail room_ended() }
+            if got == 0 || line.len() > ROOM_LINE { fail room_ended() }
+            if line.byte(line.len() - 1) == '\n' {
+                check_room(room, from, limit_ms, caller)?
+                return parsed(line.into_str_lossy())
+            }
+        }
+        check_room(room, from, limit_ms, caller)?
+    }
+    .Null
+}
+
+struct Usage { memory: u64, worked: u64, failed: bool }
+
+/// rusage_info_v0: ri_phys_footprint, what the Mac counts as a process's own memory, and the time it
+/// has computed, in ticks of 1/24 of a microsecond.
+fn usage_of(pid: i32) -> Usage needs { Watch } {
+    let usage: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let failed = Watch.usage(pid, 0, mut usage) != 0
+    Usage { memory: usage[9], worked: usage[2] + usage[3], failed }
+}
+
+fn cut_text(text: str) -> str {
+    if text.len() <= PRINTED { return text.clone() }
+    let end = PRINTED
+    while text.byte(end) & 0xC0 == 0x80 { end -= 1 }
+    "${text[0..end]}\n… cut: ${text.len() - end} more characters. Print less, or look for one part."
+}
+
+// --- the rooms nobody needs ----------------------------------------------------------------------------
+
+/// Until the program stops: ends the rooms that are idle for an hour.
+fn tidy_rooms(kept: Kept) needs { intra.Processes, Watch, std.sys.Clock } {
+    while true {
+        std.sys.Clock.sleep(std.time.millis(5_000))
+        tidy(kept, tick())
+    }
+}
+
+/// One look at the rooms that wait.
+fn tidy(kept: Kept, now: u64) needs { intra.Processes, Watch } {
+    let _ = end_idle(kept) { room =>
+        let usage = usage_of(room.child.pid)
+        // Nothing runs between two scripts.
+        usage.failed || usage.memory > ROOM_MEMORY || usage.worked - room.worked > IDLE_WORK || now - room.used > ROOM_IDLE_MS
+    }
+}
+
+/// Ends the waiting rooms it says yes to, and answers how many.
+fn end_idle(kept: Kept, over: |Room| -> bool) -> i64 needs { intra.Processes } {
+    let gone: Vec<Room> = Vec.new_linear()
+    kept.rooms.with_mutex { mut rooms => {
+        let i = rooms.idle.len_linear()
+        while i > 0 {
+            i -= 1
+            if over(rooms.idle[i]) {
+                if (try rooms.idle.remove(i)).ok() is .Some(room) { gone.push_linear(move room) }
+            }
+        }
+    } }
+    let count = gone.len_linear().to_i64()
+    gone.drain_with { move room => end_room(kept, move room) }
+    count
+}
+
+/// The chat was archived or deleted: its room ends, also in the middle of a script, whose call hears that
+/// it did. The hub lets nobody but itself call this.
+fn close_thread(kept: Kept, input: std.json.Value) -> std.json.Value needs { intra.Hub, intra.Processes } fails { intra.Refusal } {
+    let thread = text_at(input, "threadId")
+    if thread.is_empty() { fail intra.bad_input("browser.close-thread: threadId is empty") }
+    end_recordings_of(kept, "chat:$thread")
+    kept.control.with_mutex { mut ctl => { let _ = ctl.undos.remove("chat:$thread"); let _ = ctl.visits.remove("chat:$thread") } }
+    let closed = end_idle(kept) { room => room.thread == thread }
+    kept.rooms.with_mutex { mut rooms => {
+        for one in rooms.running { if one.thread == thread && intra.Processes.signal(one.pid, 9) { closed += 1 } }
+    } }
+    object([("closed", jn(closed))])
+}

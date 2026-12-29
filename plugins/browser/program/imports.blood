@@ -1,0 +1,235 @@
+/// What an import takes from one profile of another browser: bookmarks, history, extensions and
+/// spaces. Everything is read before anything is saved, so a file that can't be read changes nothing.
+namespace program
+
+/// The person's alone: no agent and no plug-in reads another browser's profile through here.
+fn person_only(asked: Asked, what: str) fails { intra.Refusal } {
+    if !asked.person { fail refuse(-32003, "${asked.route}: only the person may $what") }
+}
+
+fn unread(asked: Asked, why: str) -> intra.Refusal { intra.bad_input("${asked.route}: $why") }
+
+fn import_profile(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    person_only(asked, "import from another browser")?
+    let source = named_source(asked)?
+    let folders = source_bookmarks(source.dir) catch { wrong => fail unread(asked, wrong.why) }
+    let history = source_history(source.dir) catch { wrong => fail unread(asked, wrong.why) }
+    let extensions = source_extensions(source.dir) catch { wrong => fail unread(asked, wrong.why) }
+    let spaces = source_spaces(source.id, source.dir) catch { wrong => fail unread(asked, wrong.why) }
+    let dir = data_dir() catch { why => fail named(asked.route, why) }
+    // The history first: a browser that can't take it leaves everything as it was.
+    let into = if history.is_empty() { "" } else { WORK }
+    let past = if history.is_empty() { Put { added: 0, known: 0, refused: 0 } } else { try { put_visits(history, into)? } catch { why => fail named(asked.route, why) } }
+    let (counts, queued) = kept.files.with_mutex { mut _held => save_import(asked, dir, folders, extensions, spaces)? }
+    let (imported, skipped) = land_import(kept, dir, queued)
+    let _ = kept.jobs.send(.BringIcons { source: source.id.clone(), profile: source.profile.clone() })
+    let out = object([("source", js(source.id)), ("profile", js(source.profile)), ("imported", jn(imported)), ("skipped", jn(skipped)), ("historyImported", jn(past.added)), ("historySkipped", jn(past.known + past.refused))])
+    let names = ["extensionsImported", "extensionsSkipped", "spacesImported", "spacesSkipped", "pinsImported", "pinsSkipped"]
+    for i in 0..names.len() { out = with(out, names[i], jn(counts[i])) }
+    out
+}
+
+fn save_import(asked: Asked, dir: str, folders: Vec<Folder>, extensions: Vec<std.json.Value>, spaces: Vec<std.json.Value>) -> (Vec<i64>, Vec<Folder>) needs { Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let route = asked.route
+    let extensions_file = std.path.join(dir, "extensions.json")
+    let spaces_file = std.path.join(dir, "spaces.json")
+    let held_extensions = items_at(read_doc(extensions_file, route)? ?? nothing(), "extensions")
+    let held_spaces = items_at(read_doc(spaces_file, route)? ?? nothing(), "spaces")
+    let counts: Vec<i64> = []
+
+    let before = held_extensions.len()
+    for one in extensions {
+        let id = text_at(one, "storeId")
+        if held_extensions.find_index({ held => text_at(held, "storeId") == id }).is_none() { held_extensions.push(one.clone()) }
+    }
+    counts.push((held_extensions.len() - before).to_i64())
+    counts.push(extensions.len().to_i64() - counts[0])
+    if !extensions.is_empty() { write_doc(extensions_file, object([("extensions", list_of(held_extensions))]), "$extensions_file.tmp", route)? }
+
+    let new = merge_spaces(mut held_spaces, spaces)
+    for count in new { counts.push(count) }
+    if !spaces.is_empty() { write_doc(spaces_file, object([("spaces", list_of(held_spaces))]), "$spaces_file.tmp", route)? }
+
+    let queued = queue_up(dir, folders) catch { why => fail refuse(-32004, "$route: queueing bookmarks: ${why.message}") }
+    (counts, queued)
+}
+
+/// A small import is in the browser before the answer; a large one lands after it.
+fn land_import(kept: Kept, dir: str, queued: Vec<Folder>) -> (i64, i64) needs { intra.Hub, Place, std.sys.Fs } {
+    let total = bookmark_count(queued)
+    if total > LAND_INLINE_MAX {
+        let count = land(queued, true)
+        if total <= DRAIN_MAX { let _ = kept.jobs.send(.LandQueue) }
+        return if count.why.is_some() { (total.to_i64(), 0) } else { (count.imported, count.skipped) }
+    }
+    kept.landing.with_mutex { mut _held => {
+        let done = land(queued, false)
+        // Still queued whole, so what is not in the browser yet lands on its next call.
+        if done.why.is_some() { return (std.num.max<i64>(total.to_i64() - done.skipped, 0), done.skipped) }
+        let _ = try write_queue(dir, [])
+        (done.imported, done.skipped)
+    } }
+}
+
+// --- bookmarks -------------------------------------------------------------------------------------------
+
+/// The bar, the other bookmarks and the mobile ones; folders inside them side by side. No file is no
+/// bookmarks, an empty one is not.
+fn source_bookmarks(dir: str) -> Vec<Folder> needs { std.sys.Fs } fails { Unreadable } {
+    let out: Vec<Folder> = []
+    let file = std.path.join(dir, "Bookmarks")
+    if !is_there(file) { return out }
+    let unreadable = Unreadable { why: "that profile's bookmarks file could not be read" }
+    let bytes = std.sys.Fs.read(file) catch { _ => fail unreadable }
+    if std.text.from_utf8_lossy(bytes.view_of()).trim().is_empty() { fail Unreadable { why: "that profile's bookmarks file is empty" } }
+    let doc = std.json.Value.parse_bytes(bytes) catch { _ => fail unreadable }
+    let roots: Vec<(str, str)> = [("bookmark_bar", "Bookmarks"), ("other", "Other bookmarks"), ("synced", "Mobile bookmarks")]
+    if at(doc, "roots") is .Some(all) {
+        for (key, title) in roots { if at(all, key) is .Some(root) { add_bookmarks(root, title, slug(title), mut out) } }
+    }
+    out
+}
+
+fn add_bookmarks(node: std.json.Value, title: str, id: str, mut out: Vec<Folder>) {
+    for child in items_at(node, "children") {
+        if text_at(child, "type") == "folder" {
+            let name = or_else(text_at(child, "name"), title)
+            add_bookmarks(child, name, slug("$id-$name"), mut out)
+            continue
+        }
+        let url = text_at(child, "url")
+        if url.is_empty() { continue }
+        if out.find_index({ folder => folder.id == id }).is_none() { out.push(Folder { id: id.clone(), title: title.clone(), items: [] }) }
+        let i = out.find_index { folder => folder.id == id } ?? 0
+        out[i].items.push(Bookmark { id: "", title: text_at(child, "name"), url })
+    }
+}
+
+/// Lowercase letters and digits, a hyphen for each run of anything else.
+fn slug(text: str) -> str {
+    let out = ""
+    let low = text.lower()
+    for i in 0..low.len() {
+        let byte = low.byte(i)
+        if std.text.is_ascii_alnum(byte) { std.text.push_byte(mut out, byte) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    or_else(out, "bookmarks")
+}
+
+// --- history -----------------------------------------------------------------------------------------------
+
+/// Chromium counts microseconds from 1601; Intra milliseconds from 1970, 0 for none.
+const CHROMIUM_EPOCH_MS: i64 = 11_644_473_600_000
+
+fn unix_ms(chromium: i64) -> i64 { std.num.max<i64>(chromium / 1000 - CHROMIUM_EPOCH_MS, 0) }
+
+/// A database and what its log holds beside it.
+fn source_table(file: str, table: str, wanted: Vec<str>) -> TableRows needs { std.sys.Fs } fails { Unreadable } {
+    if !is_file(file) { fail damaged() }
+    let data = std.sys.Fs.read_regular_bounded(real_path(file), MAX_SOURCE_BYTES) catch { _ => fail damaged() }
+    let wal = std.sys.Fs.read_regular_bounded("$file-wal", MAX_SOURCE_BYTES) catch { _ => std.bytes.Bytes.new() }
+    read_table(move data, move wal, table, wanted)?
+}
+
+/// The pages visited there, as Chromium's own importer takes them: none that only redirected or was
+/// never shown.
+fn source_history(dir: str) -> Vec<Visit> needs { std.sys.Fs } fails { Unreadable } {
+    let file = std.path.join(dir, "History")
+    if !is_there(file) { return [] }
+    let unreadable = Unreadable { why: "that profile's history could not be read" }
+    let table = source_table(file, "urls", ["url", "title", "visit_count", "last_visit_time", "hidden"]) catch { _ => fail unreadable }
+    if table.has.slice(0, 4).contains(false) { fail unreadable }
+    let out: Vec<Visit> = []
+    for row in table.rows {
+        let url = cell_text(row[0])
+        let visited_at_ms = unix_ms(cell_int(row[3]))
+        if url.is_empty() || visited_at_ms == 0 || cell_int(row[4]) != 0 { continue }
+        out.push(Visit { title: or_else(cell_text(row[1]), url), url, visited_at_ms, visits: cell_int(row[2]) })
+    }
+    out
+}
+
+// --- extensions ----------------------------------------------------------------------------------------------
+
+const MAX_MANIFEST_BYTES: u64 = 4_194_304
+
+/// The extensions the person's imports found, by name. Nothing is installed.
+fn imported_extensions(asked: Asked) -> std.json.Value needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    person_only(asked, "list the imported extensions")?
+    let dir = data_dir() catch { why => fail named(asked.route, why) }
+    let doc = read_doc(std.path.join(dir, "extensions.json"), asked.route)? ?? nothing()
+    object([("extensions", list_of(items_at(doc, "extensions").map { one => picked(one, ["storeId", "name", "version"]) }))])
+}
+
+fn small_doc(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, MAX_MANIFEST_BYTES) else { return .None }
+    (try std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of()))).ok()
+}
+
+fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] { if is_folder(std.path.join(dir, entry.name)) { out.push(entry.name.clone()) } }
+    out
+}
+
+/// The newest version of every extension; one with no manifest to read is passed over.
+fn source_extensions(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Unreadable } {
+    let root = std.path.join(dir, "Extensions")
+    let out: Vec<std.json.Value> = []
+    if !is_there(root) { return out }
+    if (try std.sys.Fs.list(root)).is_err() { fail Unreadable { why: "that profile's extensions could not be read" } }
+    for id in folders_in(root) {
+        if id.starts_with(".") { continue }
+        let versions = folders_in(std.path.join(root, id))
+        versions.sort_by { a, b => version_order(b, a) }
+        for version in versions {
+            let home = std.path.join(root, "$id/$version")
+            if small_doc(std.path.join(home, "manifest.json")) is .Some(manifest) {
+                out.push(object([("storeId", js(id)), ("name", js(or_else(extension_name(home, manifest), id))), ("version", js(text_at(manifest, "version")))]))
+                break
+            }
+        }
+    }
+    out
+}
+
+/// "1.10" after "1.9"; what is no number goes by its letters.
+fn version_order(a: str, b: str) -> std.Ordering {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..std.num.min<u64>(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        let left = (try std.text.parse_i64(x[i])).ok()
+        let right = (try std.text.parse_i64(y[i])).ok()
+        if left is .Some(m) && right is .Some(n) {
+            if m == n { continue }
+            return if m < n { .Less } else { .Greater }
+        }
+        return std.text.cmp(x[i], y[i])
+    }
+    if x.len() == y.len() { .Equal } else if x.len() < y.len() { .Less } else { .Greater }
+}
+
+/// The name a person sees. A manifest may only name a message, which its languages hold.
+fn extension_name(home: str, manifest: std.json.Value) -> str needs { std.sys.Fs } {
+    let name = text_at(manifest, "name").trim()
+    if !name.starts_with("__MSG_") || !name.ends_with("__") || name.len() < 8 { return name }
+    let key = name[6..name.len() - 2].clone()
+    let languages: Vec<str> = []
+    for one in [text_at(manifest, "default_locale"), "en_US", "en_GB", "en"] {
+        // One folder's name, never a way out of it.
+        if !one.is_empty() && one != "." && one != ".." && !one.contains("/") && !one.contains("\\") { languages.push(one.clone()) }
+    }
+    let folder = std.path.join(home, "_locales")
+    languages.append_cloned(folders_in(folder))
+    for language in languages {
+        if small_doc(std.path.join(folder, "$language/messages.json")) is .Some(doc) {
+            if at(doc, key) is .Some(message) {
+                let said = text_at(message, "message").trim()
+                if !said.is_empty() { return said }
+            }
+        }
+    }
+    ""
+}

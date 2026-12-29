@@ -1,0 +1,953 @@
+#!/usr/bin/env zsh
+# ./dev - the one builder entry point. Builders use only ./dev; do not hand-roll launchers,
+# builds, or port/profile choices (a hand-made launcher hung a builder for 10+
+# minutes, 2026-12-11). Every app launch ./dev starts goes through
+# scripts/dev-launch.py: a hard timeout (each step has its own), a trap that kills the whole spawned process group on exit/timeout/
+# signal, an ephemeral :0 hub port env, and a mktemp profile (HOME) per launch. A supervised
+# run is tied to the shell that started ./dev: started in the background (`./dev serve &`) it
+# dies with that shell, so a builder's turn never ends with a hub still running. Quiet is the only mode: the
+# supervisor watches every run, and a process it started that becomes frontmost, shows a
+# window a person could see, gets a Dock icon or calls the keychain CLI, or a system dialog
+# appearing during the run, kills the group with rc 86 (proof: scripts/dev-quiet-test.sh).
+# Every Chromium launch takes its flags from `dev-launch.py chromium-flags` (mock keychain,
+# no first run, no prompts, notifications or crash reporter, muted). A preflight
+# under 1s fails loudly (mach bootstrap denied, no window server, port bind failure) instead
+# of hanging.
+#
+#   ./dev new <id>             a new plug-in in plugins/<id> from scripts/plugin-template: one agent
+#                              tool in routes.json served by a Blood program (plugins/README.md).
+#   ./dev test <screen|story.json|plug-in>...
+#                              the stories of a screen (browser, code, viewer, kit) or the story files
+#                              named, played on the Blood screens (scripts/blood.sh stories ui,
+#                              ui/stories/README.md), and the tests of a named plug-in's Blood program.
+#                              Fails on a story that passed before and does not now, or looks different.
+#                              --picture <folder>: each story's last frame, the kept one beside it.
+#   ./dev ui <name> [--light]  opens a sheet of the kit's pieces (ui/gallery: button, menu, ...), a story by its file or a word of it
+#                              (code/97-chat-done, code/sidebar, browser), or Settings (settings/Providers), in a window and draws it
+#                              again at every save, with what is open, typed and scrolled kept. A mistake is told
+#                              here and the last good one stays.
+#                              --picture <file.png>: no window, but <file>-dark.png and <file>-light.png written
+#                              after every save; with --once, once.
+#   ./dev qa up|see|click|hover|type|key|drag|scroll|wait|log|down ...
+#                              this checkout's real app, off screen, used like a person: it stays
+#                              up between commands, takes every edit in by itself, and each action
+#                              prints what changed on screen (./dev qa help; scripts/qa.py).
+#   ./dev setup                a new worktree's one-time setup (deps, Blood); the host runs it.
+#   ./dev check
+#                              only what the diff touches (working tree, else vs main):
+#                              the guards, lint, types, Blood programs and hub tests it reaches.
+#                              No Rust is built or tested. Stories run with
+#                              ./dev test.
+#                              ./dev check --full runs all of those, whatever changed.
+#                              Fail-fast: cheapest steps first, stops at the first failure.
+#                              This is the builder's proof. Every suite runs on this Mac,
+#                              all at once.
+#   ./dev deploy               brings HEAD to the installed app (scripts/deploy.sh): the hub and the plug-ins'
+#                              programs go live alone; a change in the window or the browser stages a whole
+#                              app, which goes in when Intra quits.
+#   ./dev app                    builds THIS checkout's Intra.app privately in the folder
+#                              scripts/branch-app-dir.sh names (scripts/
+#                              build-branch-app.sh), so ./dev qa proves the branch in
+#                              the real app without touching the shared ship trees.
+#                              It clones the browser build and drops in this branch's
+#                              bundle and window (librune_window.dylib), never a
+#                              Chromium compile or link. The source is printed; a
+#                              no-change re-run rebuilds nothing.
+#   ./dev serve [--app APP] [--seed-from ROOT] [--check] [-- CMD...]
+#                              an isolated hub (and the engines it runs) on a free port with a
+#                              throwaway root/HOME, mock providers only (scripts/dev-serve.sh);
+#                              --seed-from copies a root in first (never the owner's homes).
+#                              With -- CMD it runs CMD against it (INTRA_HUB_URL/TOKEN/ROOT/BIN:
+#                              BIN is the intra CLI `./dev serve` prints — in a dev tree `intra`
+#                              is not on PATH)
+#                              and stops; otherwise it serves in the foreground until Ctrl-C
+#                              or DEV_SERVE_TIMEOUT (default 1800s). Torn down by PID on exit.
+set -u
+setopt no_bg_nice
+
+# The running app an agent uses like a person: answered at once, before anything a build needs.
+[[ ${1:-} == qa ]] && exec python3 -IS -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); import qa; sys.exit(qa.run(sys.argv[1:]))' "${0:A:h}/scripts" "${@:2}"
+
+# A person or an agent waits for each save, so this goes before what runs in the background, as a deploy does.
+[[ ${1:-} == ui ]] && { export INTRA_BG=off; exec "${0:A:h}/scripts/blood.sh" live "${0:A:h}/ui" "${@:2}"; }
+
+# The Blood program behind `./dev test` and the pass cache of `./dev check` (scripts/dev/program), built when
+# its sources are newer. It answers at once, before anything a build needs.
+dev_program="${0:A:h}/scripts/dev/dev-program"
+if [[ ${1:-} == (test|check) ]]; then () {
+  local -a newer=( "${dev_program:h}"/program(/N) "${dev_program:h}"/program/*.blood(N) )
+  newer=( ${^newer}(N.e['[[ $REPLY -nt $dev_program ]]']) ${^newer}(N/e['[[ $REPLY -nt $dev_program ]]']) )
+  [[ -x $dev_program ]] && (( ! ${#newer} )) || "${dev_program:h:h}/blood.sh" build "${dev_program:h}"
+} || exit 1; fi
+[[ ${1:-} == test ]] && exec "$dev_program" "${0:A:h}" "$@"
+
+# A ./dev run leads its own process group (run without a terminal, as agents do): a child that
+# orphans itself at once is still in the group, so the run's guard (below) still stops it.
+if [[ ${DEV_RUN_LEADER:-} != $$ && ! -t 0 ]]; then
+  export DEV_RUN_LEADER=$$
+  exec python3 -c 'import os, sys
+try:
+    os.setpgid(0, 0)
+except OSError:
+    pass
+os.execv("/bin/zsh", ["zsh"] + sys.argv[1:])' "$0" "$@"
+fi
+
+# Agents' work runs below the person's apps, decided here once (scripts/bg.sh: nice 19, throttled
+# disk; never taskpolicy -b, which starves a build on a busy Mac): every compile, story, check and
+# test app ./dev starts inherits it. The one a person waits on, deploy, keeps normal priority.
+case ${1:-} in
+  deploy) export INTRA_BG=off ;;
+  *) [[ -z ${INTRA_BG-} ]] && exec "${0:A:h}/scripts/bg.sh" "$0" "$@" ;;
+esac
+
+repo=${0:A:h}
+# Every run has a folder under the runs root (/Volumes/IntraWork/runs, scripts/run-guard.py). The
+# run's TMPDIR is that folder's tmp/, so every mktemp below it, a Chromium's, a hub's, a helper's,
+# goes with the run: at its end when it passed, a day later when it failed or was killed, so that
+# what it left can be looked at (scripts/reap.sh). Output meant to be read after the run (a drive's
+# shots, an opened app's log) goes to <runs>/keep (INTRA_RUN_KEEP).
+run_guard="$repo/scripts/run-guard.py"
+if [[ -z ${INTRA_RUN_ROOT:-} ]]; then
+  if [[ -d /Volumes/IntraWork ]]; then INTRA_RUN_ROOT=/Volumes/IntraWork/runs
+  else INTRA_RUN_ROOT="$(getconf DARWIN_USER_TEMP_DIR)intra-runs"; fi
+fi
+export INTRA_RUN_ROOT INTRA_RUN_KEEP="$INTRA_RUN_ROOT/keep"
+if [[ ${1:-} == (check|app|serve|setup|new) ]]; then
+  INTRA_RUN_DIR=$(python3 "$run_guard" start $$ "$1" $PPID) || INTRA_RUN_DIR=""
+  if [[ -d $INTRA_RUN_DIR/tmp ]]; then
+    export INTRA_RUN_DIR TMPDIR="$INTRA_RUN_DIR/tmp"
+    mkdir -p "$INTRA_RUN_KEEP"
+  else
+    print -u2 "dev: the run guard did not start (scripts/run-guard.py); refusing to run unguarded"
+    exit 1
+  fi
+fi
+supervisor="$repo/scripts/dev-launch.py"
+# The supervisor is our own Python: run it under the interpreter that runs dev, never a
+# step's own PATH.
+supervisor_py=$(command -v python3 || print python3)
+# Every step ./dev runs (builds, a served hub) carries the quiet environment: no git credential
+# helper (Homebrew's system gitconfig names osxkeychain, which asks a keychain that a throwaway
+# HOME lacks), no provider CLIs, no keychain.
+source "$repo/scripts/quiet-env.sh"
+
+profile=""
+dev_owner=$PPID
+# `&` in a non-interactive shell (and nohup) start this with SIGINT/SIGHUP ignored: such a run is
+# not the builder's foreground, so say what happens to it (the supervisor reaps it with its shell).
+if [[ ${1:-} == (serve|app) ]] && python3 -c 'import signal,sys;sys.exit(0 if signal.SIG_IGN in (signal.getsignal(signal.SIGINT),signal.getsignal(signal.SIGHUP)) else 1)' 2>/dev/null; then
+  print -u2 "dev: $1 was started in the background: it is killed when its shell (pid $dev_owner) exits, and its result is only in this output. Run it in the foreground."
+fi
+tmpdir=""
+sup_pid=""
+typeset -A step_pid=() step_t0=()
+CHILD_ENV=()
+ops=$HOME/Development/intra/ops
+# ./dev app records its PID in the slice folder, so a run that outlives the
+# builder that started it is stopped by that PID (ops reap-orphans.sh), never by name.
+slice_bg=$HOME/Development/intra/ops/ops/bin/slice-bg.sh
+bg_dir=""
+record_run() {
+  local p=${repo:h}
+  [[ -x $slice_bg && ${p:h:t} == work && ${p:t} == intra-* ]] || return 0
+  "$slice_bg" record "$p" $$ "$1" && bg_dir=$p
+}
+budget=$HOME/Development/intra/ops/ops/bin/disk-budget.sh
+
+# The disk budget's volume and bar, read the same way disk-budget.sh reads them.
+disk_free_gb() {
+  [[ -n ${INTRA_DISK_FREE_GB:-} ]] && { print -r -- "$INTRA_DISK_FREE_GB"; return 0; }
+  df -g "${INTRA_WORK:-$HOME/Development/intra/work}" 2>/dev/null | awk 'NR==2{print $4}'
+}
+
+# Merged worktrees, app caches and old runs are reaped in the background
+# (scripts/reap.sh renames to trash, then rm -rf in the background; no locks, a concurrent
+# reap just loses the rename). Fire-and-forget: the caller never waits on it.
+# One reap serves every lane for a few minutes: each ./dev command of every lane used to start
+# its own (~28 s of lsof, git and du each; ten ran at once on 2026-12-12 while the disk stayed
+# under budget). The stamp is a result, not a lock: a reap started in the last 5 minutes means
+# a new one would find the same, so none starts and nothing waits.
+reap_stamp=${INTRA_WORK:-$HOME/Development/intra/work}/.reap-started
+reap_recent() { local -a r=( $reap_stamp(Nmm-5) ); (( ${#r} )); }
+reap_stale() {
+  [[ -f $reap_stamp ]] || return 0
+  local m=$(stat -f %m "$reap_stamp" 2>/dev/null || echo 0)
+  (( $(date +%s) - m > 600 ))
+}
+# Detached from the run (scripts/run-guard.py detach): it outlives ./dev on purpose. What it took is told in reap.log beside the stamp.
+start_reap() {
+  touch "$reap_stamp" 2>/dev/null
+  python3 "$run_guard" detach -- zsh -c 'log=$1; shift; { print "== $(date "+%F %T")"; perl -e "alarm 600; exec @ARGV" "$@"; } >> "$log" 2>&1; tail -n 5000 "$log" > "$log.new" && mv -f "$log.new" "$log"' reap "${reap_stamp:h}/reap.log" "$repo/scripts/reap.sh"
+}
+
+# Two triggers, one detached reap: the warning bar (40 GB free, above the refusal budget
+# INTRA_DISK_MIN_GB=25, so a lane hears about it before a refused build), and a ten-minute
+# cadence: merged worktrees and old caches only leave when a reap runs, which a healthy
+# disk never triggered (680 orphaned trash folders by 2026-12-21 while the disk looked fine).
+maybe_background_reap() {
+  [[ ${DEV_REAP:-1} != 0 ]] || return 0
+  local reap_script="$repo/scripts/reap.sh" free warn=${INTRA_DISK_WARN_GB:-40}
+  [[ -x $reap_script ]] || return 0
+  reap_recent && return 0
+  free=$(disk_free_gb)
+  if [[ $free == <-> ]] && (( free < warn )); then
+    print -u2 "dev: low disk: ${free} GB free on the work volume (warning under ${warn} GB)"
+    print -u2 "dev: reaping merged worktrees, app caches and old runs in the background"
+    start_reap
+    return 0
+  fi
+  reap_stale || return 0
+  start_reap
+}
+
+# A deploy follows a merge, which is exactly when a landed branch's worktree stops being needed:
+# one reap at the end (the stamp keeps it to one with the low-disk path above and other lanes).
+reap_after_deploy() {
+  [[ ${DEV_REAP:-1} != 0 && -x $repo/scripts/reap.sh ]] || return 0
+  reap_recent && return 0
+  print "deploy: reaping merged worktrees, app caches and old runs in the background"
+  start_reap
+}
+
+# The disk-budget refusal, with a reap in front of it: under budget, a reap runs to its end in
+# the foreground (its renames free the space; a 1 s free-space poll used to burn 30 s on every
+# ./dev app even when nothing was reapable), then the budget is asked again. When a reap
+# already ran in the last 5 minutes (any lane's), it is not repeated: the budget is asked again
+# at once. A refusal therefore happens only after a reap could not free enough.
+ensure_disk() {
+  local what=$1
+  [[ -x $budget ]] || return 0
+  local free min=${INTRA_DISK_MIN_GB:-25}
+  free=$(disk_free_gb)
+  [[ $free != <-> ]] || (( free >= min )) && return 0
+  if [[ ${DEV_REAP:-1} != 0 && -x $repo/scripts/reap.sh ]] && ! reap_recent; then
+    print -u2 "dev: disk under budget for $what; reaping merged worktrees and branch apps (budget 120s)"
+    touch "$reap_stamp" 2>/dev/null
+    # Reap's output stays visible: it ends with every cache's size beside free space, so
+    # the lane sees what the reap freed and what is still held (and kept, and why).
+    perl -e 'alarm 120; exec @ARGV' "$repo/scripts/reap.sh"
+  elif [[ -x $repo/scripts/reap.sh ]]; then
+    # A reap ran moments ago (any lane's): no second one, but the sizes still print beside
+    # the free-space figure the refusal below is about to quote.
+    perl -e 'alarm 30; exec @ARGV' "$repo/scripts/reap.sh" --sizes
+  fi
+  "$budget" "$what"
+}
+
+# Parallel workers inside one suite. Nothing queues: every run starts at once;
+# make the slow step cheaper instead.
+# Set by ./dev check --full only: run everything instead of what the diff touches.
+check_full=0
+cleanup_on_exit() {
+  local rc=$?
+  (( ${#step_pid} )) && stop_steps
+  if [[ -n $sup_pid ]] && kill -0 "$sup_pid" 2>/dev/null; then
+    kill "$sup_pid" 2>/dev/null || true
+  fi
+  if [[ -n $profile && $profile == */dev-profile.* && -d $profile ]]; then
+    rm -rf "$profile"
+  fi
+  if [[ -n $tmpdir && -d $tmpdir ]]; then
+    rm -rf "$tmpdir"
+  fi
+  if [[ -n $bg_dir ]]; then
+    "$slice_bg" drop "$bg_dir" $$ 2>/dev/null || true
+  fi
+  if (( rc == 0 && ZSH_SUBSHELL == 0 )) && [[ -n ${INTRA_RUN_DIR:-} && ${INTRA_RUN_DIR:h} == $INTRA_RUN_ROOT ]]; then
+    rm -rf "$INTRA_RUN_DIR"
+  fi
+}
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+die() {
+  print -u2 "dev: $*"
+  exit 1
+}
+
+usage() {
+  print -u2 "usage: ./dev ui <screen|story|sheet> | ./dev qa <up|see|click|...> | ./dev test <screen|story.json|plug-in> | ./dev check | ./dev deploy | ./dev new <id>"
+}
+
+now() { date +%s; }
+
+# Runs the supervisor in the background of this script (so the EXIT trap can kill it - and
+# through it, only its own spawned process group - on signal) and waits for it.
+run_sup() {
+  env "${CHILD_ENV[@]}" DEV_OWNER_PID=$dev_owner python3 "$supervisor" "$@" &
+  sup_pid=$!
+  wait "$sup_pid"
+  local rc=$?
+  sup_pid=""
+  return $rc
+}
+
+make_profile() {
+  profile=$(mktemp -d "${TMPDIR:-/tmp}/dev-profile.XXXXXX") || die "mktemp profile failed"
+  mkdir -p "$profile/home" || die "cannot make profile home under $profile"
+  CHILD_ENV=(HOME="$profile/home" XDG_CONFIG_HOME="$profile/home/.config" XDG_DATA_HOME="$profile/home/.local/share" DEV_PROFILE="$profile" DEV_HUB_PORT=0 INTRA_HUB_PORT=0)
+}
+
+# Under 1s, loud: a launch that cannot work must say why now, never hang later.
+preflight() {
+  local gui=$1
+  command -v python3 >/dev/null 2>&1 || die "preflight: no python3 on PATH (the ./dev supervisor needs it)"
+  if (( gui )); then
+    launchctl print "gui/$(id -u)" >/dev/null 2>&1 || die "preflight: mach bootstrap denied - no gui/$(id -u) launchctl domain in this session; a window launch would hang, refusing"
+    python3 - <<'PY' || die "preflight: window server unavailable (see above); refusing to launch into a hang"
+import ctypes, ctypes.util, signal, sys
+signal.alarm(1)
+try:
+    cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+    cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+    if not cg.CGWindowListCopyWindowInfo(1, 0):
+        raise RuntimeError("CGWindowListCopyWindowInfo returned nothing")
+except Exception as e:
+    print(f"dev: preflight: mach/window-server check failed: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+  python3 - <<'PY' || die "preflight: cannot bind an ephemeral :0 port (see above)"
+import signal, socket, sys
+signal.alarm(1)
+try:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.close()
+except OSError as e:
+    print(f"dev: preflight: ephemeral :0 bind failed: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# --- check cache ------------------------------------------------------------------------
+# A unit (unused code, lint, a typecheck, the hub tests) is
+# keyed by the exact content of what it reads, never a time. A recorded pass is reported as
+# `pass (cached)` and the unit does not run; a failure is never recorded. The keys and the shared
+# folder are the Blood program's (scripts/dev/program/passes.blood), as for `./dev test`.
+unit_spec=""
+typeset -A unit_key=() unit_hit=() step_units=()
+typeset -a passed_units=() unproven=()
+
+spec_reset() { unit_spec=""; }
+spec_unit() { unit_spec+="unit $1"$'\n'"reads dev"$'\n'"reads scripts/dev/program"$'\n'; }
+# A file outside the checkout counts by its content.
+spec_uinput() { if [[ $1 == /* ]]; then spec_utoken "$1" "$(shasum -a 256 "$1" 2>/dev/null)"; else unit_spec+="reads $1"$'\n'; fi; }
+spec_utoken() { unit_spec+="with $1 $2"$'\n'; }
+
+# resolve_units: one call for every unit planned in unit_spec; fills unit_key and unit_hit
+# ('hit'/'miss'). A failure leaves every unit a miss (they all run).
+resolve_units() {
+  local out="" line=""
+  local -a f=()
+  unit_key=() unit_hit=()
+  out=$(print -rn -- "$unit_spec" | "$dev_program" "$repo" key) || {
+    print -u2 "dev: check cache: keying failed; every unit runs"
+    return 0
+  }
+  for line in ${(f)out}; do
+    f=( "${(@ps:\t:)line}" )
+    unit_key[${f[1]}]=${f[2]}
+    unit_hit[${f[1]}]=${f[3]}
+  done
+}
+
+unit_cached() { [[ ${unit_hit[$1]:-miss} == hit ]] }
+
+# start_unit <dir> <name> <timeout> <cmd...>: starts a step unless the unit's pass is cached.
+start_unit() {
+  local dir=$1 name=$2 timeout=$3
+  shift 3
+  if unit_cached "$name"; then
+    print "check: $name: pass (cached)"
+    return 0
+  fi
+  start_step "$dir" "$name" "$timeout" "$@"
+  [[ -n ${unit_key[$name]:-} ]] && step_units[$name]="$name=${unit_key[$name]}"
+}
+
+# A pass is recorded only after the whole run passed (tree and survivor checks included), so
+# a unit that passed before a later failure is simply re-run next time.
+record_step() {
+  local spec=""
+  for spec in ${=step_units[$1]:-}; do
+    [[ -n ${spec#*=} ]] && passed_units+=("${spec#*=}" "${spec%%=*}")
+  done
+}
+
+flush_passes() {
+  (( ! ${#passed_units} )) || "$dev_program" "$repo" keep "${passed_units[@]}"
+  passed_units=()
+}
+
+cmd_app() {
+  (( $# == 0 )) || die "app: takes no arguments (run ./dev app; it builds this checkout's branch app)"
+  local script="$repo/scripts/build-branch-app.sh"
+  [[ -x $script ]] || die "app: scripts/build-branch-app.sh missing"
+  local app_dir=$("$repo/scripts/branch-app-dir.sh")
+  local start=$(now)
+  # The named budgets live inside build-branch-app.sh; this is only the backstop.
+  local timeout=${DEV_APP_TIMEOUT:-900}
+  ensure_disk "./dev app (branch-app at $app_dir)" || exit 1
+  record_run app
+  print "dev: app via scripts/build-branch-app.sh -> $app_dir/Intra.app (backstop ${timeout}s, DEV_APP_TIMEOUT to change)"
+  run_sup wait "$timeout" - -- "$script"
+  local rc=$?
+  (( rc == 0 )) || die "app failed rc=$rc after $(( $(now) - start ))s"
+  print "dev: app ready at $app_dir/Intra.app ($(( $(now) - start ))s)"
+}
+
+cmd_serve() {
+  # The engine served is this checkout's (its app rebuilt first), unless --app names one.
+  [[ " $* " == *" --app "* || " $* " == *" --app="* ]] || { ( cmd_app ) || exit 1; }
+  preflight 0
+  make_profile
+  run_sup wait "${DEV_SERVE_TIMEOUT:-1800}" - -- "$repo/scripts/dev-serve.sh" "$@"
+  exit $?
+}
+
+# --- check -----------------------------------------------------------------------------
+
+# git stash is banned here: the stash list is shared across every worktree of this
+# repo, so a lane's stash (or a hook's lint-staged backup) lands in another lane's tree.
+# cmd_check snapshots the count at its start and asserts it did not grow (scripts/stash-guard.mjs
+# holds the config half: `vp staged --no-stash` plus the agent deny lists, and prints the same
+# count with --snapshot). Counting with git directly keeps this under 50 ms.
+check_stash_unchanged() {
+  local before=$1 after
+  [[ -n $before ]] || return 0
+  after=$(git -C "$repo" stash list 2>/dev/null | wc -l | tr -d " ")
+  if (( after > before )); then
+    print -u2 "check: stash: FAIL: git stash list grew during this run ($before -> $after): git stash is banned here (shared across worktrees); commit to your branch instead"
+    exit 1
+  fi
+  print "check: stash: pass (git stash list unchanged at $after)"
+}
+
+# Concurrent steps (./dev check). start_step runs a command under the supervisor in the
+# background with its own log; await_steps drains completion events from a pipe (a blocking
+# read, never a poll) until the named steps are done. The first failure stops every running
+# step (each supervisor kills its own process group) and exits with that step's rc.
+open_steps() {
+  local fifo="$tmpdir/steps.fifo"
+  mkfifo "$fifo" || die "mkfifo $fifo failed"
+  exec 3<>"$fifo"
+}
+
+# A step's log file name from its display name: the path separators flattened, and a long
+# name cut to a prefix plus a hash, so it stays
+# under the file system's name limit.
+step_log_name() {
+  local n=${1//\//-}
+  if (( ${#n} > 96 )); then
+    n="${n[1,64]}-$(print -rn -- "$1" | shasum -a 256 | cut -c1-16)"
+  fi
+  print -r -- "$n"
+}
+
+start_step() {
+  # start_step <dir> <name> <timeout-s> <cmd...>
+  local dir=$1 name=$2 timeout=$3
+  shift 3
+  local log="$tmpdir/$(step_log_name "$name").log"
+  print "check: $name ..."
+  (
+    local p=""
+    trap '[[ -n ${p:-} ]] && kill $p 2>/dev/null; exit 143' TERM
+    env "${CHILD_ENV[@]}" DEV_LAUNCH_CWD=$dir DEV_OWNER_PID=$dev_owner "$supervisor_py" "$supervisor" wait "$timeout" "$log" -- "$@" &
+    p=$!
+    wait $p
+    local rc=$?
+    print -r -- "$rc $name" >&3
+  ) &
+  step_pid[$name]=$!
+  step_t0[$name]=$(now)
+}
+
+stop_steps() {
+  local n
+  for n in "${(@k)step_pid}"; do kill "${step_pid[$n]}" 2>/dev/null; done
+  step_pid=()
+}
+
+await_steps() {
+  local -a want=("$@")
+  local rc name w left left_out
+  while :; do
+    left=0
+    for w in "${want[@]}"; do [[ -n ${step_pid[$w]:-} ]] && left=1; done
+    (( left )) || return 0
+    read -r -u 3 rc name || die "check: the step event pipe closed"
+    [[ -n ${step_pid[$name]:-} ]] || continue
+    unset "step_pid[$name]"
+    if (( rc != 0 )); then
+      print -u2 "check: $name: FAIL rc=$rc ($(( $(now) - step_t0[$name] ))s)"
+      stop_steps
+      grep -A3 -E '^(fail|FAIL|error|panicked)' "$tmpdir/$(step_log_name "$name").log" 2>/dev/null | head -40 >&2
+      print -u2 -- "--- last 30 lines of $name:"
+      tail -30 "$tmpdir/$(step_log_name "$name").log" >&2 2>/dev/null || true
+      exit $rc
+    fi
+    print "check: $name: pass ($(( $(now) - step_t0[$name] ))s)"
+    # A test that could not run here is told every time: such a pass is not kept.
+    left_out=$(grep '^not proven here: ' "$tmpdir/$(step_log_name "$name").log" 2>/dev/null) || continue
+    unproven+=("${(@f)left_out}")
+    unset "step_units[$name]"
+  done
+}
+
+cmd_check() {
+  local check_t0=$(now)
+  # One check per worktree at a time: a second one would rebuild and re-run the same work beside
+  # the first (under load a guard's CPU budget fails, the check is re-run, and the re-runs pile up).
+  # It refuses at once, never waits; the mark names the running ./dev, so a dead one never blocks.
+  local check_mark="$(git -C "$repo" rev-parse --absolute-git-dir 2>/dev/null)/dev-check.pid" other
+  other=$(<"$check_mark") 2>/dev/null
+  if [[ $other == <-> && $other != $$ ]] && ps -o command= -p "$other" 2>/dev/null | grep -q "dev check"; then
+    die "check: one is already running in this worktree (pid $other); wait for its result instead of starting another"
+  fi
+  print -r -- $$ >| "$check_mark" 2>/dev/null
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/dev-check.XXXXXX") || die "mktemp failed"
+  local stash_before=$(git -C "$repo" stash list 2>/dev/null | wc -l | tr -d " ")
+  local -a touched=()
+  # The base the touched files are measured from; test runners that follow imports use it too.
+  local base=HEAD
+  local merge_head=""
+  # The main all lanes merge into, as last fetched. Nobody moves a worktree's local `main`: measured from one a day old, a
+  # change of 7 files counted 6191 as touched (2026-12-24).
+  local main=main
+  git -C "$repo" rev-parse -q --verify refs/remotes/intra/main >/dev/null && main=refs/remotes/intra/main
+  if [[ -z ${DEV_CHECK_BASE:-} ]]; then
+    merge_head=$(git -C "$repo" rev-parse -q --verify MERGE_HEAD 2>/dev/null || true)
+    if [[ -n $merge_head && $(git -C "$repo" branch --show-current 2>/dev/null) != main ]] \
+       && git -C "$repo" merge-base --is-ancestor "$merge_head" "$main" 2>/dev/null; then
+      # Merging main into a branch: diff against MERGE_HEAD (main), not old branch HEAD, so
+      # main's already-proven files never inflate touched and trigger a full-suite run.
+      base=$merge_head
+      print "check: merge of main in progress: diffing against MERGE_HEAD, not old branch HEAD"
+    fi
+  fi
+  touched+=( ${(f)"$(git -C "$repo" diff --name-only "$base" 2>/dev/null)"} )
+  touched+=( ${(f)"$(git -C "$repo" ls-files --others --exclude-standard 2>/dev/null)"} )
+  # Drop the .vite-hooks pool junk a taken checkout may carry; it is never part of a diff.
+  local kept=() f
+  for f in "${touched[@]}"; do
+    [[ -n $f && $f != .vite-hooks/* ]] && kept+=("$f")
+  done
+  touched=("${kept[@]}")
+  # DEV_CHECK_BASE=<rev>: prove everything since that revision (e.g. a merge landed on main).
+  if [[ -n ${DEV_CHECK_BASE:-} ]]; then
+    base=$DEV_CHECK_BASE
+    touched=( ${(f)"$(git -C "$repo" diff --name-only "$base" 2>/dev/null)"} )
+  fi
+  if (( ! ${#touched} )); then
+    base=$(git -C "$repo" merge-base "$main" HEAD 2>/dev/null || print "$main")
+    touched=( ${(f)"$(git -C "$repo" diff --name-only "$base" HEAD 2>/dev/null)"} )
+  fi
+  # On main itself with a clean tree, the change to prove is the last commit (a merge's whole
+  # branch, measured from its first parent).
+  if (( ! ${#touched} )) && git -C "$repo" rev-parse -q --verify HEAD~1 >/dev/null; then
+    base=HEAD~1
+    touched=( ${(f)"$(git -C "$repo" diff --name-only "$base" HEAD 2>/dev/null)"} )
+  fi
+  # The Node guards in one process (scripts/check-guards.mjs); each guard proof below still spawns
+  # its guard when the guard itself is touched.
+  node "$repo/scripts/check-guards.mjs" -- "${touched[@]}" || die "check: guards FAIL (see above; locator: a key locator needs a why; busy: no CPU burners; stash: no git stash anywhere (vp staged --no-stash, agent denies hold); launch: every browser launch carries --use-mock-keychain --password-store=basic; data: his data never goes in the repo; boundary: a plug-in calls only its own routes, the hub's and a declared route set, and reads only its own data (or a reasoned exception in scripts/plugin-boundary.baseline.json); feature-map: point the entry at its story or file the unproven issue; address: ui/screens/browser sends an address only through sendable; brand, iris: a mark or an Iris colour outside its home; kit: a screen says by hand what the kit says once; story-size: write like items once with \$repeat)"
+  (( ${#touched} )) || { print "check: nothing to run (no diff vs HEAD or main)"; check_stash_unchanged "$stash_before"; return 0 }
+  if (( ${touched[(I)scripts/address-guard.mjs]} || ${touched[(I)scripts/address-guard.test.mjs]} )); then
+    node "$repo/scripts/address-guard.test.mjs" || die "check: address-guard proof FAIL (scripts/address-guard.test.mjs)"
+  fi
+  if (( ${touched[(I)scripts/kit-guard.mjs]} || ${touched[(I)scripts/kit-guard.test.mjs]} )); then
+    node "$repo/scripts/kit-guard.test.mjs" || die "check: kit-guard proof FAIL (scripts/kit-guard.test.mjs)"
+  fi
+  if (( ${touched[(I)scripts/busy-guard.mjs]} || ${touched[(I)scripts/busy-guard.test.mjs]} )); then
+    node "$repo/scripts/busy-guard.test.mjs" || die "check: busy-guard proof FAIL (scripts/busy-guard.test.mjs)"
+  fi
+  if (( ${touched[(I)scripts/launch-guard.mjs]} || ${touched[(I)scripts/launch-guard.test.mjs]} )); then
+    node "$repo/scripts/launch-guard.test.mjs" || die "check: launch-guard proof FAIL (scripts/launch-guard.test.mjs)"
+  fi
+  if (( ${touched[(I)scripts/dev-launch.py]} || ${touched[(I)scripts/dev-quiet-test.sh]} || ${touched[(I)scripts/quiet-bin/*]} )); then
+    "$repo/scripts/dev-quiet-test.sh" || die "check: proof that a run is seen by nobody FAIL (scripts/dev-quiet-test.sh)"
+    "$repo/scripts/search-guard-test.sh" || die "check: proof that no search walks the disk FAIL (scripts/search-guard-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/stash-guard.mjs]} || ${touched[(I)scripts/stash-guard.test.mjs]} )); then
+    node "$repo/scripts/stash-guard.test.mjs" || die "check: stash-guard proof FAIL (scripts/stash-guard.test.mjs)"
+  fi
+  if (( ${touched[(I)scripts/data-guard.mjs]} || ${touched[(I)scripts/data-guard.test.mjs]} )); then
+    node "$repo/scripts/data-guard.test.mjs" || die "check: data-guard proof FAIL (scripts/data-guard.test.mjs)"
+  fi
+  if (( ${touched[(I)scripts/story-locator-lint.mjs]} || ${touched[(I)scripts/story-locator-lint.test.mjs]} )); then
+    node "$repo/scripts/story-locator-lint.test.mjs" || die "check: story-locator-lint proof FAIL"
+  fi
+  if (( ${touched[(I)scripts/check-guards.mjs]} )); then
+    node "$repo/scripts/check-guards.mjs" -- "${touched[@]}" >/dev/null || die "check: check-guards proof FAIL (scripts/check-guards.mjs)"
+  fi
+  if (( ${touched[(I)scripts/deploy*.sh]} || ${touched[(I)scripts/app-key.sh]} || ${touched[(I)scripts/chromium-snapshot.sh]} || ${touched[(I)scripts/browser-builds.sh]} )); then
+    "$repo/scripts/deploy-test.sh" || die "check: deploy proof FAIL (scripts/deploy-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/build-app*.sh]} || ${touched[(I)scripts/lib/linked.py]} || ${touched[(I)hub/blood/main/starter.blood]} )); then
+    "$repo/scripts/build-app-test.sh" || die "check: proof that a browser gets a hub it can start FAIL (scripts/build-app-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/(build-branch-app(|-test)|branch-app-dir|app-exe).sh]} || ${touched[(I)scripts/claim.py]} )); then
+    "$repo/scripts/build-branch-app-test.sh" || die "check: proof that a checkout gets its app while others prune the caches FAIL (scripts/build-branch-app-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/blood.sh]} || ${touched[(I)scripts/blood-store-test.sh]} )); then
+    "$repo/scripts/blood-store-test.sh" || die "check: Blood store limit proof FAIL (scripts/blood-store-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/lib/stories-count.awk]} || ${touched[(I)scripts/stories-count-test.sh]} )); then
+    "$repo/scripts/stories-count-test.sh" || die "check: proof of how the stories are counted FAIL (scripts/stories-count-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/blood.sh]} || ${touched[(I)scripts/lib/blood-kept.py]} || ${touched[(I)scripts/blood-kept-test.sh]} )); then
+    "$repo/scripts/blood-kept-test.sh" || die "check: proof that nothing is made twice FAIL (scripts/blood-kept-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/hub-lists(|-test).*]} || ${touched[(I).vite-hooks/pre-push]} )); then
+    "$repo/scripts/hub-lists-test.sh" || die "check: proof that a push breaks no list FAIL (scripts/hub-lists-test.sh)"
+  fi
+  if (( ${touched[(I)NOTICE]} || ${touched[(I)scripts/lib/(licences|linked).py]} || ${touched[(I)scripts/licences-test.sh]} || ${touched[(I)ui/assets/*]} || ${touched[(I)*package.lock]} )); then
+    "$repo/scripts/licences-test.sh" || die "check: licences proof FAIL (scripts/licences-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/lib/limit.py]} || ${touched[(I)scripts/hub-run.py]} || ${touched[(I)scripts/limit-test.sh]} )); then
+    "$repo/scripts/limit-test.sh" || die "check: proof that a stuck test ends soon and a starved one does not FAIL (scripts/limit-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/lib/blood-memory.py]} || ${touched[(I)scripts/blood-memory-test.sh]} )); then
+    "$repo/scripts/blood-memory-test.sh" || die "check: Blood memory proof FAIL (scripts/blood-memory-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/reap-test.sh]} || ${touched[(I)scripts/reap.sh]} || ${touched[(I)scripts/claim.py]} || ${touched[(I)scripts/branch-app-dir.sh]} || ${touched[(I)scripts/browser-builds.sh]} || ${touched[(I)scripts/trash-drain.py]} )); then
+    "$repo/scripts/reap-test.sh" || die "check: reaper proof FAIL (scripts/reap-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/thin-test.sh]} || ${touched[(I)scripts/lib/thin.py]} || ${touched[(I)scripts/claim.py]} )); then
+    "$repo/scripts/thin-test.sh" || die "check: proof of what goes from kept runs FAIL (scripts/thin-test.sh)"
+  fi
+  if (( ${touched[(I)dev]} || ${touched[(I)scripts/run-guard.py]} || ${touched[(I)scripts/run-folder-test.sh]} )); then
+    "$repo/scripts/run-folder-test.sh" || die "check: run folder proof FAIL (scripts/run-folder-test.sh)"
+  fi
+  if (( ${touched[(I)scripts/feature-map-check.mjs]} || ${touched[(I)scripts/feature-map-check.test.mjs]} )); then
+    node "$repo/scripts/feature-map-check.test.mjs" || die "check: feature-map proof FAIL (scripts/feature-map-check.test.mjs)"
+  fi
+  local -A launch_tests=()
+  if (( ${touched[(I)scripts/public-repo(|-test).py]} )); then python3 -I "$repo/scripts/public-repo-test.py" & launch_tests[public-repo]="$!"; fi
+  if (( ${touched[(I)scripts/update-feed(|-test).py]} )); then python3 -I "$repo/scripts/update-feed-test.py" & launch_tests[update-feed]="$!"; fi
+  for f in ${(k)launch_tests}; do wait $launch_tests[$f] || die "check: proof of scripts/$f.py FAIL (scripts/$f-test.py)"; done
+  python3 -I "$repo/scripts/tests-started.py" || die "check: a test that no command starts proves nothing (above)"
+  print "check: guards: pass"
+  print "check: ${#touched} touched file(s)"
+
+  # Syntax: every touched shell script must parse (its own interpreter), Python must compile.
+  local -a syntax_files=()
+  for f in "${touched[@]}"; do
+    [[ -f $repo/$f ]] || continue
+    if [[ $f == *.sh ]]; then syntax_files+=("$f");
+    elif [[ $f == dev ]]; then syntax_files+=("$f");
+    elif [[ $f == *.py ]]; then syntax_files+=("$f"); fi
+  done
+  if (( ${#syntax_files} )); then
+    # Parsing starts no app and cannot hang, so it runs inline, not under the supervisor.
+    local sf interp bad=0 t0=$(now)
+    for sf in "${syntax_files[@]}"; do
+      if [[ $sf == *.py ]]; then
+        python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$repo/$sf" || { print -u2 "check: syntax:$sf: FAIL"; bad=1; }
+      else
+        case $(head -1 "$repo/$sf" 2>/dev/null) in *bash*) interp=bash ;; *zsh*) interp=zsh ;; *) interp=sh ;; esac
+        "$interp" -n "$repo/$sf" || { print -u2 "check: syntax:$sf: FAIL"; bad=1; }
+      fi
+    done
+    (( bad )) && exit 1
+    print "check: syntax: pass (${#syntax_files} file(s), $(( $(now) - t0 ))s)"
+  else
+    print "check: syntax: not needed"
+  fi
+
+  # What this diff reaches, computed once: the unit plan and the steps below both read it.
+  local s="" d="" p="" mod="" gomod="" h="" plugin="" hd=""
+
+  local guards_touched=0
+  for f in "${touched[@]}"; do
+    case $f in
+      scripts/(brand|iris|data)-guard.mjs | scripts/gen-contract.mjs | scripts/plugin-boundary.* | scripts/guards.test.mjs | scripts/html-height.test.mjs | ui/host/mac/webs.m) guards_touched=1 ;;
+    esac
+  done
+
+  # Lint + typecheck: the gate's scopes, on touched files/projects only.
+  local -a lintable=()
+  for f in "${touched[@]}"; do
+    # Generated contract types and the old screens are in no lint scope (vite.config.ts);
+    # naming an ignored file to oxlint is an error ("No files found"), not a pass.
+    [[ $f == (contract/generated|plugins/*/house)/* ]] && continue
+    [[ $f == *.(ts|tsx|js|jsx|mjs|cjs|mts|cts) && -f $repo/$f ]] && lintable+=("$f")
+  done
+  local -a projects=()
+  for f in "${touched[@]}"; do
+    [[ -e $repo/$f ]] || continue
+    [[ $f == *.(ts|tsx|mts|cts) || ${f:t} == (package.json|tsconfig*.json) ]] || continue
+    d=${f:h}
+    while [[ $d != . && ! -f $repo/$d/package.json ]]; do d=${d:h}; done
+    [[ $d != . ]] && grep -q '"typecheck"[[:space:]]*:' "$repo/$d/package.json" && projects+=("$d")
+  done
+  # Projects import each other's types (they read the contract), so one
+  # touched project typechecks them all: 2 s together.
+  local pj
+  if (( ${#projects} )) || [[ -n ${(M)touched:#contract/*} ]]; then
+    projects=()
+    for pj in $(git -C "$repo" ls-files '*/package.json'); do
+      grep -q '"typecheck"[[:space:]]*:' "$repo/$pj" && projects+=("${pj:h}")
+    done
+  fi
+
+  # The hub's black-box tests: a change to the hub runs its own (hub/tests.json), --full all of them. A plug-in's
+  # change alone runs none, but its plugin.json does: the hub refuses a plug-in, and all that need it,
+  # for one unmet need. A route, a contract file, a screen or the shell's fields run the tests that go through all of
+  # them, wherever the change was made: two such tests were red on main because their lanes ran only their own (2026-12-24).
+  local hub_touched=$(( check_full || ${#${(M)touched:#(hub/*|plugins/*/plugin.json)}} ))
+  local hub_run=""
+  if (( check_full )); then hub_run=.
+  else hub_run=$(python3 -I "$repo/scripts/hub-tests.py" "${touched[@]}") || die "check: scripts/hub-tests.py failed"
+  fi
+  local contract_tests=$(( check_full || ${#${(M)touched:#contract/*}} ))
+
+  # A plug-in's routes.json: the contract's own checker.
+  local -a route_sets=()
+  for f in "${touched[@]}"; do
+    [[ $f == plugins/*/routes.json && -f $repo/$f ]] && route_sets+=("$repo/$f")
+  done
+
+  # A fresh `./dev new` must build: when the template changes, one made from it is checked too.
+  local scaffold_touched=$check_full
+  local sdk_touched=$check_full
+  for f in "${touched[@]}"; do [[ $f == plugins/blood-sdk/* || $f == plugins/blood-git/* || $f == scripts/blood.sh ]] && sdk_touched=1; done
+  for f in "${touched[@]}"; do [[ $f == scripts/plugin-template/* || $f == scripts/new-plugin.mjs ]] && scaffold_touched=1; done
+  (( sdk_touched )) && scaffold_touched=1
+  if (( scaffold_touched )); then
+    local scaffold_root="$repo/node_modules/.cache/scaffold"
+    rm -rf "$scaffold_root" && mkdir -p "$scaffold_root" && ln -s "$repo/contract" "$scaffold_root/contract"
+    node "$repo/scripts/new-plugin.mjs" --into "$scaffold_root/plugins" scaffold >/dev/null \
+      || die "check: scaffold: ./dev new failed (scripts/new-plugin.mjs)"
+  fi
+
+  local -a blood_programs=()
+  for hd in "$repo"/plugins/*/program/package.blood(N) "$repo"/plugins/*/blood/workspace.blood(N); do
+    hd=${hd:h}
+    (( sdk_touched || ${touched[(I)${hd#$repo/}/*]} )) && blood_programs+=("${hd:h}")
+  done
+  (( scaffold_touched )) && blood_programs+=("$scaffold_root/plugins/scaffold")
+  if (( check_full || ${touched[(I)plugins/blood-git/*]} )); then
+    "$repo/scripts/blood.sh" test "$repo/plugins/git" git || die "check: plugins/blood-git's tests failed (above)"
+  fi
+  (( sdk_touched || ${#${(M)touched:#scripts/dev/program/*}} )) && blood_programs+=("$repo/scripts/dev")
+  if (( check_full || ${#${(M)touched:#ui/*}} )); then
+    "$repo/scripts/blood.sh" check "$repo/ui" || die "check: the UI failed (above)"
+  fi
+  # Each touched package's own tests. Its stories are played by who changed it (ui/README.md).
+  local -aU ui_packages=()
+  for f in "${(@M)touched:#ui/*}"; do
+    d=${f:h}
+    while [[ $d == ui/* && ! -f $repo/$d/package.blood ]]; do d=${d:h}; done
+    [[ $d == ui/* ]] && print -l "$repo/$d"/**/*_tests.blood(N[1]) | grep -q . && ui_packages+=("${d#ui/}")
+  done
+  (( check_full )) && ui_packages=("")
+  for p in "${ui_packages[@]}"; do
+    "$repo/scripts/blood.sh" test "$repo/ui" ${p:+"$p"} || die "check: the UI's own tests failed: scripts/blood.sh test ui $p (above)"
+  done
+  # Its programs are built by the tests that start them (scripts/hub-tests.sh).
+  if (( sdk_touched || hub_touched )); then
+    "$repo/scripts/blood.sh" check "$repo/hub" && "$repo/scripts/blood.sh" test "$repo/hub" || die "check: the hub failed (above)"
+  fi
+  for hd in "${blood_programs[@]}"; do
+    "$repo/scripts/blood.sh" check "$hd" && "$repo/scripts/blood.sh" test "$hd" && "$repo/scripts/blood.sh" build "$hd" \
+      || die "check: $hd's Blood program failed (above)"
+  done
+
+  # --- plan every unit, then ask the shared cache which ones already passed -------------------
+  # Each unit names exactly what it reads.
+  # Keys are content (scripts/dev/program/passes.blood), never the touched list, so --full still skips
+  # what nothing changed for.
+  spec_reset
+  # Unused code is looked for on every check; the cache skips it when nothing it reads changed.
+  spec_unit unused
+  for s in knip.config.ts package.json pnpm-workspace.yaml pnpm-lock.yaml vite.config.ts scripts contract packages; do
+    [[ -e $repo/$s ]] && spec_uinput $s
+  done
+  if (( guards_touched )); then
+    spec_unit guards-test
+    for s in scripts/guards.test.mjs scripts/html-height.test.mjs ui/host/mac/webs.m scripts/{brand,iris,data}-guard.mjs scripts/plugin-boundary.mjs scripts/plugin-boundary.baseline.json \
+             scripts/gen-contract.mjs contract plugins ui; do
+      spec_uinput $s
+    done
+  fi
+  if (( ${#lintable} )); then
+    spec_unit lint
+    for s in "${lintable[@]}"; do spec_uinput $s; done
+    for s in package.json pnpm-lock.yaml tsconfig.base.json vite.config.ts; do
+      [[ -e $repo/$s ]] && spec_uinput $s
+    done
+  fi
+  for p in "${projects[@]}"; do
+    spec_unit "typecheck:$p"
+    spec_uinput "$p"
+    for s in tsconfig.base.json package.json pnpm-lock.yaml contract scripts/test-engine.ts; do
+      [[ -e $repo/$s ]] && spec_uinput $s
+    done
+  done
+  # Every scripts/*.test.ts, by its name: two of them once had nothing that started them.
+  spec_unit scripts-tests
+  for s in scripts package.json pnpm-lock.yaml vite.config.ts; do spec_uinput $s; done
+  if (( contract_tests )); then
+    spec_unit contract-tests
+    for s in contract package.json pnpm-lock.yaml vite.config.ts; do spec_uinput $s; done
+  fi
+  # The tests that go through every route and screen and only read files: always, in a second.
+  spec_unit hub-lists
+  for s in hub/lists hub/go.mod contract plugins ui scripts/hub-lists.py; do spec_uinput $s; done
+  spec_unit ui-native
+  for s in ui/blood-ui ui/host scripts/ui-native-tests.sh; do spec_uinput $s; done
+  if [[ -n $hub_run ]]; then
+    spec_unit hub-tests
+    spec_utoken run "$hub_run"
+    (( check_full )) && spec_utoken full 1
+    for s in hub contract plugins scripts/test-engine.sh scripts/hub-tests.sh scripts/hub-run.py scripts/blood.sh scripts/lib; do
+      [[ -e $repo/$s ]] && spec_uinput $s
+    done
+  fi
+  # The walks of the real app: all with --full, else those that were changed themselves.
+  local -a walks=()
+  for f in "${touched[@]}"; do [[ $f == ui/host/try/*.py && -f $repo/$f ]] && grep -q "TRY=${f:t}" "$repo/$f" && walks+=("${f:t:r}"); done
+  (( check_full )) && walks=()
+  if (( check_full || $#walks )); then
+    spec_unit ui-walks
+    spec_utoken walks "${walks[*]:-all}"
+    for s in ui hub plugins contract scripts; do spec_uinput $s; done
+  fi
+  if (( ${#route_sets} )); then
+    spec_unit routes
+    for s in "${route_sets[@]}"; do spec_uinput "${s#$repo/}"; done
+    for s in contract/src contract/generated contract/routes; do spec_uinput $s; done
+  fi
+  resolve_units
+
+  # Every step below starts as soon as what it needs exists, not after the step printed above
+  # it (2026-12-12: lanes spent 47% of their time on scripts; check ran a 6-minute
+  # serial chain for a one-line kit change). Steps with no inputs start at once. Completion arrives as an event on a pipe (no polling), and the
+  # first failure stops every running step and prints its log: cheap steps still fail first,
+  # because they finish first.
+  open_steps
+
+  start_unit "$repo" unused 120 "$repo/node_modules/.bin/knip" --no-gitignore --no-progress --no-config-hints --include files,dependencies,catalog,exports,types,nsExports,nsTypes
+  if (( guards_touched )); then
+    start_unit "$repo" guards-test 300 sh -c 'node "$1/guards.test.mjs" && node "$1/html-height.test.mjs"' sh "$repo/scripts"
+    # The guards test writes a broken contract/generated/browser/catalogue.json to prove the
+    # generator repairs it; every later step may read contract/generated, so it finishes
+    # before anything else starts or a hub test reads the broken file on a healthy tree.
+    await_steps guards-test || exit 1
+  else
+    print "check: guards-test: not needed (no guard file touched)"
+  fi
+
+  if (( ${#lintable} )); then
+    start_unit "$repo" lint 300 vp lint "${lintable[@]}"
+  else
+    print "check: lint: not needed (no touched source files)"
+  fi
+
+  if (( ${#projects} )); then
+    for p in "${projects[@]}"; do
+      start_unit "$repo/$p" "typecheck:$p" 600 vp run typecheck
+    done
+  else
+    print "check: typecheck: not needed (no touched file a typecheck reads)"
+  fi
+
+  start_unit "$repo" scripts-tests 120 vp test run "$repo"/scripts/*.test.ts
+  if (( contract_tests )); then
+    start_unit "$repo" contract-tests 300 vp test run contract/test/contract.test.ts
+  else
+    print "check: contract-tests: not needed (contract/ untouched)"
+  fi
+
+  start_unit "$repo" hub-lists 120 "$repo/scripts/hub-lists.py"
+  start_unit "$repo" ui-native 300 "$repo/scripts/ui-native-tests.sh"
+  if [[ -n $hub_run ]]; then
+    start_unit "$repo" hub-tests 1800 "$repo/scripts/hub-tests.sh" "$hub_run"
+  else
+    print "check: hub-tests: not needed (hub/tests.json names none for this change)"
+  fi
+
+
+  if (( check_full || $#walks )); then
+    start_unit "$repo" ui-walks 3600 "$repo/scripts/ui-walks.sh" "${walks[@]}"
+  else
+    print "check: ui-walks: not needed (no walk of the app touched)"
+  fi
+  if (( ${#route_sets} )); then
+    start_unit "$repo" routes 60 node "$repo/contract/src/bin.ts" check "${route_sets[@]}"
+  else
+    print "check: routes: not needed (no plug-in routes.json touched)"
+  fi
+
+  await_steps "${(@k)step_pid}"
+  # A check run ends everything it started: a step that leaves a process behind (an orphaned
+  # hub, engine or app) fails the check; the leftovers are named and stopped.
+  if ! python3 "$run_guard" survivors "$INTRA_RUN_DIR" $$; then
+    print -u2 "check: leaks: FAIL (a step left the processes above running; they are stopped now)"
+    exit 1
+  fi
+  # Every started step passed: record their units for the next lane (a failure never is).
+  local sn=""
+  for sn in "${(@k)step_units}"; do record_step "$sn"; done
+  flush_passes
+  check_stash_unchanged "$stash_before"
+  (( ! ${#unproven} )) || print -l -- "check: SKIPPED, ${(@)^unproven}"
+  print "check: pass (${#touched} touched file(s), $(( $(now) - check_t0 ))s)"
+}
+
+# A fresh worktree has no node_modules, and a pull can change the lockfile: every command
+# installs first when the lockfile or workspace changed since the last install (~14s in a new
+# worktree from the warm store, a stamp check otherwise), so no builder hand-runs `vp i`.
+ensure_deps() {
+  local key stamp="$repo/node_modules/.intra-deps-key"
+  key=$(cat "$repo/pnpm-lock.yaml" "$repo/pnpm-workspace.yaml" | shasum -a 256 | cut -c1-16)
+  [[ -f $stamp && $(<$stamp) == $key ]] && return 0
+  print -u2 "dev: installing dependencies (budget 300s; lockfile changed or new worktree)"
+  if [[ -x $ops/bin/with-timeout ]]; then
+    ( cd "$repo" && "$ops/bin/with-timeout" --step "dev: vp install" --next "run 'vp i --frozen-lockfile' in $repo to see why" 300 vp i --frozen-lockfile --prefer-offline >/dev/null ) || {
+      print -u2 "dev: dependency install failed; run 'vp i --frozen-lockfile' in $repo to see why"; exit 1; }
+  else
+    ( cd "$repo" && vp i --frozen-lockfile --prefer-offline >/dev/null ) || {
+      print -u2 "dev: dependency install failed; run 'vp i --frozen-lockfile' in $repo to see why"; exit 1; }
+  fi
+  print -r -- "$key" > "$stamp.tmp.$$" && mv -f "$stamp.tmp.$$" "$stamp"
+}
+# Under the disk budget a build command launches the reaper in the background on its own
+# (never for reap.sh itself); cmd_app's ensure_disk is the refusal path, after its reap.
+[[ ${1:-} == (check|app|serve|deploy) ]] && maybe_background_reap
+[[ ${1:-} == (check|app|serve|setup) ]] && ensure_deps
+[[ ${1:-} == setup ]] && { "$repo/scripts/blood.sh" fetch || exit 1; }
+# What the contract generates (contract/generated) is gitignored, never committed: made again here,
+# hash-fast when nothing changed, so every worktree has it after setup.
+if [[ ${1:-} == (setup|check|open|serve|deploy) ]]; then
+  node "$repo/scripts/gen-contract.mjs" >/dev/null || { print -u2 "dev: generated contract failed (node scripts/gen-contract.mjs)"; exit 1; }
+fi
+
+# ./dev deploy: HEAD to the installed app, once a thread of Code opens at once on a real hub with its programs and journal
+# (the scripted model), before and after a send: a failed check never reaches the app. scripts/deploy.sh does the rest.
+cmd_deploy() {
+  "$repo/scripts/hub-tests.sh" '^TestCodeThreadOpen$' \
+    || die "deploy: the Code thread check failed (above); nothing delivered or staged"
+  # Signing reads the Developer ID (security find-identity), which quiet-bin refuses.
+  PATH="${PATH//$repo\/scripts\/quiet-bin:/}" "$repo/scripts/deploy.sh" || exit $?
+  reap_after_deploy
+}
+
+case ${1:-} in
+  deploy) shift; cmd_deploy "$@" ;;
+  check) shift
+    [[ ${1:-} == --full ]] && { check_full=1; shift; }
+    (( $# == 0 )) || { print -u2 "dev: check: usage: ./dev check [--full]"; exit 2; }
+    cmd_check ;;
+  app) shift; cmd_app "$@" ;;
+  serve) shift; cmd_serve "$@" ;;
+  new) shift; node "$repo/scripts/new-plugin.mjs" "$@" ;;
+  setup) print "dev: ready (deps installed, Blood fetched)" ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) usage; exit 2 ;;
+esac

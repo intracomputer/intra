@@ -1,0 +1,117 @@
+/// Putting a thread away and taking it back.
+namespace core
+
+const ARCHIVED: str = "Thread archived."
+
+/// `thread.archive`. A turn that runs ends with the session it runs in. A message that waits is held, as by a Stop: it is there
+/// again when the thread comes back.
+fn plan_archive(c: contracts.ThreadArchiveCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .Attempts, .Nodes, .RuntimeRequests, .Subagents, .TurnItems], contracts.RecordFilter {
+        archive_work_only: true, omit_settled_subagents: true, runtime_request_statuses: .Some([.Pending]),
+        turn_item_types: .Some(["command_execution", "approval_request", "user_input_request"]), turn_item_statuses: .Some([.Pending, .Running, .Waiting]),
+    })?
+    if seen.thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is deleted.") }
+    if seen.thread.archived_at is .Some(_) { fail refused("Thread ${c.thread_id} is already archived.") }
+    if seen.subagents.any({ s => s.origin is .AppOwned && s.child_thread_id is .Some(_) && s.status is .Pending | .Running | .Waiting }) {
+        fail refused("Thread ${c.thread_id} has running delegated tasks. Wait for them or cancel them before archiving.")
+    }
+    let now = contracts.now()
+    let thread = seen.thread.clone()
+    thread.archived_at = .Some(now.clone())
+    thread.title_regeneration = .Some(.None)
+    thread.guest_share = .Some(.None)
+    if thread.pull_requests is .Some(links) { thread.pull_requests = .Some([unwatched(link) for link in links]) }
+    thread.updated_at = now.clone()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadArchived(thread.clone()))?
+
+    plan_hold_queue(c.thread_id, mut plan)?
+    let runs = cancel_runs(seen, { status => status is .Preparing }, now, mut plan)?
+    // While its workspace is prepared a run has a command's row, and nothing else would end it.
+    for i in seen.turn_items {
+        if !(i.kind is .CommandExecution(_)) || !(i.base.status is .Running) || !(i.base.run_id is .Some(id) && runs.contains(id)) { continue }
+        let item = ended_item(i, .Cancelled, now)
+        item.base.title = .Some("Workspace preparation cancelled")
+        plan.add(c.thread_id, about_item(i, thread.provider_instance_id), now, .TurnItemUpdated(item))?
+    }
+    cancel_requests(seen, runs, "The thread was archived.", now, mut plan)?
+    let links = contracts.Threads.records(c.thread_id, [.TurnItems], contracts.RecordFilter { turn_item_types: .Some(["link_request"]), turn_item_statuses: .Some([.Waiting]) })?.turn_items
+    for i in links {
+        let .LinkRequest(link) = i.kind else { continue }
+        if !(link.link_status is .Pending) { continue }
+        let base = contracts.TurnItemBase { status: .Cancelled, completed_at: .Some(now.clone()), updated_at: now.clone(), ..i.base.clone() }
+        plan.add(c.thread_id, about_item(i, thread.provider_instance_id), now, .TurnItemUpdated(contracts.TurnItem { base, kind: .LinkRequest(contracts.LinkRequestItem { link_status: .Cancelled, ..link.clone() }) }))?
+    }
+    let sessions = contracts.Threads.records(c.thread_id, [.ProviderSessions], contracts.RecordFilter {})?.provider_sessions
+    detach_all(c.command_id, c.thread_id, sessions.filter({ s => !(s.status is .Stopped | .Error) }), ARCHIVED, true, now, mut plan)?
+}
+
+/// `project.archive`. Nothing is written unless every one of its threads can go; a thread at work keeps all of them.
+fn plan_project_archive(c: contracts.ProjectArchiveCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    for id in c.thread_ids {
+        let seen = contracts.Threads.records(id, [.Runs, .Subagents], contracts.RecordFilter { run_statuses: .Some([.Preparing, .Starting, .Running, .Waiting]), omit_settled_subagents: true })?
+        if !seen.runs.is_empty() || seen.subagents.any({ s => s.status is .Pending | .Running | .Waiting }) {
+            fail refused("“${seen.thread.title}” is still at work. Stop it first.")
+        }
+        // An effect is named by its command, so each thread has a name of its own here.
+        plan_archive(contracts.ThreadArchiveCommand { command_id: "${c.command_id}:$id", thread_id: id.clone() }, mut plan)?
+    }
+    plan.project = .Some(contracts.ProjectArchived { project_id: c.project_id.clone(), event_id: contracts.new_event_id()? })
+}
+
+/// `thread.unarchive`.
+fn plan_unarchive(c: contracts.ThreadUnarchiveCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let .Some(thread) = contracts.Threads.thread(c.thread_id)? else { fail contracts.StoreError.ThreadNotFound { thread_id: c.thread_id.clone() } }
+    if thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is deleted.") }
+    if thread.archived_at is .None { fail refused("Thread ${c.thread_id} is not archived.") }
+    let now = contracts.now()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadUnarchived(contracts.AppThread { archived_at: .None, updated_at: now.clone(), ..thread.clone() }))?
+}
+
+fn unwatched(link: contracts.ThreadPullRequestLink) -> contracts.ThreadPullRequestLink {
+    let ended = if link.watch is .Some(_) { link.watch.clone() } else { link.ended_watch.clone() }
+    contracts.ThreadPullRequestLink { watch: .None, ended_watch: ended, ..link.clone() }
+}
+
+/// Cancels the runs whose status is asked for, each with its open attempts and nodes. Answers their ids.
+fn cancel_runs(seen: contracts.ThreadProjection, wanted: contracts.RunStatus -> bool, now: str, mut plan: Plan) -> Set<str> needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let ids: Set<str> = Set.new()
+    for r in seen.runs {
+        if !wanted(r.status) { continue }
+        ids.insert(r.id.clone())
+        plan.add(r.thread_id, about_run(r), now, .RunUpdated(contracts.Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(now.clone()), ..r.clone() }))?
+    }
+    for r in seen.runs {
+        if !ids.contains(r.id) { continue }
+        for a in seen.attempts {
+            if a.run_id != r.id || !(a.status is .Pending | .Running) { continue }
+            plan.add(r.thread_id, About { node_id: .Some(a.root_node_id.clone()), ..about_run(r) }, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Cancelled, completed_at: .Some(now.clone()), ..a.clone() }))?
+        }
+        for n in seen.nodes {
+            if !(n.run_id is .Some(id) && id == r.id) || !is_node_open(n.status) { continue }
+            plan.add(r.thread_id, About { node_id: .Some(n.id.clone()), ..about_run(r) }, now, .NodeUpdated(contracts.ExecutionNode { status: .Cancelled, completed_at: .Some(now.clone()), ..n.clone() }))?
+        }
+    }
+    ids
+}
+
+/// Cancels the requests still open, with their nodes and cards; the nodes of `runs` are cancelled already.
+fn cancel_requests(seen: contracts.ThreadProjection, runs: Set<str>, reason: str, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let thread_id = seen.thread.id
+    let nodes: Set<str> = Set.new()
+    let ids: Set<str> = Set.new()
+    for r in seen.runtime_requests {
+        if !(r.status is .Pending) { continue }
+        nodes.insert(r.node_id.clone())
+        ids.insert(r.id.clone())
+        plan.add(thread_id, About { node_id: .Some(r.node_id.clone()) }, now, .RuntimeRequestUpdated(contracts.RuntimeRequest { status: .Cancelled, resolved_at: .Some(now.clone()), response_capability: .NotResumable { reason: reason.clone() }, ..r.clone() }))?
+    }
+    for n in seen.nodes {
+        if !nodes.contains(n.id) || !is_node_open(n.status) || n.run_id is .Some(id) && runs.contains(id) { continue }
+        plan.add(thread_id, About { run_id: n.run_id.clone(), node_id: .Some(n.id.clone()) }, now, .NodeUpdated(contracts.ExecutionNode { status: .Cancelled, completed_at: .Some(now.clone()), ..n.clone() }))?
+    }
+    for i in seen.turn_items {
+        let request: Option<str> = match i.kind { .ApprovalRequest(a) => .Some(a.request_id.clone()), .UserInputRequest(u) => .Some(u.request_id.clone()), _ => .None }
+        if !(request is .Some(id) && ids.contains(id)) || !is_item_open(i.base.status) { continue }
+        plan.add(thread_id, About { run_id: i.base.run_id.clone(), node_id: i.base.node_id.clone() }, now, .TurnItemUpdated(ended_item(i, .Cancelled, now)))?
+    }
+}

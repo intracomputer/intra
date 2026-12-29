@@ -1,0 +1,282 @@
+/// What Pi says, and what of it becomes the chat's.
+namespace pi
+
+const UNSOLICITED: str = "Pi started working on its own, outside a turn, so it was stopped."
+const COMPACTING_REFUSAL: str = "Cannot submit a prompt while compaction is in progress"
+
+/// One line of Pi's: the answer to a request of ours, or an event. Answers the request's key, if
+/// somebody may wait for it.
+fn Session.heard(mut s: Session, said: std.json.Value) -> Option<(str, Reply)> {
+    let kind = text_in(said, "type") ?? ""
+    if kind == "response" { return s.answered(said) }
+    s.event(kind, said)
+    .None
+}
+
+fn Session.answered(mut s: Session, said: std.json.Value) -> Option<(str, Reply)> {
+    let id = text_in(said, "id") ?? ""
+    let number = if id.starts_with("intra-") { std.num.parse_u64(id[6..id.len()]) catch { _ => 0 } } else { 0 }
+    let reply: Reply = if is_true(said, "success") { .Result { data: in_it(said, "data") } } else { .Refused { message: text_in(said, "error") ?? "Pi refused the request." } }
+    for i in 0..s.thens.len() {
+        if s.thens[i].0 != number { continue }
+        let then = s.thens[i].1.clone()
+        let _ = s.thens.try_remove(i)
+        s.then(then, reply)
+        return .None
+    }
+    // A line Pi couldn't read answers with no id of ours: the turn's prompt is lost.
+    if number == 0 && text_in(said, "command") == .Some("parse") && reply is .Refused { message } { s.turn_failed(message.clone()) }
+    .Some(("request:$number", reply))
+}
+
+fn Session.event(mut s: Session, kind: str, said: std.json.Value) {
+    if s.apart && kind == "agent_settled" { s.quiet = true; s.over.push("settled"); return }
+    match kind {
+        "extension_ui_request" => s.ui_request(said),
+        "extension_error" => s.extension_error(said),
+        "message_end" if s.turn is .None || is_custom(said) => {
+            if is_custom(said) && s.hearing() { s.helpers_noticed(in_it(said, "message")) }
+            s.custom_message(said)
+        },
+        "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => s.tool(kind, said),
+        _ => s.turn_event(kind, said),
+    }
+}
+
+fn is_custom(said: std.json.Value) -> bool { text_in(in_it(said, "message"), "role") == .Some("custom") }
+
+/// A turn of ours to hear of: none once it is over.
+fn Session.hearing(s: Session) -> bool {
+    match s.turn { .Some(turn) => !turn.ending, .None => false }
+}
+
+fn Session.turn_event(mut s: Session, kind: str, said: std.json.Value) {
+    if !s.hearing() {
+        // Nobody would answer for what an unasked run does, so it is not let go on.
+        if kind == "agent_start" && s.turn is .None && !s.closing && s.thread is .Some(_) {
+            s.fail(UNSOLICITED.clone())
+            s.close()
+        }
+        return
+    }
+    let .Some(turn) = s.turn.clone() else { return }
+    match kind {
+        "agent_start" => {
+            turn.saw_activity = true
+            turn.native_aborted = false
+            turn.generation += 1
+            s.turn = .Some(turn)
+        },
+        "message_start" => {
+            let role = text_in(in_it(said, "message"), "role") ?? ""
+            if role == "assistant" {
+                turn.saw_activity = true
+                turn.message_ordinal += 1
+            }
+            let read: Option<str> = if role == "user" && !turn.unread_steers.is_empty() { turn.unread_steers.try_remove(0) } else { .None }
+            s.turn = .Some(turn)
+            if read is .Some(message_id) { s.tell_steer(message_id, .Completed, true) }
+        },
+        "message_update" => {
+            turn.saw_activity = true
+            // Pi ends a retry only after the message ends; streamed output is recovery.
+            let recovered = turn.retry.clone()
+            turn.retry = .None
+            s.turn = .Some(turn)
+            if recovered is .Some(retry) { s.tell_retry(retry, .Completed) }
+            s.live_usage(in_it(said, "usage"))
+            s.delta(in_it(said, "assistantMessageEvent"))
+        },
+        "message_end" => {
+            let message = in_it(said, "message")
+            if text_in(message, "role") != .Some("assistant") { return }
+            s.complete_texts()
+            let .Some(turn) = s.turn.clone() else { return }
+            if text_in(message, "stopReason") == .Some("error") && turn.failure is .None {
+                turn.failure = .Some(contracts.provider_failure(.Some(text_in(message, "errorMessage") ?? "Pi reported a model error."), .None, .ProviderError, .None, .None))
+            }
+            let usage = in_it(message, "usage")
+            turn.usage.messages += 1
+            if count_in(usage, "input") is .Some(input) && count_in(usage, "output") is .Some(output) {
+                turn.usage.counted += 1
+                turn.usage.input += input
+                turn.usage.cache_read += count_in(usage, "cacheRead") ?? 0
+                turn.usage.cache_write += count_in(usage, "cacheWrite") ?? 0
+                turn.usage.output += output
+            }
+            s.turn = .Some(turn)
+        },
+        "compaction_start" => {
+            turn.generation += 1
+            let before = turn.compaction.clone()
+            let item = "compaction:${turn.id}:${turn.next_ordinal}"
+            turn.compaction = .Some(Compacting { item: item.clone() })
+            s.turn = .Some(turn)
+            if before is .Some(old) { s.tell_compaction(old.item, .Cancelled, .None, .None, .None) }
+            s.tell_compaction(item, .Running, .None, .None, .None)
+        },
+        "compaction_end" => {
+            let item = match turn.compaction { .Some(open) => open.item.clone(), .None => "compaction:${turn.id}:${turn.next_ordinal}" }
+            turn.compaction = .None
+            turn.compaction_cancelled = is_true(said, "aborted")
+            let result = in_it(said, "result")
+            if !result.is_null() {
+                if is_true(said, "willRetry") { turn.failure = .None }
+                turn.after_tokens = count_in(result, "estimatedTokensAfter")
+            }
+            let probe = turn.settle_when_idle || !turn.saw_activity
+            let after = turn.settle_when_idle
+            s.turn = .Some(turn)
+            if !result.is_null() {
+                s.tell_compaction(item, .Completed, text_in(result, "summary"), count_in(result, "tokensBefore"), count_in(result, "estimatedTokensAfter"))
+            } else if is_true(said, "aborted") {
+                s.tell_compaction(item, .Cancelled, .None, .None, .None)
+            } else {
+                let words = text_in(said, "errorMessage") ?? "Pi context compaction failed."
+                let cut = if words.len() > 1_000 { words[0..words.floor_char_boundary(1_000)].clone() } else { words }
+                s.tell_compaction(item, .Failed, .Some(cut), .None, .None)
+            }
+            if probe { s.probe(after) }
+        },
+        "auto_retry_start" => {
+            let attempt = std.num.max(count_in(said, "attempt") ?? 1, 1)
+            let retry = Retry {
+                retry: contracts.ProviderRetry { attempt, max_attempts: .Some(std.num.max(count_in(said, "maxAttempts") ?? attempt, attempt)), retry_delay_ms: .Some(count_in(said, "delayMs") ?? 0) },
+                failure: contracts.provider_failure(.Some(text_in(said, "errorMessage") ?? "Pi provider request failed."), .None, .ProviderError, .Some(true), .None),
+            }
+            turn.retry = .Some(retry.clone())
+            s.turn = .Some(turn)
+            s.tell_retry(retry, .Running)
+        },
+        "auto_retry_end" => {
+            let current = turn.retry.clone()
+            if is_true(said, "success") {
+                turn.retry = .None
+                turn.failure = .None
+                s.turn = .Some(turn)
+                if current is .Some(retry) { s.tell_retry(retry, .Completed) }
+                return
+            }
+            let failure = contracts.provider_failure(.Some(text_in(said, "finalError") ?? "Pi auto-retry failed."), .None, .ProviderError, .Some(false), .None)
+            let retry = Retry {
+                retry: match current { .Some(old) => old.retry.clone(), .None => contracts.ProviderRetry { attempt: std.num.max(count_in(said, "attempt") ?? 1, 1), max_attempts: .None, retry_delay_ms: .None } },
+                failure: failure.clone(),
+            }
+            turn.retry = .Some(retry.clone())
+            turn.failure = .Some(failure)
+            s.turn = .Some(turn)
+            s.tell_retry(retry, .Failed)
+        },
+        "agent_settled" => {
+            // A Stop that ends the process asks what it needs by itself.
+            if turn.stopping { return }
+            turn.native_aborted = is_true(said, "aborted")
+            turn.settle_when_idle = true
+            turn.generation += 1
+            s.turn = .Some(turn)
+            s.probe(true)
+        },
+        _ => {},
+    }
+}
+
+/// Asks whether Pi is idle. A command that runs no model ends this way alone.
+fn Session.probe(mut s: Session, after_activity: bool) {
+    let .Some(turn) = s.turn.clone() else { return }
+    s.ask_then(record("get_state"), .Probe { turn: turn.id.clone(), generation: turn.generation, after_activity })
+}
+
+fn Session.then(mut s: Session, then: Then, reply: Reply) {
+    let .Some(turn) = s.turn.clone() else { return }
+    match then {
+        .Sent { turn: id, kind, message_id } => {
+            if turn.id != id { return }
+            if turn.unanswered > 0 { turn.unanswered -= 1 }
+            s.turn = .Some(turn)
+            s.sent_answered(kind, message_id, reply)
+        },
+        .Probe { turn: id, generation, after_activity } => {
+            if turn.id != id || turn.generation != generation || turn.ending || turn.stopping || (!after_activity && turn.saw_activity) || turn.compaction is .Some(_) { return }
+            if turn.unanswered > 0 {
+                turn.settle_when_idle = true
+                s.turn = .Some(turn)
+                return
+            }
+            let .Result { data } = reply else {
+                // A command-only turn has no other end.
+                if !after_activity { s.begin_end() } else { s.fail("Pi did not say whether it had finished.".clone()); s.close() }
+                return
+            }
+            if is_true(data, "isStreaming") || is_true(data, "isCompacting") || (count_in(data, "pendingMessageCount") ?? 0) > 0 { return }
+            s.adopt(data)
+            s.begin_end()
+        },
+        .Tail { turn: id } => {
+            if turn.id != id { return }
+            let leaf = s.walk(reply)
+            s.ask_then(record("get_session_stats"), .Stats { turn: id.clone(), leaf })
+        },
+        .Stats { turn: id, leaf } => {
+            if turn.id != id { return }
+            let stats = match reply { .Result { data } => data.clone(), _ => std.json.Value.Null }
+            s.finish_turn(stats, leaf)
+        },
+    }
+}
+
+fn Session.sent_answered(mut s: Session, kind: Sent, message_id: Option<str>, reply: Reply) {
+    let .Some(turn) = s.turn.clone() else { return }
+    if turn.ending || turn.stopping { return }
+    let after = turn.settle_when_idle
+    let idle = after || (turn.command_only && !turn.saw_activity)
+    match reply {
+        .Result { data } => {
+            if kind == .Compact {
+                if idle { s.probe(after) }
+                return
+            }
+            let disposition = text_in(data, "disposition") ?? ""
+            if kind == .Start && disposition == "handled" { turn.command_only = true }
+            let waits = disposition == "queued"
+            if waits && message_id is .Some(id) { turn.unread_steers.push(id.clone()) }
+            let consumed = turn.unanswered == 0 && (turn.settle_when_idle || (turn.command_only && !turn.saw_activity))
+            s.turn = .Some(turn)
+            if waits && message_id is .Some(id) { s.tell_steer(id.clone(), .Pending, false) }
+            if consumed { s.probe(after) }
+        },
+        .Refused { message } => {
+            match kind {
+                // A refused steer refuses only that message; its turn goes on.
+                .Steer => if idle { s.probe(after) },
+                .Start => if !message.starts_with(COMPACTING_REFUSAL) { s.turn_failed(message.clone()) },
+                .Compact => {
+                    if turn.compaction is .Some(_) { return }
+                    if !turn.compaction_cancelled { s.turn_failed(message.clone()) } else if !turn.saw_activity { s.probe(false) }
+                },
+            }
+        },
+        _ => {},
+    }
+}
+
+fn Session.turn_failed(mut s: Session, move message: str) {
+    let .Some(turn) = s.turn.clone() else { return }
+    if turn.ending || turn.stopping { return }
+    turn.failure = .Some(contracts.provider_failure(.Some(message), .None, .ProviderError, .None, .None))
+    s.turn = .Some(turn)
+    s.begin_end()
+}
+
+/// Extensions can move Pi to another session file; that one is resumed from then on.
+fn Session.adopt(mut s: Session, state: std.json.Value) {
+    let .Some(file) = session_file(state, s.cwd) else { return }
+    let .Some(thread) = s.thread.clone() else { return }
+    thread.native_thread_ref = .Some(provider_ref(file, .Strong))
+    s.thread = .Some(thread)
+}
+
+/// Pi says it relative to its folder when `--session-dir` is relative.
+fn session_file(state: std.json.Value, cwd: str) -> Option<str> {
+    let .Some(file) = text_in(state, "sessionFile") else { return .None }
+    .Some(if file.starts_with("/") { file } else { std.path.join(cwd, file) })
+}

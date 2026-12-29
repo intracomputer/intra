@@ -1,0 +1,56 @@
+/// Claude's driver, as the core calls it.
+namespace claude
+
+pub layer ClaudeDriver: contracts.ClaudeDriver needs { Account, Sessions, contracts.Environment, contracts.Folders, std.sys.Clock, std.sys.Fs } {
+    fn capabilities(instance_id: str) -> contracts.ProviderCapabilities fails { contracts.AdapterError } { claude_capabilities() }
+    fn transition(instance_id: str, current: contracts.ModelSelection, target: contracts.ModelSelection) -> contracts.SelectionTransition fails { contracts.AdapterError } { .ApplyOnNextTurn }
+    /// A command of the CLI's, and a skill, is read at the start of a turn only.
+    fn needs_own_turn(instance_id: str, text: str, provider_thread_id: str) -> bool {
+        if is_command_text(text) { return true }
+        if contracts.skill_mentions(text).is_empty() { return false }
+        let home = try { home_of(instance_id)? } catch { _ => return false }
+        dispatch_of(text, skills_for(home.folder, Account.cwd(provider_thread_id)), 0).is_some()
+    }
+    fn open(instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        let id = input.provider_session_id
+        let gone = refused(.OpenSession { provider_session_id: id.clone(), requires_sign_in: false }, .Some(GONE.clone()))
+        let home = try { home_of(instance_id)? } catch { _ => fail gone }
+        // Told to use it, the CLI would make the folder of a removed account again.
+        if home.made && !(std.sys.Fs.exists(home.folder) ?? false) { fail gone }
+        if home.made {
+            try { share_with(home.folder)? } catch { _ => fail refused(.OpenSession { provider_session_id: id.clone(), requires_sign_in: false }, .Some("The account's folder could not be made ready.")) }
+        }
+        let now = contracts.now()
+        let provider = contracts.ProviderSession {
+            id: id.clone(),
+            driver: DRIVER,
+            provider_instance_id: instance_id.clone(),
+            status: .Ready,
+            cwd: home_or(input.runtime_policy.cwd),
+            model: .Some(input.model_selection.model.clone()),
+            capabilities: claude_capabilities(),
+            startup_phase: .None,
+            startup_phase_thread_id: .None,
+            created_at: now.clone(),
+            updated_at: now,
+            last_error: .None,
+        }
+        if !Sessions.open(id, provider, home.dir) { fail refused(.SessionStopped, .None) }
+        contracts.AdapterSession { provider_session: provider, idle_timeout_ms: .None, background_tasks_end_with_process: true, supports_restart_steer_receipts: false }
+    }
+    fn call(provider_session_id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } {
+        if call is .StartTurn { input } && input.runtime_policy.cwd is .Some(cwd) { Account.keep_cwd(input.provider_thread.id, cwd) }
+        match Sessions.ask(provider_session_id, call) {
+            .Some(.Done { answer }) => answer,
+            .Some(.Refused { error }) => fail error,
+            .None => fail refused(.SessionStopped, .None),
+        }
+    }
+    fn close(provider_session_id: str) { Sessions.close(provider_session_id) }
+}
+
+fn is_command_text(text: str) -> bool {
+    if !text.starts_with("/") { return false }
+    let word = first_word(text)
+    word.len() > 1 && !word[1..word.len()].contains("/")
+}

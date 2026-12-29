@@ -1,0 +1,859 @@
+/// How a screen is written, and what runs one. See ui/README.md.
+namespace kit
+
+/// Everything that reaches the app. A screen only ever sees its own messages: `Say`, a `Pick` in a menu, which
+/// closes it first, and `At`, which notes where the pointer was. `Keep` is a piece's own state, `Both` a change to
+/// it and a message, `Close` the topmost float's, and `Back` an answer to something asked.
+pub enum Ev<Msg> { Say(Msg), Pick(Msg), At { x: f32, y: f32, msg: Msg }, Close, Keep(Act), Both { keep: Act, msg: Msg }, Field { x: f32, y: f32, menu: FieldMenu, msg: Msg }, Land(Msg), Laid(Msg), Back { id: u64, answer: Answer } }
+
+/// A screen: its state is `Self`, and only `on` changes it.
+pub trait Screen<Msg> {
+    /// Draws the state. It may run several times for one frame, so it changes nothing.
+    fn draw(s: Self, cx: Cx, mut v: ui.View<Ev<Msg>>)
+    /// What floats over it now: `if cx.open("menu") is .Some(id) { kit.menu(…) }`.
+    fn over(s: Self, cx: Cx, mut v: ui.View<Ev<Msg>>) { () }
+    /// Handles one message.
+    fn on(mut s: Self, msg: Msg, mut out: Out<Msg>)
+    /// Names the reads this state needs, after every message.
+    fn reads(s: Self, mut r: Reads<Msg>) { () }
+    /// Lists the screens mounted in this one, so that what they ask gets out and its answers get in.
+    fn children(mut s: Self, mut c: Children<Msg>) { () }
+    /// The window's frame as this state makes it: only the shell sets the sidebar's and the panel's width.
+    fn frame(s: Self, f: Frame) -> Frame { f }
+    /// What the window's own screen is told after each press: whether it was in the right panel.
+    fn pressed(s: Self, in_panel: bool) -> Option<Msg> { .None }
+}
+
+/// A screen that also reads and changes something its parent holds (`World`), as the composer does the
+/// open chat. The parent draws it with `kit.show_with`, and names it in `children` with `c.with`.
+pub trait Pane<World, Msg> {
+    fn draw(s: Self, w: World, cx: Cx, mut v: ui.View<Ev<Msg>>)
+    /// What floats over it now; the parent draws it with `kit.show_over_with`.
+    fn over(s: Self, w: World, cx: Cx, mut v: ui.View<Ev<Msg>>) { () }
+    fn on(mut s: Self, mut w: World, msg: Msg, mut out: Out<Msg>)
+    /// Runs after every message to it or to its parent, before `reads` and `draw`: the place for what it
+    /// works out from the world and keeps.
+    fn catch_up(mut s: Self, w: World) { () }
+    /// The reads this state and the world need, after the same messages.
+    fn reads(s: Self, w: World, mut r: Reads<Msg>) { () }
+    fn children(mut s: Self, mut w: World, mut c: Children<Msg>) { () }
+}
+
+/// What runs a mounted screen, whether it is a `Screen` or a `Pane`: one way for both.
+trait Runs<S, World, Msg> {
+    fn on(how: Self, mut s: S, mut w: World, msg: Msg, mut out: Out<Msg>)
+    fn catch_up(how: Self, mut s: S, w: World)
+    fn reads(how: Self, s: S, w: World, mut r: Reads<Msg>)
+    fn children(how: Self, mut s: S, mut w: World, mut c: Children<Msg>)
+}
+
+struct AsScreen<S, Msg> {}
+
+impl<S: Screen<Msg>, Msg> Runs<S, (), Msg> for AsScreen<S, Msg> {
+    fn on(how: AsScreen<S, Msg>, mut s: S, mut w: (), msg: Msg, mut out: Out<Msg>) { Screen.on(mut s, msg, mut out) }
+    fn catch_up(how: AsScreen<S, Msg>, mut s: S, w: ()) { () }
+    fn reads(how: AsScreen<S, Msg>, s: S, w: (), mut r: Reads<Msg>) { Screen.reads(s, mut r) }
+    fn children(how: AsScreen<S, Msg>, mut s: S, mut w: (), mut c: Children<Msg>) { Screen.children(mut s, mut c) }
+}
+
+struct AsPane<S, World, Msg> {}
+
+impl<S: Pane<World, Msg>, World, Msg> Runs<S, World, Msg> for AsPane<S, World, Msg> {
+    fn on(how: AsPane<S, World, Msg>, mut s: S, mut w: World, msg: Msg, mut out: Out<Msg>) { Pane.on(mut s, mut w, msg, mut out) }
+    fn catch_up(how: AsPane<S, World, Msg>, mut s: S, w: World) { Pane.catch_up(mut s, w) }
+    fn reads(how: AsPane<S, World, Msg>, s: S, w: World, mut r: Reads<Msg>) { Pane.reads(s, w, mut r) }
+    fn children(how: AsPane<S, World, Msg>, mut s: S, mut w: World, mut c: Children<Msg>) { Pane.children(mut s, mut w, mut c) }
+}
+
+/// The window the screen is in: its size, the widths of the sidebar and the right panel, and whether it fills the screen,
+/// where macOS keeps the window's three buttons away. `aside`: how far the column in the middle stands from its place,
+/// to the left when that is less than 0 (`Cx.aside`). `page_w`: the width a web page keeps while the sidebar slides, 0 when it does not. `tools`: how much of the page's right side the developer tools take.
+@derive(Copy, Eq, Hash, Show)
+pub struct Frame { pub w: f32, pub h: f32, pub sidebar: f32 = 0.0, pub panel: f32 = 0.0, pub full: bool = false, pub aside: f32 = 0.0, pub covered: bool = false, pub tools: f32 = 0.0, pub page_w: f32 = 0.0 }
+
+/// What a draw may look at besides its state.
+@derive(Copy)
+pub struct Cx {
+    pub theme: view Theme
+    pub frame: Frame
+    /// Reduce Motion is on.
+    pub still: bool
+    priv kept: view Kept
+    priv part: u64
+}
+
+/// The same for a column that makes room for something beside it.
+pub fn Cx.aside(cx: Cx, aside: f32) -> Cx { Cx { theme: cx.theme, frame: Frame { aside, ..cx.frame }, still: cx.still, kept: cx.kept, part: cx.part } }
+
+/// The same where the sidebar is this wide: over the page, or on its way, with the panel then and the width a web page keeps.
+pub fn Cx.beside(cx: Cx, sidebar: f32, panel: Option<f32> = .None, page_w: f32 = 0.0) -> Cx { Cx { theme: cx.theme, frame: Frame { sidebar, panel: panel ?? cx.frame.panel, page_w, ..cx.frame }, still: cx.still, kept: cx.kept, part: cx.part } }
+/// The same over a picture of the night, whatever the person's own mode is.
+pub fn Cx.at_night(cx: Cx, night: view Theme) -> Cx { Cx { theme: night, frame: cx.frame, still: cx.still, kept: cx.kept, part: cx.part } }
+/// The same inside a box of its own, `w` wide, with nothing beside it.
+pub fn Cx.within(cx: Cx, w: f32) -> Cx { Cx { theme: cx.theme, frame: Frame { w, sidebar: 0.0, panel: 0.0, aside: 0.0, ..cx.frame }, still: cx.still, kept: cx.kept, part: cx.part } }
+
+/// The same for what lies wholly under something else: an empty page draws nothing there.
+pub fn Cx.covered(cx: Cx, covered: bool) -> Cx { Cx { theme: cx.theme, frame: Frame { covered, ..cx.frame }, still: cx.still, kept: cx.kept, part: cx.part } }
+
+/// A mounted screen: the state, and what it asked that has not been answered.
+pub struct Slot<S, Msg> {
+    pub screen: S
+    priv base: u64
+    priv next: u64 = 0
+    priv standing: Vec<Asked<Msg>> = []
+    priv calls: Vec<Asked<Msg>> = []
+    priv asks: Vec<Ask> = []
+    priv inner: Vec<u64> = []
+    /// Nobody sees it now: it reads nothing.
+    priv rests: bool = false
+}
+
+const OWNER: u64 = 0xffff_ffff_0000_0000
+
+struct Asked<Msg> { id: u64, want: Want<Msg> }
+
+/// `name` tells its asks from every other mounted screen's: one name, one screen (`"thread:$id"`).
+pub fn Slot.new<S: Screen<Msg>, Msg>(name: str, move screen: S) -> Slot<S, Msg> {
+    let s = Slot.of<S, Msg>(name, move screen)
+    let w = ()
+    s.settle(mut w, AsScreen<S, Msg> {}, [])
+    s
+}
+
+/// A pane, which asks for what it reads once its parent has named it in `children`.
+pub fn Slot.of<S, Msg>(name: str, move screen: S) -> Slot<S, Msg> { Slot<S, Msg> { screen: move screen, base: name.hash() & OWNER } }
+
+fn Slot.ask<S, Msg>(mut s: Slot<S, Msg>, what: What, standing: bool, every: u64 = 0) -> u64 {
+    s.next += 1
+    let id = s.base | s.next
+    s.asks.push(Ask { id, what: what.clone(), standing, every })
+    id
+}
+
+/// Asks what the state newly reads, stops what it no longer does, and does the same inside it.
+fn Slot.settle<How: Runs<S, World, Msg>, S, World, Msg>(mut s: Slot<S, Msg>, mut w: World, how: How, again: Vec<Stale>) {
+    Runs.catch_up(how, mut s.screen, w)
+    let r = Reads<Msg> {}
+    if !s.rests { Runs.reads(how, s.screen, w, mut r) }
+    let Reads { wants, .. } = move r
+    let was = move s.standing
+    s.standing = []
+    let held: Vec<u64> = []
+    for want in move wants {
+        let at = was.find_index(|a: Asked<Msg>| -> bool { a.want.what == want.what && a.want.mark == want.mark && a.want.every == want.every && !held.contains(a.id) })
+        let id = if at is .Some(i) && !stale(again, want.what) { was[i].id } else { s.ask(want.what, true, want.every) }
+        held.push(id)
+        s.standing.push(Asked<Msg> { id, want: move want })
+    }
+    for a in was {
+        if !held.contains(a.id) { s.asks.push(Ask { id: a.id, what: .Stop }) }
+    }
+    let _ = s.visit(mut w, how, .None, again)
+}
+
+/// The message an answer becomes. A question asked once is over with it.
+fn Slot.message<S, Msg: Takes>(mut s: Slot<S, Msg>, id: u64, answer: Answer) -> Option<Msg> {
+    if s.standing.find_index(|a: Asked<Msg>| -> bool { a.id == id }) is .Some(i) { return Takes.take(s.standing[i].want.msg, answer) }
+    let .Some(i) = s.calls.find_index(|a: Asked<Msg>| -> bool { a.id == id }) else { return .None }
+    let msg = Takes.take(s.calls[i].want.msg, answer)
+    s.calls.retain(|a: Asked<Msg>| -> bool { a.id != id })
+    msg
+}
+
+/// Runs one event through the screen, or the one inside it that asked. What it sends to itself is
+/// returned, for the caller to pass on.
+fn Slot.run<How: Runs<S, World, Msg>, S, World, Msg: Takes>(mut s: Slot<S, Msg>, mut w: World, how: How, move ev: Ev<Msg>) -> Sent<Msg> {
+    let msg = match move ev {
+        .Say(m) | .Pick(m) | .Land(m) | .Laid(m) => m
+        .At { msg, .. } => msg
+        .Both { msg, .. } => msg
+        .Field { msg, .. } => msg
+        .Keep(_) | .Close => { return Sent<Msg> {} }
+        .Back { id, answer } => {
+            if (id & OWNER) != s.base {
+                let sent = s.visit(mut w, how, .Some(Back { id, answer: move answer }), [])
+                if sent.again.is_empty() { s.settle(mut w, how, []) }
+                return sent
+            }
+            let .Some(m) = s.message(id, answer) else { return Sent<Msg> {} }
+            m
+        }
+    }
+    let out = Out<Msg> {}
+    Runs.on(how, mut s.screen, mut w, msg, mut out)
+    let Out { calls, told, sent } = move out
+    for what in move told { let _ = s.ask(what, false) }
+    for want in move calls {
+        let id = s.ask(want.what, false)
+        s.asks[s.asks.len() - 1].under = want.under.clone()
+        s.calls.push(Asked<Msg> { id, want: move want })
+    }
+    // With something to ask again the window settles every screen, this one too.
+    if sent.again.is_empty() { s.settle(mut w, how, []) }
+    sent
+}
+
+/// The screens inside a screen, named in `Screen.children`.
+pub struct Children<Msg> { priv asks: Vec<Ask> = [], priv back: Option<Back> = .None, priv sent: Sent<Msg> = Sent<Msg> {}, priv rests: bool = false, priv lend: Lend = .No, priv lent: Vec<LentInput> = [], priv again: Vec<Stale> = [], priv heard: bool = false }
+
+struct Back { id: u64, answer: Answer }
+
+/// `wrap` is the message that carries the child's: `c.at(mut s.search, Msg.Search)`. What one that isn't `shown` reads ends,
+/// and is read again when it is. What it asked once is still answered. So it is for the screens inside it.
+pub fn Children.at<S: Screen<Msg>, Msg: Takes, Up>(mut c: Children<Up>, mut slot: Slot<S, Msg>, wrap: fn(move Ev<Msg>) -> Up, shown: bool = true) {
+    let w = ()
+    let was = c.rests
+    if !shown { c.rests = true }
+    c.take(mut slot, mut w, AsScreen<S, Msg> {}, wrap)
+    c.rests = was
+}
+
+/// The same for a pane, whose reads follow what the parent holds: `c.with(mut s.composer, mut s.shared, Msg.Composer)`.
+pub fn Children.with<S: Pane<World, Msg>, World, Msg: Takes, Up>(mut c: Children<Up>, mut slot: Slot<S, Msg>, mut w: World, wrap: fn(move Ev<Msg>) -> Up) {
+    c.take(mut slot, mut w, AsPane<S, World, Msg> {}, wrap)
+}
+
+fn Children.take<How: Runs<S, World, Msg>, S, World, Msg: Takes, Up>(mut c: Children<Up>, mut slot: Slot<S, Msg>, mut w: World, how: How, wrap: fn(move Ev<Msg>) -> Up) {
+    if c.lend != .No {
+        let inside = Children<Msg> { lend: c.lend, lent: std.mem.replace(mut c.lent, []) }
+        Runs.children(how, mut slot.screen, mut w, mut inside)
+        c.lent = std.mem.replace(mut inside.lent, [])
+        return
+    }
+    slot.rests = c.rests
+    // Its parent may have changed it, or what it reads.
+    if c.back is .None { slot.settle(mut w, how, c.again) }
+    if std.mem.replace(mut c.back, .None) is .Some(b) {
+        let Back { id, answer } = move b
+        if slot.owns(id) { c.heard = true; c.sent.pass(slot.run(mut w, how, .Back { id, answer: move answer }), wrap) } else { c.back = .Some(Back { id, answer: move answer }) }
+    }
+    let asks = std.mem.replace(mut slot.asks, [])
+    for a in move asks { c.asks.push(move a) }
+}
+
+/// An answer came for a screen inside, which never goes through `on`: what follows from it out here is `then`'s, and the
+/// message it gives comes back to this screen `ms` later. Named after the screens inside.
+pub fn Children.heard<Msg>(mut c: Children<Msg>, ms: u64, then: || -> Option<Msg>) {
+    if c.heard && then() is .Some(msg) { c.sent.later.push(Later<Msg> { ms, msg: move msg }) }
+}
+
+/// Goes through the screens inside: takes what they ask, and gives `back` to the one it is for.
+fn Slot.visit<How: Runs<S, World, Msg>, S, World, Msg>(mut s: Slot<S, Msg>, mut w: World, how: How, move back: Option<Back>, again: Vec<Stale>) -> Sent<Msg> {
+    let c = Children<Msg> { back: move back, again: again.clone(), rests: s.rests }
+    Runs.children(how, mut s.screen, mut w, mut c)
+    let Children { asks, sent, .. } = move c
+    for a in move asks {
+        if !s.inner.contains(a.id & OWNER) { s.inner.push(a.id & OWNER) }
+        s.asks.push(move a)
+    }
+    sent
+}
+
+/// Whether this screen, or one inside it, asked `id`.
+fn Slot.owns<S, Msg>(s: Slot<S, Msg>, id: u64) -> bool { (id & OWNER) == s.base || s.inner.contains(id & OWNER) }
+
+fn Sent.pass<Msg, Up>(mut to: Sent<Up>, move from: Sent<Msg>, wrap: fn(move Ev<Msg>) -> Up) {
+    let Sent { later, focus, show, floats, clip, unpick, again, renamed, goes, wrote } = move from
+    if unpick { to.unpick = true }
+    if goes { to.goes = true }
+    if wrote { to.wrote = true }
+    for route in move again { to.again.push(move route) }
+    to.renamed.append_move(move renamed)
+    for f in move floats { to.floats.push(move f) }
+    for l in move later {
+        let Later { ms, msg } = move l
+        to.later.push(Later<Up> { ms, msg: wrap(.Say(move msg)) })
+    }
+    if focus.len() > 0 { to.focus = move focus }
+    if show.len() > 0 { to.show = move show }
+    if clip.len() > 0 { to.clip = move clip }
+}
+
+/// Runs a child's event, from the outer screen's `on`: `.Search(ev) => s.search.on(ev, mut out, Msg.Search)`.
+pub fn Slot.on<S: Screen<Msg>, Msg: std.Clone + Takes, Up>(mut s: Slot<S, Msg>, ev: Ev<Msg>, mut out: Out<Up>, wrap: fn(move Ev<Msg>) -> Up) {
+    let w = ()
+    out.sent.pass(s.run(mut w, AsScreen<S, Msg> {}, ev.clone()), wrap)
+}
+
+/// The same for a pane: `.Composer(ev) => s.composer.on_with(ev, mut s.shared, mut out, Msg.Composer)`.
+pub fn Slot.on_with<S: Pane<World, Msg>, World, Msg: std.Clone + Takes, Up>(mut s: Slot<S, Msg>, ev: Ev<Msg>, mut w: World, mut out: Out<Up>, wrap: fn(move Ev<Msg>) -> Up) {
+    out.sent.pass(s.run(mut w, AsPane<S, World, Msg> {}, ev.clone()), wrap)
+}
+
+/// Draws a mounted screen inside another.
+pub fn show<S: Screen<Msg>, Msg: std.Clone, Up: std.Clone>(mut v: ui.View<Ev<Up>>, cx: Cx, key: str, slot: Slot<S, Msg>, wrap: fn(move Ev<Msg>) -> Up) {
+    v.scope<Ev<Up>, Ev<Msg>>(key, { move ev: Ev<Msg> => outer(move ev, wrap) }, { mut v: ui.View<Ev<Msg>> => Screen.draw(slot.screen, cx, mut v) })
+}
+
+/// Draws a pane, lending it what it reads of its parent.
+pub fn show_with<S: Pane<World, Msg>, World, Msg: std.Clone, Up: std.Clone>(mut v: ui.View<Ev<Up>>, cx: Cx, key: str, slot: Slot<S, Msg>, w: World, wrap: fn(move Ev<Msg>) -> Up) {
+    v.scope<Ev<Up>, Ev<Msg>>(key, { move ev: Ev<Msg> => outer(move ev, wrap) }, { mut v: ui.View<Ev<Msg>> => Pane.draw(slot.screen, w, cx, mut v) })
+}
+
+/// Draws what floats over a mounted screen, from the outer one's `over`.
+pub fn show_over<S: Screen<Msg>, Msg: std.Clone, Up: std.Clone>(mut v: ui.View<Ev<Up>>, cx: Cx, key: str, slot: Slot<S, Msg>, wrap: fn(move Ev<Msg>) -> Up) {
+    v.scope<Ev<Up>, Ev<Msg>>(key, { move ev: Ev<Msg> => outer(move ev, wrap) }, { mut v: ui.View<Ev<Msg>> => Screen.over(slot.screen, cx, mut v) })
+}
+
+/// The same for a pane.
+pub fn show_over_with<S: Pane<World, Msg>, World, Msg: std.Clone, Up: std.Clone>(mut v: ui.View<Ev<Up>>, cx: Cx, key: str, slot: Slot<S, Msg>, w: World, wrap: fn(move Ev<Msg>) -> Up) {
+    v.scope<Ev<Up>, Ev<Msg>>(key, { move ev: Ev<Msg> => outer(move ev, wrap) }, { mut v: ui.View<Ev<Msg>> => Pane.over(slot.screen, w, cx, mut v) })
+}
+
+/// A child's own event as the outer screen's, for a `v.scope` that draws a piece of it. A kept value is the kit's,
+/// whoever drew the piece.
+pub fn outer<Msg, Up>(move ev: Ev<Msg>, wrap: fn(move Ev<Msg>) -> Up) -> Ev<Up> {
+    match move ev {
+        .Keep(a) => .Keep(move a)
+        .Close => .Close
+        .Say(m) => .Say(wrap(.Say(move m)))
+        .Pick(m) => .Pick(wrap(.Say(move m)))
+        .At { x, y, msg } => .At { x, y, msg: wrap(.Say(move msg)) }
+        .Both { keep, msg } => .Both { keep: move keep, msg: wrap(.Say(move msg)) }
+        .Field { x, y, menu, msg } => .Field { x, y, menu: move menu, msg: wrap(.Say(move msg)) }
+        .Land(m) => .Land(wrap(.Say(move m)))
+        .Laid(m) => .Laid(wrap(.Say(move m)))
+        .Back { id, answer } => .Say(wrap(.Back { id, answer: move answer }))
+    }
+}
+
+/// A whole app on its own: what the host and the story runner drive.
+pub struct Stage<S, Msg> {
+    pub slot: Slot<S, Msg>
+    pub theme: Theme
+    pub frame: Frame
+    pub still: bool = false
+    /// Notes which parts are drawn again, and why: `scene.take_built()`.
+    pub watch: bool = false
+    priv kept: Kept
+    /// What was answered while a dropped row lands: the lists change only once it has.
+    priv late: Vec<Back> = []
+    /// The slots whose shader the window has.
+    priv lit: Vec<u32> = []
+    /// The queries several screens hold: each went out once.
+    priv joint: Vec<Holder> = []
+    /// The presses its screen was told of.
+    priv downs: u64 = 0
+    /// Something floated in the frame before.
+    priv floated: bool = false
+    priv keys: u64 = 0
+    /// What shows now may be a key's doing, so it lands at once: from the key until the next press or news.
+    priv keyed: bool = true
+    /// The key of the piece that gets the keyboard when it is drawn.
+    priv wanted: str = ""
+    /// The field its menu was opened in last, and what was picked there, done once the field has the keyboard again.
+    priv field: Option<FieldMenu> = .None
+    priv does: Option<FieldDo> = .None
+    /// What is `wanted` and cannot be reached yet, and how many presses there had been.
+    priv awaits: Option<(str, u64)> = .None
+    /// What is scrolled into sight at the next frame.
+    priv sought: str = ""
+    /// A field may have other words than when it was measured: something was told since, and no scroll alone.
+    unsure: bool = true
+    /// Where each field was when it was measured, and the theme it wore.
+    seats: Vec<Measured> = []
+    worn: u64 = 0
+}
+
+pub fn Stage.new<S: Screen<Msg>, Msg>(move screen: S, move theme: Theme, frame: Frame) -> Stage<S, Msg> {
+    Stage<S, Msg> { slot: Slot.new("app", move screen), theme: move theme, frame, kept: Kept.new() }
+}
+
+/// Fills the font slots of its window from `folder`, where the app keeps its fonts, with the file icons and the art of empty pages beside them.
+/// False when a font is not there.
+pub fn Stage.open_fonts<S, Msg>(mut s: Stage<S, Msg>, mut sh: ui.Window, folder: str) -> bool needs { ui.WindowHost } {
+    s.kept.folder = folder.clone()
+    fonts(mut sh, folder)
+}
+
+/// Compiles the shader of `slot`, which a Mac that never did takes half a second for. With `now` it is there for the window's first frame.
+fn Stage.light<S, Msg>(mut s: Stage<S, Msg>, mut sh: ui.Window, slot: u32, now: bool = false) needs { ui.WindowHost } {
+    if !s.lit.contains(slot) && sh.shader(slot, shader_of(slot), now) { s.lit.push(slot) }
+}
+
+/// The picture the window opens on, before anything is drawn: the first minutes' on a `fresh` Mac, or the home's.
+pub fn Stage.light_first<S, Msg>(mut s: Stage<S, Msg>, mut sh: ui.Window, fresh: bool) needs { ui.WindowHost } { s.light(mut sh, if fresh { HELLO_SLOT } else { SCENE_SLOT }, fresh) }
+
+/// How many times list `id` was scrolled, by the person or by following its end: a story tells a scroll from a shift.
+pub fn Stage.scrolls<S, Msg>(s: Stage<S, Msg>, id: ui.Id) -> u64 { s.kept.scrolls(id) }
+
+/// What the screen asked since the last time, in order. A query that several screens began at once goes out once.
+pub fn Stage.take_asks<S, Msg>(mut s: Stage<S, Msg>) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for a in std.mem.replace(mut s.slot.asks, []) {
+        if a.what == .Stop {
+            let id = a.id
+            if s.joint.find_index(|h: Holder| -> bool { h.id == id }) is .Some(i) {
+                let call = s.joint[i].call
+                s.joint.retain(|h: Holder| -> bool { h.id != id })
+                if s.joint.any(|h: Holder| -> bool { h.call == call }) { continue }
+                id = call
+            }
+            // Asked and ended between two frames: it was never out.
+            let n = out.len()
+            out.retain(|x: Ask| -> bool { x.id != id })
+            if out.len() == n { out.push(Ask { id, what: .Stop }) }
+            continue
+        }
+        if a.standing && a.what is .Call { .. } && out.find_index(|x: Ask| -> bool { x.standing && x.every == a.every && x.what == a.what }) is .Some(i) {
+            let call = out[i].id
+            if !s.joint.any(|h: Holder| -> bool { h.call == call }) { s.joint.push(Holder { call, id: call }) }
+            s.joint.push(Holder { call, id: a.id })
+            continue
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+/// One of several reads that a call went out for: the id it went with, and the read's own.
+@derive(Copy)
+struct Holder { call: u64, id: u64 }
+
+/// One frame of the stage in its window. Whoever owns the window calls this, never `step`: what was laid may
+/// show that something belongs elsewhere (a list's rows), and then it is drawn again before anyone sees it.
+pub fn Stage.frame<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    s.theme.behave(mut scene)
+    s.tell_press(mut scene)
+    let host = sh.host_handle()
+    let _ = s.measure(scene, false, host)
+    if s.kept.hang(scene, mut sh) { scene.invalidate() }
+    let _ = s.kept.reel(mut scene, mut sh)
+    s.kept.creep(mut scene)
+    s.before_draw(mut scene)
+    let kind = scene.step_host_deferred(s, mut sh)
+    for _ in 0..PASSES {
+        let moved = s.measure(scene, true, host)
+        let changed = s.kept.laid(mut scene)
+        let at = s.kept.hover_again(mut scene)
+        let (under, slid) = (at == .State, at == .Hover)
+        if slid { scene.repaint() }
+        let hung = s.kept.hang(scene, mut sh)
+        // It asks for its own draw or only a paint.
+        let rolled = s.kept.reel(mut scene, mut sh)
+        let tipped = s.time_tips(mut scene)
+        let edged = s.watch_edge(mut scene)
+        let told = s.tell_rooms(mut scene)
+        let followed = s.follow_hand(mut scene)
+        let anew = s.land(mut scene) || followed || told || tipped || edged || changed || moved || under || hung
+        if !anew && !rolled && !slid { break }
+        if anew { scene.invalidate() }
+        kind = kind.join(scene.step_host_deferred(s, mut sh))
+    }
+    s.time_yes(mut scene)
+    s.time_creep(mut scene)
+    s.give_focus(mut scene)
+    s.rest_focus(mut scene)
+    s.take_letters(mut scene)
+    for a in mut s.slot.asks { a.stand(scene) }
+    // Nobody waits for a shader who shows no picture of it. The field's flowers are lit with it, before the first comes up.
+    for slot in [SCENE_SLOT, HELLO_SLOT, FIELD_SLOT] {
+        if !scene.shades_in(slot) { continue }
+        s.light(mut sh, slot)
+        if slot != SCENE_SLOT { s.light(mut sh, FIELD_SLOT); s.light(mut sh, PLANT_SLOT) }
+    }
+    // With nothing drawn there is nothing to hand over: what is on screen stays.
+    if !(kind is .Idle) { sh.encode(scene, kind) }
+    kind
+}
+
+priv fn ui.Scene.shades_in<Msg>(scene: ui.Scene<Msg>, slot: u32) -> bool {
+    for a in scene.slab.v.decl.shades { if a.shade.slot == slot { return true } }
+    false
+}
+
+/// Right before a draw, a window's and a test's alike. A view made between two events of one instant is not shown: what
+/// was typed was not measured yet when it was drawn. And who has the keyboard gets it back from a panel this draw opens,
+/// which takes it.
+priv fn Stage.before_draw<S, Msg>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) {
+    if scene.staged { scene.invalidate() }
+    s.kept.had = scene.focused()
+    s.kept.had_quiet = scene.eph.pointer_focus
+}
+
+/// What a look under the pointer came to: a changed hover is only painted, unless a draw reads it.
+@derive(Copy, Eq)
+priv enum Under { Same, Hover, State }
+
+/// What stands under a still pointer now has its hover: a field or a menu over it closed, or a row moved.
+///
+/// When what was pressed went away under the finger, nothing else is hovered until the pointer moves.
+priv fn Kept.hover_again<Msg>(mut k: Kept, mut scene: ui.Scene<Msg>) -> Under {
+    // The row Escape put back is held no more, though the pointer is still down.
+    if k.put_back {
+        k.put_back = false
+        k.pressed = false
+        // That key ended a hand's own drag: the row it was on gets no ring.
+        scene.eph.pointer_focus = true
+        let _ = scene.eph.press_to(ui.Id.none())
+        let _ = k.hover_next(mut scene)
+        return .State
+    }
+    let point = (scene.eph.pointer_x, scene.eph.pointer_y)
+    if k.hand is .Some(h) { if h.moving { k.hushed_at = .Some(point) } } else if k.hushed && k.hushed_at != .Some(point) {
+        k.hushed = false
+        let _ = k.hover_next(mut scene)
+        return .State
+    }
+    k.hover_next(mut scene)
+}
+
+priv fn Kept.hover_next<Msg>(mut k: Kept, mut scene: ui.Scene<Msg>) -> Under {
+    let held = k.pressed
+    k.pressed = !scene.eph.press.is_none()
+    // A press that did what it is for tells of no end: a row that never moved is in the hand only while it is pressed.
+    if !k.pressed && k.hand is .Some(h) && !h.moving { k.hand = .None; return .State }
+    if scene.eph.pointer != .Hovers || k.pressed { return .Same }
+    let at = (scene.eph.pointer_x, scene.eph.pointer_y)
+    if held && scene.eph.hover.is_none() { k.lost = .Some(at) }
+    if k.lost == .Some(at) { return .Same }
+    k.lost = .None
+    let next = if scene.pick(.Control, scene.eph.pointer_x, scene.eph.pointer_y) is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+    if !scene.eph.hover_to(next) { return .Same }
+    if scene.reads_hover() { .State } else { .Hover }
+}
+
+/// The same with no window, for a test: `shell` counts, `letters` measures.
+pub fn Stage.frame_on<S: Screen<Msg>, Msg: std.Clone + Takes, B: ui.engine.Backend, T: ui.engine.TextSystem>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>, mut shell: B, letters: T) -> ui.engine.FrameKind {
+    s.theme.behave(mut scene)
+    s.tell_press(mut scene)
+    let _ = s.measure_even(scene, false)
+    s.kept.creep(mut scene)
+    s.before_draw(mut scene)
+    let kind = scene.step(s, mut shell, letters)
+    for _ in 0..PASSES {
+        let moved = s.measure_even(scene, true)
+        let changed = s.kept.laid(mut scene)
+        let at = s.kept.hover_again(mut scene)
+        let (under, slid) = (at == .State, at == .Hover)
+        if slid { scene.repaint() }
+        let tipped = s.time_tips(mut scene)
+        let edged = s.watch_edge(mut scene)
+        let told = s.tell_rooms(mut scene)
+        let followed = s.follow_hand(mut scene)
+        let anew = s.land(mut scene) || followed || told || tipped || edged || changed || moved || under
+        if !anew && !slid { break }
+        if anew { scene.invalidate() }
+        kind = scene.step(s, mut shell, letters)
+    }
+    s.time_yes(mut scene)
+    s.time_creep(mut scene)
+    s.give_focus(mut scene)
+    s.rest_focus(mut scene)
+    s.take_letters(mut scene)
+    for a in mut s.slot.asks { a.stand(scene) }
+    kind
+}
+
+/// Tells the screen where the last press was. It comes after what the press itself did. What a key brought lands at once.
+priv fn Stage.tell_press<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) {
+    let floated = std.mem.replace(mut s.floated, !s.kept.open.is_empty())
+    // The next press is about what the person sees: the row that still lands has landed.
+    if s.kept.is_landing() && s.downs != scene.eph.downs { s.kept.due = true }
+    if s.downs == scene.eph.downs {
+        if s.keys != scene.eph.keys { s.kept.by_press = false; s.keyed = true }
+        s.keys = scene.eph.keys
+        scene.land(s.keyed)
+        return
+    }
+    s.kept.by_press = true
+    s.keyed = false
+    scene.land(false)
+    s.keys = scene.eph.keys
+    s.downs = scene.eph.downs
+    // One on nothing ends the selection; one in a menu or a question, or that closed it, is about that.
+    if !floated && s.picking() && scene.pick(.Control, scene.eph.pointer_x, scene.eph.pointer_y) is .None { s.unpick(); scene.invalidate() }
+    let f = Screen.frame(s.slot.screen, s.frame)
+    if Screen.pressed(s.slot.screen, f.panel > 0.0 && scene.eph.pointer_x >= f.w - f.panel) is .Some(m) { ui.dispatch(mut scene, mut s, .Say(move m)) }
+}
+
+/// The window took a chord before the scene heard of it: what that does is a key's doing, and lands at once.
+pub fn Stage.by_key<S, Msg>(mut s: Stage<S, Msg>) { s.kept.by_press = false; s.keyed = true }
+
+/// Sends the drop of a row that has settled, or that another was taken up before. The draw that let it go holds the
+/// message; true when there was one to deal with.
+priv fn Stage.land<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    if !s.kept.due && s.kept.last is .None { return false }
+    let drop: Option<Msg> = .None
+    if scene.routing.current is .Some(block) {
+        for m in scene.bindings[block].msgs { if m is .Land(d) { drop = .Some(d.clone()) } }
+    }
+    if drop is .Some(_) && s.kept.hand is .Some(h) && h.rows.len() > 1 { s.unpick() }
+    if s.kept.due { s.kept.drop_hand() }
+    s.kept.due = false
+    s.kept.last = .None
+    let late = std.mem.replace(mut s.late, [])
+    if drop is .Some(d) { ui.dispatch(mut scene, mut s, .Say(d.clone())) }
+    for b in move late {
+        let Back { id, answer } = move b
+        ui.dispatch(mut scene, mut s, .Back { id, answer: move answer })
+    }
+    true
+}
+
+/// A row in the hand over a list that was scrolled is over another place of it.
+priv fn Stage.follow_hand<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    let .Some(p) = s.kept.rolled_under() else { return false }
+    ui.dispatch(mut scene, mut s, .Keep(Act { part: 0, id: 0, to: .Pull(p) }))
+    true
+}
+
+/// Starts the time until the scroll under a row held at its edge goes on.
+priv fn Stage.time_creep<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) {
+    if s.kept.creeps != .Not || s.kept.at_edge(scene) is .None { return }
+    s.kept.creeps = .Waits
+    ui.dispatch(mut scene, mut s, .Keep(Act { part: 0, id: 0, to: .Creep }))
+}
+
+/// Starts the waits its tips ask for.
+priv fn Stage.time_tips<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    if s.kept.tips.due.is_empty() { return false }
+    ui.dispatch(mut scene, mut s, .Keep(Act { part: 0, id: 0, to: .Turn(.Wait) }))
+    true
+}
+
+/// Whether a person picks rows: the window has the keyboard then.
+pub fn Stage.picking<S, Msg>(s: Stage<S, Msg>) -> bool { !s.kept.picked.rows.is_empty() }
+
+/// Ends the selection. The host does when a press goes to a page.
+pub fn Stage.unpick<S, Msg>(mut s: Stage<S, Msg>) { s.kept.picked = Picked {} }
+
+/// Closes the menu or the dialog that is open over the screen, as Escape does. False: there is none.
+pub fn Stage.shuts<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) -> bool {
+    if !s.covered(scene) { return false }
+    scene.input(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+    true
+}
+
+/// Whether a menu or a dialog has the window: one that takes every press beside it.
+pub fn Stage.covered<S, Msg>(s: Stage<S, Msg>, scene: ui.Scene<Ev<Msg>>) -> bool {
+    if s.kept.open.is_empty() { return false }
+    for hit in scene.slab.out.hits { if hit.blocks { return true } }
+    false
+}
+
+/// Whether an open menu or dialog has a use for this chord, before the window has: Cmd-2 in a list with numbers is its second row.
+pub fn Stage.has_key<S, Msg>(s: Stage<S, Msg>, scene: ui.Scene<Ev<Msg>>, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !s.covered(scene) { return false }
+    for k in scene.slab.v.decl.keys { if k.key == key && k.mods == mods { return true } }
+    false
+}
+
+/// Whether the keyboard goes to a field at the next frame: until then what is typed has nowhere to go.
+pub fn Stage.owes_keys<S, Msg>(s: Stage<S, Msg>) -> bool { !s.wanted.is_empty() }
+
+fn Stage.give_focus<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) {
+    if s.kept.show_picked() is .Some(b) && named(scene, b.0) is .Some(list) { show_in_scroll(mut scene, list, b.1) }
+    if !s.sought.is_empty() {
+        let key = std.mem.replace(mut s.sought, "")
+        if named(scene, key) is .Some(node) {
+            if scene.rect_of(scene.slab.v.decl.id[node]) is .Some(r) { show_in_scroll(mut scene, node, r) }
+        } else if s.kept.far_row(key) is .Some(b) && named(scene, b.0) is .Some(list) { show_in_scroll(mut scene, list, b.1) }
+    }
+    if s.wanted.is_empty() { return }
+    if s.wanted == NOWHERE {
+        s.wanted = ""
+        s.awaits = .None
+        scene.input(mut s, .Focus { id: ui.Id.none() })
+        return
+    }
+    let does = std.mem.take(mut s.does)
+    let .Some(node) = named(scene, s.wanted) else {
+        s.awaits = .None
+        // A row too far away to be drawn: its list says where it is, and it gets the keyboard once it is there.
+        if s.kept.far_row(s.wanted) is .Some(b) && named(scene, b.0) is .Some(list) { show_in_scroll(mut scene, list, b.1) }
+        return
+    }
+    let id = scene.slab.v.decl.id[node]
+    // What still fades in or grows cannot be reached on its first frame: it gets the keyboard once it can, unless
+    // the person has pressed something since.
+    if scene.control(id) is .None && scene.lands_later() {
+        let since = if s.awaits is .Some(a) && a.0 == s.wanted { a.1 } else { scene.eph.downs }
+        if since == scene.eph.downs { s.awaits = .Some((s.wanted.clone(), since)); s.does = does; return }
+    }
+    s.awaits = .None
+    s.wanted = ""
+    if scene.rect_of(id) is .Some(r) { show_in_scroll(mut scene, node, r) }
+    scene.input(mut s, .Focus { id })
+    if does is .Some(d) { scene.input(mut s, d.key()) }
+}
+
+/// With a page on screen the keyboard rests there, when nothing here keeps it: a button that was only pressed, a field
+/// that is gone or was asked for and never came. A press still held keeps it, and so do rows that are picked and a field that
+/// is drawn and cannot be reached yet. What stands in for the page has it in the page's place (`FOR_PAGE`).
+priv fn Stage.rest_focus<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) {
+    if scene.keeps_keys() || scene.pressing() || s.picking() || s.awaits is .Some(_) { return }
+    if named(scene, FOR_PAGE) is .Some(node) {
+        let id = scene.slab.v.decl.id[node]
+        if scene.focused() == id || scene.control(id) is .None { return }
+        scene.input(mut s, .Focus { id })
+        scene.eph.pointer_focus = true
+        return
+    }
+    let _ = scene.focus_surface(SLOT_PAGE)
+}
+
+/// Letters go into the message of the field that has the keyboard, when it has a place for them, and nothing is drawn to ask.
+priv fn Stage.take_letters<S, Msg: std.Clone + Takes>(s: Stage<S, Msg>, mut scene: ui.Scene<Ev<Msg>>) {
+    let takes = scene.typed_message() is .Some(ev) && Takes.hear(ev, ui.InputEvent.unsaid()) is .Some(_)
+    scene.types_into(takes)
+}
+
+/// Rows that turn out taller or shorter than guessed bring others into view, which are then measured too, and
+/// words in a new row are measured once their width is known.
+const PASSES: u64 = 6
+
+/// How long a copy button says it did.
+const COPIED_MS: i64 = 1500
+
+@derive(std.Json)
+struct Copied {
+    text: str
+    @std.Json(omit_empty: true)
+    html: str = ""
+}
+
+fn Stage.clip<S, Msg>(mut s: Stage<S, Msg>, words: str, html: str = "") { let _ = s.slot.ask(.Do { name: "clipboard.write", input: std.json.encode(Copied { text: words.clone(), html: html.clone() }) }, false) }
+
+fn Stage.keep<S, Msg>(mut s: Stage<S, Msg>, a: Act, mut cmds: ui.Cmds<Ev<Msg>>) {
+    if a.to is .Turn(to) {
+        s.kept.tips.turned(to)
+        for d in std.mem.replace(mut s.kept.tips.due, []) { cmds.after(std.time.millis(d.0), .Keep(Act { part: 0, id: 0, to: .Turn(d.1) })) }
+        return
+    }
+    if a.to is .Picks(what) {
+        let to = s.kept.pick(what)
+        if !to.is_empty() { s.wanted = to }
+        return
+    }
+    if a.to is .Rest(r) {
+        match r {
+            .For(ms) => {
+                let n = s.kept.wait(a.id)
+                cmds.after(std.time.millis(ms.to_i64()), .Keep(Act { part: a.part, id: a.id, to: .Rest(.Over(n)) }))
+            }
+            .Over(n) => if s.kept.wait_over(a.id, n) { s.kept.bump(a.part); s.kept.bump(0) }
+            .Not => s.kept.unwait(a.id)
+        }
+        return
+    }
+    if a.to is .Zoom(z) {
+        // Two fingers lead it, whatever key came before them: where it settles it glides.
+        if z is .Point(e) && e.kind is .Pinch { .. } { s.keyed = false }
+        if s.kept.zoom(a) is .Some((turn, ms)) { cmds.after(std.time.millis(ms), .Keep(Act { part: a.part, id: a.id, to: .Zoom(.Rested(turn)) })) }
+        return
+    }
+    if a.to is .Field(does) {
+        s.kept.close(FIELD_MENU)
+        if s.field is .Some(m) { s.wanted = m.key.clone(); s.does = .Some(does) }
+        return
+    }
+    if a.to is .Creep {
+        cmds.after(std.time.millis(CREEP_MS), .Keep(Act { part: 0, id: 0, to: .Crept }))
+        return
+    }
+    if a.to is .Crept {
+        s.kept.creeps = .Due
+        return
+    }
+    if a.to is .Stands(n) {
+        cmds.after(std.time.millis(STANDS_MS), .Keep(Act { part: a.part, id: a.id, to: .Stood(n) }))
+        return
+    }
+    if a.to is .Edge(e) {
+        match e {
+            .Waits(ms) => cmds.after(std.time.millis(ms.to_i64()), .Keep(Act { part: 0, id: 0, to: .Edge(.Over(s.kept.edge.turn)) }))
+            .Over(turn) => s.kept.edge.waited(turn)
+            .There(_) => ()
+        }
+        return
+    }
+    if a.to is .Stood(n) {
+        if s.kept.stood(a.id, n) { s.kept.bump(a.part); s.kept.bump(0) }
+        return
+    }
+    if a.to is .Sub(.Leave(_)) { cmds.after(std.time.millis(SUB_GRACE_MS), .Keep(Act { part: a.part, id: a.id, to: .Sub(.Settle) })) }
+    if s.kept.on(a.clone()) is .Some(words) {
+        s.clip(words, if a.to is .CopyTable(_) { text.table_html(words) } else { "" })
+        if a.to is .Copy(_) | .CopyTable(_) { cmds.after(std.time.millis(COPIED_MS), .Keep(Act { part: a.part, id: a.id, to: .Flag(false) })) }
+    }
+    if s.kept.resting {
+        s.kept.resting = false
+        cmds.after(std.time.millis(s.kept.rest_ms()), .Keep(Act { part: 0, id: 0, to: .Ripe(s.kept.rests) }))
+    }
+}
+
+impl<S: Screen<Msg>, Msg: std.Clone + Takes> ui.App<Ev<Msg>> for Stage<S, Msg> {
+    fn draw(s: Stage<S, Msg>, mut v: ui.View<Ev<Msg>>) {
+        if v.unread() { return }
+        let cx = Cx { theme: s.theme, frame: Screen.frame(s.slot.screen, s.frame), still: s.still, kept: s.kept, part: 0 }
+        v.log_built(s.watch)
+        Screen.draw(s.slot.screen, cx, mut v)
+        pick_keys(mut v, cx)
+        Screen.over(s.slot.screen, cx, mut v)
+        if cx.open(FIELD_MENU) is .Some(_) && s.field is .Some(m) { draw_field_menu(mut v, cx, m) }
+        draw_tip(mut v, cx)
+    }
+    fn on(mut s: Stage<S, Msg>, ev: Ev<Msg>, mut cmds: ui.Cmds<Ev<Msg>>) {
+        if cmds.take_typed() is .Some(e) {
+            if s.kept.turned(ev, e) is .Some(whole) { ui.App.on(mut s, whole, mut cmds); return }
+            if Takes.hear(ev, e) is .Some(whole) { ui.App.on(mut s, whole, mut cmds) }
+            return
+        }
+        if !(ev is .Keep(a) && a.to is .Scroll(_)) { s.unsure = true }
+        // The press did what it is for: it was let go. Only an answer can take away what is still held.
+        if !(ev is .Back { .. }) { s.kept.pressed = false }
+        if ev is .Keep(a) {
+            s.keep(a, mut cmds)
+            return
+        }
+        if ev is .Back { id, answer } {
+            // What comes by itself is no key's doing. A beat of the clock is no news.
+            if answer is .Event { name, .. } && name != "now" { s.keyed = false }
+            if s.kept.is_landing() {
+                s.late.push(Back { id, answer: answer.clone() })
+                return
+            }
+        }
+        if ev is .Both { keep, .. } { s.keep(keep, mut cmds) }
+        if ev is .Field { x, y, menu, .. } {
+            s.kept.at_x = x
+            s.kept.at_y = y
+            s.kept.close(FIELD_MENU)
+            s.kept.open.push(Open { name: FIELD_MENU, of: menu.key.clone() })
+            s.field = .Some(menu.clone())
+        }
+        // Left with nothing picked, the menu gives the keyboard to its field, though it was the one that opened it.
+        if ev is .Close && s.kept.top() == FIELD_MENU && s.field is .Some(m) { s.wanted = m.key.clone() }
+        if ev is .Close | .Pick(_) { s.kept.close(s.kept.top()) }
+        if ev is .At { x, y, .. } { s.kept.at_x = x; s.kept.at_y = y; s.kept.press_beside(x, y) }
+        // An answer is for everyone who asked.
+        if ev is .Back { id, answer } && s.joint.any(|h: Holder| -> bool { h.call == id }) {
+            for h in s.joint.clone() { if h.call == id { s.hear(.Back { id: h.id, answer: answer.clone() }, mut cmds) } }
+            return
+        }
+        s.hear(ev, mut cmds)
+    }
+}
+
+/// Runs an event through the screens, and does what they send the window for it.
+priv fn Stage.hear<S: Screen<Msg>, Msg: std.Clone + Takes>(mut s: Stage<S, Msg>, ev: Ev<Msg>, mut cmds: ui.Cmds<Ev<Msg>>) {
+    let w = ()
+    let Sent { later, focus, show, floats, clip, unpick, again, renamed, .. } = s.slot.run(mut w, AsScreen<S, Msg> {}, ev.clone())
+    for r in renamed { s.kept.rename_picked(r.0, r.1) }
+    if !again.is_empty() { s.slot.settle(mut w, AsScreen<S, Msg> {}, again) }
+    if unpick { s.unpick() }
+    for f in move floats {
+        let (name, of) = move f
+        s.kept.close(name)
+        // One that opens again for another piece no longer goes with the pointer that left the first.
+        if move of is .Some(what) { s.kept.unwait(ui.key(name).bits); s.kept.open.push(Open { name: move name, of: move what }) }
+    }
+    for l in move later {
+        let Later { ms, msg } = move l
+        if ms == 0 { cmds.send(.Say(move msg)) } else { cmds.after(std.time.millis(ms.to_i64()), .Say(move msg)) }
+    }
+    if focus.len() > 0 { s.wanted = move focus }
+    if show.len() > 0 { s.sought = move show }
+    if clip.len() > 0 { s.clip(clip) }
+}

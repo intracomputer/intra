@@ -1,0 +1,170 @@
+/// The commands and monitors the CLI left running, and the thread's list of them.
+namespace claude
+
+struct Work {
+    /// The name the CLI gave it.
+    task: str,
+    kind: contracts.BackgroundWorkKind,
+    label: Option<str>,
+    /// The call that started it, once the CLI told of it.
+    tool: str = "",
+    command: Option<str> = .None,
+    thread: str = "",
+    /// The reply is about to go on when it ends: a monitor, a command that only waits, or one the agent said it waits for.
+    awaited: bool = false,
+    /// It ended, and the turn about it has not begun.
+    over: bool = false,
+}
+
+/// What a task of the CLI's is, when it is no agent: a command, or a call of an MCP server's tool.
+fn work_kind(v: std.json.Value) -> Option<contracts.BackgroundWorkKind> { match text_or(v, "task_type") { "local_bash" => .Some(.Command), "mcp_task" => .Some(.Task), _ => .None } }
+
+/// Something runs on in the background: its call is known, or was answered already.
+fn note_work(mut s: Session, t: Turn, kind: contracts.BackgroundWorkKind, task: str, tool: Option<u64>, label: Option<str>) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if contracts.is_blank(task) { return }
+    let at = s.work.find_index { work => work.task == task }
+    if at.is_none() { s.work.push(Work { task: task.clone(), kind, label: label.clone() }); at = .Some(s.work.len() - 1) }
+    let .Some(i) = at else { return }
+    if tool is .Some(n) && s.work[i].tool.is_empty() {
+        let command = if kind is .Command { first_text(t.tools[n].input, ["command"]) } else { Option<str>.None }
+        // Only the call that started it tells a monitor from a command.
+        if t.tools[n].name == "Monitor" { s.work[i].kind = .Monitor }
+        s.work[i].tool = t.tools[n].id.clone()
+        s.work[i].thread = t.tools[n].place.thread.clone()
+        s.work[i].awaited = s.work[i].kind is .Monitor || is_timer(command.clone() ?? "")
+        s.work[i].command = command
+        if s.work[i].label.is_none() { s.work[i].label = label.clone() }
+    }
+    if s.active { tell_work_now(mut s, t) }
+}
+
+/// The CLI's own list of what runs. It comes before the news of each.
+fn on_work_list(mut s: Session, t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let .Some(all) = v.get_view("tasks") else { return }
+    if !s.active || !all.is_array() { return }
+    for i in 0..all.len() {
+        let .Some(one) = all.at_view(i) else { continue }
+        let task = text_or(one, "task_id")
+        let .Some(kind) = work_kind(one) else { continue }
+        if s.work.find_index({ work => work.task == task }).is_some() { continue }
+        note_work(mut s, t, kind, task, .None, first_text(one, ["description"]))
+    }
+}
+
+/// The thread's list of what still runs.
+fn pending_work(s: Session) -> Vec<contracts.PendingBackgroundTask> {
+    let all: Vec<contracts.PendingBackgroundTask> = []
+    for work in s.work {
+        let called = !work.tool.is_empty()
+        all.push(contracts.PendingBackgroundTask {
+            kind: match work.kind { .Command => "command", .Monitor => "monitor", .Subagent => "subagent", .Task => "background_task" },
+            task_id: work.task.clone(),
+            command: work.command.clone(),
+            item_id: if called { .Some(item_id(work.tool)) } else { .None },
+            source_thread_id: if called { .Some(work.thread.clone()) } else { .None },
+            description: work.label.clone(),
+            parent_task_id: .None,
+            native_item_id: if called { .Some(work.tool.clone()) } else { .None },
+            run_id: .None,
+            awaited: if work.awaited { .Some(true) } else { .None },
+            needs_user_action: .None,
+            needs_user_action_at: .None,
+            child_thread_id: .None,
+            provider_instance_id: .None,
+        })
+    }
+    all
+}
+
+/// The agent says what its reply waits for, or no longer does. What ended is not waited for: its news is on its way.
+fn await_work(mut s: Session, ask: u64, tasks: Vec<str>, waiting: bool) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let found: Vec<str> = []
+    for work in mut s.work {
+        if work.over || !tasks.contains(work.task) { continue }
+        work.awaited = waiting
+        found.push(work.task.clone())
+    }
+    if !found.is_empty() {
+        let turn: Option<Turn> = if s.active { s.turn.clone() } else { .None }
+        if turn is .Some(t) { tell_work_now(mut s, t) } else { tell_work(mut s) }
+    }
+    s.answer(ask, .Done { answer: .Awaited { tasks: found } })
+}
+
+fn has_work(s: Session) -> bool { s.work.any({ work => !work.over }) || s.wake.open || !s.wake.frames.is_empty() }
+
+/// What ended has the chat's attention now.
+fn forget_ended(mut s: Session) { s.work = s.work.filter { work => !work.over } }
+
+/// Tells it again between turns; a turn tells its own at its end.
+fn tell_work(mut s: Session) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if s.active { return }
+    if s.thread.clone() is .Some(thread) { tell_work_of(mut s, thread) }
+}
+
+/// Tells it while the turn goes on.
+fn tell_work_now(mut s: Session, t: Turn) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let thread = t.input.provider_thread.clone()
+    thread.provider_session_id = .Some(s.id.clone())
+    thread.status = .Active
+    tell_work_of(mut s, thread)
+}
+
+fn tell_work_of(mut s: Session, thread: contracts.ProviderThread) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let now = thread.clone()
+    now.pending_background_tasks = pending_work(s)
+    now.updated_at = contracts.now()
+    s.thread = .Some(now.clone())
+    tell(s, .ProviderThreadUpdated { driver: DRIVER, provider_thread: now, pending_background_work: .Some(has_work(s)), session_scoped: .None, retained_native_turn_ids: .None })
+}
+
+/// The process is gone, and the commands it ran with it.
+fn end_work(mut s: Session) needs { contracts.AdapterEvents, std.sys.Clock } {
+    break_wake(mut s)
+    if s.work.is_empty() { return }
+    s.work = []
+    tell_work(mut s)
+}
+
+/// Whether a command only sleeps for a time, then at most prints a note: Claude set it to be woken by.
+/// Anything else after the sleep may never end. T3's `isClaudeSleepTimer`.
+fn is_timer(command: str) -> bool {
+    let steps: Vec<str> = []
+    let step = ""
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < command.len() {
+        let b = command.byte(i)
+        let next: u8 = if i + 1 < command.len() { command.byte(i + 1) } else { 0 }
+        if quote != '\'' && (b == '\\' || b == '`' || (b == '$' && (next == '(' || next == '{' || next == '\'' || next == '"'))) { return false }
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '\'' || b == '"' { quote = b }
+        else if b == ';' || b == '\n' || (b == '&' && next == '&') {
+            steps.push(step)
+            step = ""
+            i += if b == '&' { 2 } else { 1 }
+            continue
+        } else if b == '&' || b == '|' || b == '(' || b == ')' || b == '<' || b == '#' { return false }
+        step.push(command[i..i + 1])
+        i += 1
+    }
+    if quote != 0 { return false }
+    steps.push(step)
+    let slept = false
+    let reports: Vec<str> = ["date", "echo", "printf", "true", ":"]
+    for one in steps {
+        let words = one.trim().replace("\t", " ").split(" ").filter { word => !word.is_empty() }
+        if slept { if !words.is_empty() && !reports.contains(words[0]) { return false } }
+        else if words.is_empty() { continue }
+        else if words[0] != "sleep" || words.len() < 2 || !words.slice(1, words.len()).all({ word => is_duration(word) }) { return false }
+        else { slept = true }
+    }
+    slept
+}
+
+fn is_duration(word: str) -> bool {
+    let bare = word.replace("\"", "").replace("'", "")
+    if bare.is_empty() { return false }
+    let first = bare.byte(0)
+    first == '.' || first == '$' || (first >= '0' && first <= '9')
+}

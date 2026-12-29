@@ -1,0 +1,120 @@
+/// The schedules, and what the outbox waits for on their behalf. T3's `scheduled_tasks`.
+namespace store
+
+pub layer ScheduledTasks: contracts.ScheduledTasks needs { Base, Bells, native.Sqlite, std.sys.Clock } {
+    fn keep(task: contracts.ScheduledTask) -> contracts.ScheduledTask fails { contracts.StoreError } {
+        let now = contracts.now()
+        let kept = writing("schedule ${task.id}") { db => try keep_in(db, task, now) }?.clone()
+        Bells.ring(due_soon())
+        kept
+    }
+    fn task(task_id: str) -> Option<contracts.ScheduledTask> fails { contracts.StoreError } {
+        reading("read schedule $task_id") { db => try schedule_in(db, task_id) }?.clone()
+    }
+    fn of_project(project_id: str) -> Vec<contracts.ScheduledTask> fails { contracts.StoreError } {
+        reading("list the schedules") { db => try schedules_where(db, "project_id = ? ORDER BY next_run_at IS NULL, next_run_at, task_id", [text(project_id)]) }?.clone()
+    }
+    fn ran(run: contracts.ScheduledRun) fails { contracts.StoreError } {
+        let now = contracts.now()
+        writing("note a run of ${run.task_id}") { db => try ran_in(db, run, now) }?
+        Bells.ring(due_soon())
+    }
+    fn skip(run: contracts.ScheduledRun) fails { contracts.StoreError } {
+        let now = contracts.now()
+        writing("move ${run.task_id} on") { db => try skip_in(db, run, now) }?
+        Bells.ring(due_soon())
+    }
+    fn remove(task_id: str) -> bool fails { contracts.StoreError } {
+        writing("remove schedule $task_id") { db => try remove_in(db, "task_id = ?", task_id) }? > 0
+    }
+    fn remove_of(thread_id: str) fails { contracts.StoreError } {
+        let _ = writing("remove the schedules of $thread_id") { db => try remove_in(db, "thread_id = ?", thread_id) }?
+    }
+    fn rearm() fails { contracts.StoreError } {
+        let now = contracts.now()
+        writing("look for schedules nothing waits for") { db => try rearm_in(db, now) }?
+        Bells.ring(due_soon())
+    }
+}
+
+priv fn due_soon() -> Vec<str> { [lane_topic(.Turns)] }
+
+priv const SCHEDULE_COLUMNS: str = "task_id, title, prompt, schedule_json, project_id, thread_id, thread_mode, runtime_mode, interaction_mode, model_selection_json, created_at, next_run_at, last_run_at, last_run_status, last_run_error, last_run_thread_id"
+
+/// A row of T3's own has no mode here, and is none of ours.
+priv fn schedules_where(db: native.Db, condition: str, args: Vec<native.Sql>) -> Vec<contracts.ScheduledTask> needs { native.Sqlite } fails { Broken } {
+    [schedule_of(row)? for row in ask(db, "SELECT $SCHEDULE_COLUMNS FROM scheduled_tasks WHERE thread_id IS NOT NULL AND thread_mode IS NOT NULL AND $condition", args)?]
+}
+
+priv fn schedule_in(db: native.Db, task_id: str) -> Option<contracts.ScheduledTask> needs { native.Sqlite } fails { Broken } {
+    let found = schedules_where(db, "task_id = ?", [text(task_id)])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+priv fn schedule_of(row: Vec<native.Sql>) -> contracts.ScheduledTask fails { Broken } {
+    contracts.ScheduledTask {
+        id: text_of(row[0]) ?? "", title: text_of(row[1]) ?? "", prompt: text_of(row[2]) ?? "",
+        schedule: decoded<contracts.TaskSchedule>(text_of(row[3]) ?? "")?,
+        project_id: text_of(row[4]) ?? "", thread_id: text_of(row[5]) ?? "", in_new_chat: text_of(row[6]) == Option<str>.Some("new_thread"),
+        limit: contracts.DispatchLimit {
+            runtime_mode: decoded<contracts.RuntimeMode>(std.json.encode(text_of(row[7]) ?? ""))?,
+            interaction_mode: decoded<contracts.ProviderInteractionMode>(std.json.encode(text_of(row[8]) ?? ""))?,
+        },
+        model_selection: decoded<contracts.ModelSelection>(text_of(row[9]) ?? "")?,
+        created_at: text_of(row[10]) ?? "", next_run_at: text_of(row[11]), last_run_at: text_of(row[12]),
+        last_run_status: decoded<contracts.ScheduledRunStatus>(std.json.encode(text_of(row[13]) ?? ""))?, last_run_error: text_of(row[14]), last_run_thread_id: text_of(row[15]),
+    }
+}
+
+/// A unit variant as its bare word, the way T3's columns have it.
+priv fn bare<T: std.Json>(value: T) -> str fails { Broken } { decoded<str>(std.json.encode(value))? }
+
+priv fn keep_in(db: native.Db, task: contracts.ScheduledTask, now: str) -> contracts.ScheduledTask needs { native.Sqlite } fails { Broken } {
+    tell(db, r"INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode, workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, next_run_at, last_run_status, run_count)
+        VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, json_object('type', 'root'), ?8, ?9, ?10, 'agent', 'mcp', ?11, ?11, ?12, 'never', 0) ON CONFLICT(task_id) DO NOTHING", [
+        text(task.id), text(task.title), text(task.prompt), text(std.json.encode(task.schedule)), text(task.project_id), text(task.thread_id), text(if task.in_new_chat { "new_thread" } else { "continue" }),
+        text(std.json.encode(task.model_selection)), text(bare(task.limit.runtime_mode)?), text(bare(task.limit.interaction_mode)?), text(task.created_at), maybe(task.next_run_at),
+    ])?
+    let .Some(kept) = schedule_in(db, task.id)? else { fail Broken { cause: "the schedule was not kept" } }
+    arm(db, kept.id, kept.next_run_at, now)?
+    kept
+}
+
+/// Makes the outbox wait for that time, and for no other of the schedule's. The one being run now is its
+/// worker's to settle; the next waits behind it.
+priv fn arm(db: native.Db, task_id: str, next: Option<str>, now: str) needs { native.Sqlite } fails { Broken } {
+    tell(db, "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status <> 'running'", [text(task_id)])?
+    let .Some(at) = next else { return }
+    enqueue(db, [contracts.PendingEffect { id: "effect:$task_id:$at", command_id: contracts.scheduled_run_command_id(task_id, at), thread_id: task_id.clone(), request: .ScheduledTaskRun { due_at: at.clone() }, available_at: .Some(at.clone()) }], now)?
+}
+
+priv const RUN_NOTED: str = "last_run_at = ?2, last_run_status = CASE WHEN ?3 IS NULL THEN 'succeeded' ELSE 'failed' END, last_run_error = ?3, last_run_thread_id = COALESCE(?4, last_run_thread_id), updated_at = ?2"
+
+priv fn ran_in(db: native.Db, run: contracts.ScheduledRun, now: str) needs { native.Sqlite } fails { Broken } {
+    let .Some(due) = run.due_at else {
+        return tell(db, "UPDATE scheduled_tasks SET run_count = run_count + 1, $RUN_NOTED WHERE task_id = ?1", [text(run.task_id), text(now), maybe(run.error), maybe(run.thread_id)])?
+    }
+    let moved = words(db, "UPDATE scheduled_tasks SET run_count = run_count + 1, next_run_at = ?5, $RUN_NOTED WHERE task_id = ?1 AND next_run_at = ?6 RETURNING task_id", [text(run.task_id), text(now), maybe(run.error), maybe(run.thread_id), maybe(run.next_run_at), text(due)])?
+    if moved.is_empty() { return }
+    arm(db, run.task_id, run.next_run_at, now)?
+    if run.next_run_at is .None && run.error is .None { tell(db, "DELETE FROM scheduled_tasks WHERE task_id = ?", [text(run.task_id)])? }
+}
+
+priv fn skip_in(db: native.Db, run: contracts.ScheduledRun, now: str) needs { native.Sqlite } fails { Broken } {
+    let moved = words(db, r"UPDATE scheduled_tasks SET next_run_at = ?4, updated_at = ?2,
+          last_run_status = CASE WHEN ?3 IS NULL THEN last_run_status ELSE 'failed' END, last_run_error = COALESCE(?3, last_run_error)
+        WHERE task_id = ?1 AND next_run_at IS ?5 RETURNING task_id", [text(run.task_id), text(now), maybe(run.error), maybe(run.next_run_at), maybe(run.due_at)])?
+    if !moved.is_empty() { arm(db, run.task_id, run.next_run_at, now)? }
+}
+
+priv fn remove_in(db: native.Db, condition: str, id: str) -> u64 needs { native.Sqlite } fails { Broken } {
+    let gone = words(db, "DELETE FROM scheduled_tasks WHERE $condition RETURNING task_id", [text(id)])?
+    tell(db, "DELETE FROM orchestration_v2_effect_outbox WHERE status <> 'running' AND thread_id IN (SELECT value FROM json_each(?))", [list(gone)])?
+    gone.len()
+}
+
+priv fn rearm_in(db: native.Db, now: str) needs { native.Sqlite } fails { Broken } {
+    let idle = schedules_where(db, "next_run_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS waiting WHERE waiting.thread_id = scheduled_tasks.task_id AND waiting.status IN ('pending', 'running'))", [])?
+    for task in idle { arm(db, task.id, task.next_run_at, now)? }
+}

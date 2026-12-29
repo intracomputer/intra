@@ -1,0 +1,122 @@
+/// A question an MCP server puts to the person through Codex, answered by approving or not.
+namespace codex
+
+fn form_of(asked: std.json.Value) -> std.json.Value {
+    let form = in_it(asked, "requestedSchema")
+    if text_in(asked, "mode") == .Some("url") || !form.is_object() { std.json.Value.Null } else { form }
+}
+
+/// How long an answer holds, by the words of an option.
+fn lasting(words: str) -> Option<contracts.ProviderApprovalDecision> {
+    let said = std.text.lower(words)
+    if said.contains("session") { return .Some(.AcceptForSession) }
+    for word in ["always", "permanent", "forever", "persistent"] { if said.contains(word) { return .Some(.AcceptAlways) } }
+    .None
+}
+
+/// `once`, `Allow this time`, `approve_once_only`: yes, and only now.
+fn is_once(words: str) -> bool {
+    let said = std.text.lower(words.trim()).replace("_", "").replace("-", "").replace(" ", "")
+    for first in ["once", "accept", "approve", "allow"] {
+        for rest in ["", "once", "onceonly", "thistime"] { if said == "$first$rest" { return true } }
+    }
+    false
+}
+
+struct FormOption { value: str, label: str }
+
+fn field_options(field: std.json.Value) -> Vec<FormOption> {
+    let options: Vec<FormOption> = []
+    if in_it(field, "oneOf").is_array() {
+        for one in items_in(field, "oneOf") { options.push(FormOption { value: text_in(one, "const") ?? "", label: text_in(one, "title") ?? "" }) }
+        return options
+    }
+    let names = texts_in(field, "enumNames")
+    for value in texts_in(field, "enum") {
+        let label = names.get_cloned(options.len()) ?? ""
+        options.push(FormOption { value: value.clone(), label })
+    }
+    options
+}
+
+/// A tick that says whether the answer is to be kept.
+fn is_keep_field(name: str, field: std.json.Value) -> bool {
+    text_in(field, "type") == .Some("boolean") && (std.text.lower(name) == "persist" || lasting(name) is .Some(_)
+        || lasting(text_in(field, "title") ?? "") is .Some(_) || lasting(text_in(field, "description") ?? "") is .Some(_))
+}
+
+/// The answer Codex passes to the server.
+fn elicitation_answer(asked: std.json.Value, decision: contracts.ProviderApprovalDecision) -> str {
+    if decision == .Decline { return "{\"action\":\"decline\"}" }
+    // We can't answer a page ourselves. A refusal would be kept as the person's own.
+    if decision == .Cancel || text_in(asked, "mode") == .Some("url") { return "{\"action\":\"cancel\"}" }
+    let keeps = decision == .AcceptForSession || decision == .AcceptAlways
+    let form = form_of(asked)
+    let content = Obj {}
+    let given: Vec<str> = []
+    for entry in entries_in(form, "properties") {
+        let chosen: Option<str> = .None
+        for option in field_options(entry.value) {
+            let fits = if keeps { lasting(option.value) == .Some(decision) } else { is_once(option.value) && lasting(option.value) is .None }
+            if fits && chosen is .None { chosen = .Some(std.json.encode(option.value)) }
+        }
+        if chosen is .None && is_keep_field(entry.key, entry.value) { chosen = .Some(if decision == .AcceptAlways { "true" } else { "false" }) }
+        if chosen is .None && !in_it(entry.value, "default").is_null() { chosen = .Some(in_it(entry.value, "default").encode()) }
+        if chosen is .Some(json) { content.raw(entry.key, json); given.push(entry.key.clone()) }
+    }
+    for name in texts_in(form, "required") { if !given.contains(name) { return "{\"action\":\"cancel\"}" } }
+    let answer = Obj {}
+    answer.put("action", "accept")
+    if keeps { answer.raw("_meta", "{\"persist\":\"${if decision == .AcceptForSession { "session" } else { "always" }}\"}") }
+    if form.is_object() { answer.raw("content", content.done()) }
+    answer.done()
+}
+
+/// Whose question it is.
+fn elicitation_app(asked: std.json.Value) -> str {
+    let meta = in_it(asked, "_meta")
+    let target = in_it(meta, "target")
+    let tool = in_it(meta, "tool_params")
+    for one in [text_in(meta, "app_name"), text_in(meta, "appName"), text_in(meta, "app"), text_in(target, "app"), text_in(target, "name"), text_in(tool, "app_name"), text_in(tool, "app"), named_app(text_in(asked, "message") ?? ""), text_in(meta, "connector_name"), text_in(meta, "connectorName")] {
+        if one is .Some(name) { return name.clone() }
+    }
+    text_in(asked, "serverName") ?? ""
+}
+
+/// The app in "Allow ChatGPT to use Slack?".
+fn named_app(message: str) -> Option<str> {
+    let start = "Allow ChatGPT to use "
+    if !message.starts_with(start) || !message.ends_with("?") || message.contains("\n") || message.len() <= start.len() + 1 { return .None }
+    .Some(message[start.len()..message.len() - 1].clone())
+}
+
+fn elicitation_options(asked: std.json.Value) -> Vec<contracts.ProviderApprovalOption> {
+    let session: Option<str> = .None
+    let always: Option<str> = .None
+    let meta = in_it(asked, "_meta")
+    let kept = texts_in(meta, "persist")
+    if text_in(meta, "persist") is .Some(one) { kept.push(one) }
+    for word in kept {
+        match lasting(word) { .Some(.AcceptForSession) => { session = .Some("") }, .Some(_) => { always = .Some("") }, .None => {} }
+    }
+    if is_true(meta, "allowPersistentApproval") { always = .Some("") }
+    for entry in entries_in(form_of(asked), "properties") {
+        for option in field_options(entry.value) {
+            match lasting(option.value) { .Some(.AcceptForSession) => { session = .Some(option.label.clone()) }, .Some(_) => { always = .Some(option.label.clone()) }, .None => {} }
+        }
+        if is_keep_field(entry.key, entry.value) { always = .Some(text_in(entry.value, "title") ?? "") }
+    }
+    let options = [approval_option(.Cancel, "Cancel"), approval_option(.Decline, "Decline")]
+    if session is .Some(label) && elicitation_answer(asked, .AcceptForSession).starts_with("{\"action\":\"accept\"") {
+        options.push(approval_option(.AcceptForSession, if label.is_empty() { "Always allow this session" } else { label }))
+    }
+    if always is .Some(label) && elicitation_answer(asked, .AcceptAlways).starts_with("{\"action\":\"accept\"") {
+        options.push(approval_option(.AcceptAlways, if label.is_empty() { "Always allow" } else { label }))
+    }
+    options.push(approval_option(.Accept, "Approve"))
+    options
+}
+
+fn approval_option(decision: contracts.ProviderApprovalDecision, label: str) -> contracts.ProviderApprovalOption {
+    contracts.ProviderApprovalOption { decision, label: label.clone(), warning: .None, r#scope: .None }
+}

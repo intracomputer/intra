@@ -1,0 +1,89 @@
+/// The person's answer to what OpenCode asked.
+namespace opencode
+
+fn respond(desk: Desk, id: str, input: contracts.AdapterRuntimeRequestResponseInput) needs { Wire, contracts.AgentTools, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { contracts.AdapterError } {
+    let asked = desk.on(id) { mut open => open.answering(input) } ?? { fail not_open() }
+    let entry = asked?
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    let session = entry.session.clone()
+    let decision = input.decision
+    let delivered = match entry.ask {
+        .Permission { id: native_id, action, resources, save, .. } => {
+            if decision == .Some(.AcceptForSession) || decision == .Some(.AcceptAlways) { grant(desk, id, session, action, save) }
+            if decision == .Some(.Decline) {
+                let note = "{\"text\":${quote(declined_note(action, resources))},\"delivery\":\"steer\",\"resume\":false}"
+                let _ = try Wire.ask(at, .Post, "/api/session/$session/synthetic", note, REPLY_MS)
+            }
+            let yes = decision == .Some(.Accept) || decision == .Some(.AcceptForSession) || decision == .Some(.AcceptAlways)
+            let why = if decision == .Some(.Decline) { ",\"message\":\"The user declined this request.\"" } else { "" }
+            deliver(at, .Post, permission_path(session, native_id), "{\"decision\":\"${if yes { "once" } else { "reject" }}\"$why}")
+        },
+        .Form { id: native_id, form } => match answers_of(input) {
+            .Some(answers) => deliver(at, .Post, "${form_path(session, native_id)}/reply", form_answer(form, answers)),
+            // Without a word OpenCode ends an agent's turn, and one in the background never reports.
+            .None => deliver(at, .Delete, form_path(session, native_id), if desk.is_kid(id, session) { "{\"message\":${quote(DISMISSED)}}" } else { "" }),
+        },
+    }
+    let _ = desk.on(id) { mut open => open.pending.retain({ one => one.request.id != input.request_id }) }
+    if delivered { return }
+    abandon(desk, id, session)
+    if entry.ask is .Form { .. } && answers_of(input) is .Some(_) {
+        fail contracts.AdapterError { driver: ID.clone(), fault: .RuntimeRequestResponse { request_id: input.request_id.clone() }, cause: .Some("the answer was not delivered") }
+    }
+}
+
+const DISMISSED: str = "The user dismissed this question. Continue without an answer."
+
+fn Desk.is_kid(desk: Desk, id: str, session: str) -> bool needs { contracts.AdapterEvents } {
+    desk.on(id) { mut open => match open.chat(session) { .Some(at) => open.chats[at].kid is .Some(_), .None => false } } ?? false
+}
+
+/// None: the person declined to answer.
+fn answers_of(input: contracts.AdapterRuntimeRequestResponseInput) -> Option<Map<str, contracts.Any>> {
+    if input.decision == .Some(.Decline) || input.decision == .Some(.Cancel) { .None } else { input.answers.clone() }
+}
+
+/// The request, marked as being answered. Only one answer gets it.
+fn Open.answering(mut open: Open, input: contracts.AdapterRuntimeRequestResponseInput) -> Result<Pending, contracts.AdapterError> {
+    let .Some(at) = open.pending.find_index({ one => one.request.id == input.request_id && !one.answering }) else {
+        return .Err(protocol("No pending OpenCode request ${input.request_id}"))
+    }
+    if open.pending[at].ask is .Permission { .. } && input.decision is .None {
+        return .Err(protocol("OpenCode approval request ${input.request_id} requires a decision"))
+    }
+    open.pending[at].answering = true
+    .Ok(open.pending[at].clone())
+}
+
+/// Allows for the session what the person allowed, in the rules of the one that asked.
+fn grant(desk: Desk, id: str, session: str, action: str, save: Vec<str>) needs { Wire, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock } {
+    let chat = desk.on(id) { mut open =>
+        let root = open.owner(session)
+        match if open.chat(session) is .Some(own) { Option<u64>.Some(own) } else { open.chat(root) } {
+            .Some(at) => {
+                for resource in save {
+                    let one = Rule { action: action.clone(), resource: resource.clone(), effect: "allow" }
+                    if !open.chats[at].grants.contains(one) { open.chats[at].grants.push(one) }
+                }
+                let (policy, given): (contracts.AdapterRuntimePolicy, Vec<GivenServer>) = match open.chat(root) { .Some(above) => (open.chats[above].policy.clone(), open.chats[above].given.clone()), .None => (open.chats[at].policy.clone(), []) }
+                Option<Chat>.Some(Chat { policy, given, ..open.chats[at].clone() })
+            },
+            .None => Option<Chat>.None,
+        }
+    } ?? Option<Chat>.None
+    let .Some(owner) = chat else { return }
+    // The answer itself still goes: only the next question isn't spared.
+    let _ = try write_rules(desk, id, owner.session, owner.policy, owner.given.map({ one => one.name.clone() }))
+}
+
+fn declined_note(action: str, resources: Vec<str>) -> str {
+    let what = if resources.len() == 0 { "" } else { " (${std.text.join(resources, ", ")})" }
+    "The user declined the $action request$what. Do not retry it; continue without it or ask the user how to proceed."
+}
+
+/// Tried twice, unless the first took all the time there is.
+fn deliver(at: Connection, method: http.Method, path: str, body: str) -> bool needs { Wire, std.sys.Clock } {
+    let until = std.sys.Clock.now() + REPLY_MS * 1_000_000
+    if told(at, method, path, body) { return true }
+    std.sys.Clock.now() < until && told(at, method, path, body)
+}

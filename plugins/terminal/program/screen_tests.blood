@@ -1,0 +1,133 @@
+/// One emulator serves every terminal, so nothing a program prints may stop it; and what a redraw
+/// shows before it ends.
+namespace program
+
+priv fn row(screen: Screen, at: u64) -> str { screen.term.row_text(at) }
+
+test "a redraw is seen whole, or as it stands when it takes too long" {
+    let screen = Screen.new()
+    screen.feed(std.bytes.of_str("old").view_of(), 0)
+    let old = screen.frame(0)
+    screen.feed(std.bytes.of_str("\x1b[?2026h\x1b[2J\x1b[Hnew").view_of(), 1000)
+    assert screen.frame(2000) == old
+    assert screen.frame(1000 + REDRAW_LIMIT_NS).contains("new")
+    screen.feed(std.bytes.of_str(" done\x1b[?2026l").view_of(), 3000)
+    assert screen.frame(3000).contains("new done")
+}
+
+test "a redraw's mark is known however it is cut, and a whole one before it shows" {
+    let all = std.bytes.of_str("a\x1b[?2026hb\x1b[?2026lc\x1b[?2026hdraft")
+    for cut in 0..=all.len() {
+        let screen = Screen.new()
+        screen.feed(all.view_of()[0..cut], 0)
+        screen.feed(all.view_of()[cut..all.len()], 0)
+        let frame = screen.frame(1)
+        assert frame.contains("abc")
+        assert !frame.contains("draft")
+    }
+}
+
+test "a cleared screen is still there to scroll back to, but not a full-screen program's" {
+    let all = std.bytes.of_str("one\r\ntwo\x1b[H\x1b[2J$$ ")
+    for cut in 0..=all.len() {
+        let screen = Screen.new()
+        screen.feed(all.view_of()[0..cut], 0)
+        screen.feed(all.view_of()[cut..all.len()], 0)
+        assert row(screen, 0) == "$$"
+        assert screen.term.scrollback_len() == 2
+        screen.scroll(2)
+        assert row(screen, 0) == "one" && row(screen, 1) == "two"
+        screen.feed(std.bytes.of_str("\x1b[?1049hfull\x1b[2J\x1b[?1049l").view_of(), 0)
+        assert screen.term.scrollback_len() == 2
+    }
+}
+
+/// Starts, ends and middles of sequences, broken ones, and ones with absurd numbers.
+priv const PIECES: [str; 40] = [
+    "\x1b", "\x1b[", "\x1b[?", "\x1b]", "\x1b]0;half a title", "\x1bP", "\x1bP$$q", "\x1b_G", "\x1b_Ga=T,f=100;AAAA", "\x1b\\",
+    "\x1b[99999999999999999999A", "\x1b[99999;99999H", "\x1b[0;0H", "\x1b[99999@", "\x1b[99999P", "\x1b[99999L", "\x1b[99999M",
+    "\x1b[99999S", "\x1b[99999T", "\x1b[99999X", "\x1b[99999b", "\x1b[5;2r", "\x1b[3;99999r", "\x1b[r", "\x1b[?69h\x1b[4;2s", "\x1b[?6h",
+    "\x1b[38;5;999m", "\x1b[38;2;1m", "\x1b[4:9;58:2::1:2:3m", "\x1b[;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;m", "\x1b[?1049h", "\x1b[?1049l",
+    "\x1b[?2026h", "\x1b7", "\x1b8", "\x1bc", "\x1b#8", "\x1b(0qqq\x1b(B", "\u{5bbd}\u{5bbd}\u{301}\u{200d}", "text that wraps past the edge of a narrow window\r\n",
+]
+
+/// The next of a fixed run of numbers (a multiplier and increment of Knuth's MMIX).
+@overflow(wrap)
+priv fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 33) % below
+}
+
+priv fn batter(start: u64) {
+    let seed = start
+    let screen = Screen.new()
+    let now: u64 = 0
+    for _ in 0..150 {
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..roll(mut seed, 6) {
+            if roll(mut seed, 4) == 0 {
+                for _ in 0..roll(mut seed, 9) { bytes.push_byte(roll(mut seed, 256).to_u8()) }
+            } else {
+                let piece = PIECES[roll(mut seed, PIECES.len)]
+                bytes.push_bytes(std.bytes.of_str(piece).view_of()[0..roll(mut seed, piece.len() + 1)])
+            }
+        }
+        now += roll(mut seed, 100_000_000)
+        screen.feed(bytes.view_of(), now)
+        let _ = screen.replies()
+        match roll(mut seed, 8) {
+            0 => screen.resize(2 + roll(mut seed, 200), 1 + roll(mut seed, 60)),
+            1 => screen.resize(2, 1),
+            2 => screen.resize(2 + roll(mut seed, 6), 1 + roll(mut seed, 6)),
+            3 => screen.scroll(roll(mut seed, 40).to_i64() - 20),
+            4 => screen.scroll(std.i64.MIN),
+            _ => {},
+        }
+        assert screen.frame(now).ends_with("}")
+    }
+    // It still draws.
+    screen.resize(80, 24)
+    screen.feed(std.bytes.of_str("\x18\x1b\\\x1bcstill here").view_of(), now)
+    assert row(screen, 0) == "still here"
+}
+
+test "broken and cut-off sequences between odd resizes stop nothing" {
+    for seed in 0..6 { batter(seed) }
+    let screen = Screen.new()
+    screen.resize(500, 300)
+    screen.feed(std.bytes.of_str("wide").view_of(), 0)
+    assert row(screen, 0) == "wide"
+}
+
+test "a thread's sessions are its own" {
+    assert prefix_of("t1") == "t1_"
+    assert prefix_of("th/1:é") == "th1_"
+    assert prefix_of("/:") == ""
+    let long = std.text.repeat("a", 60)
+    assert prefix_of(long).len() == 49 && prefix_of("$long-1") != prefix_of("$long-2")
+    assert is_id("t1_term2") && !is_id("../term") && !is_id("") && !is_id(std.text.repeat("a", 65))
+}
+
+test "a paste is marked for a program that asked, and never ends its own mark" {
+    let screen = Screen.new()
+    assert (screen.pasted("ls\npwd").to_str() ?? "") == "ls\rpwd"
+    screen.feed(std.bytes.of_str("\x1b[?2004h").view_of(), 0)
+    assert (screen.pasted("ls\npwd").to_str() ?? "") == "\x1b[200~ls\npwd\x1b[201~"
+    assert (screen.pasted("a\x1b[201~b").to_str() ?? "") == "\x1b[200~a [201~b\x1b[201~"
+}
+
+test "a row whose line goes on in the next is told, and one that only ends there is not" {
+    let screen = Screen.new()
+    let cols = screen.term.size().cols
+    screen.feed(std.bytes.of_str("one\r\n${"x".repeat(cols + 3)}\r\n${"y".repeat(cols)}\r\nend").view_of(), 0)
+    assert screen.frame(0).contains("\"wrapped\":[1],")
+    // Scrolled back, a row is where the person sees it, not where it is on the live screen.
+    let rows = screen.term.size().rows
+    screen.feed(std.bytes.of_str("\r\n".repeat(rows + 2)).view_of(), 0)
+    let back = screen.term.scrollback_len()
+    assert back > 1 && screen.frame(0).contains("\"wrapped\":[],")
+    screen.scroll(back.to_i64())
+    assert row(screen, 0) == "one" && screen.frame(0).contains("\"wrapped\":[1],")
+    screen.scroll(-1)
+    assert row(screen, 1) == "xxx" && screen.frame(0).contains("\"wrapped\":[0],")
+}

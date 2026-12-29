@@ -1,0 +1,123 @@
+/// When this hub ends: asked to by a signal, once the app has quit, or when the hub of a new version takes its place.
+/// Whichever it is, it ends one way: by the signal `main` waits for.
+namespace main
+
+enum Why { Asked, Quit, HandOver { hub: str } }
+
+/// What came for `follow`.
+priv enum News { Left { port: u16 }, Late, Over }
+
+shareable service Life {
+    fn end(why: Why);
+    fn why() -> Why;
+    fn was_attached() -> bool;
+    /// Waits; as long as it takes, with no limit.
+    fn news(within_ns: Option<u64>) -> News;
+    fn is_over() -> bool;
+    /// The hub ends: nobody waits any longer.
+    fn close();
+}
+
+priv struct Now { why: Why = .Asked, attached: bool = false, over: bool = false }
+
+layer App.Kept: contracts.App, Life needs { std.sys.Process } {
+    let now: std.sync.Shared<std.sync.Mutex<Now>> = std.sync.Shared.new_mutex(Now {})
+    let left_on: std.sync.Channel<u16> = std.sync.Channel.unbounded()
+    defer drop_ports(move left_on)
+
+    fn attached() { now.with_mutex { mut it => it.attached = true } }
+    fn left(port: u16) { let _ = left_on.send(port) }
+
+    fn end(why: Why) {
+        let first = now.with_mutex { mut it => {
+            let first = !it.over && it.why is .Asked
+            if first { it.why = why.clone() }
+            first
+        } }
+        if first { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) }
+    }
+    fn why() -> Why { now.with_mutex { mut it => it.why.clone() } }
+    fn was_attached() -> bool { now.with_mutex { mut it => it.attached } }
+    fn news(within_ns: Option<u64>) -> News {
+        if within_ns is .Some(ns) {
+            match left_on.recv_timeout(ns) {
+                .Ok(port) => .Left { port },
+                .Err(.Timeout) => .Late,
+                .Err(.Closed) => .Over,
+            }
+        } else if (try left_on.recv()) is .Ok(port) { .Left { port } } else { .Over }
+    }
+    fn is_over() -> bool { now.with_mutex { mut it => it.over } }
+    fn close() {
+        now.with_mutex { mut it => it.over = true }
+        left_on.close()
+    }
+}
+priv fn drop_ports(move line: std.sync.Channel<u16>) { std.sync.Channel.release(move line) }
+
+/// Until the hub ends. A shell that said it quits takes the hub with it once it is gone, unless one attached meanwhile;
+/// one that crashes says nothing, and its hub serves the next. A hub the browser started ends too when no shell has
+/// attached `within_ns`: the browser quit before.
+fn follow(within_ns: u64) needs { Life, programs.Programs, contracts.Here, contracts.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let late = std.sys.Clock.now() + within_ns
+    let looked = false
+    loop {
+        let now = std.sys.Clock.now()
+        match Life.news(if looked { .None } else { .Some(if late > now { late - now } else { 0 }) }) {
+            .Over => return,
+            .Late => {
+                looked = true
+                if !Life.was_attached() && is_the_browsers() {
+                    contracts.Log.line("hub: no shell attached within ${within_ns / 1_000_000_000}s of the browser starting this hub")
+                    Life.end(.Quit)
+                }
+            },
+            .Left { port } => if is_gone(port) && !has_shell() { Life.end(.Quit) },
+        }
+    }
+}
+
+priv fn has_shell() -> bool needs { programs.Programs } {
+    for one in programs.Programs.stats() { if one.attached { return true } }
+    false
+}
+
+/// Only what starts the hub for the browser (starter.blood) writes hub.launched, with the pid of the hub it started.
+priv fn is_the_browsers() -> bool needs { contracts.Here, std.sys.Fs, std.sys.Process } {
+    (std.sys.Fs.read_text(std.path.join(contracts.Here.setup().root, "hub.launched")) ?? "").trim() == "${std.sys.Process.pid()}"
+}
+
+priv const LOOK_NS: u64 = 500_000_000
+
+/// Waits until nothing listens on the port: a connection to it ends with its process. False: this hub ended first.
+priv fn is_gone(port: u16) -> bool needs { Life, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !Life.is_over() {
+        let shell = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None) catch { _ => return true }
+        while !Life.is_over() && !has_ended(shell) {}
+        std.sys.Net.close_quiet(move shell)
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Whether the other end closed, after a look of half a second. What it says is not read for itself.
+priv fn has_ended(io: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { _ => return true }
+    let events: Vec<std.sys.PollEvent> = []
+    let came = try {
+        std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut poller, mut events, .Some(LOOK_NS))? > 0
+    } catch { _ => return true }
+    let _ = try std.sys.Poll.close(mut poller)
+    if !came { return false }
+    let some = std.bytes.Bytes.new()
+    (std.sys.Net.recv_upto(io, mut some, 65_536) ?? 0) == 0
+}
+
+/// "6s", "1500ms", "1m": how long the hub the browser started waits for its shell. The slowest first start measured is 21 s.
+fn attach_within(asked: str) -> u64 {
+    let usual: u64 = 60_000_000_000
+    let (digits, unit): (str, u64) = if asked.ends_with("ms") { (asked[0..asked.len() - 2].clone(), 1_000_000) } else if asked.ends_with("s") { (asked[0..asked.len() - 1].clone(), 1_000_000_000) } else if asked.ends_with("m") { (asked[0..asked.len() - 1].clone(), usual) } else { return usual }
+    let n = std.num.parse_u64(digits) catch { _ => return usual }
+    if n == 0 || n > 86_400_000 { usual } else { n * unit }
+}

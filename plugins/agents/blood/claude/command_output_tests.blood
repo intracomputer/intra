@@ -1,0 +1,111 @@
+/// The output of a command while it runs, from the file the CLI writes it to.
+namespace claude
+
+/// Two commands at once, and what they print as they go: a letter cut in the middle, bytes that are no text, and
+/// more than is read at once.
+priv const PRINTS: str = """
+    import os
+    folder = sys.argv[1] + "/tmp/claude-" + str(os.getuid()) + "/work/s1/tasks"
+    os.makedirs(folder)
+    def say(frame): print(json.dumps(frame), flush=True)
+    def tool(n): return {"type": "tool_use", "id": "t" + n, "name": "Bash", "input": {"command": "make " + n}}
+    say({"type": "system", "subtype": "init", "session_id": "s1"})
+    say({"type": "assistant", "uuid": "u1", "message": {"id": "m1", "role": "assistant", "content": [tool("1"), tool("2")]}})
+    for n in "12":
+        say({"type": "system", "subtype": "task_started", "task_id": "b" + n, "tool_use_id": "t" + n, "task_type": "local_bash", "is_backgrounded": False, "session_id": "s1"})
+    one, two = [open(folder + "/b" + n + ".output", "wb", 0) for n in "12"]
+    one.write("first \u{e9}".encode()[:-1])
+    two.write(b"second \\xff\\n")
+    time.sleep(0.6)
+    one.write("\u{e9}\\n".encode()[1:])
+    two.write(b"x" * 3000000 + b"\\nthe end\\n")
+    time.sleep(0.6)
+    if HOLDS:
+        for line in sys.stdin:
+            asked = json.loads(line)
+            if asked["type"] == "control_request": break
+        say({"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": {}}})
+        say({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 1, "terminal_reason": "aborted_tools"})
+    else:
+        one.write(b"last words\\n")
+        say({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "all of it"}]}})
+        say({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "ok"})
+    """
+
+/// What was told of each command's output, in order, and the longest piece, until the turn ends or `until` was told.
+fn printed_until(until: str) -> (str, str, u64) needs { contracts.AdapterEvents } {
+    let one = ""
+    let two = ""
+    let most: u64 = 0
+    while contracts.AdapterEvents.next() is .Some(heard) {
+        let .Event { event } = heard.said else { continue }
+        if event is .CommandOutputDelta { item_id: item, chunk, .. } {
+            most = std.num.max(most, chunk.len())
+            if item == item_id("t1") { one.push(chunk) } else { two.push(chunk) }
+        }
+        // While it runs its row has no output.
+        if event is .TurnItemUpdated { turn_item, .. } && turn_item.kind is .CommandExecution(ran) && turn_item.base.status is .Running { assert ran.output.is_none() }
+        if event is .TurnTerminalCompleted { .. } | .TurnTerminalFailed { .. } { break }
+        if !until.is_empty() && two.contains(until) { break }
+    }
+    (one, two, most)
+}
+
+fn prints(at: str, holds: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$at/prints.py", PRINTS.replace("HOLDS", holds))?
+    says(at, "", "exec(open(sys.argv[1] + \"/prints.py\").read())")?
+}
+
+test "what two commands print is told while they run, each its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let environment = environment_of(prints(at, "False")?)
+        environment.push(("CLAUDE_CODE_TMPDIR", "$at/tmp"))
+        provide { contracts.Environment.At(environment), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                let chat = open_chat(at, .FullAccess)?
+                chat.start("Make both")?
+                let (one, two, most) = printed_until("")
+                // The last words were written right before the end.
+                assert one == "first é\nlast words\n"
+                assert two.starts_with("second \u{fffd}\n") && two.ends_with("x\nthe end\n")
+                assert most <= MOST_READ + 1 && two.len() < 2 * MOST_READ
+            }
+        }
+    }
+}
+
+test "a command that is stopped was told up to its last words" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children, Heard, Tools, NoFiles, NoNews } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let environment = environment_of(prints(at, "True")?)
+        // From the folder it works in.
+        environment.push(("CLAUDE_CODE_TMPDIR", "tmp"))
+        provide { contracts.Environment.At(environment), contracts.Folders.At(at), Live } {
+            scope {
+                let work = fork { run() }
+                defer {
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                }
+                let chat = open_chat(at, .FullAccess)?
+                chat.start("Make both")?
+                let (_, two, _) = printed_until("the end")
+                assert two.ends_with("the end\n")
+                chat.stop()?
+                let seen = turn_seen()
+                let said = "${seen.turn}, ${std.text.join(seen.rows, ", ")}"
+                assert said == "interrupted, interrupted: runs make 1, interrupted: runs make 2"
+            }
+        }
+    }
+}

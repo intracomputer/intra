@@ -1,0 +1,52 @@
+/// Deleting a thread: what it does ends, and then its text leaves the disk. T3's `planThreadDeletion`.
+namespace core
+
+const DELETED: str = "Thread deleted."
+
+/// `thread.delete`. The threads it started are deleted by commands of their own.
+fn plan_delete(c: contracts.ThreadDeleteCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    // Looked at under the thread's lock: a message sent since the caller looked keeps the thread.
+    if c.only_if_unused ?? false {
+        let used = contracts.Threads.records(c.thread_id, [.Runs, .Messages], contracts.RecordFilter {})?
+        if !used.runs.is_empty() || !used.messages.is_empty() { return }
+    }
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .Attempts, .Nodes, .ProviderTurns, .RuntimeRequests, .ProviderSessions], contracts.RecordFilter {
+        recent_command_runs: .Some(contracts.RecentCommandRuns { keep_run_ids: [] }), runtime_request_statuses: .Some([.Pending]),
+    })?
+    let now = contracts.now()
+    let thread = seen.thread.clone()
+    if thread.deleted_at is .None { thread.deleted_at = .Some(now.clone()) }
+    thread.title_regeneration = .Some(.None)
+    thread.updated_at = now.clone()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadDeleted(thread))?
+
+    let runs = cancel_runs(seen, { status => status is .Queued || is_active(status) }, now, mut plan)?
+    for t in seen.provider_turns {
+        if !is_turn_open(t.status) { continue }
+        let .Some(attempt) = seen.attempts.find({ a => t.run_attempt_id is .Some(id) && id == a.id }) else { continue }
+        if !runs.contains(attempt.run_id) { continue }
+        plan.add(c.thread_id, About { run_id: .Some(attempt.run_id.clone()), node_id: .Some(t.node_id.clone()), instance_id: .Some(attempt.provider_instance_id.clone()) }, now, .ProviderTurnUpdated(contracts.ProviderTurn { status: .Cancelled, completed_at: .Some(now.clone()), ..t.clone() }))?
+    }
+    cancel_requests(seen, runs, "The thread was deleted.", now, mut plan)?
+    // One in error can still have its process.
+    detach_all(c.command_id, c.thread_id, seen.provider_sessions.filter({ s => !(s.status is .Stopped) }), DELETED, true, now, mut plan)?
+    plan.leave(c.command_id, c.thread_id, "", .ScheduledTasksCleanup)
+    plan.leave(c.command_id, c.thread_id, "", .ThreadContentPurge)
+    // A late title would bring text back, and a late start its session.
+    plan.cancel = .Some(contracts.EffectCancellation {
+        thread_ids: [c.thread_id.clone()], reason: DELETED,
+        effect_types: ["provider-runtime.continue", "thread-title.generate", "provider-turn.start", "provider-turn.restart", "provider-thread.rollback"],
+    })
+}
+
+/// What was deleted before the program could take it off the disk, or only half.
+fn purge_leftovers() needs { contracts.Attachments, std.sys.Stdio } {
+    try { contracts.Attachments.purge_deleted_threads()? } catch { failure => report("the deleted chats could not be removed", failure) }
+}
+
+/// A start that was under way when its thread was deleted opened a session nobody will use.
+fn close_if_deleted(at: Starting) needs { contracts.Threads, contracts.Adapters, LiveRuns, ThreadLocks } fails { contracts.StoreError } {
+    if !(contracts.Threads.thread(at.thread.id)? is .Some(thread) && thread.deleted_at is .Some(_)) { return }
+    let id = at.provider_thread.provider_session_id ?? session_id_or_shared(at.run)
+    if LiveRuns.session(id) is .Some(open) && !open.provider_session.capabilities.sessions.supports_multiple_provider_threads_per_session { let _ = close_session(id) }
+}

@@ -1,0 +1,122 @@
+/// Who signed a program. A team counts only when Apple's own chain vouches for it: the name of one can be
+/// written into any signature.
+namespace trust
+
+pub shareable extern service Signatures {
+    priv fn text(alloc: u64, @ptr bytes: [u8], n: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    priv fn text_out(text: u64, @ptr mut out: [u8], n: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    priv fn url(alloc: u64, @ptr path: [u8], n: i64, folder: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    priv fn value(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    priv fn code_at(url: u64, flags: u32, @ptr mut out: [u64]) -> i32 = "SecStaticCodeCreateWithPath";
+    priv fn requirement(text: u64, flags: u32, @ptr mut out: [u64]) -> i32 = "SecRequirementCreateWithString";
+    priv fn holds(code: u64, flags: u32, requirement: u64) -> i32 = "SecStaticCodeCheckValidity";
+    priv fn about(code: u64, flags: u32, @ptr mut out: [u64]) -> i32 = "SecCodeCopySigningInformation";
+    priv fn number(it: u64, kind: i64, @ptr mut out: [i64]) -> u8 = "CFNumberGetValue";
+}
+
+priv const UTF8: u32 = 0x08000100
+
+/// The team that signed the code whose hash is `cdhash` (40 hex digits), read from the file at `path`; "" for one
+/// Apple vouches for no team of. None: the file there now is other code, or none.
+fn signer_of(path: str, cdhash: str) -> Option<str> needs { Security, Signatures } {
+    let .Some(code) = code_of(path) else { return .None }
+    defer Security.release(code)
+    if !meets(code, "cdhash H\"$cdhash\"") { return .None }
+    let team = team_said(code)
+    // Developer ID and development certificates carry the team themselves; what the App Store signs is Apple's leaf.
+    let vouched = "cdhash H\"$cdhash\" and anchor apple generic and (certificate leaf[subject.OU] = \"$team\" or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"
+    if is_team(team) && meets(code, vouched) { .Some(team) } else { .Some("") }
+}
+
+/// The code in the file at `path`, for its caller to release.
+priv fn code_of(path: str) -> Option<u64> needs { Security, Signatures } {
+    let bytes = std.bytes.of_str(path)
+    let url = Signatures.url(0, bytes, bytes.len().to_i64(), 0)
+    if url == 0 { return .None }
+    defer Security.release(url)
+    let out: [u64; 1] = [0; 1]
+    if Signatures.code_at(url, 0, mut out) == 0 { .Some(out[0]) } else { .None }
+}
+
+/// Whether every page of the file at `path`, for each processor, is as `team` signed it and Apple vouches for that team;
+/// as anybody signed it for "-". It is what `codesign --verify --strict` asks.
+fn signature_holds(path: str, team: str) -> bool needs { Security, Signatures } {
+    if team != "-" && !is_team(team) { return false }
+    let .Some(code) = code_of(path) else { return false }
+    defer Security.release(code)
+    // kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSRestrictSymlinks | kSecCSRestrictSidebandData
+    let strict: u32 = 0x291
+    if team == "-" { return Signatures.holds(code, strict, 0) == 0 }
+    checks(code, strict, "anchor apple generic and certificate leaf[subject.OU] = \"$team\"")
+}
+
+/// Whether it is signed by nobody: ad hoc, and with no team written into it.
+fn is_ad_hoc(path: str) -> bool needs { Security, Signatures } {
+    let .Some(code) = code_of(path) else { return false }
+    defer Security.release(code)
+    is_code_ad_hoc(code)
+}
+
+/// The same of the code whose hash is `cdhash` alone. The file is opened once, so every answer is about one code.
+fn is_ad_hoc_as(path: str, cdhash: str) -> bool needs { Security, Signatures } {
+    let .Some(code) = code_of(path) else { return false }
+    defer Security.release(code)
+    meets(code, "cdhash H\"$cdhash\"") && is_code_ad_hoc(code)
+}
+
+priv fn is_code_ad_hoc(code: u64) -> bool needs { Security, Signatures } {
+    let out: [u64; 1] = [0; 1]
+    if Signatures.about(code, 2, mut out) != 0 { return false }
+    defer Security.release(out[0])
+    let flags = Signatures.value(out[0], constant("kSecCodeInfoFlags") catch { _ => return false })
+    let said: [i64; 1] = [0; 1]
+    // kCFNumberSInt64Type; kSecCodeSignatureAdhoc
+    flags != 0 && Signatures.number(flags, 4, mut said) != 0 && said[0] & 2 != 0 && team_said(code).is_empty()
+}
+
+/// Only what a requirement's text can hold with no meaning of its own.
+priv fn is_team(team: str) -> bool {
+    if team.len() != 10 { return false }
+    for i in 0..team.len() {
+        let c = team.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// The signature and what it says of the code, not each page of it: the kernel holds a running program to those.
+priv fn meets(code: u64, requirement: str) -> bool needs { Security, Signatures } {
+    // kSecCSDoNotValidateExecutable | kSecCSDoNotValidateResources
+    checks(code, 6, requirement)
+}
+
+priv fn checks(code: u64, how: u32, requirement: str) -> bool needs { Security, Signatures } {
+    let bytes = std.bytes.of_str(requirement)
+    let text = Signatures.text(0, bytes, bytes.len().to_i64(), UTF8, 0)
+    if text == 0 { return false }
+    defer Security.release(text)
+    let out: [u64; 1] = [0; 1]
+    if Signatures.requirement(text, 0, mut out) != 0 { return false }
+    defer Security.release(out[0])
+    Signatures.holds(code, how, out[0]) == 0
+}
+
+/// The team a signature names, true or not.
+priv fn team_said(code: u64) -> str needs { Security, Signatures } {
+    let out: [u64; 1] = [0; 1]
+    // kSecCSSigningInformation
+    if Signatures.about(code, 2, mut out) != 0 { return "" }
+    defer Security.release(out[0])
+    let team = Signatures.value(out[0], constant("kSecCodeInfoTeamIdentifier") catch { _ => return "" })
+    if team == 0 { return "" }
+    let text: [u8; 64] = [0; 64]
+    if Signatures.text_out(team, mut text, 64, UTF8) == 0 { return "" }
+    c_text(text)
+}
+
+/// What is before the first 0.
+fn c_text(bytes: [u8]) -> str {
+    let n: u64 = 0
+    while n < bytes.len && bytes[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}

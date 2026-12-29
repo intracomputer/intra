@@ -1,0 +1,307 @@
+/// What Muse asks a person: leave to do something, or answers. Nothing is decided without them,
+/// but for what full access itself already allows.
+namespace muse
+
+enum Asked {
+    Approval { id: str, requirement: str, choices: Vec<Choice> },
+    Question { id: str, questions: Vec<std.json.Value> },
+}
+
+struct Choice { id: str, decision: str, scope: str, label: str }
+
+struct Pending {
+    native: str,
+    /// Muse's id of the turn it belongs to; empty for a workflow child's, which has no run.
+    turn: str,
+    asked: Asked,
+    request: contracts.RuntimeRequest,
+    node: contracts.ExecutionNode,
+    base: contracts.TurnItemBase,
+    kind: contracts.TurnItemKind,
+    shown: bool,
+}
+
+fn decision_of(decision: str, scope: str) -> Option<contracts.ProviderApprovalDecision> {
+    match decision {
+        "approved" => .Some(.Accept),
+        "approvedForSession" => .Some(.AcceptForSession),
+        "approvedPolicyAmendment" => if scope == "session" { .Some(.AcceptForSession) } else if scope == "localPersistent" { .Some(.AcceptAlways) } else { .None },
+        "denied" | "deniedPolicyAmendment" => .Some(.Decline),
+        "abort" => .Some(.Cancel),
+        _ => .None,
+    }
+}
+
+/// The narrower of two choices that say the same is taken.
+fn rank(choice: Choice) -> u64 {
+    let wide: u64 = if choice.scope == "once" { 0 } else if choice.scope == "session" { 2 } else { 4 }
+    wide + if choice.decision.ends_with("PolicyAmendment") { 1 } else { 0 }
+}
+
+/// What a decision of the person's answers Muse with. A shell offers abort and no denial: declining
+/// takes it then.
+fn choice_for(choices: Vec<Choice>, decision: contracts.ProviderApprovalDecision) -> Option<Choice> {
+    let found: Option<Choice> = .None
+    for choice in choices {
+        if decision_of(choice.decision, choice.scope) != .Some(decision) { continue }
+        let better = match found { .Some(old) => rank(choice) < rank(old), .None => true }
+        if better { found = .Some(choice.clone()) }
+    }
+    if found is .None && decision == .Decline { return choice_for(choices, .Cancel) }
+    found
+}
+
+fn options_of(choices: Vec<Choice>) -> Vec<contracts.ProviderApprovalOption> {
+    let out: Vec<contracts.ProviderApprovalOption> = []
+    let decline = match choice_for(choices, .Decline) { .Some(one) => one.id.clone(), .None => "" }
+    let every: Vec<contracts.ProviderApprovalDecision> = [.Accept, .AcceptForSession, .AcceptAlways, .Decline, .Cancel]
+    for decision in every {
+        let .Some(choice) = choice_for(choices, decision) else { continue }
+        if decision == .Cancel && choice.id == decline { continue }
+        out.push(contracts.ProviderApprovalOption { decision, label: choice.label.clone(), warning: .None, r#scope: .None })
+    }
+    out
+}
+
+fn choices_of(said: std.json.Value) -> Vec<Choice> {
+    [Choice { id: text_in(one, "choiceId") ?? "", decision: text_in(one, "decision") ?? "", scope: text_in(one, "scope") ?? "", label: text_in(one, "label") ?? "" } for one in items_in(said, "availableChoices")]
+}
+
+fn Session.pending_at(s: Session, native: str) -> Option<u64> { s.pending.find_index { one => one.native == native } }
+
+fn kind_of(subject: std.json.Value) -> contracts.ProviderRequestKind {
+    match text_in(subject, "kind") ?? "" {
+        "shell" => .Command,
+        "fileAccess" => if text_in(subject, "access") == .Some("read") { .FileRead } else { .FileChange },
+        _ => .Permission,
+    }
+}
+
+/// The part of a longer command that is asked for now, and where it stands in it: Muse asks for each
+/// part apart, so the whole one twice would look like the same question again.
+fn stage_of(subject: std.json.Value, wanted: str) -> (Option<str>, Option<str>) {
+    for stage in items_in(subject, "stages") {
+        let count = count_in(stage, "totalStages") ?? 1
+        if count < 2 || in_it(stage, "requirementId").encode() != wanted || in_it(stage, "argvComplete").as_bool() != .Some(true) { continue }
+        let words = [word.as_str() ?? "" for word in items_in(stage, "argv")]
+        if words.is_empty() { continue }
+        return (.Some(std.text.join(words, " ")), .Some("Step ${count_in(stage, "position") ?? 1} of $count in: ${text_in(subject, "command") ?? ""}"))
+    }
+    (.None, .None)
+}
+
+/// An approval (`choice`) or a question, asked or asked again.
+fn Session.ask_person(mut s: Session, said: std.json.Value, approval: bool) {
+    // A workflow child's approval is runless: its turn may have ended long ago.
+    let child = approval && in_it(said, "subagentOrigin").is_object()
+    let turn: Option<u64> = if child { .None } else { s.live() }
+    if text_in(said, "sessionId") != .Some(s.native.clone()) || (!child && turn is .None) { return }
+    let .Some(thread) = s.thread.clone() else { return }
+    if turn is .Some(t) && text_in(said, "turnId") is .Some(id) && !s.owns(t, id) { return }
+    let native = text_in(said, if approval { "approvalId" } else { "userInputId" }) ?? ""
+    // The last update of an approval only repeats what was decided: there is nothing left to choose.
+    if native.is_empty() || (approval && choices_of(said).is_empty()) { return }
+    if turn is .Some(t) && s.turns[t].settled.contains(native) { return }
+    let before = s.pending_at(native)
+    let turn_id: Option<str> = match turn { .Some(t) => .Some(s.turns[t].row.id.clone()), .None => .None }
+    let request_id = contracts.join_id("runtime-request", ["provider", DRIVER, "provider-thread", thread.id.clone(), "native-request", native.clone()])
+    let node_id = contracts.approval_node_id(request_id)
+    let subject = in_it(said, "subject")
+    let shown_as = kind_of(subject)
+    let request_kind: contracts.RuntimeRequestKind = if !approval { .UserInput } else {
+        match shown_as { .Command => .Command, .FileRead => .FileRead, .FileChange => .FileChange, .McpElicitation => .McpElicitation, .Permission => .Permission }
+    }
+    let created = match before { .Some(i) => s.pending[i].request.created_at.clone(), .None => s.now.clone() }
+    let request = contracts.RuntimeRequest {
+        id: request_id.clone(), node_id: node_id.clone(), provider_turn_id: turn_id.clone(), native_request_ref: .Some(native_ref(native)), kind: request_kind,
+        status: .Pending, response_capability: .Live { provider_session_id: s.id.clone(), supports_feedback: .None }, created_at: created.clone(),
+        resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    }
+    let thread_id = match turn { .Some(t) => s.turns[t].input.thread_id.clone(), .None => thread.app_thread_id.clone() ?? s.thread_id.clone() }
+    // The app keeps only rows of a run: a child's goes with the latest one.
+    let (run_id, root): (Option<str>, Option<str>) = match turn {
+        .Some(t) => (.Some(s.turns[t].input.run_id.clone()), .Some(s.turns[t].input.root_node_id.clone())),
+        .None => match s.last_run { .Some(last) => (.Some(last.0.clone()), .Some(last.1.clone())), .None => (.None, .None) },
+    }
+    let node = contracts.ExecutionNode {
+        id: node_id.clone(), thread_id: thread_id.clone(), run_id: run_id.clone(), parent_node_id: root.clone(), root_node_id: root.clone() ?? node_id.clone(),
+        kind: if approval { .ApprovalRequest } else { .UserInputRequest }, status: .Waiting, counts_for_run: false, provider_thread_id: .Some(thread.id.clone()),
+        provider_turn_id: turn_id.clone(), native_item_ref: .Some(native_ref(native)), runtime_request_id: .Some(request_id.clone()),
+        checkpoint_scope_id: .None, started_at: .Some(created.clone()), completed_at: .None,
+    }
+    let base = match turn {
+        .Some(t) => s.base(t, "request:$native", .Waiting),
+        .None => {
+            let latest = if s.live() is .Some(t) { s.turns[t].row.ordinal } else { match s.last { .Some(row) => row.ordinal, .None => 0 } }
+            let ordinal = match before { .Some(i) => s.pending[i].base.ordinal, .None => (latest + 1) * 100 }
+            contracts.TurnItemBase {
+                deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None, id: "",
+                thread_id: thread_id.clone(), run_id: run_id.clone(), node_id: .None, provider_thread_id: .Some(thread.id.clone()), provider_turn_id: .None,
+                native_item_ref: .Some(native_ref(native)), parent_item_id: .None, ordinal, status: .Waiting, title: .None,
+                started_at: .Some(created.clone()), completed_at: .None, updated_at: s.now.clone(),
+            }
+        },
+    }
+    base.id = contracts.approval_turn_item_id(request_id)
+    base.node_id = .Some(node_id)
+    let asked: Asked = if approval {
+        .Approval { id: native.clone(), requirement: in_it(said, "currentRequirementId").encode(), choices: choices_of(said) }
+    } else {
+        .Question { id: native.clone(), questions: items_in(said, "questions") }
+    }
+    let kind: contracts.TurnItemKind = if approval {
+        let (part, place) = stage_of(subject, in_it(said, "currentRequirementId").encode())
+        let prompt = part ?? text_in(subject, "command") ?? text_in(subject, "path") ?? text_in(subject, "host") ?? text_in(subject, "target") ?? text_in(said, "toolName") ?? "Muse requests permission"
+        .ApprovalRequest(contracts.ApprovalRequestItem {
+            request_id: request_id.clone(), request_kind: shown_as, prompt: .Some(prompt), reason: place, full_access_override: .None, app_name: .None,
+            push_hooks: .None, options: .Some(options_of(choices_of(said))),
+        })
+    } else {
+        .UserInputRequest(contracts.UserInputRequestItem { request_id: request_id.clone(), questions: questions_of(items_in(said, "questions")), question_answer: .None, response_mode: .None })
+    }
+    // Muse does not pass allowAll on to workflow children. A write it guards is asked all the same.
+    let free = child && s.mode == .FullAccess && in_it(said, "protectedWrite").as_bool() != .Some(true) && in_it(said, "judgeEscalated").as_bool() != .Some(true)
+    let once = choice_for(choices_of(said), .Accept)
+    let auto = free && (match once { .Some(choice) => choice.decision == "approved" && choice.scope == "once", .None => false })
+    let shown = !auto || (match before { .Some(i) => s.pending[i].shown, .None => false })
+    let entry = Pending { native: native.clone(), turn: match turn { .Some(t) => s.turns[t].native.clone(), .None => "" }, asked, request, node, base, kind, shown }
+    let at = match before {
+        .Some(i) => { s.pending[i] = entry.clone(); i },
+        .None => { s.pending.push(entry.clone()); s.pending.len() - 1 },
+    }
+    if shown { s.show(at) }
+    if auto && s.auto.find_index({ one => one.1 == native }) is .None && s.pending[at].request.decision is .None {
+        if s.decide(at, .Accept) is .Some(number) { s.auto.push((number, native)) }
+    }
+}
+
+fn questions_of(said: Vec<std.json.Value>) -> Vec<contracts.UserInputQuestion> {
+    [contracts.UserInputQuestion {
+        id: text_in(one, "id") ?? "", header: said_in(one, "header") ?? "Question", question: text_in(one, "question") ?? "",
+        options: [contracts.UserInputQuestionOption { label: text_in(option, "label") ?? "", description: said_in(option, "description") ?? text_in(option, "label") ?? "", value: .None, preview: .None } for option in items_in(one, "options")],
+        multi_select: .Some(text_in(in_it(one, "selection"), "mode") == .Some("multiple")), min_selections: .None, allow_custom_answer: .Some(true),
+        initial_answer: .None, required: .Some(true),
+    } for one in said]
+}
+
+fn Session.show(mut s: Session, i: u64) {
+    s.pending[i].shown = true
+    let entry = s.pending[i].clone()
+    s.tell(.RuntimeRequestUpdated { driver: DRIVER, thread_id: .Some(entry.node.thread_id.clone()), runtime_request: entry.request.clone() })
+    s.tell_node(entry.node.clone())
+    s.tell_item(entry.base.clone(), entry.kind.clone())
+    s.set_status(.Waiting, .None)
+}
+
+/// The command that answers an approval, and its number. The decision is noted first: Muse can
+/// settle the request before it acknowledges the command.
+fn Session.decide(mut s: Session, i: u64, decision: contracts.ProviderApprovalDecision) -> Option<u64> {
+    let entry = s.pending[i].clone()
+    let .Approval { id, requirement, choices } = entry.asked else { return .None }
+    let .Some(choice) = choice_for(choices, decision) else { return .None }
+    s.pending[i].request.decision = .Some(decision)
+    let params = s.params()
+    params.put("approvalId", id)
+    params.raw("requirementId", requirement)
+    params.put("choiceId", choice.id)
+    .Some(s.command("approval/decide", params))
+}
+
+fn Session.resolve(mut s: Session, i: u64, status: contracts.RuntimeRequestStatus) {
+    let entry = s.pending[i].clone()
+    let _ = s.pending.try_remove(i)
+    if !entry.shown { return }
+    let request = entry.request.clone()
+    if status != .Resolved { request.decision = .None; request.answers = .None }
+    request.status = status
+    request.resolved_at = .Some(s.now.clone())
+    request.response_capability = .NotResumable { reason: "This Muse request has ended." }
+    let done: contracts.TurnItemStatus = if status == .Resolved { .Completed } else { .Cancelled }
+    let node = entry.node.clone()
+    node.status = node_status(done)
+    node.completed_at = .Some(s.now.clone())
+    let base = entry.base.clone()
+    base.status = done
+    base.completed_at = .Some(s.now.clone())
+    base.updated_at = s.now.clone()
+    s.tell(.RuntimeRequestUpdated { driver: DRIVER, thread_id: .Some(node.thread_id.clone()), runtime_request: request })
+    s.tell_node(node)
+    s.tell_item(base, entry.kind.clone())
+}
+
+/// Muse says a request is over.
+fn Session.request_settled(mut s: Session, said: std.json.Value, approval: bool) {
+    let native = text_in(said, if approval { "approvalId" } else { "userInputId" }) ?? ""
+    if s.live() is .Some(t) { s.turns[t].settled.push(native.clone()) }
+    if s.pending_at(native) is .Some(i) {
+        if approval && s.pending[i].request.decision is .None && text_in(said, "decision") is .Some(how) { s.pending[i].request.decision = decision_of(how, "once") }
+        s.resolve(i, .Resolved)
+    }
+    if s.pending.find_index({ one => one.shown }) is .None { s.set_status(if s.active.is_empty() { .Ready } else { .Running }, .None) }
+}
+
+/// The answer to a question, as Muse takes it. Words for the person when it can't be one.
+fn answers_of(questions: Vec<std.json.Value>, answers: Map<str, contracts.Any>) -> str fails { Trouble } {
+    let out: Vec<str> = []
+    for question in questions {
+        let id = text_in(question, "id") ?? ""
+        let said = match answers.lookup(id) { .Some(any) => any.text.clone(), .None => "null" }
+        let value = try { std.json.Value.parse(said)? } catch { _ => std.json.Value.Null }
+        let given: Vec<str> = []
+        if value.as_str() is .Some(one) { given.push(one.clone()) }
+        if value.is_array() { for i in 0..value.len() { if value.at_view(i) is .Some(one) && one.as_str() is .Some(text) && !given.contains(text) { given.push(text.clone()) } } }
+        let labels = [text_in(option, "label") ?? "" for option in items_in(question, "options")]
+        let selected = [one.clone() for one in given if labels.contains(one)]
+        let free = std.text.join([one.clone() for one in given if !labels.contains(one)], "\n")
+        if contracts.utf16_len(free) > 500 || (free.is_empty() && selected.is_empty()) { fail Trouble { words: "Muse needs a nonempty answer with at most 500 custom characters" } }
+        let selection = in_it(question, "selection")
+        let single = text_in(selection, "mode") == .Some("single")
+        let count = selected.len()
+        if (single && count > 1) || (count > 0 && (count < (count_in(selection, "minSelections") ?? 0) || count > (count_in(selection, "maxSelections") ?? count))) {
+            fail Trouble { words: "Muse question selection count is invalid" }
+        }
+        let answer = Obj {}
+        answer.put("questionId", id)
+        if count > 0 {
+            if single { answer.put("selectedLabel", selected[0]) } else { answer.raw("selectedLabels", std.json.encode(selected)) }
+        }
+        if !free.is_empty() { answer.put(if count > 0 { "note" } else { "freeText" }, free) }
+        out.push(answer.done())
+    }
+    json_list(out)
+}
+
+/// Sends the person's answer. The number of the command that carries it.
+fn Session.respond(mut s: Session, input: contracts.AdapterRuntimeRequestResponseInput) -> u64 fails { Trouble } {
+    let .Some(i) = s.pending.find_index({ one => one.request.id == input.request_id }) else { fail Trouble { words: "This Muse request is no longer pending" } }
+    match s.pending[i].asked.clone() {
+        .Approval { .. } => {
+            let .Some(decision) = input.decision else { fail Trouble { words: "Muse did not offer this approval decision" } }
+            let .Some(number) = s.decide(i, decision) else { fail Trouble { words: "Muse did not offer this approval decision" } }
+            number
+        },
+        .Question { id, .. } if input.decision == .Some(.Cancel) => {
+            let params = s.params()
+            params.put("userInputId", id)
+            s.pending[i].request.decision = .Some(.Cancel)
+            s.command("userInput/cancel", params)
+        },
+        .Question { id, questions } => {
+            let .Some(answers) = input.answers.clone() else { fail Trouble { words: "Muse needs a nonempty answer with at most 500 custom characters" } }
+            let written = answers_of(questions, answers)?
+            s.pending[i].request.answers = input.answers.clone()
+            let params = s.params()
+            params.put("userInputId", id)
+            params.raw("answers", written)
+            s.command("userInput/answer", params)
+        },
+    }
+}
+
+/// Muse did not take an answer: it was not given.
+fn Session.not_taken(mut s: Session, request_id: str) {
+    if s.pending.find_index({ one => one.request.id == request_id }) is .Some(i) {
+        s.pending[i].request.decision = .None
+        s.pending[i].request.answers = .None
+    }
+}

@@ -1,0 +1,217 @@
+/// The small app an MCP server's tool brings (`contracts.McpApp`), T3's `mcpApps` of `ClaudeAdapter.ts`: which one a finished call has,
+/// and what the app asks of its own server. The CLI holds the server and its sign-in; none is started for an app.
+namespace claude
+
+priv const APP_READ_NS: u64 = 20000000000
+priv const APP_CALL_NS: u64 = 110000000000
+/// What the CLI must say of itself: that it tells a tool's app, reads it, and keeps the answer from the model.
+priv const HOSTS_APPS: Vec<str> = ["mcp_tool_ui_meta_v1", "mcp_read_resource_v1", "mcp_call_result_not_for_model_v1"]
+/// An older one would run a call from an app with no check of the person's rules.
+priv const CHECKS_CALLS: str = "mcp_call_check_permissions_v1"
+
+/// What the CLI can do for an app.
+@derive(Copy)
+struct AppSkills { hosts: bool = false, checks: bool = false }
+
+/// What an app waits for: `ask` is the call to answer, `control` the request the CLI has of it.
+struct AppWait { ask: u64, control: str, until: u64, server: str, what: contracts.AppAsk, tool: str = "" }
+
+fn note_app_skills(mut s: Session, v: std.json.Value) {
+    let .Some(all) = v.get_view("capabilities") else { return }
+    let said: Vec<str> = []
+    for i in 0..all.len() { if all.at_view(i) is .Some(one) && one.as_str() is .Some(word) { said.push(word) } }
+    let hosts = true
+    for word in HOSTS_APPS { if !said.contains(word) { hosts = false } }
+    s.app_skills = AppSkills { hosts, checks: said.contains(CHECKS_CALLS) }
+}
+
+/// The CLI's name for a tool: whatever is no letter, digit, `_` or `-` becomes `_`.
+fn name_part(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if plain { out.push_byte(c.to_u8()) } else { out.push_str(if c > 0xFFFF { "__" } else { "_" }) }
+    }
+    out.to_str() ?? ""
+}
+
+/// `mcp__<server>__`. The names of the account's own connectors lose their doubled and outer `_`.
+fn tool_prefix(server: str) -> str {
+    let part = name_part(server)
+    if !server.starts_with("claude.ai ") { return "mcp__${part}__" }
+    let words: Vec<str> = []
+    for word in part.split("_") { if !word.is_empty() { words.push(word.clone()) } }
+    "mcp__${std.text.join(words, "_")}__"
+}
+
+/// Whether another server's tools could be taken for this one's: the CLI gives `mcp__a__b__tool` to `a`, also when `a__b` is there.
+fn is_unclear(servers: std.json.Value, server: str) -> bool {
+    let prefix = tool_prefix(server)
+    for i in 0..servers.len() {
+        let .Some(one) = servers.at_view(i) else { continue }
+        if text_or(one, "name") == server { continue }
+        let other = tool_prefix(text_or(one, "name"))
+        if other.starts_with(prefix) || prefix.starts_with(other) { return true }
+    }
+    false
+}
+
+struct FoundTool { server: str, tool: std.json.Value }
+
+/// The tools the CLI calls `name`, of the servers that work.
+fn tools_named(servers: std.json.Value, name: str) -> Vec<FoundTool> {
+    let out: Vec<FoundTool> = []
+    for i in 0..servers.len() {
+        let .Some(one) = servers.at_view(i) else { continue }
+        let server = text_or(one, "name")
+        let prefix = tool_prefix(server)
+        if text_or(one, "status") != "connected" || !name.starts_with(prefix) { continue }
+        let .Some(tools) = one.get_view("tools") else { continue }
+        for n in 0..tools.len() { if tools.at_view(n) is .Some(tool) && "$prefix${name_part(text_or(tool, "name"))}" == name { out.push(FoundTool { server: server.clone(), tool: tool.to_owned() }) } }
+    }
+    out
+}
+
+/// After a tool of a server has answered: does it have an app?
+fn look_for_app(mut s: Session, tool: Tool, o: Output) needs { std.sys.Random } {
+    if !s.app_skills.hosts || !tool.name.starts_with("mcp__") || tool.name.starts_with("mcp__intra__") { return }
+    let _ = s.ask("mcp_status", "", .AppOf { tool: tool.clone(), output: o.clone() })
+}
+
+/// The call is told again with its app, and with all its tool gave.
+fn tell_app(s: Session, tool: Tool, o: Output, response: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let .Some(said) = response.get_view("response") else { return }
+    let .Some(servers) = said.get_view("mcpServers") else { return }
+    let found = tools_named(servers.to_owned(), tool.name)
+    if found.len() != 1 || is_unclear(servers.to_owned(), found[0].server) { return }
+    let .Some(meta) = found[0].tool.get_view("_meta") else { return }
+    let .Some(uri) = contracts.app_uri(meta.to_owned()) else { return }
+    let with = tool.clone()
+    with.app = .Some(contracts.McpApp { server: found[0].server.clone(), tool: text_or(found[0].tool, "name"), uri })
+    tell_tool(s, with, o, .Completed, .None)
+}
+
+/// All a tool gave, as MCP writes it: the CLI's own record may have the words alone, and leaves the pictures to the model's part.
+fn app_output(o: Output) -> Option<str> {
+    let .Some(value) = o.value() else { return .None }
+    let content = json_at(value, "content") ?? (if value.is_object() { "[]" } else { value.encode() })
+    if o.content is .Some(seen) && contracts.has_picture(seen) && !contracts.has_picture(value) { content = seen.encode() }
+    if content.starts_with("\"") { content = "[{\"type\":\"text\",\"text\":$content}]" }
+    .Some(if value.is_object() { with_field(value, "content", content) } else { "{\"content\":$content}" })
+}
+
+/// An app asks its own server. A process that ended is not started for it, and one without a turn yet showed none.
+fn ask_for_app(mut s: Session, ask: u64, input: contracts.AdapterAppInput) needs { std.sys.Clock, std.sys.Random } {
+    if s.live.is_none() || s.turn.is_none() || s.launch.is_some() || s.ending || s.closed { s.answer(ask, .Refused { error: refused(.SessionStopped, .None) }); return }
+    let calls = input.ask is .Call { .. }
+    if !s.app_skills.hosts || (calls && !s.app_skills.checks) { refuse_app(mut s, ask, "This version of Claude Code cannot do this for an app. Update it."); return }
+    let wait = AppWait { ask, control: "", until: std.sys.Clock.now() + (if calls { APP_CALL_NS } else { APP_READ_NS }), server: input.server.clone(), what: input.ask.clone() }
+    match input.ask {
+        .Read { uri } => {
+            let o = Obj {}
+            o.text("serverName", input.server)
+            o.text("uri", uri)
+            ask_waited(mut s, wait, "mcp_read_resource", o.fields())
+        },
+        _ => ask_waited(mut s, wait, "mcp_status", ""),
+    }
+}
+
+fn ask_waited(mut s: Session, wait: AppWait, subtype: str, fields: str) needs { std.sys.Random } {
+    let sent = wait.clone()
+    sent.control = s.ask(subtype, fields, .ForApp { ask: wait.ask })
+    s.app_waits.push(sent)
+}
+
+fn refuse_app(mut s: Session, ask: u64, words: str) { s.answer(ask, .Refused { error: protocol(words) }) }
+
+fn take_wait(mut s: Session, ask: u64) -> Option<AppWait> {
+    let .Some(at) = s.app_waits.find_index { wait => wait.ask == ask } else { return .None }
+    try { .Some(s.app_waits.remove(at)?) } catch { _ => .None }
+}
+
+/// The CLI answered what an app waits for.
+fn on_app_answer(mut s: Session, ask: u64, response: std.json.Value, failed: bool) needs { std.sys.Random } {
+    let .Some(wait) = take_wait(mut s, ask) else { return }
+    if failed { refuse_app(mut s, ask, contracts.without_secrets(text_or(response, "error"))); return }
+    let said = if response.get_view("response") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+    if wait.what is .Read { .. } || !wait.tool.is_empty() { s.answer(ask, .Done { answer: .App { json: said.encode() } }); return }
+    let servers = if said.get_view("mcpServers") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+    if is_unclear(servers, wait.server) { refuse_app(mut s, ask, "The names of another server's tools could be taken for those of ${wait.server}."); return }
+    let tools: Vec<str> = []
+    let same: u64 = 0
+    let there = false
+    for i in 0..servers.len() {
+        let .Some(one) = servers.at_view(i) else { continue }
+        if text_or(one, "name") != wait.server { continue }
+        there = text_or(one, "status") == "connected"
+        let .Some(all) = one.get_view("tools") else { continue }
+        for n in 0..all.len() {
+            let .Some(tool) = all.at_view(n) else { continue }
+            tools.push(app_tool(tool.to_owned()))
+            if wait.what is .Call { tool: name, .. } && name_part(name) == name_part(text_or(tool, "name")) { same += 1 }
+        }
+    }
+    if !there { refuse_app(mut s, ask, "${wait.server} is not connected."); return }
+    let .Call { tool, arguments, .. } = wait.what else { s.answer(ask, .Done { answer: .App { json: list_json(tools) } }); return }
+    // `refresh.weather` and `refresh_weather` are one name to the CLI: the tool asked about may not be the one that runs.
+    if same != 1 { refuse_app(mut s, ask, if same == 0 { "${wait.server} has no tool $tool." } else { "Another tool of ${wait.server} has the same name in Claude Code." }); return }
+    let next = wait.clone()
+    next.tool = "${tool_prefix(wait.server)}${name_part(tool)}"
+    let o = Obj {}
+    o.text("tool", next.tool)
+    o.raw("arguments", arguments.text)
+    o.flag("result_not_for_model", true)
+    o.flag("check_permissions", true)
+    o.flag("soft_error_result", true)
+    ask_waited(mut s, next, "mcp_call", o.fields())
+}
+
+/// A tool as MCP writes it: the CLI has its own words for what a tool may do.
+fn app_tool(tool: std.json.Value) -> str {
+    let o = Obj {}
+    o.text("name", text_or(tool, "name"))
+    if text_at(tool, "description") is .Some(words) { o.text("description", words) }
+    if json_at(tool, "_meta") is .Some(meta) { o.raw("_meta", meta) }
+    let notes = Obj {}
+    if tool.get_view("annotations") is .Some(said) {
+        if json_at(said, "readOnly") is .Some(reads) { notes.raw("readOnlyHint", reads) }
+        if json_at(said, "destructive") is .Some(harms) { notes.raw("destructiveHint", harms) }
+    }
+    o.raw("annotations", notes.done())
+    o.done()
+}
+
+/// The CLI asks whether an app's call may run; only for those does it say `checked_call_ask_only`. The person was asked in the app's
+/// own place, or its server says the tool only reads. A rule of the person's own that says to ask holds for that one too.
+fn on_app_permission(mut s: Session, ask: str, request: std.json.Value) {
+    let id = text_or(request, "tool_use_id")
+    let name = text_or(request, "tool_name")
+    let input = json_at(request, "input") ?? "{}"
+    let known = false
+    let agreed = true
+    for wait in s.app_waits {
+        if wait.tool != name { continue }
+        known = true
+        if wait.what is .Call { allowed, .. } && !allowed { agreed = false }
+    }
+    if known && (agreed || flag_at(request, "checked_call_ask_only")) { allow(mut s, ask, id, input, "", ""); return }
+    deny(mut s, ask, id, "The user must allow this first.")
+    if !known { return }
+    for wait in s.app_waits.clone() {
+        if wait.tool != name || !(wait.what is .Call { allowed, .. } && !allowed) { continue }
+        let _ = take_wait(mut s, wait.ask)
+        let _ = s.controls.remove(wait.control)
+        s.answer(wait.ask, .Done { answer: .AppNeedsYes })
+    }
+}
+
+/// Those that waited too long, or all when the process is gone.
+fn app_waits_over(mut s: Session, now: Option<u64>) {
+    for wait in s.app_waits.clone() {
+        if now is .Some(time) && time < wait.until { continue }
+        let _ = take_wait(mut s, wait.ask)
+        let _ = s.controls.remove(wait.control)
+        s.answer(wait.ask, .Refused { error: if now.is_some() { protocol("${wait.server} did not answer in time.") } else { refused(.SessionStopped, .None) } })
+    }
+}

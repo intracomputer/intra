@@ -1,0 +1,119 @@
+/// What follows by itself: a turn that begins takes the messages that waited for it, and a run that
+/// ends lets the next one start.
+namespace core
+
+/// Whether an event ends its run.
+fn ended_run(event: contracts.DomainEventKind) -> Option<str> {
+    if event is .RunUpdated(run) && run.status is .Completed | .Failed | .Interrupted | .Cancelled { .Some(run.id.clone()) } else { .None }
+}
+
+/// After a turn's first row: the messages sent while it was starting join it, in their order.
+fn after_turn_began(thread_id: str, run_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let waiting = try { queued_in_order(contracts.Threads.records(thread_id, [.Runs], contracts.RecordFilter { run_statuses: .Some([.Queued, .Running]) })?.runs) } catch { failure => { report("the waiting messages of thread $thread_id could not be read", failure); return } }
+    for run in waiting {
+        if !(run.steer_when_ready_run_id is .Some(id) && id == run_id) || LiveRuns.being_edited(run.id) { continue }
+        let promote = contracts.QueuedMessagePromoteToSteerCommand { command_id: "command:deferred-steer:${run.id}:$run_id", thread_id: thread_id.clone(), queued_run_id: run.id.clone(), target_run_id: run_id.clone(), unattended: .None }
+        // One the turn can't take stays queued, and runs after it.
+        try { let _ = dispatch(.QueuedMessagePromoteToSteer(promote), .None)? } catch { failure => std.sys.Stdio.eprintln("agents: a message for run $run_id stays queued: ${words_of(failure)}") }
+    }
+}
+
+/// Nobody writes the message again any more: it goes where it would have gone meanwhile.
+fn edit_over(thread_id: str, run_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    LiveRuns.edit_ends(run_id)
+    if LiveRuns.being_edited(run_id) { return }
+    try {
+        if contracts.Threads.run(thread_id, run_id)? is .Some(run) && run.steer_when_ready_run_id is .Some(turn) && contracts.Threads.run(thread_id, turn)? is .Some(target) && is_active(target.status) { after_turn_began(thread_id, turn) }
+    } catch { failure => report("the message of thread $thread_id that waited for an edit could not be read", failure) }
+    go_on(thread_id, .None)
+}
+
+/// After a run's end: the steers it never read are queued again, then the next run starts.
+fn after_run_ended(thread_id: str, run_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } { go_on(thread_id, .Some(run_id.clone())) }
+
+/// What a thread does next, by itself after that run, or because a person let its queue go (.None).
+fn go_on(thread_id: str, ended: Option<str>) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let failure: Option<str> = try {
+        go_on_after(thread_id, ended)?
+        send_wakes(thread_id)?
+        settle_task(thread_id)?
+        Option<str>.None
+    } catch {
+        contracts.StoreError.Failed { operation, cause } => Option.Some("could not $operation: $cause"),
+        contracts.StoreError.ThreadNotFound { .. } => Option.Some("it is gone"),
+        contracts.CommandError.Refused { reason } => Option.Some(reason),
+        contracts.CommandError.Failed { cause } => Option.Some(cause),
+        contracts.CommandError.AboveLimit => Option.Some("above the limit"),
+        contracts.AdapterError { driver, fault, cause } => Option.Some(contracts.AdapterError { driver, fault, cause }.message()),
+        std.os.Errno { .. } => Option.Some("no id could be made"),
+    }
+    if failure is .Some(words) { std.sys.Stdio.eprintln("agents: the next message of thread $thread_id did not start: $words") }
+}
+
+/// After a restart: a wake whose run was cut is told again, and a task that ended is told.
+fn settle_owed(thread_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let runs = try { contracts.Threads.records(thread_id, [.Runs], contracts.RecordFilter {})?.runs } catch { failure => { report("what thread $thread_id is owed could not be read", failure); return } }
+    for run in runs {
+        let .Some(cohort) = run.delegated_completion else { continue }
+        let .Some(open) = cohort.delivery else { continue }
+        // The run that carried it is over, so it goes the way every ended run does.
+        if runs.find({ r => r.user_message_id == open.message_id && is_run_over(r.status) }) is .Some(told) { return after_run_ended(thread_id, told.id) }
+    }
+    after_run_ended(thread_id, "")
+}
+
+fn go_on_after(thread_id: str, ended: Option<str>) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, contracts.AdapterError, std.os.Errno } {
+    ThreadLocks.enter(thread_id)
+    defer { ThreadLocks.leave(thread_id) }
+    // A run that carried a wake told it, unless it was taken back before it began.
+    let run_id = ended ?? ""
+    if contracts.Threads.run(thread_id, run_id)? is .Some(run) && is_run_over(run.status) {
+        close_wake(thread_id, run.user_message_id, !(run.status is .Cancelled))?
+        drop_unstarted_wake(run)?
+    }
+    requeue_unread(thread_id, run_id)?
+    start_next(thread_id, ended)?
+    settle_pick(thread_id)?
+}
+
+fn words_of(failure: contracts.CommandError) -> str {
+    match failure { .Refused { reason } => reason.clone(), .Failed { cause } => cause.clone(), .AboveLimit => "above the limit" }
+}
+
+/// The steers a provider was given and never said it read. A Stop drops them, and says so.
+fn requeue_unread(thread_id: str, run_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(thread_id, [.TurnItems, .Runs, .Messages], contracts.RecordFilter { turn_item_run_id: .Some(run_id.clone()), turn_item_types: .Some(["user_message"]), turn_item_statuses: .Some([.Pending]) })?
+    let unread = seen.turn_items.filter({ i => i.base.status is .Pending && i.kind is .UserMessage(m) && m.input_intent is .Steer | .PromotedQueuedToSteer })
+    if unread.is_empty() { return }
+    let .Some(run) = seen.runs.find({ r => r.id == run_id && !is_active(r.status) }) else { return }
+    let ids: Vec<str> = []
+    for i in unread { if i.kind is .UserMessage(m) { ids.push(m.message_id.clone()) } }
+    if contracts.Threads.has_run_interrupt_request(thread_id, run_id)? {
+        let now = contracts.now()
+        let plan = Plan.new()
+        for i in unread { drop_unconfirmed(run, i, "The agent did not confirm reading your steer before Stop.", now, mut plan)? }
+        let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+        return
+    }
+    let firsts = contracts.Outbox.first_steers(thread_id, ids)?
+    let last: u64 = 0
+    for r in seen.runs { last = std.num.max(last, r.ordinal) }
+    // In the order they were sent, so each finds the ones before it already in their place.
+    for id in ids {
+        let .Some(m) = seen.messages.find({ x => x.id == id }) else { continue }
+        let after = last
+        let selection = run.model_selection.clone()
+        for e in firsts {
+            if e.request is .ProviderTurnSteer { message_id, model_selection, steer_follow_up_after_run_ordinal, .. } && message_id == id {
+                after = std.num.min(after, steer_follow_up_after_run_ordinal ?? last)
+                if model_selection is .Some(chosen) { selection = chosen.clone() }
+            }
+        }
+        for r in seen.runs { if r.user_message_id == id && r.ordinal > 0 { after = std.num.min(after, r.ordinal - 1) } }
+        let again = message_again(m, "command:unread-steer:$run_id:$id", .QueueAfterActive)
+        again.steer_follow_up_of_run_id = .Some(run_id.clone())
+        again.steer_follow_up_after_run_ordinal = .Some(after)
+        again.model_selection = .Some(selection)
+        try { let _ = dispatch_locked(.MessageDispatch(again), .None)? } catch { failure => std.sys.Stdio.eprintln("agents: an unread message of run $run_id was not queued again: ${words_of(failure)}") }
+    }
+}

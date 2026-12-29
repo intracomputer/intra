@@ -1,0 +1,177 @@
+/// Each plug-in's JSON values (data.*): one file a key in <root>/<id>/values, read once and written through.
+namespace state
+
+/// A value is JSON text from `compact`, and is put into other JSON by hand: std.json writes `null` for a raw value
+/// nested more than 128 deep, and says nothing.
+pub struct Entry { pub key: str, pub value: str }
+
+pub struct Snapshot { pub sequence: u64, pub entries: Vec<Entry> }
+
+priv fn put_entry(mut out: std.bytes.Bytes, it: Entry) {
+    out.push_str("{\"key\":")
+    contracts.put_text(mut out, it.key)
+    out.push_str(",\"value\":")
+    out.push_str(it.value)
+    out.push_byte('}')
+}
+
+fn entry_text(it: Entry) -> str {
+    let out = std.bytes.Bytes.with_capacity(it.value.len() + it.key.len() + 24)
+    put_entry(mut out, it)
+    out.to_str() ?? ""
+}
+
+/// `data.list`'s answer.
+fn snapshot_text(it: Snapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sequence\":${it.sequence},\"entries\":[")
+    for i in 0..it.entries.len() {
+        if i > 0 { out.push_byte(',') }
+        put_entry(mut out, it.entries[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+@derive(std.Json)
+priv struct EntryDeleted { sequence: u64, key: str }
+
+pub shareable service Values {
+    /// `null` when the key was never set.
+    fn get(mut t: Tally, plugin: str, key: str) -> str fails { Trouble };
+    /// `value` is JSON text. Answers the change's place in the plug-in's order.
+    fn set(mut t: Tally, plugin: str, key: str, value: str) -> u64 fails { Trouble };
+    fn delete(mut t: Tally, plugin: str, key: str) -> bool fails { Trouble };
+    fn list(mut t: Tally, plugin: str, prefix: str) -> Snapshot fails { Trouble };
+    /// `list`, and every change after it goes to the follower `number`.
+    fn follow(mut t: Tally, plugin: str, prefix: str, number: u64) -> Snapshot fails { Trouble };
+}
+
+priv struct Space {
+    plugin: str,
+    folder: str,
+    values: std.SecureMap<str, str>,
+    /// Files that did not read whole. They stay byte for byte, and only their own key is refused.
+    damaged: Vec<str> = [],
+    sequence: u64 = 0,
+}
+
+priv linear struct Slot { plugin: str, space: std.sync.Shared<std.sync.Mutex<Space>> }
+
+layer Values.Kept: Values needs { contracts.Here, contracts.Bell, Followers, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // One lock a plug-in: a save that waits for the disk holds up nobody else's values.
+    let slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>> = std.sync.Shared.new_mutex(Vec.new_linear())
+    defer drop_slots(move slots)
+    fn get(mut t: Tally, plugin: str, key: str) -> str fails { Trouble } {
+        let space = slots.with_mutex { mut all => space_of(mut all, mut t, plugin)? }
+        defer space.release_mutex()
+        space.with_mutex { mut it => read_value(it, key)? }
+    }
+    fn set(mut t: Tally, plugin: str, key: str, value: str) -> u64 fails { Trouble } {
+        let space = slots.with_mutex { mut all => space_of(mut all, mut t, plugin)? }
+        defer space.release_mutex()
+        let (sequence, ring) = space.with_mutex { mut it => set_value(mut it, mut t, key, value)? }
+        ring_all(ring)
+        sequence
+    }
+    fn delete(mut t: Tally, plugin: str, key: str) -> bool fails { Trouble } {
+        let space = slots.with_mutex { mut all => space_of(mut all, mut t, plugin)? }
+        defer space.release_mutex()
+        let (deleted, ring) = space.with_mutex { mut it => delete_value(mut it, mut t, key)? }
+        ring_all(ring)
+        deleted
+    }
+    fn list(mut t: Tally, plugin: str, prefix: str) -> Snapshot fails { Trouble } {
+        let space = slots.with_mutex { mut all => space_of(mut all, mut t, plugin)? }
+        defer space.release_mutex()
+        space.with_mutex { mut it => snapshot_of(it, prefix) }
+    }
+    fn follow(mut t: Tally, plugin: str, prefix: str, number: u64) -> Snapshot fails { Trouble } {
+        let space = slots.with_mutex { mut all => space_of(mut all, mut t, plugin)? }
+        defer space.release_mutex()
+        space.with_mutex { mut it =>
+            Followers.add(Follower { number, topic: "data/$plugin", prefix: prefix.clone(), whole: false })
+            snapshot_of(it, prefix)
+        }
+    }
+}
+
+priv fn drop_slots(move slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>) {
+    slots.release_mutex_with { move all => all.drain_with { move slot => { let Slot { plugin: _, space } = move slot; space.release_mutex() } } }
+}
+
+priv fn space_of(mut all: Vec<Slot>, mut t: Tally, plugin: str) -> std.sync.Shared<std.sync.Mutex<Space>> needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    for slot in all.view_linear() { if slot.plugin == plugin { return slot.space.share() } }
+    if !valid_plugin(plugin) { fail no_plugin(plugin) }
+    let folder = std.path.join(std.path.join(contracts.Here.setup().root, plugin), "values")
+    make_folder(folder)?
+    let space = Space { plugin: plugin.clone(), folder: folder.clone(), values: keyed()? }
+    for path in json_files(folder)? {
+        let entry = try { entry_in(read_words(mut t, path)? ?? "") } catch { Trouble { .. } => Option<Entry>.None }
+        match move entry {
+            .Some(it) => { let Entry { key, value } = move it; space.values.insert(move key, move value) },
+            .None => space.damaged.push(path.clone()),
+        }
+    }
+    let shared = std.sync.Shared.new_mutex(move space)
+    all.push_linear(Slot { plugin: plugin.clone(), space: shared.share() })
+    shared
+}
+
+/// A map whose keys come from outside.
+fn keyed<V>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { Trouble } {
+    try { std.SecureMap.new<str, V>()? } catch { std.sys.IoError { .. } => fail trouble("no random bytes") }
+}
+
+priv fn entry_in(text: str) -> Option<Entry> {
+    let .Some(clean) = contracts.compact(text) else { return .None }
+    let .Some(all) = contracts.members(clean) else { return .None }
+    let key = std.json.decode<str>(contracts.member(all, "key") ?? "\"\"") catch { _ => return .None }
+    .Some(Entry { key, value: (contracts.member(all, "value") ?? "null").clone() })
+}
+
+/// A key's file is named by its hash, so any text is a key and none leaves the folder.
+priv fn file_of(space: Space, key: str) -> str {
+    let sum = std.crypto.sha256(key)
+    std.path.join(space.folder, "${hex_of(sum[0..16])}.json")
+}
+
+priv fn refuse_damaged(space: Space, key: str, kept: str) fails { Trouble } {
+    if space.damaged.len() > 0 && space.damaged.contains(file_of(space, key)) {
+        fail trouble("storage: the value for ${contracts.quoted(key)} is unreadable on disk; it was kept untouched, not $kept")
+    }
+}
+
+priv fn read_value(space: Space, key: str) -> str fails { Trouble } {
+    if space.values.get_cloned_str(key) is .Some(value) { return value }
+    refuse_damaged(space, key, "replaced")?
+    "null"
+}
+
+priv fn set_value(mut space: Space, mut t: Tally, key: str, value: str) -> (u64, Vec<u64>) needs { Followers, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    refuse_damaged(space, key, "replaced")?
+    let .Some(clean) = contracts.compact(value) else { fail trouble("the value is not JSON") }
+    let entry = Entry { key: key.clone(), value: clean.clone() }
+    write_file(mut t, file_of(space, key), entry_text(entry))?
+    space.values.insert(key.clone(), move clean)
+    space.sequence += 1
+    (space.sequence, Followers.tell("data/${space.plugin}", key, "entry.set", "{\"sequence\":${space.sequence},\"entry\":${entry_text(entry)}}"))
+}
+
+priv fn delete_value(mut space: Space, mut t: Tally, key: str) -> (bool, Vec<u64>) needs { Followers, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !space.values.contains_str(key) {
+        refuse_damaged(space, key, "deleted")?
+        return (false, [])
+    }
+    let _ = remove_file(mut t, file_of(space, key))?
+    let _ = space.values.remove(key)
+    space.sequence += 1
+    (true, Followers.tell("data/${space.plugin}", key, "entry.deleted", written(EntryDeleted { sequence: space.sequence, key: key.clone() })))
+}
+
+priv fn snapshot_of(space: Space, prefix: str) -> Snapshot {
+    let entries: Vec<Entry> = []
+    space.values.for_each { key, value => if key.starts_with(prefix) { entries.push(Entry { key: key.clone(), value: value.clone() }) } }
+    entries.sort_by { a, b => a.key.cmp(b.key) }
+    Snapshot { sequence: space.sequence, entries }
+}

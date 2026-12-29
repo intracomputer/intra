@@ -1,0 +1,297 @@
+/// Tasks a thread gives other threads: each is a thread of its own, with a row on the run that gave it.
+/// T3's `OrchestratorMcpService`, `dispatchDelegatedTaskRequest` and `finalizeAppOwnedSubagent`.
+namespace core
+
+priv const WHILE_IT_RUNS: str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+
+fn give_task(t: contracts.TaskToDelegate, limit: Option<contracts.DispatchLimit>) -> Option<contracts.DelegatedTask> needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let command_id = contracts.delegate_task_command_id(t.parent_thread_id, t.request_id)
+    let task_id = contracts.delegated_task_node_id(command_id)
+    if contracts.Events.receipt(command_id)? is .None {
+        let seen = contracts.Threads.records(t.parent_thread_id, [.Runs], contracts.RecordFilter { run_statuses: .Some([.Starting, .Running]) })?
+        let .Some(run) = seen.runs.find({ r => r.status is .Starting | .Running }) else { fail refused("Delegated tasks require an active run in this chat.") }
+        let own = least_modes(seen.thread)
+        let _ = dispatch(.DelegatedTaskRequest(contracts.DelegatedTaskRequestCommand {
+            created_by: .Agent, creation_source: .Mcp, command_id, parent_thread_id: t.parent_thread_id.clone(), parent_run_id: run.id.clone(), parent_node_id: (run.root_node_id ?? "").clone(),
+            task: t.task.clone(), title: t.title.clone(), model_selection: (t.model_selection ?? run.model_selection).clone(),
+            runtime_mode: t.runtime_mode ?? own.runtime_mode, interaction_mode: t.interaction_mode ?? own.interaction_mode,
+            workspace_strategy: t.workspace_strategy.clone(), completion_wake: .Some(if t.waited { .SettledOnly } else { .Always }), created_at: .None,
+        }), limit)?
+    }
+    read_task(t.parent_thread_id, task_id)?
+}
+
+/// `delegated_task.request`: the child's thread with its first message, and the row that stands for it.
+fn plan_task(c: contracts.DelegatedTaskRequestCommand, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno, std.Malformed, std.Overflow } {
+    let parent_id = c.parent_thread_id
+    let seen = contracts.Threads.records(parent_id, [.Runs, .Nodes, .Subagents, .ProviderTurns], contracts.RecordFilter { run_ids: .Some([c.parent_run_id.clone()]), node_run_id: .Some(c.parent_run_id.clone()) })?
+    let .Some(run) = seen.runs.find({ r => r.id == c.parent_run_id && is_active(r.status) }) else { fail refused("Parent run ${c.parent_run_id} is not active.") }
+    // The caller worked out what the task may do before the lock, and the person may have set the chat to less since.
+    let least = least_modes(seen.thread)
+    if is_above(contracts.DispatchLimit { runtime_mode: least.runtime_mode, interaction_mode: least.interaction_mode }, c.runtime_mode, c.interaction_mode) { fail contracts.CommandError.AboveLimit }
+    if contracts.Threads.has_run_interrupt_request(parent_id, run.id)? { fail refused("Parent run ${run.id} is stopping.") }
+    if !seen.nodes.any({ n => n.id == c.parent_node_id }) { fail refused("Parent node ${c.parent_node_id} is not part of active run ${run.id}.") }
+    let instance_id = c.model_selection.instance_id
+    let .Some(driver) = contracts.Adapters.driver(instance_id) else { fail refused("Provider instance $instance_id is not available.") }
+    let now = (c.created_at ?? contracts.now()).clone()
+    let task_id = contracts.delegated_task_node_id(c.command_id)
+    let child_id = contracts.delegated_task_thread_id(c.command_id)
+    let title = task_title(c.title, c.task)
+    // Made before the task is given: a child never starts where it wasn't told to.
+    let (worktree_path, branch) = match c.workspace_strategy {
+        .None => (seen.thread.worktree_path.clone(), seen.thread.branch.clone()),
+        .Some(.ExistingWorktree { worktree_path, branch }) => (Option<str>.Some(worktree_path.clone()), branch.clone()),
+        .Some(_) => fail refused(contracts.NOT_YET),
+    }
+    let child = contracts.AppThread {
+        created_by: c.created_by, creation_source: c.creation_source, id: child_id.clone(), title: title.clone(), title_regeneration: .Some(.None), title_renamed: .Some(false),
+        next_modes: .None, next_selection: .None,
+        runtime_mode: c.runtime_mode, interaction_mode: c.interaction_mode, provider_instance_id: instance_id.clone(), model_selection: c.model_selection.clone(),
+        linked_pull_request: .None, pull_requests: .Some([]), issues: .None, active_provider_thread_id: .None, history_origin: .None, delegated_from: .None, handoff: .None, group: .None,
+        lineage: contracts.AppThreadLineage { parent_thread_id: .Some(parent_id.clone()), relationship_to_parent: .Some(.Subagent), ..seen.thread.lineage.clone() },
+        forked_from: .Some(.Node { node_id: task_id.clone() }), created_at: now.clone(), updated_at: now.clone(), archived_at: .None,
+        settled_override: .None, settled_at: .None, unsettled_at: .None, snoozed_until: .Some(.None), snoozed_at: .Some(.None), pinned_at: .None, pin_order_key: .None,
+        auto_settle_disabled_at: .None, guest_share: .None, last_visited_at: .None, last_title_regeneration: .None, deleted_at: .None, worktree_path, branch, ..seen.thread.clone()
+    }
+    let task = contracts.Subagent {
+        id: task_id.clone(), thread_id: parent_id.clone(), run_id: .Some(run.id.clone()), parent_node_id: c.parent_node_id.clone(), origin: .AppOwned, created_by: c.created_by,
+        driver: driver.clone(), provider_instance_id: instance_id.clone(), provider_thread_id: .None, child_thread_id: .Some(child_id.clone()), remote_child: .None, native_task_ref: .None,
+        prompt: c.task.clone(), title: c.title.clone(), model: .Some(c.model_selection.model.clone()), model_selection: .Some(c.model_selection.clone()), executed_model: .None,
+        completion_wake: match c.completion_wake { .Some(.Always) => .Some(.Always), .Some(.SettledOnly) => .Some(.SettledOnly), .None => .None },
+        completion_delivery: .None, cancelled_run_id: .None, status: .Running, parked: .None, progress: .None, workflow: .None, result: .None,
+        started_at: .Some(now.clone()), completed_at: .None, updated_at: now.clone(), prompt_omitted: .None, result_omitted: .None,
+    }
+    let node = contracts.ExecutionNode {
+        id: task_id.clone(), thread_id: parent_id.clone(), run_id: .Some(run.id.clone()), parent_node_id: .Some(c.parent_node_id.clone()), root_node_id: (run.root_node_id ?? c.parent_node_id).clone(),
+        kind: .Subagent, status: .Running, counts_for_run: false, provider_thread_id: .None, provider_turn_id: .None, native_item_ref: .None, runtime_request_id: .None,
+        checkpoint_scope_id: .None, started_at: .Some(now.clone()), completed_at: .None,
+    }
+    let kind: contracts.TurnItemKind = .Subagent(contracts.SubagentItem {
+        subagent_id: task_id.clone(), origin: .AppOwned, driver: driver.clone(), provider_instance_id: instance_id.clone(), child_thread_id: .Some(child_id.clone()), remote_child: .None,
+        prompt: c.task.clone(), progress: .None, result: .None, prompt_omitted: .None, result_omitted: .None,
+    })
+    let item_id = contracts.delegated_task_turn_item_id(c.command_id)
+    let item = run_item(run, item_id, contracts.Threads.next_turn_item_ordinal(parent_id)?, .Running, .Some((c.title ?? title).clone()), now, kind)
+    item.base.node_id = .Some(task_id.clone())
+    item.base.completed_at = .None
+    if running_turn(seen, run) is .Some(turn) { item.base.provider_turn_id = .Some(turn.id.clone()) }
+    plan.add(child_id, About { driver: .Some(driver.clone()), instance_id: .Some(instance_id.clone()) }, now, .ThreadCreated(child.clone()))?
+    plan.add(parent_id, about_task(task), now, .NodeUpdated(node))?
+    plan.add(parent_id, about_task(task), now, .SubagentUpdated(task.clone()))?
+    plan.add(parent_id, about_task(task), now, .TurnItemUpdated(item))?
+    plan_message(contracts.MessageDispatchCommand {
+        notification: .None, guest_message_id: .None, created_by: c.created_by, creation_source: c.creation_source, scheduled_task_id: .None, sender_thread_id: .Some(parent_id.clone()), linked_sender: .None,
+        idle_compaction: .None, fresh_context: .None, output_schema: .None, command_id: c.command_id.clone(), thread_id: child_id.clone(), message_id: contracts.delegated_task_message_id(c.command_id),
+        text: c.task.clone(), context: .None, attachments: [], title_seed: .None, model_selection: .Some(c.model_selection.clone()), source_plan_ref: .None, restart_continuation_of_run_id: .None,
+        usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None,
+        usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None, dispatch_mode: .StartImmediately,
+    }, .Some(child), limit, mut plan)?
+    let child_run = contracts.run_id(child_id, 1)
+    let point = contracts.ContextSourcePoint { thread_id: parent_id.clone(), run_id: .Some(run.id.clone()), checkpoint_id: run.checkpoint_id.clone(), turn_item_id: .Some(item_id), provider_thread_ref: .None, provider_turn_ref: .None }
+    plan.add(child_id, About { run_id: .Some(child_run.clone()), instance_id: .Some(instance_id.clone()) }, now, .ContextTransferCreated(transfer(.SubagentSpawn, point, child_id, .Some(run.provider_instance_id.clone()), instance_id, .Some(child_run), c.created_by, now)?))?
+}
+
+fn transfer(kind: contracts.ContextTransferType, point: contracts.ContextSourcePoint, to: str, from_instance: Option<str>, to_instance: str, run_id: Option<str>, by: contracts.Actor, now: str) -> contracts.ContextTransfer needs { std.sys.Random } fails { std.os.Errno } {
+    contracts.ContextTransfer {
+        id: contracts.new_id("context-transfer", ["thread", to.clone()])?, r#type: kind, source_thread_id: point.thread_id.clone(), target_thread_id: to.clone(), source_point: point.clone(), base_point: .None,
+        source_provider_instance_id: from_instance.clone(), source_token_usage: .None, target_provider_instance_id: .Some(to_instance.clone()), target_run_id: run_id.clone(), status: .Consumed,
+        resolution: .None, created_by: by, error: .None, created_at: now.clone(), updated_at: now.clone(), consumed_at: .Some(now.clone()),
+    }
+}
+
+fn task_title(given: Option<str>, prompt: str) -> str {
+    let named = (given ?? "").trim()
+    let whole = if named.is_empty() { prompt.trim() } else { named }
+    if contracts.utf16_len(whole) <= 72 { whole } else { "${contracts.first_units(whole, 69)}..." }
+}
+
+fn task_status_of(run: contracts.Run) -> contracts.TaskStatus {
+    match run.status {
+        .Queued => .Queued, .Starting => .Starting, .Waiting => .Waiting, .Completed => .Completed, .Failed => .Failed, .Interrupted => .Interrupted,
+        .Cancelled | .RolledBack => .Cancelled, .Preparing | .Running => .Running,
+    }
+}
+
+fn is_final_task(status: contracts.TaskStatus) -> bool { status is .Completed | .Failed | .Cancelled | .Interrupted }
+
+/// None: the thread gave no such task.
+fn task_row(parent_thread_id: str, task_id: str) -> Option<contracts.Subagent> needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.records(parent_thread_id, [.Subagents], contracts.RecordFilter { subagent_ids: .Some([task_id.clone()]) })?.subagents.find({ t => t.id == task_id && t.origin is .AppOwned })
+}
+
+fn read_task(parent_thread_id: str, task_id: str) -> Option<contracts.DelegatedTask> needs { contracts.Threads } fails { contracts.StoreError } {
+    let .Some(task) = task_row(parent_thread_id, task_id)? else { return .None }
+    let .Some(child_id) = task.child_thread_id else { return .None }
+    let child = child_records(child_id)?
+    let first = child.runs.find({ r => r.ordinal == 1 })
+    let progress = progress_of(child)
+    let shown = if progress.last is .Some(_) { progress.last.clone() } else { first.clone() }
+    let state: contracts.TaskWorkState = if task.result is .Some(_) { .ResultAvailable } else { progress.state }
+    let ran: contracts.TaskStatus = match shown { .Some(r) => task_status_of(r), .None => .Running }
+    let status: contracts.TaskStatus = if task.result is .Some(_) {
+        match task.status { .Completed => .Completed, .Failed => .Failed, .Interrupted => .Interrupted, _ => .Cancelled }
+    } else if state is .ResultAvailable || ran is .Queued | .Starting { ran } else { .Running }
+    let is_over = is_final_task(status)
+    let summary: Option<str> = if task.result is .Some(words) { .Some(words) } else if is_over && progress.last is .Some(last) { .Some(task_result(child_id, child.runs, last)?) } else { .None }
+    let open = child.runtime_requests.filter({ r => r.status is .Pending && r.response_capability is .Live { .. } })
+    let asks = !is_over && open.any({ r => r.kind is .UserInput })
+    let approval: Option<contracts.TaskApproval> = .None
+    if !is_over {
+        for r in open {
+            if !(r.kind is .Command | .FileRead | .FileChange | .McpElicitation | .Permission) || approval is .Some(_) { continue }
+            if child.nodes.find({ n => n.id == r.node_id }) is .Some(n) && n.run_id is .Some(run_id) { approval = .Some(contracts.TaskApproval { request_id: r.id.clone(), kind: r.kind, run_id: run_id.clone() }) }
+        }
+    }
+    .Some(contracts.DelegatedTask {
+        task_id: task_id.clone(), child_thread_id: child_id.clone(), child_run_id: match first { .Some(r) => .Some(r.id.clone()), .None => .None }, status, work_state: state,
+        model_selection: match shown { .Some(r) => r.model_selection.clone(), .None => child.thread.model_selection.clone() }, summary, has_pending_question: asks,
+        next: if is_over || asks || approval is .Some(_) { .None } else { .Some(WHILE_IT_RUNS) }, pending_approval: approval,
+    })
+}
+
+/// Every agent under the thread as it stands now. A task's row is written just after its thread's last
+/// run ends, so one whose work is over is shown as it ended.
+fn agents_under(thread_id: str) -> Vec<contracts.Subagent> needs { contracts.Threads } fails { contracts.StoreError } {
+    let agents = contracts.Threads.records(thread_id, [.Subagents], contracts.RecordFilter {})?.subagents.clone()
+    for i in 0..agents.len() {
+        let agent = agents[i].clone()
+        if !(agent.origin is .AppOwned) || agent.result is .Some(_) { continue }
+        let .Some(child_id) = agent.child_thread_id else { continue }
+        if contracts.Threads.thread(child_id)? is .None { continue }
+        let progress = progress_of(child_records(child_id)?)
+        if progress.state is .ResultAvailable && progress.last is .Some(last) { agents[i].status = ended_as(last.status) }
+    }
+    agents
+}
+
+/// No wake tells of the task any more: the thread read what it ended with, or cancelled it.
+fn no_longer_owed(parent_thread_id: str, task_id: str, state: contracts.DelegatedCompletionTaskDeliveryState) needs { contracts.Threads, contracts.Events, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    ThreadLocks.enter(parent_thread_id)
+    defer { ThreadLocks.leave(parent_thread_id) }
+    let seen = contracts.Threads.records(parent_thread_id, [.Runs, .Subagents, .Messages, .Nodes, .Attempts], contracts.RecordFilter { message_roles: .Some([.User]) })?
+    let .Some(task) = seen.subagents.find({ t => t.id == task_id }) else { return }
+    if task.completion_delivery is .Some(d) && d.state is .Acknowledged | .Disposed { return }
+    let now = contracts.now()
+    let by: Option<str> = match seen.runs.find({ r => is_active(r.status) }) { .Some(r) => .Some(r.id.clone()), .None => .None }
+    let plan = Plan.new()
+    plan.add(parent_thread_id, about_task(task), now, .SubagentUpdated(contracts.Subagent { completion_delivery: .Some(contracts.DelegatedCompletionTaskDelivery { state, observed_by_run_id: if state is .Acknowledged { by } else { .None } }), updated_at: now.clone(), ..task.clone() }))?
+    let queued: Option<contracts.Run> = .None
+    if seen.runs.find({ r => task.run_id is .Some(id) && id == r.id }) is .Some(run) && run.delegated_completion is .Some(cohort) && cohort.delivery is .Some(open) && open.task_ids.contains(task_id) {
+        let message = seen.messages.find({ m => m.id == open.message_id })
+        let left = open.task_ids.filter({ id => id != task_id })
+        queued = seen.runs.find({ r => r.status is .Queued && r.user_message_id == open.message_id })
+        let after = if left.is_empty() && (message is .None || queued is .Some(_)) { contracts.DelegatedCompletionCohort { delivery: .None, ..cohort.clone() } } else { contracts.DelegatedCompletionCohort { delivery: .Some(contracts.DelegatedCompletionDelivery { task_ids: left.clone(), ..open.clone() }), ..cohort.clone() } }
+        plan.keep_cohort(run, after, now)?
+        if !left.is_empty() && queued is .Some(_) && message is .Some(m) {
+            let done = contracts.ConversationMessageDelegatedCompletion { parent_run_id: run.id.clone(), generation: open.generation, task_ids: left.clone() }
+            plan.add(parent_thread_id, About { run_id: m.run_id.clone(), node_id: m.node_id.clone() }, now, .MessageUpdated(contracts.ConversationMessage { text: wake_text(left, seen.subagents), delegated_completion: .Some(done), updated_at: now.clone(), ..m.clone() }))?
+        }
+        if !left.is_empty() { queued = .None }
+    }
+    write_wakes(move plan)?
+    // All the waiting wake had to tell was read, so it has nothing left to say.
+    if queued is .Some(run) {
+        let drop = Plan.new()
+        plan_drop_queued(seen, run, now, mut drop)?
+        let _ = contracts.Events.write(contracts.Write { events: drop.events })?
+    }
+}
+
+/// Takes a queued run back: it never began.
+fn plan_drop_queued(seen: contracts.ThreadProjection, queued: contracts.Run, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let about = about_run(queued)
+    plan.add(queued.thread_id, about, now, .RunUpdated(contracts.Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(now.clone()), delegated_completion: .None, ..queued.clone() }))?
+    for a in seen.attempts { if queued.active_attempt_id is .Some(id) && id == a.id { plan.add(queued.thread_id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Cancelled, completed_at: .Some(now.clone()), ..a.clone() }))? } }
+    for n in seen.nodes { if queued.root_node_id is .Some(id) && id == n.id { plan.add(queued.thread_id, about, now, .NodeUpdated(contracts.ExecutionNode { status: .Cancelled, completed_at: .Some(now.clone()), ..n.clone() }))? } }
+}
+
+/// The task as its thread reads it. A result read is a result told.
+fn look_at_task(parent_thread_id: str, task_id: str) -> Option<contracts.DelegatedTask> needs { contracts.Threads, contracts.Events, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let task = read_task(parent_thread_id, task_id)?
+    if task is .Some(t) && is_final_task(t.status) { no_longer_owed(parent_thread_id, task_id, .Acknowledged)? }
+    task
+}
+
+fn wait_for_task(parent_thread_id: str, task_id: str, timeout_ms: u64) -> Option<contracts.DelegatedTask> needs { contracts.Threads, contracts.Events, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let end = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let .Some(row) = task_row(parent_thread_id, task_id)? else { return .None }
+        // Read before the look, so what is written between the look and the wait ends the wait.
+        let seen = contracts.Events.latest(row.child_thread_id)?
+        let .Some(task) = read_task(parent_thread_id, task_id)? else { return .None }
+        let now = std.sys.Clock.now()
+        if is_final_task(task.status) { return look_at_task(parent_thread_id, task_id)? }
+        if task.has_pending_question || task.pending_approval is .Some(_) || now >= end || Lifetime.is_stopping() { return .Some(task) }
+        let _ = contracts.Events.wait(row.child_thread_id, seen, (end - now) / 1_000_000 + 1)
+    }
+}
+
+/// From now on the task's end wakes its thread, also when it has ended.
+fn wake_for_task(parent_thread_id: str, task_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno } {
+    {
+        ThreadLocks.enter(parent_thread_id)
+        defer { ThreadLocks.leave(parent_thread_id) }
+        let seen = contracts.Threads.records(parent_thread_id, [.Runs, .Subagents, .Messages], contracts.RecordFilter { message_roles: .Some([.User]) })?
+        let .Some(task) = seen.subagents.find({ t => t.id == task_id && t.origin is .AppOwned }) else { fail refused("Delegated task $task_id is not an app-owned task of thread $parent_thread_id.") }
+        if task.completion_wake is .Some(.Always) { return }
+        let now = contracts.now()
+        let plan = Plan.new()
+        task.completion_wake = .Some(.Always)
+        task.updated_at = now.clone()
+        if is_task_over(task.status) { plan_wake(seen, mut task, now, mut plan)? }
+        plan.add(parent_thread_id, about_task(task), now, .SubagentUpdated(task.clone()))?
+        write_wakes(move plan)?
+    }
+    send_wakes(parent_thread_id)?
+}
+
+/// After a run of a thread that was given a task: once that work is over, its row, its card and its
+/// wake are written together, once.
+fn settle_task(child_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno } {
+    let .Some(thread) = contracts.Threads.thread(child_id)? else { return }
+    let .Some(parent_id) = thread.lineage.parent_thread_id else { return }
+    if !(thread.lineage.relationship_to_parent is .Some(.Subagent)) { return }
+    let .Some(.Node { node_id }) = thread.forked_from else { return }
+    write_result(parent_id, child_id, node_id)?
+    send_wakes(parent_id)?
+    // A task that only waited for this one is over with it.
+    settle_task(parent_id)?
+}
+
+fn write_result(parent_id: str, child_id: str, task_id: str) needs { contracts.Threads, contracts.Events, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    ThreadLocks.enter(parent_id)
+    defer { ThreadLocks.leave(parent_id) }
+    let parent = contracts.Threads.records(parent_id, [.Runs, .Subagents, .Messages, .Nodes, .TurnItems], contracts.RecordFilter { message_roles: .Some([.User]), turn_item_types: .Some(["subagent"]) })?
+    let .Some(task) = parent.subagents.find({ t => t.id == task_id && t.origin is .AppOwned }) else { return }
+    if task.result is .Some(_) { return }
+    let child = child_records(child_id)?
+    let progress = progress_of(child)
+    let .Some(last) = progress.last else { return }
+    if !(progress.state is .ResultAvailable) { return }
+    let now = contracts.now()
+    let words = task_result(child_id, child.runs, last)?
+    task.status = ended_as(last.status)
+    // A turn that finished as it was cancelled is no result.
+    if has_delivery(task, .Disposed) && task.status is .Completed { task.status = .Interrupted }
+    task.result = .Some(words.clone())
+    task.provider_thread_id = last.provider_thread_id.clone()
+    task.completed_at = .Some(now.clone())
+    task.updated_at = now.clone()
+    let plan = Plan.new()
+    plan_wake(parent, mut task, now, mut plan)?
+    plan.add(parent_id, about_task(task), now, .SubagentUpdated(task.clone()))?
+    let status: contracts.ExecutionNodeStatus = match task.status { .Completed => .Completed, .Failed => .Failed, .Interrupted => .Interrupted, _ => .Cancelled }
+    for n in parent.nodes { if n.id == task_id { plan.add(parent_id, about_task(task), now, .NodeUpdated(contracts.ExecutionNode { status, provider_thread_id: last.provider_thread_id.clone(), completed_at: .Some(now.clone()), ..n.clone() }))? } }
+    let item_status: contracts.TurnItemStatus = match task.status { .Completed => .Completed, .Failed => .Failed, .Interrupted => .Interrupted, _ => .Cancelled }
+    for i in parent.turn_items {
+        let .Subagent(s) = i.kind else { continue }
+        if s.subagent_id != task_id { continue }
+        let base = contracts.TurnItemBase { status: item_status, completed_at: .Some(now.clone()), updated_at: now.clone(), ..i.base.clone() }
+        plan.add(parent_id, about_task(task), now, .TurnItemUpdated(contracts.TurnItem { base, kind: .Subagent(contracts.SubagentItem { result: .Some(words.clone()), ..s.clone() }) }))?
+    }
+    let owner = parent.runs.find({ r => task.run_id is .Some(id) && id == r.id })
+    let to_instance = match owner { .Some(r) => r.provider_instance_id.clone(), .None => parent.thread.provider_instance_id.clone() }
+    let point = contracts.ContextSourcePoint { thread_id: child_id.clone(), run_id: .Some(last.id.clone()), checkpoint_id: last.checkpoint_id.clone(), turn_item_id: .None, provider_thread_ref: .None, provider_turn_ref: .None }
+    plan.add(parent_id, About { run_id: task.run_id.clone(), instance_id: .Some(last.provider_instance_id.clone()) }, now, .ContextTransferCreated(transfer(.SubagentResult, point, parent_id, .Some(last.provider_instance_id.clone()), to_instance, task.run_id, .System, now)?))?
+    write_wakes(move plan)?
+}

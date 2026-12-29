@@ -1,0 +1,129 @@
+/// A turn asked for, spoken into and stopped.
+namespace codex
+
+fn start_turn(session: str, input: contracts.AdapterTurnInput) needs { AppServers, Catalog, contracts.AgentTools, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let native = native_of(input.provider_thread)?
+    note(session, .Belongs { native: native.clone(), app: input.thread_id.clone() })
+    name_thread(session, native, input.app_thread.title)
+    let said = if input.resume { [] } else { input_of(input.message)? }
+    let cwd = input.runtime_policy.cwd.clone()
+    let settings = settings_at(session, cwd)?
+    let own = own_servers(settings)
+    // Codex refuses a thread whose settings name a server that is gone; only a new load drops them.
+    let loaded = look(session, native).servers
+    let dropped = false
+    for name in loaded { if !own.all.contains(name) { dropped = true } }
+    if dropped && settings.is_object() {
+        unload_thread(session, native, false, true)?
+        let params = thread_params(.Some(input.thread_id.clone()), own, .None, cwd)
+        let _ = load(session, native, own, params)?
+    }
+    let notes: Vec<Note> = [Note { key: "intra_tools", ours: true, text: contracts.TOOLS_LINE }]
+    let folders = contracts.folders_block(input.runtime_policy)
+    if !folders.is_empty() { notes.push(Note { key: "t3_code_workspace", ours: true, text: folders }) }
+    for one in notes_of(input.app_context) { notes.push(one.clone()) }
+    note(session, .Noted { native: native.clone(), notes: notes.clone() })
+    if !AppServers.wait(session, "stuck:$native", ANSWER_MS) { fail Trouble { words: "Codex did not report the end of the previous turn within 2 minutes; the new turn was not started." } }
+    let again = turn_params(native, input, [], notes, text_in(settings, "model_reasoning_summary"))
+    let params = turn_params(native, input, said, notes, text_in(settings, "model_reasoning_summary"))
+    let _ = answered(session, "turn/start", AppServers.begin(session, input, "turn/start", params, .Some(!said.is_empty()), again, ANSWER_MS))?
+}
+
+fn compact(session: str, input: contracts.AdapterTurnInput) needs { AppServers } fails { Trouble } {
+    let native = native_of(input.provider_thread)?
+    let _ = answered(session, "thread/compact/start", AppServers.begin(session, input, "thread/compact/start", thread_only(native), .None, "", ANSWER_MS))?
+}
+
+/// How long Codex may take over a message sent into a turn; a test has no 2 minutes.
+fn steer_ms() -> u64 needs { contracts.Environment } { std.num.parse_u64(contracts.Environment.var("INTRA_CODEX_STEER_MS") ?? "") catch { _ => ANSWER_MS } }
+
+fn steer_turn(session: str, input: contracts.AdapterSteerInput) needs { AppServers, contracts.Environment, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let native = native_of(input.provider_thread)?
+    set_tier(session, native, input.model_selection.clone())
+    let said = input_of(input.message)?
+    // A message into a turn takes no notes beside it: what is new goes in front, quoted as it would be.
+    let whole = [text_input(one.quoted()) for one in unseen(notes_of(input.app_context), look(session, native).notes)]
+    for one in said { whole.push(one.clone()) }
+    let stepped = AppServers.step(session, .Steer { input: input.clone() })
+    while stepped is .Some(.Later { key }) {
+        if !AppServers.wait(session, key, ANSWER_MS) { break }
+        stepped = AppServers.step(session, .Steer { input: input.clone() })
+    }
+    let turn = match stepped {
+        .Some(.Turn { native, .. }) => native.clone(),
+        .Some(.Refused { reason }) => fail Trouble { words: reason.clone() },
+        _ => fail Trouble { words: "Codex App Server process exited." },
+    }
+    let params = Obj {}
+    params.put("clientUserMessageId", input.message.message_id)
+    params.put("expectedTurnId", turn)
+    params.raw("input", json_list(whole))
+    params.put("threadId", native)
+    try { let _ = answered(session, "turn/steer", AppServers.steer(session, input.message.message_id, params.done(), steer_ms()))? } catch {
+        trouble => {
+            note(session, .Steered { input: input.clone(), native_thread: native.clone(), taken: false })
+            fail trouble.clone()
+        },
+    }
+    note(session, .Steered { input: input.clone(), native_thread: native, taken: true })
+}
+
+/// Stops a turn, the agents under it and what runs in them. False: Codex did not confirm in time,
+/// and may still work.
+fn interrupt_turn(session: str, input: contracts.AdapterInterruptInput) -> bool needs { AppServers } fails { Trouble } {
+    let _ = native_of(input.provider_thread)?
+    stop_all(session, AppServers.step(session, .Interrupt { input: input.clone() }))?
+}
+
+fn stop_all(session: str, stepped: Option<Stepped>) -> bool needs { AppServers } fails { Trouble } {
+    let turns: Vec<Stopping> = match stepped {
+        .Some(.Stopping { turns }) => turns.clone(),
+        .Some(.Refused { reason }) => fail Trouble { words: reason.clone() },
+        _ => return true,
+    }
+    for turn in turns {
+        let key = "turn:${turn.turn}"
+        if !turn.begun || AppServers.wait(session, key, 0) { continue }
+        let params = "{\"threadId\":${std.json.encode(turn.thread)},\"turnId\":${std.json.encode(turn.turn)}}"
+        let reply = AppServers.ask(session, "turn/interrupt", params, SIDE_MS)
+        if reply is .Refused { message, .. } && !AppServers.wait(session, key, 0) {
+            for one in turns { note(session, .Cut { turn: one.turn.clone() }) }
+            fail Trouble { words: message.clone() }
+        }
+    }
+    // Codex leaves a turn's commands running when the turn is stopped.
+    let left: Option<Trouble> = .None
+    for turn in turns {
+        for id in turn.processes {
+            try { end_terminal(session, turn.thread, id)? } catch { trouble => left = .Some(trouble.clone()) }
+        }
+    }
+    for turn in turns { if !AppServers.wait(session, "turn:${turn.turn}", SIDE_MS) { return false } }
+    for turn in turns { note(session, .Cut { turn: turn.turn.clone() }) }
+    if left is .Some(trouble) { fail trouble.clone() }
+    true
+}
+
+fn end_terminal(session: str, native: str, id: str) needs { AppServers } fails { Trouble } {
+    let params = "{\"threadId\":${std.json.encode(native)},\"processId\":${std.json.encode(id)}}"
+    match AppServers.ask(session, "thread/backgroundTerminals/terminate", params, SIDE_MS) {
+        .Result { value } => if is_true(value, "terminated") { return },
+        // Nothing runs in a thread Codex no longer has.
+        .Refused { code, message } => { if code == -32600 && message.starts_with("thread not found:") { return } else { fail Trouble { words: message.clone(), code } } },
+        .Gone => return,
+        .Silent => fail Trouble { words: "Codex did not answer background terminal termination within 10 seconds." },
+    }
+    let cursor: Option<str> = .None
+    loop {
+        let page = Obj {}
+        page.put("threadId", native)
+        page.put_some("cursor", cursor)
+        let .Result { value } = AppServers.ask(session, "thread/backgroundTerminals/list", page.done(), SIDE_MS) else { return }
+        for terminal in items_in(value, "data") {
+            if text_in(terminal, "processId") == .Some(id.clone()) { fail Trouble { words: "Codex background terminal $id remained active after termination." } }
+        }
+        let .Some(next) = text_in(value, "nextCursor") else { return }
+        if cursor == .Some(next.clone()) { return }
+        cursor = .Some(next)
+    }
+}

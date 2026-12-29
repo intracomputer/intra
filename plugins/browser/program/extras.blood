@@ -1,0 +1,145 @@
+/// New Tab's sites, the extensions that are on and the browser's settings for a script: `browser.sites`,
+/// `browser.extensions` and `browser.settings` in scriptapi.blood; and what a page does beside being worked in.
+namespace program
+
+fn is_extra_step(verb: str) -> bool { " site-list site-add site-remove extension-list settings settings-set ".contains(" $verb ") }
+
+fn extra_step(kept: Kept, mut steps: Steps, verb: str, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    match verb {
+        "site-list" => {
+            ask_visits(kept, mut steps, mut out)?
+            object([("sites", list_of(seen_sites(kept, nothing())?.map { one => only(one, ["title", "url", "added"]) }))])
+        },
+        "site-add" => add_sites(kept, mut steps, input)?,
+        "site-remove" => remove_sites(kept, mut steps, input, mut out)?,
+        "extension-list" => {
+            let all = items_at(shell("extension-list", nothing())?, "extensions")
+            object([("extensions", list_of(all.map { one => only(one, ["name", "pinned"]) }))])
+        },
+        "settings" => settings(kept)?,
+        _ => set_switches(kept, mut steps, input, mut out)?,
+    }
+}
+
+// --- New Tab's sites -----------------------------------------------------------------------------------------
+
+/// The row the person sees. The most visited of it come from their history, so it is asked for like that.
+fn seen_sites(kept: Kept, limit: std.json.Value) -> Vec<std.json.Value> needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let hosts = all_locked(kept, "browser.run")?
+    let row = items_at(top_sites_of(kept, WORK, limit)?, "sites")
+    row.filter { one => locked_by(hosts, text_at(one, "url")).is_none() }
+}
+
+fn add_sites(kept: Kept, mut steps: Steps, input: std.json.Value) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let given = items_at(input, "sites")
+    if given.is_empty() { fail intra.bad_input("which site? Give its address") }
+    at_once(given.len())?
+    let hosts = all_locked(kept, "browser.run")?
+    for one in given {
+        let url = full_address(text_at(one, "url"))
+        if site_host(url).is_empty() { fail intra.bad_input("${std.json.encode(text_at(one, "url"))} is no web address (http or https)") }
+        if locked_by(hosts, url) is .Some(host) { fail refuse(-32003, "$host is locked — no agents (the person marked this site no-agents)") }
+    }
+    let done: u64 = 0
+    for one in given {
+        let title = cap_text(flat_line(text_at(one, "title")), LONGEST)
+        let host = site_host(full_address(text_at(one, "url")))
+        let was = site_state(host)?
+        let _ = top_sites_add(kept, object([("url", js(text_at(one, "url"))), ("title", js(title))])) catch { why => fail part_done(why, "added", done, given.len()) }
+        note_site(mut steps, host, was)?
+        done += 1
+    }
+    object([("count", jn(done.to_i64())), ("host", js(site_host(full_address(text_at(given[0], "url")))))])
+}
+
+fn remove_sites(kept: Kept, mut steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    // Whether a site is in the row is told by the answer.
+    ask_visits(kept, mut steps, mut out)?
+    // One that another site has just pushed out of the row is meant too.
+    let row = seen_sites(kept, object([("limit", jn(12))]))?
+    let going: Vec<str> = []
+    for given in items_at(input, "urls") {
+        let host = site_host(full_address(given.as_str() ?? ""))
+        if host.is_empty() || !(row.any { one => text_at(one, "host") == host }) { fail intra.bad_input("no site ${given.encode()} on New Tab: browser.sites.list() lists them") }
+        if !going.contains(host) { going.push(host) }
+    }
+    if going.is_empty() { fail intra.bad_input("which sites? Give their addresses") }
+    let done: u64 = 0
+    for host in going {
+        let was = site_state(host)?
+        let _ = top_sites_remove(kept, object([("url", js("https://$host"))])) catch { why => fail part_done(why, "removed", done, going.len()) }
+        note_site(mut steps, host, was)?
+        done += 1
+    }
+    object([("count", jn(done.to_i64())), ("host", js(going[0]))])
+}
+
+fn note_site(mut steps: Steps, host: str, was: std.json.Value) needs { intra.Hub } fails { intra.Refusal } {
+    let now = site_state(host)?
+    if now.encode() != was.encode() { note_back(mut steps, "site", object([("host", js(host)), ("was", was.clone()), ("now", now)])) }
+}
+
+/// What the person did to that site since stays.
+fn site_back(input: std.json.Value) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    let host = text_at(input, "host")
+    if site_state(host)?.encode() != under(input, "now").encode() { return false }
+    let was = under(input, "was")
+    for (prefix, key) in [(ADDED, "added"), (HIDDEN, "hidden")] {
+        let one = object([("key", js("$prefix$host"))])
+        let _ = if at(was, key) is .Some(value) { hub("data.set", with(one, "value", value.to_owned()))? } else { hub("data.delete", one)? }
+    }
+    true
+}
+
+// --- the settings --------------------------------------------------------------------------------------------
+
+/// One that sends more of what is the person's out of the browser asks first, and says what it does.
+fn set_switches(kept: Kept, mut steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    let asked = only(input, ["suggestEnabled", "addressInSidebar"])
+    if asked.encode() != input.encode() || asked == nothing() { fail intra.bad_input("the settings are suggestEnabled and addressInSidebar, each true or false") }
+    if bool_at(asked, "suggestEnabled") && !bool_at(settings(kept)?, "suggestEnabled") {
+        ask_person(kept, mut steps, "turn on search suggestions: what you type in the address box goes to Google while you type", mut out)?
+    }
+    let was = settings(kept)?
+    let now = settings_set(kept, asked)?
+    if now.encode() != was.encode() { note_back(mut steps, "settings", object([("was", was), ("now", now.clone())])) }
+    now
+}
+
+/// Settings the person changed since stay.
+fn settings_back(kept: Kept, input: std.json.Value) -> bool needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    if settings(kept)?.encode() != under(input, "now").encode() { return false }
+    let _ = settings_set(kept, under(input, "was"))?
+    true
+}
+
+// --- in a page -----------------------------------------------------------------------------------------------
+
+/// A page with a password in plain sight tells nothing: finding one guess after another would read it.
+fn find_step(kept: Kept, steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    // This also wakes a tab behind the others: asleep, it finds nothing.
+    refuse_shown_password(kept, steps, input, mut out)?
+    let found = call_step(kept, steps, "find", only(input, ["tab", "text", "forward", "stop"]), mut out)?
+    refuse_shown_password(kept, steps, input, mut out)?
+    only(found, ["active", "total"])
+}
+
+fn refuse_shown_password(kept: Kept, steps: Steps, input: std.json.Value, mut out: intra.Stream) needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let seen = call_step(kept, steps, "snapshot", with(only(input, ["tab"]), "awake", jb(true)), mut out)?
+    if at(seen, "passwords") is .Some(held) && bool_at(held, "shown") { fail refuse(-32003, "This page shows a password, so nothing is told of what is found in it.") }
+}
+
+fn did_extras(verb: str, answer: std.json.Value) -> str {
+    let count = int_at(answer, "count").to_u64()
+    let sites = if count == 1 { text_at(answer, "host") } else { how_many(count, "site") }
+    match verb {
+        "site-list" => "Looked at the sites on New Tab",
+        "site-add" => "Put $sites on New Tab",
+        "site-remove" => "Took $sites off New Tab",
+        "extension-list" => "Looked at which extensions are on",
+        "settings" => "Looked at the browser's settings",
+        _ => "Set search suggestions ${on_off(answer, "suggestEnabled")} and the address ${if bool_at(answer, "addressInSidebar") { "in the sidebar" } else { "in the header" }}",
+    }
+}
+
+fn on_off(answer: std.json.Value, key: str) -> str { if bool_at(answer, key) { "on" } else { "off" } }

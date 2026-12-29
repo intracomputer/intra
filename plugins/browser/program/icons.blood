@@ -1,0 +1,210 @@
+/// The icon each row's site shows, from the browser's own store, which knows every page visited, imported
+/// or bookmarked. An open tab brings its own. A page the browser has not answered for yet is not one without an icon:
+/// it is asked for until there is an answer, and the lists that showed it bare hear of that.
+namespace program
+
+/// Typing never waits longer than this for icons.
+const ICONS_MS: u64 = 100
+/// How long `find_icons` waits for one answer. A browser that starts on a busy Mac takes many seconds.
+const SLOW_ICONS_MS: u64 = 30_000
+/// How long it rests after a refusal: twice as long each time, up to the most.
+const ICONS_REST_MS: i64 = 1_000
+const ICONS_REST_MOST_MS: i64 = 30_000
+/// How long the icons of an import may keep other work waiting; the browser finishes them all the same.
+const BRING_ICONS_MS: u64 = 20_000
+/// The most pages the browser answers at once.
+const ICON_PAGES: u64 = 500
+/// More than this is not remembered.
+const ICONS_KNOWN: u64 = 20_000
+/// Under this and a bookmark's host: the page its tab had an icon on instead, as when mail.site goes on to login.site by
+/// a press or a script. The browser keeps an icon for the address a page ended at and those that redirected to it, so it
+/// has none for that bookmark. The screen notes the page (`Bookmarks.learn_icons`), never an icon; it goes with the history.
+const ICON_HOMES: str = "icon-homes/"
+
+/// What the browser said of pages' icons.
+struct Icons {
+    /// By profile and page: its icon, "" for a page that has none, None while the browser has not answered.
+    known: std.SecureMap<str, Option<str>>,
+    /// The pages it has not answered for, each once: its profile and its address.
+    open: Vec<(str, str)>,
+}
+
+fn icon_key(profile: str, url: str) -> str { "$profile $url" }
+
+/// Keeps an answer. True when some list was waiting for it.
+fn Icons.learn(mut i: Icons, profile: str, pages: Vec<str>, icons: Vec<str>) -> bool {
+    if i.open.is_empty() && i.known.len() > ICONS_KNOWN { i.known.clear() }
+    for k in 0..pages.len() { i.known.insert(icon_key(profile, pages[k]), .Some(icons[k].clone())) }
+    let left: Vec<(str, str)> = []
+    for one in i.open {
+        if (i.known.get_cloned(icon_key(one.0, one.1)) ?? .None).is_none() { left.push((one.0.clone(), one.1.clone())) }
+    }
+    let waited = left.len() < i.open.len()
+    i.open = left
+    waited
+}
+
+/// The icon of a page as it was last told, and a page never answered for is asked for from now on: None.
+fn Icons.told(mut i: Icons, profile: str, page: str) -> Option<str> {
+    let key = icon_key(profile, page)
+    let known = i.known.get_cloned(key)
+    if known.is_none() {
+        i.known.insert(key, .None)
+        i.open.push((profile.clone(), page.clone()))
+    }
+    known ?? .None
+}
+
+/// The pages to ask for next, of one profile, with that.
+fn Icons.next(i: Icons) -> (str, Vec<str>) {
+    if i.open.is_empty() { return ("", []) }
+    let profile = i.open[0].0.clone()
+    let pages: Vec<str> = []
+    for one in i.open { if one.0 == profile && pages.len() < ICON_PAGES { pages.push(one.1.clone()) } }
+    (profile, pages)
+}
+
+/// The browser's answer for these pages, one for each, "" for a page without an icon. Refused: it did not answer.
+/// The browser writes a file only for a call that names the person's own profile; for any other it tells the ones it has.
+fn ask_icons(pages: Vec<str>, profile: str, limit_ms: u64) -> Vec<str> needs { intra.Hub } fails { intra.Refusal } {
+    let ask = object([("pages", texts(pages))])
+    if !profile.is_empty() { ask = with(ask, "profile", js(profile)) }
+    let icons = items_at(hub_within("browser-native.icons", ask, limit_ms)?, "icons")
+    if icons.len() < pages.len() { fail broke("browser-native.icons: not every page was answered for") }
+    icons.map { icon => icon.as_str() ?? "" }
+}
+
+/// Asks for the icons no list got in time, for as long as that takes: one question at a time, and more seldom while the
+/// browser refuses. Nothing is asked while nothing is missing.
+fn find_icons(kept: Kept) needs { intra.Hub, std.sys.Clock } {
+    let rest = ICONS_REST_MS
+    while !kept.icons_wanted.is_over() {
+        let seen = kept.icons_wanted.count()
+        let (profile, pages) = kept.icons.with_mutex { mut all => all.next() }
+        if pages.is_empty() {
+            let _ = kept.icons_wanted.wait(seen, 60_000_000_000)
+            continue
+        }
+        let answer = try ask_icons(pages, profile, SLOW_ICONS_MS)
+        let .Ok(icons) = answer else {
+            std.sys.Clock.sleep(std.time.millis(rest))
+            rest = std.num.min<i64>(rest * 2, ICONS_REST_MOST_MS)
+            continue
+        }
+        rest = ICONS_REST_MS
+        hear_icons(kept, profile, pages, icons)
+    }
+}
+
+/// Keeps an answer, and tells whoever shows one of these pages without its icon.
+fn hear_icons(kept: Kept, profile: str, pages: Vec<str>, icons: Vec<str>) {
+    let waited = kept.icons.with_mutex { mut all => all.learn(profile, pages, icons) }
+    if waited {
+        kept.icons_came.tell()
+        kept.news.tell()
+    }
+}
+
+/// Whether a row is a page: a search among the browser's suggestions has no icon.
+fn wants_icon(row: std.json.Value) -> bool {
+    let url = text_at(row, "url").lower()
+    text_at(row, "favicon").is_empty() && text_at(row, "kind") != "search" && (url.starts_with("http://") || url.starts_with("https://"))
+}
+
+/// Rows with their icons. `late`: the browser has not answered for all of them yet, and does later.
+struct Drawn { rows: Vec<std.json.Value>, late: bool }
+
+/// The rows, each page without an icon given its site's: what the browser says at once, else what it said last.
+fn with_icons(kept: Kept, rows: Vec<std.json.Value>, profile: str) -> Drawn needs { intra.Hub } {
+    let out = rows.clone()
+    let bare: Vec<u64> = []
+    for i in 0..rows.len() { if wants_icon(rows[i]) { bare.push(i) } }
+    // Nothing of a private window is remembered, nor asked for after it.
+    let private = profile != WORK
+    let slow = false
+    let late = false
+    let from: u64 = 0
+    while from < bare.len() {
+        let some = bare.slice(from, std.num.min(from + ICON_PAGES, bare.len()))
+        let pages = some.map { i => text_at(rows[i], "url") }
+        let icons: Vec<str> = []
+        if !slow {
+            let said = try ask_icons(pages, profile, ICONS_MS)
+            match said {
+                .Ok(told) => {
+                    if !private { hear_icons(kept, profile, pages, told) }
+                    icons = told
+                },
+                .Err(_) => { slow = true },
+            }
+        }
+        if slow && !private {
+            for page in pages {
+                let known = kept.icons.with_mutex { mut all => all.told(profile, page) }
+                if known.is_none() { late = true }
+                icons.push(known ?? "")
+            }
+        }
+        for k in 0..std.num.min(some.len(), icons.len()) {
+            if !icons[k].is_empty() { out[some[k]] = with(rows[some[k]], "favicon", js(icons[k])) }
+        }
+        from += ICON_PAGES
+    }
+    if late { kept.icons_wanted.tell() }
+    Drawn { rows: out, late }
+}
+
+/// Whose list a call asks for: the one it names. One that may see the private window and names none may be that window's.
+fn whose(asked: Asked) -> str { or_else(text_at(asked.input, "profile"), if asked.sees { "" } else { WORK }) }
+
+/// An answer whose list `key` has its icons. `iconsLate` when some come later: whoever shows it asks again.
+fn iconed(kept: Kept, answer: std.json.Value, key: str, profile: str) -> std.json.Value needs { intra.Hub } {
+    let drawn = with_icons(kept, items_at(answer, key), profile)
+    let out = with(answer, key, list_of(drawn.rows))
+    if drawn.late { with(out, "iconsLate", jb(true)) } else { out }
+}
+
+/// A bookmark's host as a note goes by it, with the port it names: the same as `icon_home` in the screen's page.blood.
+fn icon_home(url: str) -> str {
+    let host = site_host(url)
+    let .Some(parts) = authority_of(url.trim()) else { return "" }
+    let .Some(split) = host_and_port(parts.1) else { return "" }
+    if host.is_empty() { "" } else { "$host${split.1}" }
+}
+
+/// The bookmarks, those without an icon of their own given the one of the page their tab was on.
+fn with_homes_icons(kept: Kept, drawn: Drawn) -> Vec<std.json.Value> needs { intra.Hub, Place } {
+    let out = drawn.rows.clone()
+    let some_bare = out.any { row => wants_icon(row) }
+    // Its own may still come, and the bookmarks are told again then.
+    if drawn.late || !some_bare { return out }
+    let notes = site_entries(ICON_HOMES, "browser.bookmark-tree") catch { _ => return out }
+    let homes = keyed<str>()
+    for note in notes { homes.insert(text_at(note, "key"), text_at(note, "value")) }
+    let bare: Vec<u64> = []
+    let pages: Vec<std.json.Value> = []
+    for i in 0..out.len() {
+        if !wants_icon(out[i]) { continue }
+        let .Some(page) = homes.get_cloned("$ICON_HOMES${icon_home(text_at(out[i], "url"))}") else { continue }
+        bare.push(i)
+        pages.push(object([("url", js(page))]))
+    }
+    if bare.is_empty() { return out }
+    let found = with_icons(kept, pages, WORK).rows
+    for k in 0..bare.len() {
+        let icon = text_at(found[k], "favicon")
+        if !icon.is_empty() { out[bare[k]] = with(out[bare[k]], "favicon", js(icon)) }
+    }
+    out
+}
+
+/// Pages of `host` left the history, or of every host (""): what was noted of it goes too.
+fn forget_icon_homes(host: str) needs { intra.Hub } {
+    let notes = site_entries(ICON_HOMES, "browser.history-forget") catch { _ => return }
+    for note in notes {
+        let key = text_at(note, "key")
+        let home = key[ICON_HOMES.len()..].clone()
+        let own = site_host("https://$home/")
+        if host.is_empty() || own == host || site_host(text_at(note, "value")) == host { let _ = try hub("data.delete", object([("key", js(key))])) }
+    }
+}

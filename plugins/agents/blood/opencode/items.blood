@@ -1,0 +1,203 @@
+/// What a turn shows as it goes: text, thinking, tools, its list of things to do, compaction and retries.
+namespace opencode
+
+/// A block of text that began, grew or ended. An end has the whole text.
+fn show_block(mut out: Out, mut turn: Turn, data: std.json.Value, kind: BlockKind) needs { std.sys.Clock } {
+    let name = if kind == .Text { "text" } else { "reasoning" }
+    let id = "${text(data, "assistantMessageID")}:$name:${count_at(data, "ordinal") ?? 0}"
+    let now = contracts.now()
+    let at = turn.blocks.find_index({ one => one.id == id }) ?? {
+        turn.blocks.push(Block { id: id.clone(), kind, started_at: now.clone(), text: "" })
+        turn.blocks.len() - 1
+    }
+    let ended = text_at(data, "text")
+    if text_at(data, "delta") is .Some(more) { turn.blocks[at].text.push(more) } else if ended is .Some(whole) { turn.blocks[at].text = whole.clone() }
+    tell_block(mut out, mut turn, at, ended is .None, now)
+    if ended is .Some(whole) {
+        if kind == .Text { turn.answer = .Some(whole.clone()) }
+        let _ = turn.blocks.try_remove(at)
+    }
+}
+
+fn tell_block(mut out: Out, mut turn: Turn, at: u64, streaming: bool, now: str) {
+    let block = turn.blocks[at].clone()
+    if block.text.is_empty() { return }
+    let status: contracts.TurnItemStatus = if streaming { .Running } else { .Completed }
+    let span = Span.of(block.started_at, status, now)
+    out.node(turn.node(block.id, if block.kind == .Text { .AssistantMessage } else { .Reasoning }, node_status(status), span))
+    let base = turn.item(block.id, status, span)
+    if block.kind == .Reasoning {
+        out.item(move base, contracts.TurnItemKind.Reasoning(contracts.ReasoningItem { text: block.text, text_omitted: .None, streaming }))
+        return
+    }
+    let message = provider_message(turn, block.id, .Agent, .Assistant, block.text, now)
+    message.node_id = base.node_id.clone()
+    message.created_at = block.started_at.clone()
+    message.streaming = streaming
+    let message_id = message.id.clone()
+    out.tell(contracts.AdapterEvent.MessageUpdated { driver: ID.clone(), message })
+    out.item(move base, contracts.TurnItemKind.AssistantMessage(contracts.AssistantMessageItem {
+        phase: .None, delivery: .None, message_id, text: block.text, text_omitted: .None, attachments: .None, media_sizes: .None, streaming,
+    }))
+}
+
+fn provider_message(turn: Turn, native_id: str, by: contracts.Actor, role: contracts.ConversationMessageRole, said: str, now: str) -> contracts.ConversationMessage {
+    contracts.ConversationMessage {
+        notification: .None, created_by: by, creation_source: .Provider, scheduled_task_id: .None, follows_thread_selection: .None,
+        sender_thread_id: .None, linked_sender: .None, idle_compaction: .None, workflow_script: .None,
+        id: contracts.provider_item_id("message", ID, native_id),
+        thread_id: turn.input.thread_id.clone(),
+        run_id: turn.run(),
+        node_id: .Some(turn.input.root_node_id.clone()),
+        role,
+        text: said.clone(),
+        context: .None, attachments: [], media_sizes: .None,
+        streaming: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        delegated_completion: .None,
+    }
+}
+
+/// Something the person wrote to OpenCode elsewhere, while this turn runs.
+fn show_outside_prompt(mut out: Out, mut turn: Turn, inbox_id: str, said: str) needs { std.sys.Clock } {
+    let now = contracts.now()
+    let message = provider_message(turn, inbox_id, .User, .User, said, now)
+    let message_id = message.id.clone()
+    out.tell(contracts.AdapterEvent.MessageUpdated { driver: ID.clone(), message })
+    let base = turn.item(inbox_id, .Completed, Span.of(now, .Completed, now))
+    base.node_id = .Some(turn.input.root_node_id.clone())
+    out.item(move base, contracts.TurnItemKind.UserMessage(contracts.UserMessageItem {
+        created_by: .User, creation_source: .Provider, message_id, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None,
+        idle_compaction: .None, workflow_script: .None, fresh_context: .None, input_intent: .TurnStart, text: said.clone(), text_omitted: .None,
+        context: .None, attachments: [], model_switch: .None,
+    }))
+}
+
+/// Work in the background ended, and the running turn is told: no wake will say it.
+fn show_report(mut out: Out, mut turn: Turn, inbox_id: str, of: contracts.BackgroundWorkReport) needs { std.sys.Clock } {
+    let now = contracts.now()
+    let base = turn.item(inbox_id, .Completed, Span.of(now, .Completed, now))
+    base.node_id = .Some(turn.input.root_node_id.clone())
+    let said = contracts.work_notice([of.clone()])
+    out.item(move base, contracts.TurnItemKind.Notification(contracts.NotificationItem {
+        source: said.source.clone(), source_run_id: said.source_run_id.clone(), outcome: said.outcome, summary: said.summary.clone(), detail: said.detail.clone(), detail_truncated: .None,
+    }))
+}
+
+/// What a tool gave back.
+struct Given { output: Option<str>, metadata: std.json.Value, files: Vec<GivenFile> }
+struct GivenFile { uri: str, mime: str }
+
+fn nothing_given() -> Given { Given { output: .None, metadata: .Null, files: [] } }
+
+/// OpenCode has a model call the tools of MCP servers in a small script. One that calls a single tool shows as that call.
+fn script_call(tool: Tool, metadata: std.json.Value) -> Tool {
+    if tool.name != "execute" { return tool.clone() }
+    let calls = [one.clone() for one in list_at(metadata, "toolCalls") if text(one, "tool").contains(".")]
+    if calls.len() != 1 { return tool.clone() }
+    let named = text(calls[0], "tool")
+    let parts = named.split(".")
+    let name = parts[parts.len() - 1].clone()
+    let shown = tool.clone()
+    shown.name = "${safe_name(named[..named.len() - name.len() - 1].clone())}_$name"
+    shown.input = piece(calls[0], "input")
+    shown
+}
+
+/// `status` Completed is OpenCode's word: a command that ran and failed is shown as failed.
+fn show_tool(mut out: Out, mut turn: Turn, at: u64, status: contracts.TurnItemStatus, given: Given) needs { std.sys.Clock, std.sys.Random } {
+    let tool = script_call(turn.tools[at], given.metadata)
+    if tool.name == "todowrite" {
+        if status == .Running { return }
+        if status == .Completed && find(given.metadata, "todos") is .Some(todos) && todos.is_array() {
+            show_todos(mut out, mut turn, items(todos))
+            return
+        }
+    }
+    let shown: contracts.TurnItemStatus = if status == .Completed && command_failed(turn.tools[at].name, given.metadata) { .Failed } else { status }
+    let span = Span.of(tool.started_at, shown, contracts.now())
+    out.node(turn.node(tool.id, .ToolCall, node_status(shown), span))
+    let base = turn.item(tool.id, shown, span)
+    let facts = if status == .Completed { given.metadata.clone() } else { std.json.Value.Null }
+    let name = shown_tool_name(turn.servers, turn.input.thread_id, tool.name)
+    base.title = tool_title(name, tool.input)
+    let kind = tool_kind(name, tool.input, given, facts, shown)
+    if shown == .Completed && kind is .DynamicTool(one) && app_of(turn, tool.name, facts) is .Some(app) { kind = .DynamicTool(contracts.DynamicToolItem { app: .Some(app), output: .Some(app_output(facts, given.files)), ..one.clone() }) }
+    out.item(move base, kind)
+}
+
+fn show_todos(mut out: Out, mut turn: Turn, todos: Vec<std.json.Value>) needs { std.sys.Clock, std.sys.Random } {
+    let now = contracts.now()
+    if turn.todo is .None {
+        let plan_id = contracts.new_id("plan", ["thread", turn.input.thread_id.clone(), "provider", ID.clone(), "run", turn.input.run_id.clone()]) catch { _ => return }
+        turn.todo = .Some(Todo { plan_id, started_at: now.clone() })
+    }
+    let .Some(todo) = turn.todo.clone() else { return }
+    let native_id = "${turn.session}:todo:${turn.row.id}"
+    let steps: Vec<contracts.PlanStep> = []
+    for i in 0..todos.len() {
+        let status = text(todos[i], "status")
+        if status == "cancelled" { continue }
+        steps.push(contracts.PlanStep {
+            id: "$native_id:${i + 1}",
+            text: words_at(todos[i], "content") ?? "Todo ${i + 1}",
+            status: if status == "completed" { .Completed } else if status == "in_progress" { .Running } else { .Pending },
+            duration_anchor_at: .None,
+            duration_ms: .None,
+        })
+    }
+    let done = steps.all({ step => step.status == .Completed })
+    let span = Span.of(todo.started_at, .Completed, now)
+    let base = turn.item(native_id, .Completed, span)
+    out.node(turn.node(native_id, .TodoList, .Completed, span))
+    out.tell(contracts.AdapterEvent.PlanUpdated {
+        driver: ID.clone(),
+        plan: contracts.PlanArtifact.TodoList {
+            base: contracts.PlanArtifactBase {
+                id: todo.plan_id.clone(),
+                thread_id: turn.input.thread_id.clone(),
+                run_id: turn.run(),
+                node_id: base.node_id.clone() ?? turn.input.root_node_id.clone(),
+                status: if done { .Completed } else { .Active },
+                detail_in_turn_item: .None,
+            },
+            steps: steps.clone(),
+            explanation: .None,
+            reported_by_run_id: .None,
+        },
+    })
+    out.item(move base, contracts.TurnItemKind.TodoList(contracts.TodoListItem { plan_id: todo.plan_id, steps, explanation: .None }))
+}
+
+/// Tells the compaction under way, and ends it unless it is still running.
+fn show_compaction(mut out: Out, mut turn: Turn, status: contracts.TurnItemStatus, summary: Option<str>) needs { std.sys.Clock } {
+    let .Some(compaction) = turn.compaction.clone() else { return }
+    let base = turn.item(compaction.id, status, Span.of(compaction.started_at, status, contracts.now()))
+    base.node_id = .Some(turn.input.root_node_id.clone())
+    base.title = .Some(match status {
+        .Running => "Compacting context",
+        .Completed => "Context compacted",
+        .Failed => "Compaction failed",
+        _ => "Compaction interrupted",
+    })
+    out.item(move base, contracts.TurnItemKind.Compaction(contracts.CompactionItem {
+        driver: .Some(ID.clone()), summary: if (summary ?? "").is_empty() { .None } else { summary.clone() }, before_token_count: .None, after_token_count: .None,
+    }))
+    if status == .Completed { turn.last = .None }
+    if status != .Running { turn.compaction = .None }
+}
+
+/// Tells how the provider's retries go, when there are any.
+fn show_retry(mut out: Out, mut turn: Turn, status: contracts.TurnItemStatus, why: Option<contracts.ProviderFailure>) needs { std.sys.Clock } {
+    let .Some(retry) = turn.retry.clone() else { return }
+    let failure = why.clone() ?? retry.failure.clone()
+    let native_id = terminal_failure(turn)
+    let base = turn.item(native_id, status, Span.of(retry.started_at, status, contracts.now()))
+    base.node_id = .Some(turn.input.root_node_id.clone())
+    base.native_item_ref = .None
+    base.title = .Some(contracts.retry_title(status, failure.class))
+    out.item(move base, contracts.TurnItemKind.Error(contracts.ErrorItem { failure, retry: .Some(retry.retry) }))
+}
+
+fn terminal_failure(turn: Turn) -> str { "terminal-failure:${turn.row.id}" }

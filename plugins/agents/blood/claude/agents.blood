@@ -1,0 +1,492 @@
+/// The agents Claude starts itself. Each is a chat of its own beside the thread that started it.
+namespace claude
+
+struct Agent {
+    task: str,
+    /// The call that started it.
+    tool: str,
+    row: contracts.Subagent,
+    child: str,
+    child_root: str,
+    ordinal: u64,
+    /// The last item told in its own chat.
+    said: u64 = 100,
+    last_text: str = "",
+    last_message: str = "",
+    provider_thread: str,
+    provider_turn: str,
+    root: str,
+    /// The call that started it first, which its words name in every later run too. Empty when it began in
+    /// a process before this session.
+    began: str,
+    /// The process it runs in.
+    process: u64,
+    /// The CLI itself said how it ended.
+    confirmed: bool = false,
+    result_ordinal: Option<u64> = .None,
+    /// It runs on without the turn waiting for it.
+    background: bool = false,
+    /// Another agent started it, and hears of its end.
+    nested: bool = false,
+    /// How full its model's window is, as the CLI last said. It runs in its parent's session, so there is nothing to resume.
+    thread: Option<contracts.ProviderThread> = .None,
+    /// Runs again in a later call of the same agent.
+    runs: u64 = 1,
+}
+
+/// A call that starts an agent, and the call of the agent that made it.
+struct AgentCall { input: std.json.Value, owner: str }
+
+/// How a turn or a word of the CLI changes an agent.
+struct Change { status: contracts.SubagentStatus, progress: Option<str> = .None, result: Option<str> = .None, confirmed: bool = false }
+
+fn agent_by_tool(s: Session, tool: str) -> Option<u64> { if tool.is_empty() { .None } else { s.agents.find_index { agent => agent.tool == tool || agent.began == tool } } }
+
+/// The agent whose words these are. One taken up again from before this session is known by them.
+fn agent_heard(mut s: Session, tool: str) -> Option<u64> {
+    if agent_by_tool(s, tool) is .Some(at) { return .Some(at) }
+    let process = s.process
+    let unknown = s.agents.filter { agent => agent.began.is_empty() && agent.process == process }
+    if unknown.len() != 1 { return .None }
+    let found = agent_by_task(s, unknown[0].task)
+    if found is .Some(at) { s.agents[at].began = tool.clone() }
+    found
+}
+fn agent_by_task(s: Session, task: str) -> Option<u64> { s.agents.find_index { agent => agent.task == task } }
+
+fn Agent.place(a: Agent) -> Place {
+    Place { thread: a.child.clone(), run: .None, root: a.child_root.clone(), parent: a.child_root.clone(), provider_thread: .None, provider_turn: .None }
+}
+fn Agent.next_ordinal(mut a: Agent) -> u64 { a.said += 1; a.said }
+
+fn on_task_started(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    if work_kind(v) is .Some(kind) {
+        let task = text_or(v, "task_id")
+        let listed = s.work.find_index({ work => work.task == task }).is_some()
+        if listed || kind is .Task || flag_at(v, "is_backgrounded") { note_work(mut s, t, kind, task, tool_index(t, text_or(v, "tool_use_id")), first_text(v, ["description"])) }
+        else { follow_output(mut s, t, task, text_or(v, "tool_use_id"), first_text(v, ["session_id"]) ?? t.native_thread) }
+        return
+    }
+    let .Some(task) = first_text(v, ["task_id"]) else { return }
+    let tool = text_or(v, "tool_use_id")
+    let now = contracts.now()
+    let launch = s.launches.remove(tool)
+    let background = flag_at(v, "is_backgrounded")
+    if agent_by_task(s, task) is .Some(at) {
+        s.agents[at].background = background
+        reopen(mut s, t, at, tool, text_at(v, "prompt"), first_text(v, ["description"]))
+        return
+    }
+    let item = "task:$task"
+    // Taken up again from before this session: its chat goes on after what it holds.
+    let again = tool_index(t, tool) is .Some(by) && t.tools[by].name == "SendMessage"
+    let child = contracts.subagent_thread_id(DRIVER, "${t.input.provider_thread.id}:$task", .None)
+    let model: Option<str> = .None
+    let effort: Option<str> = .None
+    if launch is .Some(asked) {
+        // "inherit" is the chat's own model, as is naming none.
+        if trimmed_first(asked.input, ["model"]) is .Some(name) && name != "inherit" { model = .Some(s.catalog.slug(name)) }
+        effort = trimmed_first(asked.input, ["effort"])
+    }
+    // An agent of an agent hangs off it, and runs on its model.
+    let owner = if launch is .Some(asked) { agent_by_tool(s, asked.owner) } else { Option<u64>.None }
+    // A command the person typed says its agents' calls only at its end, so there the task names the owner.
+    if owner is .None && text_at(v, "parent_task_id") is .Some(by) { owner = agent_by_task(s, by) }
+    if model.is_none() && owner is .Some(by) { model = s.agents[by].row.model.clone() }
+    let choice = contracts.ModelSelection {
+        instance_id: t.input.model_selection.instance_id.clone(),
+        model: model.clone() ?? t.input.model_selection.model.clone(),
+        options: if effort is .Some(level) { .Some([contracts.OptionSelection { id: "effort", value: .Text(level.clone()) }]) } else { .None },
+    }
+    let row = contracts.Subagent {
+        id: node_id(item),
+        thread_id: t.input.thread_id.clone(),
+        run_id: .Some(t.input.run_id.clone()),
+        parent_node_id: if owner is .Some(by) { s.agents[by].row.id.clone() } else { t.input.root_node_id.clone() },
+        origin: .ProviderNative,
+        created_by: .Agent,
+        driver: DRIVER,
+        provider_instance_id: t.input.model_selection.instance_id.clone(),
+        provider_thread_id: .None,
+        child_thread_id: .Some(child.clone()),
+        remote_child: .None,
+        native_task_ref: .Some(native_ref(task, .Strong)),
+        prompt: text_or(v, "prompt"),
+        title: first_text(v, ["description"]),
+        model,
+        model_selection: .Some(choice),
+        executed_model: .None,
+        completion_wake: .None,
+        completion_delivery: .None,
+        cancelled_run_id: .None,
+        status: .Running,
+        parked: .None,
+        progress: .None,
+        workflow: .None,
+        result: .None,
+        started_at: .Some(now.clone()),
+        completed_at: .None,
+        updated_at: now,
+        prompt_omitted: .None,
+        result_omitted: .None,
+    }
+    let agent = Agent {
+        task: task.clone(),
+        tool: tool.clone(),
+        row,
+        child: child.clone(),
+        child_root: node_id("$item:thread-root"),
+        ordinal: t.ordinal("$item:subagent"),
+        provider_thread: t.input.provider_thread.id.clone(),
+        provider_turn: t.id.clone(),
+        root: t.input.root_node_id.clone(),
+        began: if again { "" } else { tool.clone() },
+        process: s.process,
+        background,
+        nested: owner.is_some() || (number_at(v, "spawn_depth") ?? 1) > 1,
+    }
+    t.had_agents = true
+    s.agents.push(agent)
+    let at = s.agents.len() - 1
+    tell(s, .AppThreadCreated { driver: DRIVER, app_thread: chat_of(t, s.agents[at], at + 1), create_only: .None })
+    tell_agent(s, at, true)
+    let first = if again { s.agents[at].next_ordinal() } else { 100 }
+    say_in_agent(mut s, at, if again { "$item:prompt:$tool" } else { "$item:prompt" }, .User, s.agents[at].row.prompt.clone(), first, t.input.thread_id)
+    tell_agent_item(s, at)
+    replay_early(mut s, mut t, tool)
+}
+
+/// The same agent is sent on: its row runs again, under the turn that sent it.
+fn reopen(mut s: Session, t: Turn, at: u64, tool: str, prompt: Option<str>, title: Option<str>) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let now = contracts.now()
+    let again = !tool.is_empty() && tool != s.agents[at].tool && prompt.is_some()
+    let was_over = !(s.agents[at].row.status is .Running)
+    s.agents[at].row.status = .Running
+    s.agents[at].row.run_id = .Some(t.input.run_id.clone())
+    s.agents[at].provider_turn = t.id.clone()
+    s.agents[at].process = s.process
+    s.agents[at].confirmed = false
+    s.agents[at].last_text = ""
+    s.agents[at].last_message = ""
+    if prompt is .Some(text) { s.agents[at].row.prompt = text.clone() }
+    if title is .Some(text) { s.agents[at].row.title = .Some(text.clone()) }
+    if was_over {
+        s.agents[at].row.progress = .None
+        s.agents[at].row.result = .None
+        s.agents[at].row.started_at = .Some(now.clone())
+        s.agents[at].result_ordinal = .None
+        s.agents[at].runs += 1
+    }
+    s.agents[at].row.completed_at = .None
+    s.agents[at].row.updated_at = now
+    if !tool.is_empty() { s.agents[at].tool = tool.clone() }
+    tell_agent(s, at, true)
+    if again {
+        let ordinal = s.agents[at].next_ordinal()
+        say_in_agent(mut s, at, "task:${s.agents[at].task}:prompt:$tool", .User, s.agents[at].row.prompt.clone(), ordinal, t.input.thread_id)
+    }
+    tell_agent_item(s, at)
+}
+
+/// Its row, and when it started or ended the nodes on both sides.
+fn tell_agent(s: Session, at: u64, turned: bool) needs { contracts.AdapterEvents } {
+    let .Some(a) = s.agents.get_view(at) else { return }
+    let status = node_status(contracts.agent_item_status(a.row.status))
+    let place = Place { thread: a.row.thread_id.clone(), run: a.row.run_id.clone(), root: a.root.clone(), parent: a.row.parent_node_id.clone(), provider_thread: .Some(a.provider_thread.clone()), provider_turn: .Some(a.provider_turn.clone()) }
+    let span = Span { started_at: a.row.started_at.clone() ?? "", now: a.row.updated_at.clone(), done: false }
+    if turned {
+        let node = node_of(place, "task:${a.task}", .Subagent, status, span)
+        node.native_item_ref = a.row.native_task_ref.clone()
+        node.completed_at = a.row.completed_at.clone()
+        tell_node(s, node)
+    }
+    tell(s, .SubagentUpdated { driver: DRIVER, subagent: a.row.clone(), session_scoped: .None })
+    if turned {
+        let root = node_of(a.place(), "task:${a.task}:thread-root", .RootTurn, status, span)
+        root.parent_node_id = .None
+        root.native_item_ref = a.row.native_task_ref.clone()
+        root.completed_at = a.row.completed_at.clone()
+        tell_node(s, root)
+    }
+}
+
+fn tell_agent_item(s: Session, at: u64) needs { contracts.AdapterEvents } {
+    let .Some(a) = s.agents.get_view(at) else { return }
+    let place = Place { thread: a.row.thread_id.clone(), run: a.row.run_id.clone(), root: a.root.clone(), parent: a.row.parent_node_id.clone(), provider_thread: .Some(a.provider_thread.clone()), provider_turn: .Some(a.provider_turn.clone()) }
+    let base = base_of(place, "task:${a.task}:subagent", a.ordinal, contracts.agent_item_status(a.row.status), a.row.title, Span { started_at: a.row.started_at.clone() ?? "", now: a.row.updated_at.clone(), done: false })
+    base.node_id = .Some(a.row.id.clone())
+    base.native_item_ref = a.row.native_task_ref.clone()
+    base.completed_at = a.row.completed_at.clone()
+    tell_item(s, base, .Subagent(contracts.SubagentItem {
+        subagent_id: a.row.id.clone(),
+        origin: a.row.origin,
+        driver: DRIVER,
+        provider_instance_id: a.row.provider_instance_id.clone(),
+        child_thread_id: .Some(a.child.clone()),
+        remote_child: .None,
+        prompt: a.row.prompt.clone(),
+        progress: a.row.progress.clone(),
+        result: a.row.result.clone(),
+        prompt_omitted: .None,
+        result_omitted: .None,
+    }))
+}
+
+/// A message in an agent's own chat.
+fn say_in_agent(mut s: Session, at: u64, item: str, role: contracts.ConversationMessageRole, text: str, ordinal: u64, sender: str) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let place = s.agents[at].place()
+    let now = contracts.now()
+    let span = Span { started_at: now.clone(), now, done: true }
+    let message = message_of(place, item, role, text, .Some(place.root.clone()), span)
+    let base = base_of(place, item, ordinal, .Completed, .None, span)
+    base.node_id = .Some(place.root.clone())
+    let kind = assistant_item(item, text, false, false)
+    if role is .User {
+        message.sender_thread_id = .Some(sender.clone())
+        message.workflow_script = .Some(false)
+        kind = .UserMessage(contracts.UserMessageItem {
+            created_by: .Agent,
+            creation_source: .Provider,
+            message_id: message.id.clone(),
+            scheduled_task_id: .None,
+            sender_thread_id: .Some(sender.clone()),
+            linked_sender: .None,
+            idle_compaction: .None,
+            workflow_script: .Some(false),
+            fresh_context: .None,
+            input_intent: .TurnStart,
+            text: text.clone(),
+            text_omitted: .None,
+            context: .None,
+            attachments: [],
+            model_switch: .None,
+        })
+    }
+    tell_message(s, message)
+    tell_item(s, base, kind)
+}
+
+fn change_agent(mut s: Session, mut t: Turn, at: u64, change: Change) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let running = change.status is .Running
+    let was_running = s.agents[at].row.status is .Running
+    if running && !was_running { return }
+    let now = contracts.now()
+    let turned = was_running && !running
+    s.agents[at].row.status = change.status
+    if change.progress is .Some(text) { s.agents[at].row.progress = .Some(text.clone()) }
+    if change.result is .Some(text) { s.agents[at].row.result = .Some(text.clone()) }
+    if !running && s.agents[at].row.completed_at.is_none() { s.agents[at].row.completed_at = .Some(now.clone()) }
+    s.agents[at].row.updated_at = now
+    if change.confirmed { s.agents[at].confirmed = true }
+    if !running { end_tools(s, mut t, .Some(s.agents[at].child.clone()), if change.status is .Cancelled { .Interrupted } else { .Failed }) }
+    tell_agent(s, at, turned)
+    tell_agent_item(s, at)
+    if change.confirmed { answer_agent_stops(mut s, at) }
+    if !running && change.result is .Some(result) && !result.trim().is_empty() {
+        if change.status is .Completed && contracts.one_line(s.agents[at].last_text) == contracts.one_line(result) { return }
+        let ordinal = s.agents[at].result_ordinal ?? s.agents[at].next_ordinal()
+        s.agents[at].result_ordinal = .Some(ordinal)
+        let run = s.agents[at].runs
+        let item = "task:${s.agents[at].task}:result${if run > 1 { ":$run" } else { "" }}"
+        say_in_agent(mut s, at, item, .Assistant, result, ordinal, "")
+    }
+}
+
+fn on_task_progress(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let progress = text_or(v, "description").trim().clone()
+    if progress.is_empty() { return }
+    if agent_by_task(s, text_or(v, "task_id")) is .Some(at) { change_agent(mut s, mut t, at, Change { status: .Running, progress: .Some(progress) }) }
+}
+
+/// The CLI's own word that an agent is over.
+fn on_task_over(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let .Some(at) = agent_by_task(s, text_or(v, "task_id")) else { return }
+    let summary = text_at(v, "summary")
+    if summary == s.agents[at].row.title { summary = .None }
+    let status: contracts.SubagentStatus = match text_or(v, "status") { "completed" => .Completed, "stopped" => .Cancelled, _ => .Failed }
+    change_agent(mut s, mut t, at, Change { status, result: summary, confirmed: true })
+}
+
+/// Whether the call only said the agent was started.
+fn still_going(o: Output) -> bool {
+    let .Some(value) = o.value() else { return false }
+    flag_at(value, "isAsync") || text_or(value, "status") == "async_launched" || content_text(value).starts_with("Async agent launched successfully.")
+}
+
+/// An agent the turn waited for gave its report as the call's answer.
+fn agent_answered(mut s: Session, mut t: Turn, at: u64, o: Output, failed: bool) needs { contracts.AdapterEvents, std.sys.Clock } {
+    // The CLI said it was stopped: that its call is answered as interrupted is no failure of it.
+    if failed && s.agents[at].confirmed && s.agents[at].row.status is .Cancelled { return }
+    let text = if o.value() is .Some(value) { report_text(content_text(value)) } else { "" }
+    change_agent(mut s, mut t, at, Change { status: if failed { .Failed } else { .Completed }, result: if text.is_empty() { .None } else { .Some(text) } })
+}
+
+/// The report without the notes the CLI adds for the model.
+fn report_text(text: str) -> str {
+    let body = text.clone()
+    if body.trim().starts_with("<tools-used-before-summary>") {
+        let end = body.find("</tools-used-before-summary>") catch { _ => return body }
+        body = body[end + 28..body.len()].trim().clone()
+    }
+    let at = body.find("<usage>") catch { _ => body.len() }
+    if at < body.len() && body.trim().ends_with("</usage>") { body = body[0..at].clone() }
+    let id = body.find("agentId: ") catch { _ => body.len() }
+    if id < body.len() && body[id..body.len()].contains("use SendMessage with to:") && !body[id..body.len()].trim().contains("\n") { body = body[0..id].clone() }
+    body.trim().clone()
+}
+
+/// What an agent says in its own chat.
+fn on_agent_message(mut s: Session, mut t: Turn, v: std.json.Value, parent: str) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let .Some(at) = agent_heard(mut s, parent) else {
+        if s.early.len() < 256 { s.early.push(Early { tool: parent.clone(), frame: v.clone() }) }
+        return
+    }
+    let uuid = text_or(v, "uuid")
+    if text_or(v, "type") == "assistant" && v.get_view("message") is .Some(said) {
+        note_model(mut s, t, at, text_or(said, "model"))
+        note_window(mut s, t, at, said)
+    }
+    if text_or(v, "type") == "assistant" && v.get_view("message") is .Some(message) && message.get_view("content") is .Some(content) {
+        let thought: u64 = 0
+        let text = ""
+        for i in 0..content.len() {
+            let .Some(block) = content.at_view(i) else { continue }
+            if text_or(block, "type") == "thinking" && !text_or(block, "thinking").trim().is_empty() {
+                think_in_agent(mut s, at, "$uuid:thinking:$thought", text_or(block, "thinking"))
+                thought += 1
+            }
+            if text_or(block, "type") == "text" { text.push(text_or(block, "text")) }
+        }
+        on_tool_uses(mut s, mut t, v, .Some(parent.clone()))
+        if !text.is_empty() {
+            let id = text_or(message, "id")
+            let same = !id.is_empty() && id == s.agents[at].last_message
+            s.agents[at].last_text = if same { "${s.agents[at].last_text}\n$text" } else { text.clone() }
+            s.agents[at].last_message = id
+            let ordinal = s.agents[at].next_ordinal()
+            say_in_agent(mut s, at, uuid, .Assistant, text, ordinal, "")
+        }
+    }
+    on_tool_results(mut s, mut t, v, .Some(parent.clone()))
+}
+
+/// Its chat, as it stands now.
+fn chat_of(t: Turn, a: Agent, count: u64) -> contracts.AppThread {
+    let chat = contracts.agent_chat(t.input.app_thread, a.row, a.child, contracts.agent_chat_title(t.input.app_thread.title, a.row.title, a.row.prompt, count))
+    if a.thread is .Some(thread) { chat.active_provider_thread_id = .Some(thread.id.clone()) }
+    chat
+}
+
+/// How full the agent's window is after this message of it.
+fn note_window(mut s: Session, t: Turn, at: u64, said: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let .Some(usage) = said.get_view("usage") else { return }
+    let model = text_or(said, "model")
+    if model.is_empty() || model == "<synthetic>" { return }
+    let cached = number_at(usage, "cache_read_input_tokens") ?? 0
+    let input = (number_at(usage, "input_tokens") ?? 0) + cached + (number_at(usage, "cache_creation_input_tokens") ?? 0)
+    let output = number_at(usage, "output_tokens") ?? 0
+    // The CLI says the same count with each block of a message.
+    if input == 0 || (s.agents[at].thread is .Some(told) && told.context_usage is .Some(before) && before.used_tokens == input + output) { return }
+    let own = t.input.model_selection
+    // One on its parent's model has its parent's window.
+    let selection = if s.agents[at].row.model is .Some(name) && name != own.model { s.agents[at].row.model_selection.clone() ?? own.clone() } else { own.clone() }
+    let now = contracts.now()
+    let child = s.agents[at].child.clone()
+    let thread = s.agents[at].thread.clone() ?? contracts.ProviderThread {
+        id: contracts.provider_thread_id(DRIVER, child, .None), driver: DRIVER, provider_instance_id: own.instance_id.clone(), provider_session_id: .None,
+        app_thread_id: .Some(child), owner_node_id: .Some(s.agents[at].child_root.clone()), native_thread_ref: .None, native_conversation_head_ref: .None,
+        status: .Idle, first_run_ordinal: .None, last_run_ordinal: .None, handoff_ids: [], forked_from: .None, pending_background_tasks: [],
+        context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now.clone(),
+    }
+    thread.context_usage = .Some(contracts.ThreadTokenUsageSnapshot {
+        used_tokens: input + output, total_processed_tokens: .None, max_tokens: s.catalog.window(selection), input_tokens: .Some(input), cached_input_tokens: .Some(cached),
+        output_tokens: .Some(output), reasoning_output_tokens: .None, last_used_tokens: .None, last_input_tokens: .None, last_cached_input_tokens: .None,
+        last_output_tokens: .None, last_reasoning_output_tokens: .None, tool_uses: .None, duration_ms: .None, compacts_automatically: .None, auto_compact_threshold: .None, cost: .None,
+    })
+    thread.updated_at = now
+    s.agents[at].thread = .Some(thread.clone())
+    tell(s, .ProviderThreadUpdated { driver: DRIVER, provider_thread: thread, pending_background_work: .None, session_scoped: .None, retained_native_turn_ids: .None })
+}
+
+/// The model it really runs on: a short name comes to stand for a newer one.
+fn note_model(mut s: Session, t: Turn, at: u64, said: str) needs { contracts.AdapterEvents } {
+    if said.is_empty() || said == "<synthetic>" { return }
+    let model = s.catalog.slug(said)
+    if s.agents[at].row.model == .Some(model.clone()) { return }
+    s.agents[at].row.model = .Some(model.clone())
+    let choice = s.agents[at].row.model_selection.clone() ?? t.input.model_selection.clone()
+    choice.model = model
+    s.agents[at].row.model_selection = .Some(choice)
+    tell(s, .AppThreadCreated { driver: DRIVER, app_thread: chat_of(t, s.agents[at], at + 1), create_only: .None })
+    tell_agent(s, at, false)
+}
+
+fn think_in_agent(mut s: Session, at: u64, item: str, text: str) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let place = s.agents[at].place()
+    let now = contracts.now()
+    let base = base_of(place, item, s.agents[at].next_ordinal(), .Completed, .Some("Thinking"), Span { started_at: now.clone(), now, done: true })
+    base.node_id = .Some(place.root.clone())
+    tell_item(s, base, .Reasoning(contracts.ReasoningItem { text: text.clone(), text_omitted: .None, streaming: false }))
+}
+
+/// What an agent said before the CLI told of it.
+fn replay_early(mut s: Session, mut t: Turn, tool: str) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let kept: Vec<Early> = []
+    let mine: Vec<Early> = []
+    for early in std.mem.replace(mut s.early, []) { if early.tool == tool { mine.push(early.clone()) } else { kept.push(early.clone()) } }
+    s.early = kept
+    for early in mine { on_agent_message(mut s, mut t, early.frame, tool) }
+}
+
+/// Ends the agents of a process that is gone.
+fn end_agents(mut s: Session, mut t: Turn, process: u64, status: contracts.SubagentStatus) needs { contracts.AdapterEvents, std.sys.Clock } {
+    for at in 0..s.agents.len() {
+        if s.agents[at].process == process && s.agents[at].row.status is .Running { change_agent(mut s, mut t, at, Change { status, confirmed: true }) }
+    }
+}
+
+fn agent_outcome(a: Agent) -> contracts.AdapterAnswer {
+    .Subagent { outcome: .Some(contracts.AdapterSubagentOutcome {
+        status: match a.row.status { .Completed => .Completed, .Failed => .Failed, _ => .Cancelled },
+        completed_at: a.row.completed_at.clone() ?? a.row.updated_at.clone(),
+        result: a.row.result.clone(),
+    }) }
+}
+
+fn answer_agent_stops(mut s: Session, at: u64) {
+    let kept: Vec<AgentStop> = []
+    for stop in std.mem.replace(mut s.agent_stops, []) {
+        if stop.task == s.agents[at].task { s.answer(stop.ask, .Done { answer: agent_outcome(s.agents[at]) }) } else { kept.push(stop.clone()) }
+    }
+    s.agent_stops = kept
+}
+
+/// Stops one agent and leaves the turn alone.
+fn stop_agent(mut s: Session, ask: u64, input: contracts.AdapterStopSubagentInput) needs { std.sys.Clock, std.sys.Random } {
+    let found = agent_by_task(s, input.native_task_id)
+    if found is .Some(at) && s.agents[at].row.thread_id == (input.provider_thread.app_thread_id.clone() ?? "") {
+        // It was sent on after the person asked: that run is another one.
+        if input.requested_at is .Some(asked) && s.agents[at].row.started_at is .Some(started) && started > asked {
+            s.answer(ask, .Done { answer: .Subagent { outcome: .None } })
+            return
+        }
+        if s.agents[at].confirmed { s.answer(ask, .Done { answer: agent_outcome(s.agents[at]) }); return }
+        if s.live.is_none() || s.agents[at].process != s.process {
+            s.answer(ask, .Refused { error: protocol("Claude subagent has no live owning query with task stopping support.") })
+            return
+        }
+        s.agent_stops.push(AgentStop { ask, task: input.native_task_id.clone(), until: std.sys.Clock.now() + 2000000000 })
+        let _ = s.ask("stop_task", "\"task_id\":${quoted(input.native_task_id)}", .StopAgent { task: input.native_task_id.clone() })
+        return
+    }
+    s.answer(ask, .Refused { error: protocol("Claude subagent has no known owning task to confirm its outcome.") })
+}
+
+/// Gives up on the stops nobody confirmed.
+fn agent_stops_late(mut s: Session, now: u64, task: str) {
+    let kept: Vec<AgentStop> = []
+    for stop in std.mem.replace(mut s.agent_stops, []) {
+        if stop.until <= now || stop.task == task { s.answer(stop.ask, .Refused { error: protocol("Claude subagent Stop was not confirmed by a native outcome.") }) } else { kept.push(stop.clone()) }
+    }
+    s.agent_stops = kept
+}

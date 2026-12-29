@@ -1,0 +1,126 @@
+/// What `agy` keeps of a chat in the profile: `brain/<chat>/.system_generated` holds its transcript, the
+/// messages it got and the helpers it started. Read here and nowhere changed, never through a link.
+namespace antigravity
+
+const MOST_FILE: u64 = 1_048_576
+const MOST_MESSAGES: u64 = 8_192
+const MOST_CHILDREN: u64 = 1_024
+
+/// The folder with no link in its own name. None: there is none.
+fn brain_now(profile: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = std.path.join(profile, "$STATE_FOLDER/brain")
+    try { if std.sys.Fs.exists(folder)? { .Some(std.sys.Fs.resolve(folder)?) } else { .None } } catch { _ => .None }
+}
+
+/// An id that is safe in a path.
+fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+/// A file or folder of a chat's. None when it isn't there, or stands behind a link.
+fn kept_at(brain: str, chat: str, name: str, kind: std.sys.FileKind) -> Option<str> needs { std.sys.Fs } {
+    if !is_id(chat) { return .None }
+    let path = "$brain/$chat/.system_generated/$name"
+    try { if std.sys.Fs.exists(path)? && std.sys.Fs.resolve(path)? == path && std.sys.Fs.stat(path)?.kind == kind { .Some(path) } else { .None } } catch { _ => .None }
+}
+
+fn json_at(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        if stat.kind != .File || stat.len > MOST_FILE { return .None }
+        .Some(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)
+    } catch { _ => .None }
+}
+
+/// The end of a file from its first whole line on, and whether something before it was left out.
+fn end_of(path: str, most: u64) -> (str, bool) needs { std.sys.Fs } {
+    try {
+        let size = std.sys.Fs.stat(path)?.len
+        let from = if size > most { size - most } else { 0 }
+        let held = std.bytes.Bytes.new()
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        loop {
+            let read = std.sys.Fs.read_at(fd, from + held.len(), 65_536, mut held) catch { _ => 0 }
+            if read == 0 || held.len() > most + 65_536 { break }
+        }
+        std.sys.Fs.close(move fd)?
+        // The first line may be cut, and with it a letter.
+        let start: u64 = 0
+        if from > 0 { start = std.bytes.find_byte(held.view_of(), 0, held.len(), '\n') + 1 }
+        if start >= held.len() { return ("", from > 0) }
+        (std.text.from_utf8_slice(held.view_of()[start..held.len()])?, from > 0)
+    } catch { _ => ("", false) }
+}
+
+/// A moment as `agy` writes it, in ms.
+fn ms_of(at: Option<str>) -> Option<i64> {
+    let .Some(text) = at else { return .None }
+    try { .Some(std.time.parse_rfc3339(text)?.ns / 1_000_000) } catch { _ => .None }
+}
+
+struct Message { name: str, sender: str, at: Option<i64>, priority: str, content: str, about: std.json.Value }
+
+/// The messages a chat got. None: they can't all be read, so nothing follows from them.
+fn inbox_of(brain: str, chat: str) -> Option<Vec<Message>> needs { std.sys.Fs } {
+    let all: Vec<Message> = []
+    let .Some(folder) = kept_at(brain, chat, "messages", .Dir) else { return .Some(all) }
+    let files = std.sys.Fs.list(folder) catch { _ => return .None }
+    if files.len() > MOST_MESSAGES { return .None }
+    for file in files {
+        if !file.name.ends_with(".json") || file.name == "read.json" { continue }
+        let .Some(value) = json_at("$folder/${file.name}") else { return .None }
+        let .Some(sender) = acp.text_in(value, "sender") else { return .None }
+        all.push(Message {
+            name: file.name[0..file.name.len() - 5].clone(), sender, at: ms_of(acp.text_in(value, "timestamp")), priority: acp.text_in(value, "priority") ?? "",
+            content: acp.text_in(value, "content") ?? "", about: acp.in_it(value, "sourceMetadata"),
+        })
+    }
+    .Some(all)
+}
+
+const WAKES: str = "MESSAGE_PRIORITY_HIGH"
+const WAKES_NOT: str = "MESSAGE_PRIORITY_LOW"
+
+/// Whether a message that wakes it waits unread. None: that can't be told.
+fn has_unread(brain: str, chat: str, inbox: Vec<Message>) -> Option<bool> needs { std.sys.Fs } {
+    let read: std.json.Value = .Null
+    if kept_at(brain, chat, "messages/read.json", .File) is .Some(path) { read = json_at(path) ?? { return .None } }
+    .Some(inbox.any({ one => one.priority == WAKES && !acp.is_true(read, one.name) }))
+}
+
+/// One line of a transcript.
+struct Step { index: u64, type: str, status: str, at: Option<i64>, value: std.json.Value }
+
+fn step_in(line: str) -> Option<Step> {
+    let value = std.json.Value.parse(line) catch { _ => return .None }
+    let .Some(type) = acp.text_in(value, "type") else { return .None }
+    let .Some(index) = acp.count_in(value, "step_index") else { return .None }
+    .Some(Step { index, type, status: std.text.upper((acp.text_in(value, "status") ?? "").trim()), at: ms_of(acp.text_in(value, "created_at")), value })
+}
+
+const MOST_TRANSCRIPT: u64 = 262_144
+
+fn steps_of(brain: str, chat: str, most: u64) -> (Vec<Step>, bool) needs { std.sys.Fs } {
+    let steps: Vec<Step> = []
+    let .Some(path) = kept_at(brain, chat, "logs/transcript.jsonl", .File) else { return (steps, false) }
+    let (words, cut) = end_of(path, most)
+    for line in words.split("\n") { if step_in(line) is .Some(step) { steps.push(step.clone()) } }
+    (steps, cut)
+}
+
+fn last_step(brain: str, chat: str) -> Option<Step> needs { std.sys.Fs } {
+    let (steps, _) = steps_of(brain, chat, MOST_TRANSCRIPT)
+    if steps.is_empty() { .None } else { .Some(steps[steps.len() - 1].clone()) }
+}
+
+/// Whether the chat is about to say more: a message that wakes it waits, or is the last thing it read.
+fn is_replying(brain: str, chat: str, inbox: Option<Vec<Message>>) -> bool needs { std.sys.Fs } {
+    if inbox is .Some(all) && has_unread(brain, chat, all) == .Some(true) { return true }
+    let .Some(step) = last_step(brain, chat) else { return false }
+    step.type == "SYSTEM_MESSAGE" && !(acp.text_in(step.value, "content") ?? "").contains("priority=$WAKES_NOT")
+}

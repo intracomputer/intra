@@ -1,0 +1,174 @@
+/// The programs that hold a connection, and what the kernel says of one. Asked of the kernel for each call and never kept: a
+/// port and a process id are soon somebody else's.
+namespace trust
+
+pub shareable extern service Kernel {
+    priv fn getpid() -> i32 = "getpid";
+    priv fn getuid() -> u32 = "getuid";
+    priv fn pids(kind: u32, info: u32, @ptr mut out: [u8], n: i32) -> i32 = "proc_listpids";
+    priv fn about(pid: i32, what: i32, arg: u64, @ptr mut out: [u8], n: i32) -> i32 = "proc_pidinfo";
+    priv fn about_file(pid: i32, fd: i32, what: i32, @ptr mut out: [u8], n: i32) -> i32 = "proc_pidfdinfo";
+    priv fn path(pid: i32, @ptr mut out: [u8], n: u32) -> i32 = "proc_pidpath";
+    priv fn signing(pid: i32, what: u32, @ptr mut out: [u8], n: std.ffi.CSize, @ptr token: [u32]) -> i32 fails { std.os.Errno } = "csops_audittoken";
+    priv fn ask(@ptr name: [i32], names: u32, @ptr mut out: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctl";
+    priv fn attribute(path: std.ffi.CStr, name: std.ffi.CStr, out: u64, n: std.ffi.CSize, at: u32, how: i32) -> i64 = "getxattr";
+    priv fn drop_attribute(path: std.ffi.CStr, name: std.ffi.CStr, how: i32) -> i32 = "removexattr";
+}
+
+/// A process, by numbers that change when it ends or runs another program.
+@derive(Copy, Eq)
+priv struct Running { pid: i32, unique: u64, version: u32 }
+
+/// Whether a process made the connection it has, for certain. One it was started with is open to the programs it starts, as
+/// its starter had to leave it so, and was there before it: whoever started it may have written the call.
+priv fn is_its_own(it: Running, closed: Option<bool>, since: u64) -> bool needs { Kernel } { closed == .Some(true) && is_older(it, since) }
+
+/// Whether a process was started before the door took its connection.
+priv fn is_older(it: Running, since: u64) -> bool needs { Kernel } {
+    let about: [u8; 136] = [0; 136]
+    // PROC_PIDTBSDINFO: when it was started, in seconds and microseconds
+    Kernel.about(it.pid, 3, 0, mut about, 136) == 136 && std.bytes.load_u64_le(about, 120) * 1_000_000 + std.bytes.load_u64_le(about, 128) + SOONEST_US < since
+}
+
+/// No program is started and connects in less.
+priv const SOONEST_US: u64 = 1_000
+
+priv fn port_of(address: str) -> u16 {
+    if !address.starts_with("127.0.0.1:") { return 0 }
+    (std.num.parse_u64(address[10..address.len()]) ?? 0).to_u16()
+}
+
+/// The processes whose end of the connection from `port` to this hub's `to` it is. `to` 0: the socket is not connected.
+priv fn holders_of(port: u16, to: u16, hub: i32) -> Vec<Running> needs { Kernel } {
+    let out: Vec<Running> = []
+    if port == 0 { return out }
+    let pids: Vec<u8> = Vec.filled(65_536, 0)
+    let files: Vec<u8> = Vec.filled(65_536, 0)
+    // PROC_UID_ONLY
+    let n = size(Kernel.pids(4, Kernel.getuid(), mut pids, 65_536)) / 4
+    for i in 0..n {
+        let pid = std.bytes.load_u32_le(pids, i * 4).to_i32()
+        if pid != hub && pid > 0 && connection_of(pid, port, to, mut files) is .Some(_) {
+            if running(pid) is .Some(it) { out.push(it) }
+        }
+    }
+    out
+}
+
+/// The processes that listen on `port` of 127.0.0.1.
+priv fn listeners_on(port: u16, hub: i32) -> Vec<Running> needs { Kernel } { holders_of(port, 0, hub) }
+
+/// The processes of this Mac's user whose program is in `folder`, which ends with a slash and is no link.
+pub fn running_in(folder: str) -> Vec<i32> needs { Kernel } {
+    let pids: Vec<u8> = Vec.filled(65_536, 0)
+    let out: Vec<i32> = []
+    // PROC_UID_ONLY
+    for i in 0..size(Kernel.pids(4, Kernel.getuid(), mut pids, 65_536)) / 4 {
+        let pid = std.bytes.load_u32_le(pids, i * 4).to_i32()
+        if pid > 0 && path_of(pid).starts_with(folder) { out.push(pid) }
+    }
+    out
+}
+
+priv fn size(answered: i32) -> u64 { if answered < 0 { 0 } else { answered.to_u64() } }
+
+/// Whether a process's connection from `port` to `to` is closed to the programs it starts, in each place it has it. None:
+/// it has none. `files` is room to read into, made longer for a process with more files.
+priv fn connection_of(pid: i32, port: u16, to: u16, mut files: Vec<u8>) -> Option<bool> needs { Kernel } {
+    // PROC_PIDLISTFDS, 8 bytes each
+    let room = files.len()
+    let n = size(Kernel.about(pid, 1, 0, mut files, room.to_i32()))
+    if n + 8 > room && room < 8_388_608 {
+        files = Vec.filled(room * 2, 0)
+        return connection_of(pid, port, to, mut files)
+    }
+    let socket: [u8; 792] = [0; 792]
+    let closed: Option<bool> = .None
+    for i in 0..n / 8 {
+        // PROX_FDTYPE_SOCKET, then PROC_PIDFDSOCKETINFO
+        if std.bytes.load_u32_le(files, i * 8 + 4) != 2 { continue }
+        if Kernel.about_file(pid, std.bytes.load_u32_le(files, i * 8).to_i32(), 3, mut socket, 792) != 792 { continue }
+        // PROC_FP_CLEXEC of `fi_status`
+        if is_connection(socket, port, to) { closed = .Some((closed ?? true) && std.bytes.load_u32_le(socket, 4) & 2 != 0) }
+    }
+    closed
+}
+
+/// Offsets into `struct socket_fdinfo` (sys/proc_info.h): a TCP one, both ends on this machine; `to` 0: it has no other end.
+priv fn is_connection(socket: [u8], port: u16, to: u16) -> bool {
+    std.bytes.load_u32_le(socket, 256) == 2
+        && std.bytes.load_u16_be(socket, 264) == to && std.bytes.load_u16_be(socket, 268) == port
+        && std.bytes.load_u32_be(socket, 308) == if to == 0 { 0 } else { 0x7f000001 } && std.bytes.load_u32_be(socket, 324) == 0x7f000001
+}
+
+priv fn running(pid: i32) -> Option<Running> needs { Kernel } {
+    let out: [u8; 56] = [0; 56]
+    // PROC_PIDUNIQIDENTIFIERINFO
+    if Kernel.about(pid, 17, 0, mut out, 56) != 56 { return .None }
+    .Some(Running { pid, unique: std.bytes.load_u64_le(out, 16), version: std.bytes.load_u32_le(out, 32) })
+}
+
+/// The hash of the code a process runs, from the kernel: whatever is at its path by now.
+priv fn cdhash_of(it: Running) -> Option<str> needs { Kernel } {
+    let out: [u8; 20] = [0; 20]
+    let token: [u32; 8] = [0, 0, 0, 0, 0, it.pid.to_u32(), 0, it.version]
+    // CS_OPS_CDHASH
+    let _ = Kernel.signing(it.pid, 5, mut out, std.ffi.CSize.from_u64(20), token) catch { _ => return .None }
+    .Some(hex(out))
+}
+
+/// Who signed the hub that runs: its team, from the kernel, or "-" when it is signed ad hoc. None: it can't be told, so
+/// nobody is let in by it.
+fn hub_signer() -> Option<str> needs { Kernel, Security, Signatures } {
+    let .Some(hub) = running(Kernel.getpid()) else { return .None }
+    let .Some(cdhash) = cdhash_of(hub) else { return .None }
+    signer_told(team_of(hub), path_of(hub.pid), cdhash)
+}
+
+/// What the kernel says of a running program's team.
+enum Team { Named { name: str }, Nobody, Unknown }
+
+priv fn team_of(it: Running) -> Team needs { Kernel } {
+    let token: [u32; 8] = [0, 0, 0, 0, 0, it.pid.to_u32(), 0, it.version]
+    let team: [u8; 64] = [0; 64]
+    // CS_OPS_TEAMID, after a head of 8 bytes
+    try { let _ = Kernel.signing(it.pid, 14, mut team, std.ffi.CSize.from_u64(64), token)? } catch { std.os.Errno { code } => return team_failed(code) }
+    .Named { name: c_text(team[8..64]) }
+}
+
+/// ENOENT is "it has none". Any other error tells nothing.
+fn team_failed(code: i32) -> Team { if code == 2 { .Nobody } else { .Unknown } }
+
+/// With no team, the kernel doesn't say of every ad-hoc program that it is one, so the signature of the very code that
+/// runs does.
+fn signer_told(team: Team, path: str, cdhash: str) -> Option<str> needs { Security, Signatures } {
+    match team {
+        .Named { name } => if is_team(name) { .Some(name.clone()) } else { .None },
+        .Nobody => if is_ad_hoc_as(path, cdhash) { .Some("-") } else { .None },
+        .Unknown => .None,
+    }
+}
+
+priv fn path_of(pid: i32) -> str needs { Kernel } {
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    if Kernel.path(pid, mut out, 4096) <= 0 { return "" }
+    c_text(out)
+}
+
+/// The process that started this one, if it still runs. After it ends launchd is the parent, which started nothing.
+priv fn parent_of(it: Running) -> Option<Running> needs { Kernel } {
+    let about: [u8; 56] = [0; 56]
+    let short: [u8; 64] = [0; 64]
+    // PROC_PIDUNIQIDENTIFIERINFO, and PROC_PIDT_SHORTBSDINFO for the parent's process id
+    if Kernel.about(it.pid, 17, 0, mut about, 56) != 56 || Kernel.about(it.pid, 13, 0, mut short, 64) != 64 { return .None }
+    if std.bytes.load_u64_le(about, 16) != it.unique { return .None }
+    let pid = std.bytes.load_u32_le(short, 4).to_i32()
+    let .Some(parent) = running(pid) else { return .None }
+    if pid > 1 && parent.unique == std.bytes.load_u64_le(about, 24) { .Some(parent) } else { .None }
+}
+
+/// The outermost app a path is in; "" with none.
+priv fn app_of(path: str) -> str {
+    let at = path.find(".app/") catch { _ => return "" }
+    path[0..at + 4].clone()
+}

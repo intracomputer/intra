@@ -1,0 +1,168 @@
+/// The rows of the `/`, `@` and `$` menus, and what each means.
+namespace composer
+
+/// What Intra itself does from the `/` menu.
+@derive(Copy, Eq, Hash, Show)
+pub enum Builtin { Model, New, Resume, Settings, Files, Terminal, Stop }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ItemKind { Intra(Builtin), Command, Skill, File, Folder, Chat, Attached }
+
+/// `value` is what a pick writes after the sigil; `link` is what the agent reads in its place.
+@derive(Eq, Hash)
+pub struct Item { pub kind: ItemKind, pub value: str, pub label: str, pub detail: str = "", pub link: str = "" }
+
+/// A provider's command or skill, as `threads.invocations` lists it.
+@derive(std.Json, Eq)
+pub struct Invocation { pub kind: str = "", pub name: str = "", pub label: str = "", pub detail: str = "", pub link: str = "" }
+
+priv const BUILTINS: [(Builtin, str, str, bool); 7] = [
+    (.Model, "model", "Choose the agent, model and reasoning", false)
+    (.New, "new", "Start a new conversation", false)
+    (.Resume, "resume", "Search and open conversations", false)
+    (.Settings, "settings", "Open settings", false)
+    (.Files, "files", "Open project files", true)
+    (.Terminal, "terminal", "Open a terminal", true)
+    (.Stop, "stop", "Stop the active run", true)
+]
+
+/// Intra's own commands, then the provider's. When both have a name, each says whose it is and
+/// Intra's becomes `/intra:name`.
+pub fn commands(listed: [Invocation], in_chat: bool, provider: str) -> Vec<Item> {
+    let theirs = listed_as(listed, .Command)
+    let out: Vec<Item> = []
+    for (builtin, name, detail, chat) in BUILTINS {
+        if chat && !in_chat { continue }
+        let value = name.clone()
+        while theirs.any({ c => c.value == value }) { value = "intra:$value" }
+        let clash = value != name
+        if clash {
+            for c in mut theirs {
+                if c.value == name { c.detail = if c.detail.is_empty() { "From $provider" } else { "From $provider · ${c.detail}" } }
+            }
+        }
+        out.push(Item { kind: .Intra(builtin), label: "/$value", detail: if clash { "From Intra · $detail" } else { detail.clone() }, value })
+    }
+    out.append_move(move theirs)
+    out
+}
+
+pub fn skills(listed: [Invocation]) -> Vec<Item> { listed_as(listed, .Skill) }
+
+fn listed_as(listed: [Invocation], kind: ItemKind) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for r in listed {
+        if r.name.is_empty() || (r.kind == "command") != (kind == .Command) || (r.kind == "skill") != (kind == .Skill) { continue }
+        if out.any({ i => i.value == r.name }) { continue }
+        let label = if !r.label.is_empty() { r.label.clone() } else if kind == .Command { "/${r.name}" } else { r.name.clone() }
+        let detail = if r.detail.is_empty() && kind == .Skill { r.link.clone() } else { r.detail.clone() }
+        out.push(Item { kind, value: r.name.clone(), label, detail, link: r.link.clone() })
+    }
+    out
+}
+
+/// A file or folder found by its path: its name, and beside it where it is.
+pub fn path_item(path: str, folder: bool) -> Item {
+    let cut = (try path.rfind("/")).ok()
+    let name = if cut is .Some(i) { path[i + 1..path.len()].clone() } else { path.clone() }
+    let parent = if cut is .Some(i) { path[0..i].clone() } else { "" }
+    Item { kind: if folder { .Folder } else { .File }, value: path.clone(), detail: if parent == name { "" } else { parent }, label: name }
+}
+
+/// Another chat, by its title. None when its id can't stand in a link.
+pub fn chat_item(title: str, id: str, project: str) -> Option<Item> {
+    if id.is_empty() || id.len() > 128 || std.text.skip_bytes(id, 0, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }) < id.len() { return .None }
+    let label = chat_title(title)
+    let escaped = ""
+    for c in label.chars() {
+        if c == 92 || c == 91 || c == 93 || c == 96 { escaped.push("\\") }
+        escaped.push_scalar(c)
+    }
+    .Some(Item { kind: .Chat, value: word_of(label), detail: project.clone(), link: "[$escaped](intra-chat:$id)", label })
+}
+
+pub fn attached_item(name: str) -> Item { Item { kind: .Attached, value: word_of(name), label: name.clone() } }
+
+/// `items` without a second row that would read the same.
+pub fn once(move items: Vec<Item>) -> Vec<Item> {
+    let seen = Set.new<str>()
+    let out: Vec<Item> = []
+    for i in move items { if seen.insert("${std.text.lower(i.label)}\n${std.text.lower(i.detail)}") { out.push(move i) } }
+    out
+}
+
+/// A title on one line.
+pub fn chat_title(title: str) -> str {
+    let out = ""
+    for word in title.replace("\n", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if out.is_empty() { "Untitled" } else { out }
+}
+
+/// A name as one word: `Fix the login` is `Fix-the-login`.
+pub fn word_of(name: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ':' || b == '-') { gap = true; continue }
+        if gap { out.push("-") }
+        gap = false
+        out.push_byte(b)
+    }
+    let word = std.text.trim_bytes(out, { b => b == '-' })
+    if word.is_empty() { "item" } else { word }
+}
+
+/// The rows that answer `query`, best first; all of them, in their own order, for none.
+pub fn matching(move items: Vec<Item>, query: str) -> Vec<Item> {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return items }
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..items.len() {
+        if rank(items[i].label, items[i].value, items[i].detail, q) is .Some(score) { ranked.push((score, i)) }
+    }
+    ranked.sort()
+    let out: Vec<Item> = []
+    for (_, i) in ranked { out.push(items[i].clone()) }
+    out
+}
+
+/// What picking `item` writes. One of Intra's own only takes the typed word away.
+pub fn pick(text: str, t: Trigger, item: Item) -> Edit {
+    if item.kind is .Intra(_) { return Edit { from: t.from, to: t.to, text: "" } }
+    let sigil = match t.sigil { .At => "@", .Slash => "/", .Skill => "$$" }
+    let token = "$sigil${item.value}"
+    let spaced = t.to < text.len() && text.byte(t.to) == ' '
+    Edit {
+        from: t.from, to: t.to, text: if spaced { token.clone() } else { "$token " }
+        atoms: [input.Atom { from: 0, to: token.len(), id: token }]
+    }
+}
+
+/// The text as it is sent: each picked chat's word becomes its link. `picks` maps `@word` to it.
+pub fn linked(text: str, picks: [(str, str)]) -> str {
+    let order: Vec<u64> = []
+    for i in 0..picks.len() { order.push(i) }
+    order.sort_by({ a, b => picks[b].0.len().cmp(picks[a].0.len()) })
+    let out = text.clone()
+    for i in order {
+        let (token, link) = picks[i]
+        if token.is_empty() || link.is_empty() || link == token { continue }
+        let next = ""
+        let at: u64 = 0
+        while (try out.find_from(token, at)).ok() is .Some(from) {
+            let to = from + token.len()
+            let whole = starts(out, from) && !(to < out.len() && in_word(out.byte(to), true))
+            next.push(out[at..from])
+            next.push(if whole { link } else { token })
+            at = to
+        }
+        next.push(out[at..out.len()])
+        out = next
+    }
+    out
+}

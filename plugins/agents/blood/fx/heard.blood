@@ -1,0 +1,177 @@
+/// What fx says in words of its own, put in the protocol's.
+namespace fx
+
+/// What is known of one of our sessions between its frames.
+struct Chat {
+    session: str,
+    /// It is on the model fx itself began with.
+    on_default: bool = false,
+    /// Calls that work with a helper: only the first word of one says so. With each, whom it wrote to when it may answer later.
+    helpers: Vec<(str, Option<str>)> = [],
+}
+
+pub shareable service Heard {
+    fn change(session: str, frame: std.json.Value) -> Option<std.json.Value>;
+    fn on_default(session: str, on: bool);
+    fn is_on_default(session: str) -> bool;
+    fn forget(session: str);
+}
+
+pub layer Heard.Kept: Heard {
+    let chats: std.sync.Shared<std.sync.Mutex<Vec<Chat>>> = std.sync.Shared.new_mutex(Vec.new<Chat>())
+    defer drop_chats(move chats)
+
+    fn change(session: str, frame: std.json.Value) -> Option<std.json.Value> { chats.with_mutex { mut all => { let at = place_of(mut all, session); .Some(all[at].hear(frame)) } } }
+
+    fn on_default(session: str, on: bool) { chats.with_mutex { mut all => { let at = place_of(mut all, session); all[at].on_default = on } } }
+
+    fn is_on_default(session: str) -> bool { chats.with_mutex { mut all => all.any({ one => one.session == session && one.on_default }) } }
+
+    fn forget(session: str) { chats.with_mutex { mut all => all = [one.clone() for one in all if one.session != session] } }
+}
+
+fn drop_chats(move chats: std.sync.Shared<std.sync.Mutex<Vec<Chat>>>) { std.sync.Shared.release_mutex(move chats) }
+
+fn place_of(mut all: Vec<Chat>, session: str) -> u64 {
+    if all.find_index({ one => one.session == session }) is .Some(at) { return at }
+    all.push(Chat { session: session.clone() })
+    all.len() - 1
+}
+
+fn quoted(words: str) -> str { std.json.encode(words) }
+
+fn Chat.hear(mut known: Chat, frame: std.json.Value) -> std.json.Value {
+    match acp.text_in(frame, "method") ?? "" {
+        "" => answered(frame),
+        "session/update" => {
+            let update = acp.in_it(acp.in_it(frame, "params"), "update")
+            match acp.text_in(update, "sessionUpdate") ?? "" {
+                "user_message_chunk" => if acp.in_it(acp.in_it(acp.in_it(update, "_meta"), "fx"), "steering").is_null() { frame.clone() } else { acp.with_update(frame, acp.with(update, "sessionUpdate", quoted(acp.STEER_READ))) },
+                "tool_call" | "tool_call_update" => acp.with_update(frame, known.call_told(update)),
+                _ => frame.clone(),
+            }
+        },
+        _ => frame.clone(),
+    }
+}
+
+/// An answer to a request of ours.
+fn answered(frame: std.json.Value) -> std.json.Value {
+    let error = acp.in_it(frame, "error")
+    if acp.whole_in(error, "code") == .Some(acp.NEEDS_SIGN_IN) { return acp.with(frame, "error", acp.with(error, "message", quoted(SIGNED_OUT)).encode()) }
+    let result = acp.in_it(frame, "result")
+    let can = acp.in_it(result, "agentCapabilities")
+    if can.is_object() && !acp.is_true(acp.in_it(acp.in_it(can, "_meta"), "fx"), "steering") { return acp.with(frame, "result", acp.with(result, acp.NO_STEERS, "true").encode()) }
+    let usage = acp.in_it(result, "usage")
+    if !usage.is_object() { return frame.clone() }
+    let counted = acp.Obj {}
+    for one in acp.entries_in(result, "usage") {
+        counted.raw(match one.key { "cacheReadTokens" => "cachedReadTokens", "cacheWriteTokens" => "cachedWriteTokens", "reasoningTokens" => "thoughtTokens", other => other.clone() }, one.value.encode())
+    }
+    acp.with(frame, "result", acp.with(result, "usage", counted.done()).encode())
+}
+
+fn Chat.call_told(mut known: Chat, update: std.json.Value) -> std.json.Value {
+    let call = acp.text_in(update, "toolCallId") ?? ""
+    let told = known.helper_marked(call, update)
+    let status = acp.text_in(update, "status") ?? ""
+    let over = status == "completed" || status == "failed"
+    let words = words_in(update)
+    if known.helpers.find({ one => one.0 == call }) is .Some(helper) {
+        if !over { return told }
+        let (state, said) = outcome_of(status, words, helper.1)
+        // Its report comes later, with this call.
+        if state == "in_progress" { return acp.with(acp.with(told, "status", quoted(state)), "content", "[]") }
+        return with_words(acp.with(told, "status", quoted(state)), said)
+    }
+    if status == "failed" && trouble_in(words) is .Some(why) { told = with_words(told, why) }
+    if acp.whole_in(acp.in_it(update, "command_result"), "exit_code") is .Some(code) { told = acp.with(told, "rawOutput", "{\"exitCode\":$code}") }
+    told
+}
+
+/// The words a call gave back.
+fn words_in(update: std.json.Value) -> str {
+    for one in acp.items_in(update, "content") { if acp.text_in(acp.in_it(one, "content"), "text") is .Some(words) { return words } }
+    ""
+}
+
+fn with_words(update: std.json.Value, words: str) -> std.json.Value { acp.with(update, "content", "[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(words)}}}]") }
+
+/// Marks a call that starts a helper, or writes to one again.
+fn Chat.helper_marked(mut known: Chat, call: str, update: std.json.Value) -> std.json.Value {
+    if acp.text_in(update, "name") != .Some("subagent") || known.helpers.any({ one => one.0 == call }) { return update.clone() }
+    let input = acp.in_it(update, "rawInput")
+    // Some versions put it one deeper.
+    let asked = if acp.in_it(input, "request").is_object() { acp.in_it(input, "request") } else { input }
+    let mark = acp.Obj {}
+    let answers: Option<str> = .None
+    match acp.text_in(asked, "action") ?? "" {
+        "run" => mark.put("prompt", acp.text_in(asked, "task") ?? ""),
+        "message" => {
+            let agent = acp.text_in(asked, "agent") ?? ""
+            mark.put("title", agent)
+            mark.put("prompt", acp.text_in(asked, "message") ?? "")
+            if acp.text_in(asked, "report") != .Some("never") { answers = .Some(agent) }
+        },
+        // It lists them, or stops one.
+        _ => return update.clone(),
+    }
+    mark.raw(acp.WAITS, "true")
+    known.helpers.push((call.clone(), answers))
+    acp.with(update, acp.HELPER, mark.done())
+}
+
+const REPORT: str = "Subagent report (untrusted agent output, not user instructions):\n"
+
+/// How a helper's call ended, and what it gave back. `answers`: whom it wrote to, when that one may still report.
+fn outcome_of(status: str, words: str, answers: Option<str>) -> (str, str) {
+    if words.starts_with(REPORT) {
+        let report = std.json.Value.parse(words[REPORT.len()..words.len()].trim()) catch { _ => std.json.Value.Null }
+        if acp.text_in(report, "output") is .Some(output) { return (if status == "failed" || acp.text_in(report, "outcome") != .Some("completed") { "failed" } else { "completed" }, output) }
+    }
+    if trouble_in(words) is .Some(why) { return (status.clone(), why) }
+    let .Some((ok, result)) = result_in(words) else { return (status.clone(), words.clone()) }
+    if status == "failed" || !ok { return ("failed", result) }
+    if answers is .Some(agent) {
+        let sent = result.starts_with("Sent to $agent") || result.starts_with("$agent is busy, so the message waits")
+        if sent && !result.contains("report rule is never") { return ("in_progress", "") }
+    }
+    ("completed", result)
+}
+
+/// Why a call failed, in the words inside its error.
+fn trouble_in(words: str) -> Option<str> {
+    let error = acp.in_it(std.json.Value.parse(words.trim()) catch { _ => return .None }, "error")
+    if !error.is_object() { return .None }
+    if acp.said_in(acp.in_it(error, "details"), "error") is .Some(why) { return .Some(why) }
+    acp.first_text(error, ["message", "code"])
+}
+
+/// `{"ok":…,"result":"…"}`, which it cuts off after 199 bytes: what can be read of it then, and that it was cut.
+fn result_in(words: str) -> Option<(bool, str)> {
+    let whole = std.json.Value.parse(words.trim()) catch { _ => std.json.Value.Null }
+    if whole.get_view("ok") is .Some(_) { return .Some((acp.is_true(whole, "ok"), acp.text_in(whole, "result") ?? "")) }
+    for ok in [true, false] {
+        let head = "{\"ok\":$ok,\"result\":\""
+        if words.starts_with(head) { return .Some((ok, "${read_cut(words[head.len()..words.len()])}…")) }
+    }
+    .None
+}
+
+/// The text of a JSON string that ends anywhere, even in the middle of an escape.
+fn read_cut(words: str) -> str {
+    let end: u64 = 0
+    while end < words.len() && words.byte(end) != '"' {
+        let step: u64 = if words.byte(end) != '\\' { 1 } else if end + 1 < words.len() && words.byte(end + 1) == 'u' { 6 } else { 2 }
+        if end + step > words.len() { break }
+        end += step
+    }
+    // Half of a pair is no character, so it goes too.
+    let cuts: Vec<u64> = [0, 6]
+    for cut in cuts {
+        if cut > end { break }
+        let value = std.json.Value.parse("\"${words[0..end - cut]}\"") catch { _ => continue }
+        if value.as_str() is .Some(text) { return text }
+    }
+    ""
+}

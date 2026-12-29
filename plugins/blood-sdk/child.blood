@@ -1,0 +1,294 @@
+/// A child process: a CLI the program talks to, or a command it waits for. Its stdin and stdout are one
+/// socket, so one task reads while another writes and neither has to poll. `std.sys.run_bytes` does for
+/// a short command that nobody cancels.
+namespace intra
+
+@repr(C) @derive(Copy)
+struct Actions { words: [u64; 2] }
+@repr(C) @derive(Copy)
+struct Attrs { words: [u64; 2] }
+@repr(C) @derive(Copy)
+struct Pid { value: i32 }
+/// siginfo_t; the pid is the upper half of `words[1]`.
+@repr(C) @derive(Copy)
+struct Ended { words: [u64; 13] }
+
+pub shareable extern service Spawn {
+    priv fn actions_init(mut a: Actions) -> i32 = "posix_spawn_file_actions_init";
+    priv fn actions_free(mut a: Actions) -> i32 = "posix_spawn_file_actions_destroy";
+    priv fn dup(mut a: Actions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    priv fn open(mut a: Actions, fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen";
+    priv fn inherit(mut a: Actions, fd: i32) -> i32 = "posix_spawn_file_actions_addinherit_np";
+    priv fn chdir(mut a: Actions, path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np";
+    priv fn attrs_init(mut a: Attrs) -> i32 = "posix_spawnattr_init";
+    priv fn attrs_free(mut a: Attrs) -> i32 = "posix_spawnattr_destroy";
+    priv fn attrs_flags(mut a: Attrs, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    priv fn attrs_mask(mut a: Attrs, @ptr signals: [u32]) -> i32 = "posix_spawnattr_setsigmask";
+    /// What Chromium starts the hub with too (base/process/launch_mac.cc): the program answers for itself when macOS
+    /// asks the person something, not whoever started it.
+    priv fn attrs_disclaim(mut a: Attrs, disclaim: i32) -> i32 = "responsibility_spawnattrs_setdisclaim";
+    priv fn attrs_default(mut a: Attrs, @ptr signals: [u32]) -> i32 = "posix_spawnattr_setsigdefault";
+    priv fn spawn(mut pid: Pid, path: std.ffi.CStr, a: Actions, b: Attrs, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawnp";
+    priv fn on_signal(number: i32, how: u64) -> u64 = "signal";
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    priv fn wait(pid: i32, mut status: Pid, options: i32) -> i32 = "waitpid";
+    priv fn wait_info(kind: i32, pid: u32, mut info: Ended, options: i32) -> i32 = "waitid";
+}
+
+/// What to run. `env` is the whole environment, as `NAME=value`.
+pub struct Start {
+    pub program: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub env: Vec<str>,
+    pub errors: Errors = .Nowhere,
+    /// It answers for itself: what it asks macOS for is asked and kept in its own name, not in that of whoever started it.
+    pub alone: bool = false,
+}
+
+/// Where its stderr goes. `Read`: to a socket of its own, `Child.errors`, which somebody must read.
+/// `Output`: where its stdout goes.
+pub enum Errors { Nowhere, File { path: str }, Read, Output }
+
+/// The program did not start: the errno the Mac gave, or 22 for a NUL in what it was to be told.
+pub struct SpawnError { pub program: str, pub code: i32 }
+
+/// A running child, the leader of its own session and process group. End it with `finish` or `reap`.
+/// `std.sys.Net.shutdown_write(child.io)` ends its input.
+pub linear struct Child { pub pid: i32, pub io: std.os.Fd, pub errors: Option<std.os.Fd> }
+
+/// SETSIGDEF, SETSIGMASK, SETSID, and CLOEXEC_DEFAULT: the child gets no descriptor but the three below.
+priv const SPAWN_FLAGS: i16 = 0x440C
+
+/// SIGINT, SIGPIPE and SIGTERM, as a `sigset_t`. This program ignores them, and a child would inherit
+/// that and outlive a polite stop.
+priv const DEFAULT_SIGNALS: u32 = 0x5002
+/// SIGCHLD.
+priv const CHILD_ENDED: u32 = 0x80000
+
+priv fn Child.start(start: Start) -> Child needs { Spawn, std.sys.Net } fails { SpawnError, std.sys.IoError } {
+    if has_nul(start) { fail SpawnError { program: start.program.clone(), code: 22 } }
+    let (ours, theirs) = provide { std.sys.Unix.Live } { std.sys.Unix.pair()? }
+    if start.errors is .Read {
+        let (errors, their_errors) = try { provide { std.sys.Unix.Live } { std.sys.Unix.pair()? } } catch {
+            error => {
+                try std.sys.Net.close(move ours)
+                try std.sys.Net.close(move theirs)
+                fail error
+            },
+        }
+        let made = spawn_on(start, theirs.borrow().raw_fd(), their_errors.borrow().raw_fd())
+        try std.sys.Net.close(move theirs)
+        try std.sys.Net.close(move their_errors)
+        if made.code == 0 { return Child { pid: made.pid, io: ours, errors: .Some(errors) } }
+        try std.sys.Net.close(move ours)
+        try std.sys.Net.close(move errors)
+        fail SpawnError { program: start.program.clone(), code: made.code }
+    }
+    let made = spawn_on(start, theirs.borrow().raw_fd(), if start.errors is .Output { theirs.borrow().raw_fd() } else { -1 })
+    try std.sys.Net.close(move theirs)
+    if made.code == 0 { return Child { pid: made.pid, io: ours, errors: .None } }
+    try std.sys.Net.close(move ours)
+    fail SpawnError { program: start.program.clone(), code: made.code }
+}
+
+/// C ends a text at its NUL: cut there, a path or an argument would mean something else.
+priv fn has_nul(start: Start) -> bool {
+    for x in start.args { if x.contains("\u{0}") { return true } }
+    for x in start.env { if x.contains("\u{0}") { return true } }
+    if start.errors is .File { path } { if path.contains("\u{0}") { return true } }
+    start.program.contains("\u{0}") || start.cwd.contains("\u{0}")
+}
+
+@derive(Copy)
+priv struct Made { pid: i32, code: i32 }
+
+/// Starts it on descriptors of ours. `errors` -1: where `start.errors` says.
+priv fn spawn_on(start: Start, io: i32, errors: i32) -> Made needs { Spawn } {
+    let a = Actions { words: [0; 2] }
+    let b = Attrs { words: [0; 2] }
+    let pid = Pid { value: 0 }
+    let _ = Spawn.actions_init(mut a)
+    let _ = Spawn.attrs_init(mut b)
+    let code: i32 = 0
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(start.program) ?? c""
+        let argv: Vec<u64> = [name.as_ptr()]
+        for x in start.args { argv.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        argv.push(0)
+        let env: Vec<u64> = []
+        for x in start.env { env.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        env.push(0)
+        let _ = Spawn.dup(mut a, io, 0)
+        let _ = Spawn.dup(mut a, io, 1)
+        let file = if start.errors is .File { path } { path.clone() } else { "/dev/null" }
+        if errors < 0 { let _ = Spawn.open(mut a, 2, std.ffi.CStr.from_str(file) ?? c"/dev/null", 0x209, 384) } else { let _ = Spawn.dup(mut a, errors, 2) }
+        let _ = Spawn.chdir(mut a, std.ffi.CStr.from_str(start.cwd) ?? c"/")
+        let _ = Spawn.attrs_flags(mut b, SPAWN_FLAGS)
+        let _ = Spawn.attrs_mask(mut b, [0])
+        let _ = Spawn.attrs_default(mut b, [DEFAULT_SIGNALS])
+        if start.alone { code = Spawn.attrs_disclaim(mut b, 1) }
+        if code == 0 { code = Spawn.spawn(mut pid, name, a, b, argv.view_of(), env.view_of()) }
+    }
+    let _ = Spawn.actions_free(mut a)
+    let _ = Spawn.attrs_free(mut b)
+    Made { pid: pid.value, code }
+}
+
+/// Starts the program that takes this one's place: in a session of its own, with this one's output and no input, and
+/// `socket` as its descriptor 3. It is nobody's child to wait for: this program ends. Answers its pid.
+pub fn succeed(program: str, args: Vec<str>, env: Vec<str>, socket: std.os.Fd) -> i32 needs { Spawn } fails { SpawnError } {
+    if has_nul(Start { program: program.clone(), args: args.clone(), cwd: "/", env: env.clone() }) { fail SpawnError { program: program.clone(), code: 22 } }
+    let a = Actions { words: [0; 2] }
+    let b = Attrs { words: [0; 2] }
+    let pid = Pid { value: 0 }
+    let _ = Spawn.actions_init(mut a)
+    let _ = Spawn.attrs_init(mut b)
+    let code: i32 = 0
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(program) ?? c""
+        let argv: Vec<u64> = [name.as_ptr()]
+        for x in args { argv.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        argv.push(0)
+        let envp: Vec<u64> = []
+        for x in env { envp.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        envp.push(0)
+        let from = socket.borrow().raw_fd()
+        code = if from == 3 { Spawn.inherit(mut a, 3) } else { Spawn.dup(mut a, from, 3) }
+        let _ = Spawn.open(mut a, 0, c"/dev/null", 0, 0)
+        let _ = Spawn.inherit(mut a, 1)
+        let _ = Spawn.inherit(mut a, 2)
+        let _ = Spawn.attrs_flags(mut b, SPAWN_FLAGS)
+        let _ = Spawn.attrs_mask(mut b, [0])
+        let _ = Spawn.attrs_default(mut b, [DEFAULT_SIGNALS])
+        if code == 0 { code = Spawn.spawn(mut pid, name, a, b, argv.view_of(), envp.view_of()) }
+    }
+    let _ = Spawn.actions_free(mut a)
+    let _ = Spawn.attrs_free(mut b)
+    if code != 0 { fail SpawnError { program: program.clone(), code } }
+    pid.value
+}
+
+/// Starts a program that stands on its own: in a session of its own, with no input, what it says in the file
+/// `start.errors` names, no descriptor of this program's, and answering for itself when macOS asks the person something.
+/// Answers its pid. It is not waited for: a caller that stays has said `reap_unasked`.
+pub fn stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
+    if has_nul(start) { fail SpawnError { program: start.program.clone(), code: 22 } }
+    let a = Actions { words: [0; 2] }
+    let b = Attrs { words: [0; 2] }
+    let pid = Pid { value: 0 }
+    let _ = Spawn.actions_init(mut a)
+    let _ = Spawn.attrs_init(mut b)
+    let code: i32 = 0
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(start.program) ?? c""
+        let argv: Vec<u64> = [name.as_ptr()]
+        for x in start.args { argv.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        argv.push(0)
+        let env: Vec<u64> = []
+        for x in start.env { env.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        env.push(0)
+        let file = if start.errors is .File { path } { path.clone() } else { "/dev/null" }
+        let _ = Spawn.open(mut a, 0, c"/dev/null", 0, 0)
+        let _ = Spawn.open(mut a, 1, std.ffi.CStr.from_str(file) ?? c"/dev/null", 0x209, 384)
+        let _ = Spawn.dup(mut a, 1, 2)
+        let _ = Spawn.chdir(mut a, std.ffi.CStr.from_str(start.cwd) ?? c"/")
+        let _ = Spawn.attrs_flags(mut b, SPAWN_FLAGS)
+        let _ = Spawn.attrs_mask(mut b, [0])
+        let _ = Spawn.attrs_default(mut b, [DEFAULT_SIGNALS | CHILD_ENDED])
+        code = Spawn.attrs_disclaim(mut b, 1)
+        if code == 0 { code = Spawn.spawn(mut pid, name, a, b, argv.view_of(), env.view_of()) }
+    }
+    let _ = Spawn.actions_free(mut a)
+    let _ = Spawn.attrs_free(mut b)
+    if code != 0 { fail SpawnError { program: start.program.clone(), code } }
+    pid.value
+}
+
+/// From here on macOS takes away each child that ends, so none is left as a zombie that still seems to run. For a
+/// program that waits for none of them.
+pub fn reap_unasked() needs { Spawn } { let _ = Spawn.on_signal(20, 1) }
+
+/// Whether that process still runs.
+pub fn is_running(pid: i32) -> bool needs { Spawn } { pid > 1 && Spawn.kill(pid, 0) == 0 }
+
+/// Signals the child's group. True: somebody was there.
+priv fn signal_group(pid: i32, number: i32) -> bool needs { Spawn } { pid > 1 && Spawn.kill(0 - pid, number) == 0 }
+
+// waitid's: P_PID, and WNOHANG, WEXITED, WSTOPPED, WNOWAIT.
+priv const ONE_CHILD: i32 = 1
+priv const LOOK: i32 = 0x1
+priv const EXITED: i32 = 0x4
+priv const STOPPED: i32 = 0x8
+priv const KEEP: i32 = 0x20
+
+priv fn has_ended(pid: i32) -> bool needs { Spawn } {
+    let info = Ended { words: [0; 13] }
+    // Its code is still there for `finish`.
+    Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, EXITED | LOOK | KEEP) < 0 || is_over(info)
+}
+
+/// The Mac tells of a child that is only stopped too, though not asked to: exited, killed and dumped are 1 to 3.
+priv fn is_over(info: Ended) -> bool {
+    let code = info.words[1] & 0xffff_ffff
+    code >= 1 && code <= 3
+}
+
+priv fn wait_ended(pid: i32) needs { Spawn } {
+    // A signal can cut the wait short; a child that is no longer ours can't be waited for.
+    let tries: u64 = 0
+    while tries < 100 {
+        let info = Ended { words: [0; 13] }
+        if Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, EXITED | KEEP) < 0 {
+            tries += 1
+            continue
+        }
+        if is_over(info) { return }
+        // Taken, or the next wait tells of the same stop at once.
+        let _ = Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, STOPPED | LOOK)
+    }
+}
+
+priv fn wait_for(move child: Child) -> i32 needs { Spawn, std.sys.Net } {
+    let Child { pid, io, errors } = move child
+    let status = Pid { value: 0 }
+    // A signal can cut the wait short; a child that is no longer ours can't be waited for.
+    let tries: u64 = 0
+    while Spawn.wait(pid, mut status, 0) < 0 && tries < 100 { tries += 1 }
+    try std.sys.Net.close(move io)
+    if move errors is .Some(errors) { try std.sys.Net.close(move errors) }
+    if status.value & 127 == 0 { (status.value >> 8) & 255 } else { 128 + (status.value & 127) }
+}
+
+/// Child processes, as a service that tests can stand in for.
+pub shareable service Processes {
+    fn start(start: Start) -> Child from {} fails { SpawnError, std.sys.IoError };
+    /// Sends a signal to the child and everything it started. True: somebody was there; signal 0 only
+    /// asks.
+    fn signal(pid: i32, number: i32) -> bool;
+    /// Whether the child itself has ended, without waiting. Its output may still be open: what it
+    /// started can hold on to it.
+    fn ended(child: Child) -> bool;
+    /// Waits until the child itself has ended. It keeps its pid, so nobody else gets it before `reap`.
+    fn wait(child: Child);
+    /// Waits until the child ends by itself, and answers its exit code, 128 + n for signal n. What it
+    /// started and left goes on. For one that may hang, `signal` first or from another task.
+    fn finish(move child: Child) -> i32;
+    /// Ends the child and everything it started at once, and answers the same.
+    fn reap(move child: Child) -> i32;
+}
+
+pub layer Processes.Mac: Processes needs { Spawn, std.sys.Net } {
+    fn start(start: Start) -> Child fails { SpawnError, std.sys.IoError } { Child.start(start)? }
+    fn signal(pid: i32, number: i32) -> bool { signal_group(pid, number) }
+    fn ended(child: Child) -> bool { has_ended(child.pid) }
+    fn wait(child: Child) { wait_ended(child.pid) }
+    fn finish(move child: Child) -> i32 { wait_for(move child) }
+    fn reap(move child: Child) -> i32 {
+        let _ = signal_group(child.pid, 9)
+        wait_for(move child)
+    }
+}
+
+/// What a `main` provides to start child processes.
+pub bundle Children = { Spawn, Processes.Mac }

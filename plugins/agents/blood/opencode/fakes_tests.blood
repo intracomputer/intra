@@ -1,0 +1,200 @@
+/// A Mac where `opencode` is the stand-in the hub's tests use (`plugins/agents/test/opencode.py`),
+/// and a core that keeps what it is told.
+namespace opencode
+
+/// Where the stand-in is: the copy of the workspace these run in keeps where it came from.
+fn fake_folder() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { "${std.sys.Fs.read_text(".from")?.trim()}/test" }
+
+/// Breaks what the stand-in alone never does. `drop`: every stream closes in the middle of a turn, which
+/// ends while no one listens. `die`: the server is gone in the middle of a turn.
+const BREAKS: str = r#"
+import sys, os, time
+from urllib.parse import parse_qs, urlsplit
+at = sys.argv.pop(1)
+sys.path.insert(0, at)
+told = {"__name__": "fake", "__file__": os.path.join(at, "opencode.py")}
+exec(open(told["__file__"]).read().rsplit("main()", 1)[0], told)
+play, reply_to = told["play"], told["Handler"].handle_one
+def agent(session, kid, at):
+    with told["Turn"](kid) as turn:
+        form = {"id": "form_" + kid, "sessionID": kid, "fields": [{"key": "colour", "type": "string", "title": "Colour", "options": [{"label": "Red", "value": "red"}]}]}
+        told["FORMS"][kid] = form
+        told["broadcast"]({"type": "form.created", "data": {"form": form}})
+        told["wait_for"]("form", kid)
+        stopped = kid in told["STOPPED"]
+        if not stopped:
+            turn.say("Found it.")
+    said = "" if stopped else "<subagent id=\"%s\">\nFound it.\n</subagent>" % kid
+    inbox, about = "msg_report_" + kid, {"source": "subagent", "childID": kid, "state": "cancelled" if stopped else "completed"}
+    told["emit"]("session.inbox.enqueued", session, inboxID=inbox, item={"type": "synthetic", "payload": {"text": said, "metadata": about}})
+    with told["Turn"](session) as turn:
+        told["emit"]("session.inbox.delivered", session, inboxID=inbox)
+        turn.say("The agent is done.")
+PRINTED = {"bytes": b"", "cut": 0}
+def prints(until):
+    """Waits until the output was asked for from there."""
+    while PRINTED["cut"] < until:
+        time.sleep(0.01)
+def breaks(session, text):
+    if text == "print slowly":
+        with told["Turn"](session) as turn:
+            at = turn.call("shell", {"command": "make"})
+            PRINTED["bytes"] = "one \u00e9\n".encode()
+            for _ in range(2):
+                told["emit"]("session.tool.progress", session, metadata={"shellID": "sh_slow"}, **at)
+            prints(7)
+            PRINTED["bytes"] += b"two\n"
+            prints(11)
+            turn.done(at, "one \u00e9\ntwo\n", status="completed", truncated=False, exit=0)
+        return
+    if text == "send an agent":
+        with told["Turn"](session) as turn:
+            kid = "ses_kid_%d" % time.time_ns()
+            at = turn.call("subagent", {"description": "Look around", "prompt": "Find it.", "background": True})
+            told["emit"]("session.created", kid, parentID=session, title="Look around", agent="explore", model=told["MODEL"], permissions=[])
+            told["emit"]("session.tool.progress", session, metadata={"sessionID": kid}, **at)
+            turn.done(at, "Started.", status="running", sessionID=kid)
+            told["threading"].Thread(target=agent, args=(session, kid, at), daemon=True).start()
+            turn.say("It looks around.")
+        return
+    if "drop" not in text and "die" not in text:
+        return play(session, text)
+    with told["Turn"](session) as turn:
+        turn.say("Before.")
+        if "die" in text:
+            os._exit(9)
+        with told["LOCK"]:
+            for stream in told["SUBSCRIBERS"]:
+                stream._sock.shutdown(2)
+            told["SUBSCRIBERS"].clear()
+def handle_one(self, method):
+    if self.path.startswith("/api/shell/sh_slow/output?"):
+        asked = parse_qs(urlsplit(self.path).query)
+        start, limit = int(asked["cursor"][0]), int(asked["limit"][0])
+        assert asked["location[directory]"][0], self.path
+        part = PRINTED["bytes"][start:start + limit]
+        self.reply({"output": part.decode(), "cursor": start + len(part), "size": len(PRINTED["bytes"]), "truncated": False})
+        PRINTED["cut"] = start + len(part)
+        return
+    if self.path.split("?")[0].endswith("/message"):
+        return self.reply([{"type": "idle", "outcome": "succeeded"}])
+    if self.path.startswith("/api/skill"):
+        reply = self.reply
+        self.reply = lambda data, *more: reply(data + [{"id": "unwanted"}], *more)
+    return reply_to(self, method)
+told["play"], told["Handler"].handle_one = breaks, handle_one
+told["main"]()
+"#
+
+layer Place.Fake(folder: str): Place {
+    fn binary() -> Option<str> { .Some(std.path.join(folder, "opencode")) }
+    fn scratch() -> str { folder.clone() }
+}
+
+layer Place.Bare(folder: str): Place {
+    fn binary() -> Option<str> { .None }
+    fn scratch() -> str { folder.clone() }
+}
+
+/// Puts the stand-in in a folder; `settings` are its own variables, as `NAME=value`. What it is asked goes to `asked.log` there.
+fn put_fake(folder: str, settings: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let at = fake_folder()?
+    std.sys.write_text("$folder/breaks.py", BREAKS)?
+    let exports = std.text.join(settings.map({ one => "export $one\n" }), "")
+    put_program(folder, "export OPENCODE_FAKE_LOG='$folder/asked.log'\n${exports}exec /usr/bin/python3 -I '$folder/breaks.py' '$at' \"$$@\"\n")?
+}
+
+/// Puts any other program in its place.
+fn put_program(folder: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$folder/opencode", "#!/bin/sh\n$script")?
+    let runs = std.sys.command("/bin/chmod")
+    runs.args = ["755", "$folder/opencode"]
+    let _ = std.sys.run_bytes(runs, 1_000)?
+}
+
+/// What the server was asked, one JSON object a line.
+fn asked_of(folder: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let all: Vec<std.json.Value> = []
+    let kept = std.sys.Fs.read_text("$folder/asked.log") catch { _ => return all }
+    for line in kept.lines() { if (try std.json.Value.parse(line)).ok() is .Some(one) { all.push(one) } }
+    all
+}
+
+fn started_servers(folder: str) -> Vec<i32> needs { std.sys.Fs } {
+    let all: Vec<i32> = []
+    for one in asked_of(folder) { if int_at(one, "started") is .Some(pid) { all.push(pid.to_i32()) } }
+    all
+}
+
+/// The bodies sent to a route, in order.
+fn bodies_of(folder: str, method: str, ends: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for one in asked_of(folder) {
+        if text(one, "method") == method && text(one, "path").ends_with(ends) && find(one, "body") is .Some(body) { all.push(body.encode()) }
+    }
+    all
+}
+
+/// What the core was told, in order.
+shareable service Heard {
+    fn all() -> Vec<contracts.AdapterEvent>;
+    fn ended() -> bool;
+    /// The runs it was asked for, by what each is about.
+    fn wakes() -> Vec<str>;
+}
+
+struct HeardAll { events: Vec<contracts.AdapterEvent>, ended: bool, wakes: Vec<str> }
+
+fn drop_heard(move all: std.sync.Shared<std.sync.Mutex<HeardAll>>) { std.sync.Shared.release_mutex(move all) }
+
+layer Core: contracts.AdapterEvents, Heard {
+    let kept: std.sync.Shared<std.sync.Mutex<HeardAll>> = std.sync.Shared.new_mutex(HeardAll { events: [], ended: false, wakes: [] })
+    defer drop_heard(move kept)
+    fn tell(provider_session_id: str, move said: contracts.SessionSaid) {
+        kept.with_mutex { mut all => match said { .Event(event) => all.events.push(event.clone()), .Ended => all.ended = true, .Wake { reports, .. } => all.wakes.push(contracts.work_notice(reports).summary.clone()), .WakeOver { .. } | .Failed { .. } => {} } }
+    }
+    fn next() -> Option<contracts.SessionEvent> { .None }
+    fn ready() -> Option<contracts.SessionEvent> { .None }
+    fn all() -> Vec<contracts.AdapterEvent> { kept.with_mutex { mut all => all.events.clone() } }
+    fn wakes() -> Vec<str> { kept.with_mutex { mut all => all.wakes.clone() } }
+    fn ended() -> bool { kept.with_mutex { mut all => all.ended } }
+    fn close() {}
+}
+
+layer NoFiles: contracts.Attachments {
+    fn keep(thread_id: str, name: str, mime: str, bytes: Vec<u8>) -> contracts.Attachment fails { contracts.StoreError } { fail contracts.StoreError.Failed { operation: "keep", cause: "" } }
+    fn path(attachment: contracts.Attachment) -> Option<str> { .None }
+    fn remove(ids: Vec<str>, skip_referenced: bool) fails { contracts.StoreError } {}
+    fn purge_deleted_threads() fails { contracts.StoreError } {}
+}
+
+/// Two servers: Intra's own, which starts, and one whose command is not on this Mac.
+layer Tools: contracts.AgentTools {
+    let told: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer drop_told(move told)
+    fn server(thread_id: str) -> Option<contracts.ToolServer> { .Some(contracts.ToolServer { name: "intra", command: "/usr/bin/true", args: ["mcp"], env: Map.new() }) }
+    fn connected(thread_id: str) -> Vec<contracts.ConnectedServer> {
+        [contracts.ConnectedServer { name: "broken", transport: .Local { command: "no-such-command-here", args: [], env: [contracts.ServerSecret { name: "KEY", value: "hidden" }] } }]
+    }
+    fn skills_off(thread_id: str) -> Vec<str> { ["unwanted"] }
+    fn started(thread_id: str, name: str, how: contracts.ServerStart) { told.with_mutex { mut all => all.push(name.clone()) } }
+}
+
+fn drop_told(move told: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move told) }
+
+layer NoNews: contracts.ProviderNews {
+    fn changed() {}
+    fn revision() -> u64 { 0 }
+    fn wait(revision: u64, timeout_ms: u64) -> bool { false }
+    fn close() {}
+}
+
+/// The slice as it runs in the program, but for `Place`.
+bundle Slices = { OpencodeDriver, OpencodeCli, Sessions.Live, Server.One, SignIn.One, Wire.Http, Work.Line, Slice.All, Core, NoFiles, Tools, NoNews }
+
+/// Whether the process is still there.
+fn lives(pid: i32) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("/bin/ps")
+    command.args = ["-p", "$pid", "-o", "pid="]
+    try { std.sys.run_bytes(command, 1_000)?.stdout.len() > 0 } catch { _ => false }
+}

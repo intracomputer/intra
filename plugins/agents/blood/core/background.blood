@@ -1,0 +1,52 @@
+/// Work a provider left running after its turn: when it ends, the provider goes on by itself, and the
+/// chat gets a turn for it. T3's `ProviderContinuationService`.
+namespace core
+
+/// Gives the provider's own turn a run. Its prompt is never sent: the driver shows what it kept.
+fn wake_by_provider(session_id: str, thread_id: str, provider_thread_id: str, reports: Vec<contracts.BackgroundWorkReport>, detail: Option<str>) needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let message_id = contracts.new_id("message", ["thread", thread_id.clone()])?
+    let refusal: Option<contracts.CommandError> = try {
+        let _ = dispatch_alone(.MessageDispatch(contracts.MessageDispatchCommand {
+            notification: .Some(contracts.work_notice(reports)), guest_message_id: .None, created_by: .Agent, creation_source: .Provider, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None,
+            idle_compaction: .None, fresh_context: .None, output_schema: .None, command_id: "provider-continuation:$message_id", thread_id: thread_id.clone(), message_id: message_id.clone(),
+            text: detail.clone() ?? "Background task completed.", context: .None, attachments: [], title_seed: .None, model_selection: .None, source_plan_ref: .None, restart_continuation_of_run_id: .None,
+            usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None,
+            usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None, dispatch_mode: .QueueAfterActive,
+        }), .None)?
+        .None
+    } catch { failure => .Some(failure) }
+    let .Some(failure) = refusal else { return }
+    std.sys.Stdio.eprintln("agents: a provider's own turn in thread $thread_id has no run: ${words_of(failure)}")
+    let owner = contracts.Threads.records(thread_id, [.ProviderThreads], contracts.RecordFilter { provider_thread_ids: .Some([provider_thread_id.clone()]) })?.provider_threads
+    for t in owner { if t.id == provider_thread_id { forget_wake(session_id, t) } }
+}
+
+/// Takes back the run a provider's own turn waits for. One that began already goes on.
+fn end_waiting_wake(thread_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let seen = queued_records(thread_id)?
+    for run in queued_in_order(seen.runs) {
+        if !(message_of(seen, run) is .Some(m) && is_provider_wake(m)) { continue }
+        let command_id = contracts.new_id("command", ["thread", thread_id.clone()])?
+        try { let _ = dispatch(.QueuedRunCancel(contracts.QueuedRunCancelCommand { command_id, thread_id: thread_id.clone(), run_id: run.id.clone() }), .None)? } catch {
+            failure => std.sys.Stdio.eprintln("agents: a provider's own turn in thread $thread_id was not taken back: ${words_of(failure)}"),
+        }
+        return
+    }
+}
+
+fn is_provider_wake(m: contracts.ConversationMessage) -> bool { m.created_by is .Agent && m.creation_source is .Provider && m.notification is .Some(_) }
+
+/// Lets the driver go of what it kept for a run that ended before it began.
+fn drop_unstarted_wake(run: contracts.Run) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Stdio } fails { contracts.StoreError } {
+    if run.started_at is .Some(_) || !is_run_over(run.status) { return }
+    let seen = contracts.Threads.records(run.thread_id, [.Messages, .ProviderThreads], contracts.RecordFilter { message_ids: .Some([run.user_message_id.clone()]) })?
+    if !seen.messages.any({ m => m.id == run.user_message_id && is_provider_wake(m) }) { return }
+    for t in seen.provider_threads { if run.provider_thread_id is .Some(id) && id == t.id && t.provider_session_id is .Some(session_id) { forget_wake(session_id, t) } }
+}
+
+fn forget_wake(session_id: str, provider_thread: contracts.ProviderThread) needs { contracts.Adapters, LiveRuns, std.sys.Stdio } {
+    if LiveRuns.session(session_id) is .None { return }
+    try { let _ = contracts.Adapters.call(session_id, .DropWake { provider_thread: provider_thread.clone() })? } catch {
+        contracts.AdapterError { driver, fault, cause } => std.sys.Stdio.eprintln("agents: a wake was not dropped: ${contracts.AdapterError { driver, fault, cause }.message()}"),
+    }
+}

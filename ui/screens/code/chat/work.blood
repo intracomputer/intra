@@ -1,0 +1,187 @@
+/// One step of the work between two messages: how its line reads, and what it holds.
+namespace chat
+
+/// What a step shows under it when it is open.
+@derive(Eq, Hash)
+enum Body { Nothing, Output(Printed), Thought(str, bool), Answers(Vec<Answered>), Edits(Vec<EditOf>), Read(str, kit.CodeDoc), Found(Results) }
+
+/// What a tool printed. `of` is its row, and `grows` says that it still runs.
+@derive(Eq, Hash)
+struct Printed { words: str, of: str, grows: bool }
+
+/// `opens` is what a press sends: the group it stands for, the step itself, or the chat of the agent it started. A step in a
+/// tab of the browser that is still there goes to it, `tab`, and has `opens` on its caret.
+@derive(Hash)
+struct Work { key: str, step: kit.Step, opens: Opens, body: Body = .Nothing, stills: Vec<Still> = [], note: str = "", tab: str = "", named: Option<kit.Thing> = .None, agent: bool = false, undo: str = "" }
+
+@derive(Eq, Hash)
+pub enum Opens { Group(str), Row(str), Chat(str), Tab(str), Link(str) }
+
+/// A tab the chat's agent works in, as a step says it.
+@derive(Eq)
+struct Site { tab: str, title: str, icon: str, busy: bool }
+
+/// The group a line stands for while it is the one line of it.
+struct Fold { id: str, open: bool, many: bool }
+
+const VERBS: [str; 17] = [
+    "Running", "Ran", "Failed to edit", "Failed to write", "Failed", "Stopped editing", "Stopped writing", "Stopped", "Read"
+    "Searched the web for", "Searched", "Editing", "Edited", "Writing", "Wrote", "Called", "Reading"
+]
+
+/// "Ran ls" as its verb and what it was done to.
+fn line_of(words: str) -> (str, str) {
+    let clean = timeline.one_line(words)
+    if clean == "Thinking" || clean == "Thought" { return (clean, "") }
+    for i in 0..VERBS.len() - 1 {
+        let n = VERBS[i].len()
+        if clean.len() > n + 1 && clean.starts_with(VERBS[i]) && clean.byte(n) == ' ' { return (VERBS[i].clone(), clean[n + 1..clean.len()].clone()) }
+    }
+    ("", clean)
+}
+
+fn icon_of(m: timeline.Mark) -> kit.Icon {
+    match m {
+        .Eye => .Eye, .Pen => .Pen, .Terminal => .Terminal, .Globe => .Globe, .Search => .Search, .Chat => .ChatDots, .Puzzle => .Puzzle
+        .Brain => .Brain, .Note => .NotePencil, .Bolt => .Lightning, .Laptop => .Laptop, .Clock => .Clock
+        .Pull => .GitPullRequest, .Robot => .Robot, .Key => .Key, .Folder => .Folder, .Palette => .Palette, .Tasks => .ListChecks, .Book => .BookOpen
+        .Bookmark => .Bookmark, .Download => .Download, .Picture => .Image, .Pointer => .Cursor, .Keyboard => .Keyboard, .Tabs => .AppWindow, .Intra => .Bloom
+    }
+}
+
+/// A row that has not ended is at work only while its chat is, and a thought only until something came after it.
+fn is_of(r: hub.Row, working: bool) -> kit.StepIs {
+    if r.kind == .Reasoning && !working { return .Done }
+    if r.streaming || r.status == .Running || r.status == .Pending || r.status == .Idle || r.status == .Waiting { return if working { .Live } else { .Stopped } }
+    match r.status { .Failed => .Failed, .Interrupted | .Cancelled => .Stopped, _ => .Done }
+}
+
+fn took(r: hub.Row) -> str {
+    let (from, to) = (code.at_ms(r.created_at), code.at_ms(r.updated_at))
+    if from is .Some(a) && to is .Some(b) && b >= a { span(b - a) } else { "" }
+}
+
+/// "0.4s", "12s", "2m 5s", "1h".
+fn span(ms: i64) -> str {
+    if ms < 10_000 {
+        let tenths = (ms + 50) / 100
+        return if tenths % 10 == 0 { "${tenths / 10}s" } else { "${tenths / 10}.${tenths % 10}s" }
+    }
+    let s = (ms + 500) / 1000
+    if s < 60 { return "${s}s" }
+    let out: Vec<str> = []
+    if s >= 3600 { out.push("${s / 3600}h") }
+    if s % 3600 >= 60 { out.push("${s % 3600 / 60}m") }
+    if s % 60 > 0 { out.push("${s % 60}s") }
+    std.text.join(out, " ")
+}
+
+/// The tab a step was in, while it is open. One that goes on has not said it yet: it is where the agent is now.
+fn Chat.site_of(c: Chat, r: hub.Row, is: kit.StepIs) -> Option<Site> {
+    let .Some(t) = r.tool else { return .None }
+    if t.kind != .Browser && t.kind != .App { return .None }
+    for s in c.sites {
+        if code.is_window(s.tab) != (t.kind == .App) { continue }
+        let here = if t.app is .Some(app) { s.icon == app } else if t.tab is .Some(id) { s.tab == id } else { is == .Live && s.busy }
+        if here { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// A row as one step. `label` is what the timeline calls it; `fold`, the group it is the only line of.
+fn Chat.work(c: Chat, r: hub.Row, key: str, label: str, working: bool, fold: Option<Fold>, cwd: str) -> Work {
+    if r.kind == .Notice && r.status == .Failed {
+        let said = r.text.trim()
+        let title = if r.title is .Some(t) { t.trim() } else { "" }
+        let name = if title.is_empty() { "Provider error" } else { title }
+        return Work { key: key.clone(), step: kit.Step { is: .Failed, icon: .WarningCircle, label: name.clone(), listed: true }, opens: .Row(r.id.clone()), note: if said == name { "" } else { said } }
+    }
+    if r.request is .Some(q) && q.kind == .Question && q.answers is .Some(given) { return answered_work(r, q, given, key, label, c.rows_open.contains(r.id)) }
+    let (verb, what) = line_of(label)
+    if r.tool is .Some(t) && t.server is .Some(_) { verb = ""; what = timeline.one_line(label) }
+    let is = is_of(r, working)
+    let came = segs_of(r.text, cwd, "${r.id}-out")
+    let stills = stills_in(came)
+    if r.tool is .Some(t) && t.picture is .Some(path) { stills.push(Still { id: "${r.id}-page", name: "The page", src: path.clone() }) }
+    let words = if stills.is_empty() { uncoloured(r.text) } else { std.text.join([w.clone() for s in came if s is .Words(w)], "\n").trim() }
+    // A picture it only read is in its own step, and shows when that is opened.
+    if stills.is_empty() && is != .Live && timeline.read_picture(r) is .Some(_) && step_still(r, stills, cwd) is .Some(p) { stills.push(p.clone()) }
+    let body: Body = if r.text.is_empty() && stills.is_empty() { .Nothing } else if r.kind == .Reasoning { .Thought(words, is == .Live) } else { .Output(Printed { words, of: r.id.clone(), grows: is == .Live }) }
+    let step = kit.Step { is, icon: icon_of(timeline.mark_of(r)), label: verb, subject: what, time: if is == .Live || r.streaming || r.status == .Running { "" } else { took(r) } }
+    let open = c.rows_open.contains(r.id)
+    let own = if r.tool is .Some(t) { has_own(t) } else { false }
+    if own { stills = [] }
+    if r.tool is .Some(t) && t.app is .Some(app) { step.picture = app.clone() }
+    if step_still(r, stills, cwd) is .Some(p) { step.thumb = p.src; step.thumb_name = p.name }
+    let tab = ""
+    if c.site_of(r, is) is .Some(s) {
+        tab = s.tab
+        step.picture = s.icon
+        step.place = s.title
+    }
+    // The line of a folded group is not its newest step: no picture of that one stands on it.
+    if fold is .Some(f) && f.many { step.thumb = ""; step.thumb_name = "" }
+    if fold is .Some(f) && (f.many || f.open || (!own && body == .Nothing)) {
+        step.open = .Some(f.open)
+        return Work { key: key.clone(), step, opens: .Group(f.id.clone()), tab }
+    }
+    if !own && body == .Nothing { return Work { key: key.clone(), step, opens: .Row(r.id.clone()), tab } }
+    // A long read or patch is read only when it shows.
+    if own && open && r.tool is .Some(t) { body = holds(r.id, t, c.rows_open, cwd) ?? .Nothing }
+    step.open = .Some(open)
+    // Open, its words are under it.
+    if open && r.kind == .Reasoning { step.label = if is == .Live { "Thinking" } else { "Thought" }; step.subject = "" }
+    Work { key: key.clone(), step, opens: .Row(r.id.clone()), body: if open { body } else { .Nothing }, stills: if open { stills } else { [] }, tab }
+}
+
+const OUTPUT_MAX: f32 = 320.0
+
+fn draw_work(w: Work, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.col(mut v, cx, "${w.key}-work", .{}) { mut v =>
+        if w.named is .Some(n) { kit.named_line(mut v, cx, w.key, w.step, n, w.agent, if w.opens is .Link(href) { .Link(kit.Went { href: href.clone() }) } else { .Open(w.opens.clone()) }, if w.undo.is_empty() { .None } else { .Some(.UndoTheme(w.undo.clone())) }) }
+        else { kit.step(mut v, cx, w.key, w.step, .Open(w.opens.clone()), if w.tab.is_empty() { .None } else { .Some(.Open(.Tab(w.tab.clone()))) }) }
+        if w.note.len() > 0 { kit.row(mut v, cx, "${w.key}-note", .{ px: .Some(.S3), py: .Some(.S0_5) }) { mut v => kit.plain(mut v, cx, "${w.key}-note-text", w.note, .{ ink: .MutedForeground }) } }
+        match w.body {
+            .Nothing => ()
+            .Output(o) => if o.words.len() > 0 { printed(w.key, o, cx, mut v) }
+            .Thought(words, live) => thought(w.key, words, live, cx, mut v)
+            .Answers(all) => answers(w.key, all, cx, mut v)
+            .Edits(all) => edits(w.key, all, cx, mut v)
+            .Read(summary, doc) => kit.step_nest(mut v, cx, "${w.key}-nest") { mut v => kit.excerpt(mut v, cx, "${w.key}-read", doc, summary) }
+            .Found(r) => found(w.key, r, cx, mut v)
+        }
+        if w.stills.len() > 0 { kit.step_nest(mut v, cx, "${w.key}-stills") { mut v => rows_of_stills(w.key, w.stills, .{ w: 240.0, h: 160.0, whole: true }, .{ w: .Hug, fill: .SurfaceContainerLowest, radius: .Xl, clip: true }, cx, mut v) } }
+    }
+}
+
+/// A command's output while it runs and after, in one place: it is read at its end while it grows.
+fn printed(key: str, o: Printed, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.step_nest(mut v, cx, "$key-nest") { mut v =>
+        kit.scroll_end(mut v, cx, "$key-out", .{ py: .Some(.S1), max_h: .Pt(OUTPUT_MAX) }, o.of.hash(), o.grows) { mut v => kit.plain(mut v, cx, "$key-out-text", o.words, .{ type: .Code, ink: .MutedForeground }) }
+    }
+}
+
+/// The words without the terminal's colours, which this look has none of.
+fn uncoloured(words: str) -> str {
+    if !words.contains("\x1b[") { return words.clone() }
+    let parts = words.split("\x1b[")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = std.text.skip_bytes(parts[i], 0, |b| (b >= '0' && b <= '9') || b == ';' || b == ':')
+        if end < parts[i].len() && parts[i].byte(end) == 'm' { end += 1 }
+        out.push(parts[i][end..parts[i].len()])
+    }
+    out
+}
+
+fn thought(key: str, words: str, live: bool, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.step_nest(mut v, cx, "$key-nest") { mut v =>
+        kit.scroll(mut v, cx, "$key-out", .{ py: .Some(.S1), max_h: .Pt(OUTPUT_MAX) }) { mut v => kit.prose(mut v, cx, "$key-out-text", words, .{ type: .Body, ink: .MutedForeground, live }, Msg.Link) }
+    }
+}
+
+fn output(key: str, words: str, type: kit.Type, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.step_nest(mut v, cx, "$key-nest") { mut v =>
+        kit.scroll(mut v, cx, "$key-out", .{ py: .Some(.S1), max_h: .Pt(OUTPUT_MAX) }) { mut v => kit.plain(mut v, cx, "$key-out-text", words, .{ type, ink: .MutedForeground }) }
+    }
+}

@@ -1,0 +1,249 @@
+/// Sending what is scheduled: a message like any other, into the chat that made it or a new one. The
+/// outbox says when. T3's `ScheduledTaskService.ts`.
+namespace core
+
+priv const MISSED: str = "Missed a scheduled run because the app was not running at that time."
+priv const HELD: str = "A previous run is held in the chat's queue. Resume or remove it to run this again."
+priv const NO_CLOCK: str = "The time zone could not be read."
+priv const GROWS: str = "A schedule started this chat, so it can't have schedules start more new chats. Schedule into this chat instead."
+priv const RAISED: str = "The run would be allowed more than the chat that started this chat."
+
+/// What a schedule's work needs: that of a command, and the schedules.
+bundle Scheduling = { contracts.ScheduledTasks, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+
+pub layer Schedules: contracts.Schedules needs { Scheduling } {
+    fn schedule(task: contracts.TaskToSchedule) -> contracts.ScheduledTask fails { contracts.CommandError } {
+        try { keep_schedule(task)? } catch { contracts.StoreError.ThreadNotFound { thread_id } => fail refused("Thread $thread_id was not found."), contracts.StoreError.Failed { operation, cause } => fail store_failed(operation, cause), _ => ? }
+    }
+    fn run_now(task_id: str, by: str, limit: Option<contracts.DispatchLimit>) -> str fails { contracts.CommandError } {
+        try { run_by_hand(task_id, by, limit)? } catch { contracts.StoreError.ThreadNotFound { thread_id } => fail refused("Thread $thread_id was not found."), contracts.StoreError.Failed { operation, cause } => fail store_failed(operation, cause), _ => ? }
+    }
+    fn remove(task_id: str, limit: Option<contracts.DispatchLimit>) fails { contracts.CommandError } {
+        try { remove_schedule(task_id, limit)? } catch { contracts.StoreError.ThreadNotFound { thread_id } => fail refused("Thread $thread_id was not found."), contracts.StoreError.Failed { operation, cause } => fail store_failed(operation, cause), _ => ? }
+    }
+}
+
+fn store_failed(operation: str, cause: str) -> contracts.CommandError { .Failed { cause: "Could not $operation: $cause" } }
+
+fn no_schedule(task_id: str) -> contracts.CommandError { refused("Scheduled task $task_id was not found.") }
+
+/// The chat a schedule belongs to, while it can still be sent to and the person can see it.
+fn maker_of(thread_id: str) -> contracts.AppThread needs { contracts.Threads } fails { contracts.CommandError, contracts.StoreError } {
+    let .Some(thread) = contracts.Threads.thread(thread_id)? else { fail refused("Thread $thread_id was not found.") }
+    for one in and_above(thread)? {
+        if one.deleted_at is .Some(_) { fail refused("Thread ${one.id} is deleted.") }
+        if one.archived_at is .Some(_) { fail refused("That chat is archived. Take it out of the archive to run this.") }
+    }
+    thread.clone()
+}
+
+/// A chat and those above it: whose agent it is, up to the one the person sees.
+fn and_above(thread: contracts.AppThread) -> Vec<contracts.AppThread> needs { contracts.Threads } fails { contracts.StoreError } {
+    let chain = [thread.clone()]
+    loop {
+        let at = chain[chain.len() - 1].lineage.clone()
+        if !(at.relationship_to_parent is .Some(.Subagent)) { break }
+        let .Some(up) = at.parent_thread_id else { break }
+        if chain.any({ one => one.id == up }) { break }
+        let .Some(parent) = contracts.Threads.thread(up)? else { break }
+        chain.push(parent.clone())
+    }
+    chain
+}
+
+/// Whether a schedule started the chat: by itself, or through the chats that gave this one its work.
+fn is_started_by_schedule(thread_id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    let seen: Vec<str> = []
+    let at = thread_id.clone()
+    while !seen.contains(at) {
+        seen.push(at.clone())
+        let .Some(thread) = contracts.Threads.thread(at)? else { return false }
+        let first = first_said(at)?
+        if first is .Some(m) && m.scheduled_task_id is .Some(_) { return true }
+        // An agent starts a chat as its child, or as one of its own that it sent the first message.
+        if thread.lineage.relationship_to_parent is .Some(.Subagent) && thread.lineage.parent_thread_id is .Some(up) { at = up.clone() }
+        else if first is .Some(m) && m.sender_thread_id is .Some(from) { at = from.clone() }
+        else { return false }
+    }
+    false
+}
+
+fn first_said(thread_id: str) -> Option<contracts.ConversationMessage> needs { contracts.Threads } fails { contracts.StoreError } {
+    let runs = contracts.Threads.records(thread_id, [.Runs], contracts.RecordFilter {})?.runs
+    let .Some(first) = runs.find({ r => runs.all({ other => r.ordinal <= other.ordinal }) }) else { return .None }
+    contracts.Threads.records(thread_id, [.Messages], contracts.RecordFilter { message_ids: .Some([first.user_message_id.clone()]) })?.messages.find({ m => m.id == first.user_message_id })
+}
+
+fn lower(a: contracts.DispatchLimit, b: contracts.DispatchLimit) -> contracts.DispatchLimit {
+    contracts.DispatchLimit {
+        runtime_mode: if mode_rank(a.runtime_mode) <= mode_rank(b.runtime_mode) { a.runtime_mode } else { b.runtime_mode },
+        interaction_mode: if interaction_rank(a.interaction_mode) <= interaction_rank(b.interaction_mode) { a.interaction_mode } else { b.interaction_mode },
+    }
+}
+
+fn modes_of(thread: contracts.AppThread) -> contracts.DispatchLimit {
+    let own = least_modes(thread)
+    contracts.DispatchLimit { runtime_mode: own.runtime_mode, interaction_mode: own.interaction_mode }
+}
+
+/// The least of what the chats above a child may do now. None: it is nobody's child.
+fn limit_above(thread: contracts.AppThread) -> Option<contracts.DispatchLimit> needs { contracts.Threads } fails { contracts.StoreError } {
+    let least: Option<contracts.DispatchLimit> = .None
+    for one in and_above(thread)? {
+        if one.id == thread.id { continue }
+        least = .Some(capped(modes_of(one), least))
+    }
+    least
+}
+
+fn capped(own: contracts.DispatchLimit, limit: Option<contracts.DispatchLimit>) -> contracts.DispatchLimit { if limit is .Some(most) { lower(own, most) } else { own } }
+
+/// What a run may do: in a new chat, never more than the chat had when it scheduled it, nor than it or
+/// a chat above it has now. In the chat itself, what that chat may.
+fn run_modes(task: contracts.ScheduledTask, maker: contracts.AppThread) -> contracts.DispatchLimit needs { contracts.Threads } fails { contracts.StoreError } {
+    if !task.in_new_chat { return modes_of(maker) }
+    capped(lower(modes_of(maker), task.limit), limit_above(maker)?)
+}
+
+fn keep_schedule(t: contracts.TaskToSchedule) -> contracts.ScheduledTask needs { Scheduling } fails { contracts.CommandError, contracts.StoreError } {
+    let id = contracts.scheduled_task_id(t.thread_id, t.request_id)
+    if contracts.ScheduledTasks.task(id)? is .Some(there) { return there.clone() }
+    let maker = maker_of(t.thread_id)?
+    if t.in_new_chat && is_started_by_schedule(maker.id)? { fail refused(GROWS) }
+    if t.prompt.trim().is_empty() { fail refused("prompt is required") }
+    if contracts.utf16_len(t.prompt) > MAX_PROMPT { fail refused("The prompt is longer than 120,000 characters. Shorten it and try again.") }
+    let schedule = kept_schedule(t.schedule)?
+    let now = std.sys.Clock.wall()
+    let next = try { next_time(schedule, now, .None)? } catch { std.sys.IoError { .. } => fail contracts.CommandError.Failed { cause: NO_CLOCK } }
+    let .Some(at) = next else { fail refused("The run time has passed. Pick a time in the future.") }
+    contracts.ScheduledTasks.keep(contracts.ScheduledTask {
+        id, title: task_title(.Some(t.title.clone()), t.prompt), prompt: t.prompt.clone(), schedule, project_id: maker.project_id.clone(), thread_id: maker.id.clone(), in_new_chat: t.in_new_chat,
+        limit: capped(modes_of(maker), limit_above(maker)?), model_selection: maker.model_selection.clone(), created_at: contracts.stored_time(now), next_run_at: .Some(contracts.stored_time(at)),
+    })?
+}
+
+/// The schedule, once it is sure its runs do no more than whoever asks.
+fn schedule_within(task_id: str, limit: Option<contracts.DispatchLimit>) -> contracts.ScheduledTask needs { contracts.ScheduledTasks, contracts.Threads } fails { contracts.CommandError, contracts.StoreError } {
+    let .Some(task) = contracts.ScheduledTasks.task(task_id)? else { fail no_schedule(task_id) }
+    if limit is .Some(most) {
+        // With no chat to compare with, nothing says it is within.
+        let .Some(maker) = contracts.Threads.thread(task.thread_id)? else { fail contracts.CommandError.AboveLimit }
+        let modes = run_modes(task, maker)?
+        if is_above(most, modes.runtime_mode, modes.interaction_mode) { fail contracts.CommandError.AboveLimit }
+    }
+    task.clone()
+}
+
+fn remove_schedule(task_id: str, limit: Option<contracts.DispatchLimit>) needs { contracts.ScheduledTasks, contracts.Threads } fails { contracts.CommandError, contracts.StoreError } {
+    let _ = schedule_within(task_id, limit)?
+    if !contracts.ScheduledTasks.remove(task_id)? { fail no_schedule(task_id) }
+}
+
+fn run_by_hand(task_id: str, by: str, limit: Option<contracts.DispatchLimit>) -> str needs { Scheduling } fails { contracts.CommandError, contracts.StoreError } {
+    let task = schedule_within(task_id, limit)?
+    if task.in_new_chat && !by.is_empty() && is_started_by_schedule(by)? { fail refused(GROWS) }
+    let run = contracts.ScheduledRun { task_id: task.id.clone(), due_at: .None, next_run_at: .None, error: .None }
+    let chat = try { send_scheduled(task, "by-hand:${contracts.now()}", limit)? } catch {
+        contracts.StoreError.ThreadNotFound { .. } => fail no_schedule(task_id),
+        contracts.StoreError.Failed { operation, cause } => fail store_failed(operation, cause),
+        failure => {
+            run.error = .Some(not_sent(failure))
+            contracts.ScheduledTasks.ran(run)?
+            fail failure
+        },
+    }
+    run.thread_id = .Some(chat.clone())
+    contracts.ScheduledTasks.ran(run)?
+    chat
+}
+
+/// Why a run was not sent, as its schedule shows it.
+fn not_sent(failure: contracts.CommandError) -> str {
+    match failure { .Refused { reason } => reason.clone(), .AboveLimit => RAISED, .Failed { cause } => cause.clone() }
+}
+
+/// Sends the prompt and answers the chat it went to. `at` names the run: the same one twice sends once.
+fn send_scheduled(task: contracts.ScheduledTask, at: str, limit: Option<contracts.DispatchLimit>) -> str needs { Scheduling } fails { contracts.CommandError, contracts.StoreError } {
+    let maker = maker_of(task.thread_id)?
+    let command_id = contracts.scheduled_run_command_id(task.id, at)
+    let message_id = contracts.scheduled_run_message_id(task.id, at)
+    if task.in_new_chat {
+        let chat = contracts.scheduled_run_thread_id(task.id, at)
+        let modes = run_modes(task, maker)?
+        let _ = dispatch(.ThreadCreate(contracts.ThreadCreateCommand {
+            created_by: .Agent, creation_source: .Mcp, command_id, thread_id: chat.clone(), project_id: maker.project_id.clone(), title: task.title.clone(), title_renamed: .Some(true),
+            model_selection: maker.model_selection.clone(), runtime_mode: modes.runtime_mode, interaction_mode: modes.interaction_mode, branch: maker.branch.clone(), worktree_path: maker.worktree_path.clone(),
+            tool_overrides: maker.tool_overrides.clone(), group: .None, link_origin: .None, delegated_from: .None, workflow_run: .None, imported_native_thread: .None,
+            initial_message: .Some(contracts.ThreadCreateInitialMessage {
+                message_id, text: task.prompt.clone(), attachments: [], context: .None, title_seed: .None, scheduled_task_id: .Some(task.id.clone()), sender_thread_id: .None,
+                linked_sender: .None, output_schema: .None, workspace_strategy: .None,
+            }),
+        }), .Some(modes))?
+        return chat
+    }
+    // A child the person gave more than its parent has does not get to use that by itself.
+    let above = limit_above(maker)?
+    let most: Option<contracts.DispatchLimit> = if above is .Some(least) { .Some(capped(least, limit)) } else { limit }
+    let _ = dispatch(.MessageDispatch(contracts.MessageDispatchCommand {
+        notification: .None, guest_message_id: .None, created_by: .Agent, creation_source: .Mcp, scheduled_task_id: .Some(task.id.clone()), sender_thread_id: .None, linked_sender: .None,
+        idle_compaction: .None, fresh_context: .None, output_schema: .None, command_id, thread_id: maker.id.clone(), message_id, text: task.prompt.clone(), context: .None, attachments: [],
+        title_seed: .None, model_selection: .None, source_plan_ref: .None, restart_continuation_of_run_id: .None, usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None,
+        steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None, usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None,
+        dispatch_mode: .QueueAfterActive,
+    }), most)?
+    maker.id.clone()
+}
+
+enum Waiting { Nothing, Queued, Held }
+
+/// Whether the last run still waits in the chat, or the chat it started still works or waits for the
+/// person: they would otherwise gather one after another.
+fn last_waits(task: contracts.ScheduledTask) -> Waiting needs { contracts.Threads } fails { contracts.StoreError } {
+    if task.schedule is .Once { .. } { return .Nothing }
+    if task.in_new_chat { return if task.last_run_thread_id is .Some(id) && is_busy(id)? { .Queued } else { .Nothing } }
+    let queued = contracts.Threads.records(task.thread_id, [.Runs], contracts.RecordFilter { run_statuses: .Some([.Queued]) })?.runs.clone()
+    if queued.is_empty() { return .Nothing }
+    let messages = contracts.Threads.records(task.thread_id, [.Messages], contracts.RecordFilter { message_ids: .Some([r.user_message_id.clone() for r in queued]) })?.messages.clone()
+    let waits: Waiting = .Nothing
+    for run in queued {
+        if !messages.any({ m => m.id == run.user_message_id && m.scheduled_task_id is .Some(id) && id == task.id }) { continue }
+        if run.queue_held ?? false { return .Held }
+        waits = .Queued
+    }
+    waits
+}
+
+/// Whether a chat has work: a turn that runs, waits for an answer or for its place, or an agent of its own.
+fn is_busy(thread_id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    let .Some(thread) = contracts.Threads.thread(thread_id)? else { return false }
+    if thread.deleted_at is .Some(_) || thread.archived_at is .Some(_) { return false }
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Subagents], contracts.RecordFilter { omit_settled_subagents: true })?
+    seen.runs.any({ r => is_active(r.status) || r.status is .Queued }) || seen.subagents.any({ t => t.status is .Pending | .Running | .Waiting })
+}
+
+/// `scheduled-task.run`: the time has come. Whatever goes wrong with one run is noted on the schedule,
+/// which goes on to its next time.
+fn run_due(task_id: str, due_at: str) needs { Scheduling } fails { contracts.CommandError, contracts.StoreError } {
+    let .Some(task) = contracts.ScheduledTasks.task(task_id)? else { return }
+    if task.next_run_at != Option<str>.Some(due_at.clone()) { return }
+    let now = std.sys.Clock.wall()
+    let due = std.time.parse_rfc3339(due_at) catch { _ => fail contracts.CommandError.Failed { cause: "A stored time could not be read." } }
+    let (slot, next) = try { (time_to_send(task.schedule, due, now)?, next_time(task.schedule, now, .Some(due))?) } catch { std.sys.IoError { .. } => fail contracts.CommandError.Failed { cause: NO_CLOCK } }
+    let run = contracts.ScheduledRun { task_id: task.id.clone(), due_at: .Some(due_at.clone()), next_run_at: next.map({ move at => contracts.stored_time(at) }), error: .None }
+    let .Some(at) = slot else {
+        run.error = .Some(MISSED)
+        return contracts.ScheduledTasks.skip(run)?
+    }
+    match last_waits(task)? {
+        .Queued => return contracts.ScheduledTasks.skip(run)?,
+        .Held => { run.error = .Some(HELD); return contracts.ScheduledTasks.skip(run)? },
+        .Nothing => {},
+    }
+    try { run.thread_id = .Some(send_scheduled(task, contracts.stored_time(at), .None)?) } catch {
+        contracts.CommandError.Refused { reason } => { run.error = .Some(not_sent(.Refused { reason })) },
+        contracts.CommandError.AboveLimit => { run.error = .Some(not_sent(.AboveLimit)) },
+        contracts.CommandError.Failed { cause } => { run.error = .Some(not_sent(.Failed { cause })) },
+        _ => ?,
+    }
+    contracts.ScheduledTasks.ran(run)?
+}

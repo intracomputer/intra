@@ -1,0 +1,170 @@
+/// The MCP servers and skills a chat's sessions get: Intra's own server, the servers the person
+/// connected in Settings, and the word a chat has when one of those does not work.
+namespace tools
+
+/// Intra's own server.
+const OWN: str = "intra"
+
+/// Renewing a sign-in asks its server; a chat does not wait longer than this for it.
+const HAND_OVER_MS: u64 = 30_000
+
+/// A server as `mcpservers.hand-over` answers it. Its `env` and `headers` hold secrets, so it is never
+/// told, logged or stored.
+@derive(std.Json)
+struct Handed {
+    name: str,
+    label: str = "",
+    /// Set for one that can't be used until the person signs in.
+    problem: Option<str>,
+    url: Option<str>,
+    headers: Option<Map<str, str>>,
+    command: Option<str>,
+    args: Option<Vec<str>>,
+    env: Option<Map<str, str>>,
+}
+
+@derive(std.Json)
+struct HandedOver { servers: Vec<Handed> = [] }
+
+/// What is known of the connected servers and the chats that use them. By our own thread ids and the
+/// names the hub made safe.
+struct Known {
+    /// What the person calls each server, by the name its tools carry.
+    labels: Map<str, str>,
+    /// The chats told of a server that did not work, until it starts there again.
+    told: Map<str, bool>,
+    /// The skills last known to be off, by chat.
+    skills: Map<str, Vec<str>>,
+}
+
+fn drop_known(move known: std.sync.Shared<std.sync.Mutex<Known>>) { std.sync.Shared.release_mutex(move known) }
+
+fn secrets(given: Option<Map<str, str>>) -> Vec<contracts.ServerSecret> {
+    let all: Vec<contracts.ServerSecret> = []
+    if given is .Some(values) { for name in values.keys_view() { all.push(contracts.ServerSecret { name: name.clone(), value: values.lookup(name) ?? "" }) } }
+    all
+}
+
+fn transport(server: Handed) -> contracts.ConnectedTransport {
+    if server.url is .Some(url) { if !url.is_empty() { return .Remote { url: url.clone(), headers: secrets(server.headers) } } }
+    let command = if server.command is .Some(given) { given.clone() } else { "" }
+    let args: Vec<str> = if server.args is .Some(given) { given.clone() } else { [] }
+    .Local { command, args, env: secrets(server.env) }
+}
+
+fn about(thread_id: str, name: str) -> str { contracts.join_id("server", [thread_id.clone(), name.clone()]) }
+
+/// What the person calls the server, when the chat is still to be told how it did.
+fn Known.to_tell(mut known: Known, thread_id: str, name: str, how: contracts.ServerStart) -> Option<str> {
+    // A server of the CLI's own settings is not the app's to speak of.
+    let .Some(label) = if name == OWN { Option<str>.Some("Intra's tools") } else { known.labels.lookup(name) } else { return .None }
+    let key = about(thread_id, name)
+    if how is .Started {
+        let _ = known.told.remove(key)
+        return .None
+    }
+    if known.told.contains(key) { return .None }
+    known.told.insert(key, true)
+    .Some(label.clone())
+}
+
+/// Says in a chat that a server it was to have does not work, when there is a name to say. A chat that
+/// can't be written to goes on without the word.
+fn say(thread_id: str, name: str, label: Option<str>, how: contracts.ServerStart) needs { contracts.Threads, contracts.Events, std.sys.Clock, std.sys.Random } {
+    if label is .Some(called) { let _: Option<()> = try write_notice(thread_id, name, called, how) }
+}
+
+fn write_notice(thread_id: str, name: str, label: str, how: contracts.ServerStart) needs { contracts.Threads, contracts.Events, std.sys.Clock, std.sys.Random } fails { contracts.StoreError, std.os.Errno } {
+    let runs = contracts.Threads.records(thread_id, [.Runs], contracts.RecordFilter {})?.runs.clone()
+    // The reply it goes with: the last that started, else the last there is.
+    let latest: Option<contracts.Run> = .None
+    for run in runs {
+        let better = if latest is .Some(so_far) { (run.started_at.is_some(), run.ordinal) >= (so_far.started_at.is_some(), so_far.ordinal) } else { true }
+        if better { latest = .Some(run.clone()) }
+    }
+    let .Some(run) = latest else { return }
+    let message = if how is .NeedsSignIn {
+        "$label needs you to sign in, so this chat goes on without it. Sign in from Settings, MCP."
+    } else if name == OWN {
+        "$label did not start here, so this chat's agent uses the `intra` command in its shell instead."
+    } else {
+        "$label did not start, so this chat goes on without it. Check it in Settings, MCP."
+    }
+    let id = "turn-item:${run.id}:mcp-server:$name"
+    let now = contracts.now()
+    let item = contracts.TurnItem {
+        base: contracts.TurnItemBase {
+            deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+            id: id.clone(), thread_id: thread_id.clone(), run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(),
+            provider_thread_id: run.provider_thread_id.clone(), provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+            ordinal: contracts.Threads.turn_item_ordinal(thread_id, id, .Some(run.id.clone()), .None)?,
+            status: .Completed, title: .None, started_at: .Some(now.clone()), completed_at: .Some(now.clone()), updated_at: now.clone(),
+        },
+        kind: .SystemNotice(contracts.SystemNoticeItem { message, level: .Some(.Warning), mcp_sign_in: .None }),
+    }
+    let base = contracts.DomainEventBase {
+        id: contracts.new_event_id()?, thread_id: thread_id.clone(), run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(), driver: .None,
+        provider_instance_id: .Some(run.provider_instance_id.clone()), raw_event_id: .None, cleanup: .None, occurred_at: now,
+    }
+    let _ = contracts.Events.write(contracts.Write { events: [contracts.DomainEvent { base, event: .TurnItemUpdated(item) }] })?
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The skills a chat's own switches turn off, sorted.
+fn switched_off(thread: contracts.AppThread) -> Vec<str> {
+    let off: Vec<str> = []
+    if thread.tool_overrides is .Some(overrides) {
+        if overrides.skills is .Some(skills) { for name in skills.keys_view() { if skills.lookup(name) == Option<bool>.Some(false) { off.push(name.clone()) } } }
+    }
+    off.sort()
+    off
+}
+
+layer Kept: contracts.AgentTools needs { contracts.Environment, contracts.Threads, contracts.Events, intra.Hub, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let known: std.sync.Shared<std.sync.Mutex<Known>> = std.sync.Shared.new_mutex(Known { labels: Map.new(), told: Map.new(), skills: Map.new() })
+    defer drop_known(move known)
+
+    /// The app's tools, the browser among them, as the MCP server `intra mcp`. The agent's CLI runs one
+    /// for each open chat; it takes a token of its own from the hub and gives it back when it ends.
+    fn server(thread_id: str) -> Option<contracts.ToolServer> {
+        let command = contracts.Environment.var("INTRA_CLI") ?? ""
+        // `INTRA_AGENT_MCP=off`: no chat is given the server, and the proof of the `intra` command alone is played (ops books.zsh).
+        if command.is_empty() || !is_file(command) || (contracts.Environment.var("INTRA_AGENT_MCP") ?? "") == "off" { return .None }
+        let env: Map<str, str> = Map.new()
+        env.insert("INTRA_ROOT", contracts.Environment.var("INTRA_ROOT") ?? "")
+        env.insert("INTRA_MCP_THREAD", thread_id.clone())
+        .Some(contracts.ToolServer { name: OWN, command, args: ["mcp"], env })
+    }
+
+    fn connected(thread_id: str) -> Vec<contracts.ConnectedServer> {
+        // Nothing of a refusal or an unreadable answer is told on: it may quote what was handed over.
+        let handed = try { std.json.decode<HandedOver>(intra.Hub.call_within("mcpservers.hand-over", "{}", HAND_OVER_MS)?)? } catch { _ => return [] }
+        let servers: Vec<contracts.ConnectedServer> = []
+        for one in handed.servers {
+            known.with_mutex { mut all => all.labels.insert(one.name.clone(), one.label.clone()) }
+            if one.problem.is_some() {
+                let label = known.with_mutex { mut all => all.to_tell(thread_id, one.name, .NeedsSignIn) }
+                say(thread_id, one.name, label, .NeedsSignIn)
+                continue
+            }
+            servers.push(contracts.ConnectedServer { name: one.name.clone(), transport: transport(one) })
+        }
+        servers.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+        servers
+    }
+
+    fn started(thread_id: str, name: str, how: contracts.ServerStart) {
+        let label = known.with_mutex { mut all => all.to_tell(thread_id, name, how) }
+        say(thread_id, name, label, how)
+    }
+
+    /// Intra has no switch for a skill in its settings or a project's, so the chat's own are all there
+    /// are.
+    fn skills_off(thread_id: str) -> Vec<str> {
+        let thread = try { contracts.Threads.thread(thread_id)? } catch { _ => return known.with_mutex { mut all => all.skills.lookup(thread_id) ?? [] } }
+        let off: Vec<str> = if thread is .Some(one) { switched_off(one) } else { [] }
+        known.with_mutex { mut all => all.skills.insert(thread_id.clone(), off.clone()) }
+        off
+    }
+}

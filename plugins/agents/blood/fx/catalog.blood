@@ -1,0 +1,203 @@
+/// What `fx` says of itself: its version, its backends that are signed in, and their models. No chat is opened for
+/// it, since fx keeps every one.
+namespace fx
+
+struct Seen {
+    program: Option<str> = .None,
+    version: Option<str> = .None,
+    /// None: it couldn't say.
+    signed_in: Option<bool> = .None,
+    /// The one it would use first.
+    models: Vec<contracts.Model> = [],
+    /// Why nothing can run.
+    message: Option<str> = .None,
+    /// When it was read, in ms. None: not yet.
+    read_ms: Option<i64> = .None,
+}
+
+struct Known { seen: Seen, wanted: bool = false, looking: bool = false }
+
+/// How long an answer stands, and one from a CLI on which nothing can run.
+const STANDS_MS: i64 = 300_000
+const NOTHING_STANDS_MS: i64 = 20_000
+const ANSWER_MS: i64 = 10_000
+
+pub shareable service Catalog {
+    fn seen() -> Seen;
+    /// Asks the slice's own task to look again, when it is time to.
+    fn want();
+    /// That task waits here. False: the program stops.
+    fn waiting() -> bool;
+    /// Looks, unless what is known still stands.
+    fn look();
+    fn stop();
+}
+
+pub layer Catalog.Kept: Catalog needs { acp.Connections, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let known: std.sync.Shared<std.sync.Mutex<Known>> = new_known()
+    defer drop_known(move known)
+
+    fn seen() -> Seen { known.with_mutex { mut now => now.seen.clone() } }
+
+    fn want() {
+        let at = wall_ms()
+        let ring = known.with_mutex { mut now =>
+            let due = !now.wanted && now.seen.is_due(at)
+            if due { now.wanted = true }
+            due
+        }
+        if ring { let _ = bell.send(true) }
+    }
+
+    fn waiting() -> bool { bell.recv() catch { _ => false } }
+
+    fn look() {
+        loop {
+            let at = wall_ms()
+            // Whoever wants the same waits for the one who looks.
+            let (mine, wait) = known.with_mutex { mut now =>
+                let mine = !now.looking && now.seen.is_due(at)
+                let wait = now.looking
+                if mine { now.looking = true }
+                now.wanted = false
+                (mine, wait)
+            }
+            if wait { std.sys.Clock.sleep(std.time.millis(25)); continue }
+            if !mine { return }
+            let seen = read_seen()
+            seen.read_ms = .Some(wall_ms())
+            known.with_mutex { mut now => { now.seen = seen.clone(); now.looking = false } }
+            contracts.ProviderNews.changed()
+            return
+        }
+    }
+
+    fn stop() { bell.close() }
+}
+
+fn new_known() -> std.sync.Shared<std.sync.Mutex<Known>> needs { contracts.Environment, std.sys.Fs } {
+    std.sync.Shared.new_mutex(Known { seen: Seen { program: find_fx() } })
+}
+
+fn drop_known(move known: std.sync.Shared<std.sync.Mutex<Known>>) { std.sync.Shared.release_mutex(move known) }
+
+fn drop_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn Seen.is_due(seen: Seen, now_ms: i64) -> bool {
+    let .Some(read) = seen.read_ms else { return true }
+    now_ms - read >= if seen.message is .Some(_) { NOTHING_STANDS_MS } else { STANDS_MS }
+}
+
+fn asked(program: str, args: Vec<str>, more: Vec<(str, str)>) -> Option<acp.Printed> needs { acp.Connections, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    acp.printed(started_with(program, args, "/", more), ANSWER_MS)
+}
+
+/// The same for an answer in JSON. Null: it gave none.
+fn told(program: str, args: Vec<str>, more: Vec<(str, str)>) -> std.json.Value needs { acp.Connections, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(said) = asked(program, args, more) else { return .Null }
+    if said.code != 0 { return .Null }
+    std.json.Value.parse(said.text.trim()) catch { _ => std.json.Value.Null }
+}
+
+struct Backend { id: str, name: str }
+
+/// Those it has built in.
+fn built_in() -> Vec<Backend> {
+    [Backend { id: "gateway", name: "Vercel AI Gateway" }, Backend { id: "google", name: "Google" }, Backend { id: "codex", name: "Codex subscription" }, Backend { id: "grok", name: "Grok subscription" }]
+}
+
+/// The backend in its status. It names a built-in one as a person reads it, and says nothing of the gateway.
+fn backend_of(status: std.json.Value) -> str {
+    let .Some(source) = acp.said_in(status, "model_source") else { return "gateway" }
+    match built_in().find({ one => one.name == source }) { .Some(one) => one.id, .None => source }
+}
+
+/// Those the person added, by the names alone: what stands beside a name may be a key.
+fn added() -> Vec<Backend> needs { contracts.Environment, std.sys.Fs } {
+    let own = contracts.unless_blank(contracts.Environment.var("FX_HOME"))
+    let folder = own ?? std.path.join(contracts.Environment.var("HOME") ?? "/", ".fx")
+    let settings = try { std.json.Value.parse(std.sys.Fs.read_text(std.path.join(folder.trim(), "settings.json"))?)? } catch { _ => return [] }
+    let reserved = built_in()
+    [Backend { id: one.key.clone(), name: one.key.clone() } for one in acp.entries_in(settings, "providers") if is_backend_name(one.key) && !reserved.any({ known => known.id == std.text.lower(one.key) })]
+}
+
+fn is_backend_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '_' || c == '-')) { return false }
+    }
+    !name.is_empty()
+}
+
+/// None: it couldn't say.
+fn is_signed_in(status: std.json.Value) -> Option<bool> {
+    match acp.said_in(status, "auth") { .Some(how) => .Some(how != "missing"), .None => .None }
+}
+
+fn read_seen() -> Seen needs { acp.Connections, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(program) = find_fx() else { return Seen { message: .Some(MISSING) } }
+    let seen = Seen { program: .Some(program.clone()) }
+    let said = asked(program, ["--version"], [])
+    if said is .Some(one) && one.code == 0 && !contracts.is_blank(one.text) { seen.version = .Some(version_in(one.text)) } else { seen.message = .Some("fx could not say its version."); return seen }
+    let status = told(program, ["status", "--json"], [])
+    seen.signed_in = is_signed_in(status)
+    let first = acp.said_in(status, "model")
+    let first_name = first.clone()
+    let all = built_in()
+    for one in added() { all.push(one.clone()) }
+    for backend in all {
+        // It refuses a backend with no model saved unless one is named. Neither command uses it.
+        let on: Vec<(str, str)> = [("FX_PROVIDER", backend.id.clone()), ("FX_MODEL", DEFAULT)]
+        // An older one doesn't know every backend.
+        let .Some(signed_in) = is_signed_in(told(program, ["status", "--json"], on)) else { continue }
+        if !signed_in { continue }
+        seen.signed_in = .Some(true)
+        for one in models_in(told(program, ["models", "--json"], on)) {
+            if backend.id == backend_of(status) && first == .Some(one.id.clone()) { first_name = .Some(one.name.clone()) }
+            let name = if backend.id == "gateway" { one.name.clone() } else { "${one.name} · ${backend.name}" }
+            seen.models.push(contracts.Model { id: "${backend.id}:${one.id}", name, ..one.clone() })
+        }
+    }
+    if seen.signed_in != .Some(true) {
+        seen.message = .Some(if seen.signed_in is .Some(_) { SIGNED_OUT } else { "fx could not say who is signed in. Run `fx status` in a terminal." })
+        seen.models = []
+        return seen
+    }
+    let name = match first_name { .Some(words) => "Default ($words)", .None => "Default" }
+    let models: Vec<contracts.Model> = [contracts.Model { id: DEFAULT, name, levels: levels_from(USUAL.split(" ")), fast: false, legacy: false }]
+    for one in seen.models { models.push(one.clone()) }
+    seen.models = models
+    seen
+}
+
+/// It may stand after the program's name.
+fn version_in(text: str) -> str {
+    let words = text.trim().split(" ")
+    words[words.len() - 1].clone()
+}
+
+const USUAL: str = "low medium high xhigh max"
+
+fn levels_from(efforts: Vec<str>) -> Vec<str> {
+    let levels: Vec<str> = []
+    for one in efforts { if one != "auto" { levels.push(one.clone()) } }
+    if levels.is_empty() { [] } else { let all: Vec<str> = ["auto"]; for one in levels { all.push(one.clone()) }; all }
+}
+
+fn models_in(said: std.json.Value) -> Vec<contracts.Model> {
+    let details = acp.items_in(said, "models")
+    let found: Vec<contracts.Model> = []
+    for id in acp.texts_in(said, "ids") {
+        if contracts.is_blank(id) || found.any({ one => one.id == id }) { continue }
+        let detail = details.find({ one => acp.text_in(one, "id") == .Some(id.clone()) }) ?? std.json.Value.Null
+        // An older one says no levels.
+        let efforts = if acp.in_it(detail, "efforts").is_array() { acp.texts_in(detail, "efforts") } else { USUAL.split(" ") }
+        found.push(contracts.Model { id: id.clone(), name: acp.said_in(detail, "name") ?? id.clone(), levels: levels_from(efforts), fast: false, legacy: false })
+    }
+    found
+}

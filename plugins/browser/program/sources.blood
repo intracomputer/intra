@@ -1,0 +1,249 @@
+/// The other browsers on this Mac: which profiles they have, and what an import would take from each.
+namespace program
+
+struct OtherBrowser { id: str, label: str, folders: Vec<str> }
+
+struct Source { id: str, label: str, profile: str, dir: str, real: str }
+
+const MAX_SOURCE_BYTES: u64 = 536_870_912
+
+fn other(id: str, label: str, folders: Vec<str>) -> OtherBrowser { OtherBrowser { id: id.clone(), label: label.clone(), folders: folders.clone() } }
+
+/// In the order they are offered. Chromium is never one: its folder is this browser's own profile.
+fn import_browsers() -> Vec<OtherBrowser> {
+    [
+        other("aside", "Aside", ["Aside/User Data", "Aside", "Aside Browser/User Data", "Aside Browser", "AsideBrowser"]),
+        other("chrome", "Chrome", ["Google/Chrome", "Google/Chrome/User Data"]),
+        other("arc", "Arc", ["Arc/User Data", "Arc"]),
+        other("dia", "Dia", ["Dia/User Data", "Dia"]),
+        other("helium", "Helium", ["Helium/User Data", "Helium", "net.imput.helium/User Data", "net.imput.helium"]),
+        other("brave", "Brave", ["BraveSoftware/Brave-Browser"]),
+        other("edge", "Microsoft Edge", ["Microsoft Edge", "microsoft-edge"]),
+        other("vivaldi", "Vivaldi", ["Vivaldi", "vivaldi"]),
+    ]
+}
+
+/// Where the other browsers keep their profiles.
+fn import_home() -> str needs { Place } {
+    let home = Place.home()
+    if home.is_empty() { "" } else { std.path.join(home, "Library/Application Support") }
+}
+
+fn is_profile_folder(dir: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+    for name in files {
+        let path = std.path.join(dir, name)
+        if is_file(path) || (name == "Extensions" && is_folder(path)) { return true }
+    }
+    false
+}
+
+/// Every profile of these browsers, one that holds any of `files`. A folder that can't be read is
+/// passed over.
+fn found_profiles(browsers: Vec<OtherBrowser>, files: Vec<str>) -> Vec<Source> needs { Place, std.sys.Fs } {
+    let out: Vec<Source> = []
+    let home = import_home()
+    if home.is_empty() { return out }
+    for browser in browsers {
+        for folder in browser.folders {
+            let dir = std.path.join(home, folder)
+            if !is_folder(dir) { continue }
+            if is_profile_folder(dir, files) {
+                add_source(mut out, browser, "Default", dir)
+                continue
+            }
+            let names = (std.sys.Fs.list(dir) ?? []).map { entry => entry.name.clone() }
+            names.sort_by { a, b => std.text.cmp("${profile_rank(a)}$a", "${profile_rank(b)}$b") }
+            for name in names {
+                if name == "Extensions" || name == "Crashpad" || name.starts_with(".") { continue }
+                let profile = std.path.join(dir, name)
+                if is_folder(profile) && is_profile_folder(profile, files) { add_source(mut out, browser, name, profile) }
+            }
+        }
+    }
+    out
+}
+
+fn profile_rank(name: str) -> i64 { if name == "Default" { 0 } else if name.starts_with("Profile ") { 1 } else { 2 } }
+
+/// One folder reached twice, by a link or by a disk that takes "Vivaldi" for "vivaldi", is one
+/// profile; Intra's own folder is none.
+fn add_source(mut out: Vec<Source>, browser: OtherBrowser, profile: str, dir: str) needs { Place, std.sys.Fs } {
+    let real = real_path(dir)
+    let own = Place.data()
+    if !own.is_empty() {
+        let root = real_path(store_root(own))
+        if real == root || real.starts_with("$root/") { return }
+    }
+    for held in out { if held.real == real || same_folder(held.dir, dir) { return } }
+    out.push(Source { id: browser.id.clone(), label: browser.label.clone(), profile: profile.clone(), dir: dir.clone(), real })
+}
+
+fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+fn same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(x) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) else { return false }
+    let .Ok(y) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) else { return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// The profiles an import takes from.
+fn import_profiles() -> Vec<Source> needs { Place, std.sys.Fs } {
+    found_profiles(import_browsers(), ["Bookmarks", "History", "Preferences", "Extensions", "Network/Cookies", "Cookies"])
+}
+
+/// The profile a call names, looked for again: a path from outside is never followed.
+fn named_source(asked: Asked) -> Source needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let id = text_at(asked.input, "source").trim()
+    if id.is_empty() { fail intra.bad_input("source is empty") }
+    let profile = text_at(asked.input, "profile").trim()
+    if profile.is_empty() { fail intra.bad_input("profile is empty") }
+    for source in import_profiles() { if source.id == id && source.profile == profile { return source.clone() } }
+    fail intra.bad_input("${asked.route}: no detected $id profile \"$profile\"")
+}
+
+// --- browser.import-list ---------------------------------------------------------------------------
+
+/// The profiles the browser itself imports, passwords and cookies too.
+fn import_list() -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    if (try hub("browser-native.tabs", nothing())).is_err() { fail refuse(-32004, "browser.import-list: no browser is attached") }
+    let browsers: Vec<OtherBrowser> = [
+        other("chrome", "Chrome", ["Google/Chrome"]),
+        other("arc", "Arc", ["Arc/User Data", "Arc"]),
+        other("dia", "Dia", ["Dia/User Data", "Dia"]),
+        other("chromium", "Chromium", ["Chromium"]),
+        other("brave", "Brave", ["BraveSoftware/Brave-Browser"]),
+        other("edge", "Microsoft Edge", ["Microsoft Edge"]),
+        other("vivaldi", "Vivaldi", ["Vivaldi"]),
+        other("helium", "Helium", ["Helium"]),
+    ]
+    let out: Vec<std.json.Value> = []
+    for one in found_profiles(browsers, ["Bookmarks", "History", "Login Data"]) {
+        out.push(listed_source(one.id, one.label, one.profile, is_file(std.path.join(one.dir, "Bookmarks")), is_file(std.path.join(one.dir, "History")), is_file(std.path.join(one.dir, "Login Data")), is_file(std.path.join(one.dir, "Network/Cookies")) || is_file(std.path.join(one.dir, "Cookies"))))
+    }
+    let home = import_home()
+    if !home.is_empty() && is_file(std.path.join(home, "Library/Safari/Bookmarks.plist")) { out.push(listed_source("safari", "Safari", "", true, false, false, false)) }
+    object([("sources", list_of(out))])
+}
+
+fn listed_source(id: str, label: str, profile: str, bookmarks: bool, history: bool, passwords: bool, cookies: bool) -> std.json.Value {
+    object([("id", js(id)), ("label", js(label)), ("profile", js(profile)), ("bookmarks", jb(bookmarks)), ("history", jb(history)), ("passwords", jb(passwords)), ("cookies", jb(cookies))])
+}
+
+// --- browser.import-sources ----------------------------------------------------------------------------
+
+/// Every profile with how much it holds, never an address or a title.
+fn import_sources(kept: Kept) -> std.json.Value needs { Place, std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for one in import_profiles() {
+        let row = object([
+            ("source", js(one.id)),
+            ("sourceLabel", js(one.label)),
+            ("profile", js(one.profile)),
+            ("bookmarks", jn(counted(kept, one, "bookmarks", ["Bookmarks"]))),
+            ("history", jn(counted(kept, one, "history", ["History", "History-wal"]))),
+            ("spaces", jn(counted(kept, one, "spaces", ["../../StorableSidebar.json", "../StorableSidebar.json", "StorableSidebar.json", "Preferences"]))),
+        ])
+        if given_name(one.dir, one.profile) is .Some(name) { row = with(row, "profileName", js(name)) }
+        if source_icon(one.id) is .Some(icon) { row = with(row, "icon", js(icon)) }
+        out.push(row)
+    }
+    object([("profiles", list_of(out))])
+}
+
+/// The file's change time and size; a missing file has neither.
+fn mark_of(path: str) -> (i64, u64) needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return (0, 0) }
+    (stat.modified.ns, stat.len)
+}
+
+/// How many of something a profile holds, counted again only when one of its files changed.
+fn counted(kept: Kept, source: Source, what: str, files: Vec<str>) -> i64 needs { Place, std.sys.Fs } {
+    let mark = ""
+    for name in files {
+        let (modified, len) = mark_of(std.path.join(source.dir, name))
+        mark.push("$modified/$len ")
+    }
+    let key = "$what-${source.id}\n${source.dir}"
+    let held = kept.counts.with_mutex { mut counts => counts.get_cloned(key) }
+    if held is .Some(last) && last.0 == mark { return last.1 }
+    let count = match what {
+        "bookmarks" => bookmark_count(source_bookmarks(source.dir) ?? []).to_i64(),
+        "history" => (source_history(source.dir) ?? []).len().to_i64(),
+        _ => (source_spaces(source.id, source.dir) ?? []).len().to_i64(),
+    }
+    kept.counts.with_mutex { mut counts => { counts.insert(key.clone(), (mark.clone(), count)) } }
+    count
+}
+
+/// A picture of the browser, as a file: its installed app's icon, else the mark Intra ships.
+fn source_icon(id: str) -> Option<str> needs { Place, std.sys.Fs } {
+    if Place.data().is_empty() { return .None }
+    let app = match id {
+        "chrome" => "Google Chrome",
+        "brave" => "Brave Browser",
+        "edge" => "Microsoft Edge",
+        "aside" => "Aside",
+        "arc" => "Arc",
+        "dia" => "Dia",
+        "helium" => "Helium",
+        "vivaldi" => "Vivaldi",
+        _ => { return .None },
+    }
+    let png: Option<Vec<u8>> = .None
+    for root in ["/Applications", std.path.join(Place.home(), "Applications")] {
+        let contents = std.path.join(root, "$app.app/Contents")
+        if root.starts_with("/") && is_folder(contents) {
+            png = app_png(contents)
+            break
+        }
+    }
+    let name = if png.is_some() { "$id-app.png" } else { "$id.png" }
+    let bytes = png ?? shipped_mark(id)
+    let folder = std.path.join(Place.data(), "icons")
+    let out = std.path.join(folder, name)
+    let same = if (try std.sys.Fs.read(out)).ok() is .Some(held) { held == bytes } else { false }
+    if !same {
+        let saved = try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write("$out.tmp", bytes)?
+            std.sys.Fs.rename("$out.tmp", out)?
+        }
+        if saved.is_err() { return .None }
+    }
+    .Some(out)
+}
+
+fn app_png(contents: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let plist = std.sys.Fs.read_text(std.path.join(contents, "Info.plist")) ?? ""
+    let named = after_text(after_text(plist, "<key>CFBundleIconFile</key>"), "<string>")
+    if (try named.find("</string>")).ok() is .Some(end) {
+        let name = named[0..end].trim()
+        if !name.is_empty() && !name.contains("/") { names.push(if name.ends_with(".icns") { name } else { "$name.icns" }) }
+    }
+    names.push("app.icns")
+    names.push("AppIcon.icns")
+    for name in names {
+        let bytes = std.sys.Fs.read(std.path.join(contents, "Resources/$name")) ?? []
+        if icns_png(bytes.view_of()) is .Some(png) { return .Some(png) }
+    }
+    .None
+}
+
+fn after_text(text: str, mark: str) -> str { if (try text.find(mark)).ok() is .Some(i) { text[i + mark.len()..].clone() } else { "" } }
+
+/// The best PNG in an .icns for a small mark: 256 px first, then the sizes around it.
+fn icns_png(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 || find_bytes(data[0..4], 0, "icns").is_none() { return .None }
+    for want in ["ic13", "ic08", "ic14", "ic09", "ic07", "ic10", "ic12"] {
+        let at: u64 = 8
+        while at + 8 <= data.len() {
+            let len = big(data, at + 4, 4)
+            if len < 8 || at + len > data.len() { break }
+            // Other sizes may be JPEG 2000 or raw.
+            if find_bytes(data[at..at + 4], 0, want).is_some() && len >= 16 && big(data, at + 8, 8) == 0x8950_4E47_0D0A_1A0A { return .Some(data[at + 8..at + len].to_vec()) }
+            at += len
+        }
+    }
+    .None
+}

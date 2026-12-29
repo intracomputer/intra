@@ -1,0 +1,247 @@
+/// Lifetime a run, answering what it asks, and what a restart leaves.
+namespace core
+
+fn stop_run(command_id: str, thread_id: str, run_id: str) -> contracts.Command {
+    .RunInterrupt(contracts.RunInterruptCommand { command_id: command_id.clone(), thread_id: thread_id.clone(), run_id: run_id.clone(), reason: .None, hold_queue: .None })
+}
+
+fn respond(command_id: str, thread_id: str, request_id: str, decision: Option<contracts.ProviderApprovalDecision>, answer: Option<str>) -> contracts.Command {
+    let answers: Option<Map<str, contracts.Any>> = .None
+    if answer is .Some(text) {
+        let one: Map<str, contracts.Any> = Map.new()
+        one.insert("q", contracts.Any { text: text.clone() })
+        answers = .Some(one)
+    }
+    .RuntimeRequestRespond(contracts.RuntimeRequestRespondCommand {
+        command_id: command_id.clone(), thread_id: thread_id.clone(), request_id: request_id.clone(), decision, feedback: .None, answers, model_selection: .None,
+        attachments_by_question_id: .None, created_by: .Some(.User), creation_source: .Some(.Web),
+    })
+}
+
+fn result_of(p: contracts.ThreadProjection) -> str {
+    for i in p.turn_items { if i.kind is .RunInterruptResult(r) { return r.message.clone() } }
+    ""
+}
+
+fn asks(p: contracts.ThreadProjection) -> bool { p.turn_items.any({ i => i.kind is .ApprovalRequest(_) | .UserInputRequest(_) }) && !p.runtime_requests.is_empty() }
+
+fn is_all_over(p: contracts.ThreadProjection) -> bool {
+    !p.turn_items.any({ i => is_item_open(i.base.status) }) && !p.nodes.any({ n => is_node_open(n.status) }) && !p.provider_turns.any({ t => is_turn_open(t.status) }) && !p.runtime_requests.any({ r => r.status is .Pending })
+}
+
+test "a stop while a tool runs ends the turn at the provider, and the thread goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(stop_run("c2", "t1", p.runs[0].id), .None)?
+        // The tool's row is ended by the core: this provider says only that the turn is over.
+        let over_now = once("t1", { p => over(p, 0) && is_all_over(p) })?
+        assert is_all_over(over_now)
+        assert over_now.runs[0].status is .Interrupted
+        assert over_now.provider_turns[0].status is .Interrupted
+        assert result_of(over_now) == "Stopped by user"
+        assert refusal(stop_run("c3", "t1", p.runs[0].id), .None) == "Run ${p.runs[0].id} is not interruptible."
+        let _ = contracts.Orchestrator.dispatch(message("c4", "t1", "hello"), .None)?
+        assert once("t1", { p => over(p, 1) })?.runs[1].status is .Completed
+        assert Script.calls() == ["open", "ensure", "start work", "interrupt", "start hello"]
+    } } }
+}
+
+test "a provider that stops without a last word has its run ended, and one that won't stop is said so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "silent", "fake"), .None)?
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "stubborn", "fake"), .None)?
+        let one = once("t1", { p => has_command(p) })?
+        let two = once("t2", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(stop_run("c3", "t1", one.runs[0].id), .None)?
+        let _ = contracts.Orchestrator.dispatch(stop_run("c4", "t2", two.runs[0].id), .None)?
+        let ended = once("t1", { p => over(p, 0) })?
+        assert ended.runs[0].status is .Interrupted
+        assert is_all_over(ended)
+        let left = once("t2", { p => p.turn_items.any({ i => i.kind is .RunInterruptRequest(r) && r.unresponsive_at is .Some(_) }) })?
+        assert left.runs[0].status is .Running
+    } } }
+}
+
+test "a stop before the provider has the prompt keeps it from ever getting it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "slow"), .None)?
+        let p = once("t1", { p => p.runs.len() == 1 })?
+        Script.wait_held()
+        let _ = contracts.Orchestrator.dispatch(stop_run("c2", "t1", p.runs[0].id), .None)?
+        Script.let_open()
+        // The thread's own next turn comes after the stopped start, in the session it opened.
+        let _ = contracts.Orchestrator.dispatch(message("c3", "t1", "hello"), .None)?
+        let after = once("t1", { p => over(p, 1) })?
+        assert after.runs[0].status is .Interrupted
+        assert result_of(after) == "Run interrupted before provider start"
+        assert after.runs[1].status is .Completed
+        assert Script.calls() == ["open", "ensure", "start hello"]
+    } } }
+}
+
+test "an approval and an answer reach the session that asked, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "ask", "fake"), .None)?
+        let id = once("t1", { p => asks(p) })?.runtime_requests[0].id.clone()
+        // The turn that asks has full access, so a caller with less may not answer it.
+        assert refusal(respond("c2", "t1", id, .Some(.Accept), .None), .Some(HOLD)) == "above the limit"
+        let _ = contracts.Orchestrator.dispatch(respond("c3", "t1", id, .Some(.Accept), .None), .None)?
+        assert refusal(respond("c4", "t1", id, .Some(.Decline), .None), .None) == "Runtime request $id is resolved."
+        let done = once("t1", { p => over(p, 0) })?
+        assert done.runs[0].status is .Completed
+        assert is_all_over(done)
+
+        let _ = contracts.Orchestrator.dispatch(create("c5", "t2", "question", "fake"), .None)?
+        let q = once("t2", { p => asks(p) })?.runtime_requests[0].id.clone()
+        let _ = contracts.Orchestrator.dispatch(respond("c6", "t2", q, .None, .Some("\"r\"")), .None)?
+        let answered = once("t2", { p => over(p, 0) })?
+        assert answered.messages.any({ m => m.id == "async-answer:$q" && m.text == "Which colour?\nRed" })
+        assert Script.calls().filter({ c => c.starts_with("respond") }) == ["respond $id true", "respond $q false"]
+    } } }
+}
+
+test "a stop while an approval waits takes the question back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "ask", "fake"), .None)?
+        let p = once("t1", { p => asks(p) })?
+        let _ = contracts.Orchestrator.dispatch(stop_run("c2", "t1", p.runs[0].id), .None)?
+        let ended = once("t1", { p => over(p, 0) })?
+        assert is_all_over(ended)
+        assert refusal(respond("c3", "t1", p.runtime_requests[0].id, .Some(.Accept), .None), .None) == "Runtime request ${p.runtime_requests[0].id} is cancelled."
+    } } }
+}
+
+/// One life of the program over a folder that outlives it.
+fn live_until(thread_id: str, command: contracts.Command, wanted: contracts.ThreadProjection -> bool) -> contracts.ThreadProjection needs { contracts.Folders, contracts.Environment, Script, git.Git, contracts.Titles, native.Sqlite, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Missing, contracts.CommandError, contracts.StoreError, contracts.ProjectError } {
+    provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(command, .None)?
+        once(thread_id, wanted)?
+    } }
+}
+
+test "a chat at work goes on after a restart in the same native thread, but not for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), StandInGit, Script.Memory, StandInTitles } {
+        let _ = live_until("t1", create("c1", "t1", "work", "fake"), { p => has_command(p) })?
+        for n in 1..4 {
+            let p = live_until("t1", create("again$n", "other$n", "hello", "fake"), { p => p.runs.len() == n + 1 && p.runs[n].status is .Running && Script.calls().filter({ c => c == "resume" }).len() == n })?
+            assert p.runs[n - 1].status is .Cancelled
+            assert p.runs[n].restart_continuation_of_run_id == .Some(p.runs[n - 1].id.clone())
+            assert p.turn_items.any({ i => i.kind is .Notification(told) && told.summary == "Intra restarted and went on with this reply" })
+            assert !p.turn_items.any({ i => i.kind is .SystemNotice(_) })
+        }
+        let p = live_until("t1", create("last", "other", "hello", "fake"), { p => over(p, 3) })?
+        assert p.runs.len() == 4 && is_all_over(p)
+        assert p.provider_sessions[0].status is .Stopped
+        assert p.turn_items.any({ i => i.kind is .SystemNotice(n) && n.message == "Cancelled because the server restarted before the provider work completed." })
+        let again = live_until("t1", message("c3", "t1", "hello"), { p => over(p, 4) })?
+        assert again.runs[4].status is .Completed
+    } }
+}
+
+test "a restart while a command prints leaves no live output, and its row is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), StandInGit, Script.Memory, StandInTitles } {
+        let id = ""
+        provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+            let work = fork { run() }
+            defer {
+                stop()
+                std.tasks.Task.join_ok(move work)
+            }
+            make_project()?
+            let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+            let p = once("t1", { p => has_command(p) })?
+            for i in p.turn_items { if i.kind is .CommandExecution(_) { id = i.base.id.clone() } }
+            contracts.CommandOutput.append("t1", id, "half of it", false)
+            assert contracts.CommandOutput.text(id) == .Some("half of it")
+        } }
+        provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+            let work = fork { run() }
+            defer {
+                stop()
+                std.tasks.Task.join_ok(move work)
+            }
+            let p = once("t1", { p => over(p, 0) })?
+            assert p.turn_items.any({ i => i.base.id == id && i.base.status is .Cancelled })
+            assert contracts.CommandOutput.since("t1", 0).texts.is_empty()
+            assert contracts.CommandOutput.text(id).is_none()
+        } }
+    } }
+}
+
+test "a question outlives a restart and is answered by a message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), StandInGit, Script.Memory, StandInTitles } {
+        let asked = live_until("t1", create("c1", "t1", "question", "fake"), { p => asks(p) })?
+        let id = asked.runtime_requests[0].id.clone()
+        let _ = live_until("t2", create("c2", "t2", "hello", "fake"), { p => over(p, 0) })?
+        let .RuntimeRequestRespond(ours) = respond("c3", "t1", id, .None, .Some("\"r\"")) else { return }
+        // An agent's answer reads as the agent's.
+        let by_agent = contracts.Command.RuntimeRequestRespond(contracts.RuntimeRequestRespondCommand { created_by: .Some(.Agent), creation_source: .Some(.Mcp), ..ours })
+        let done = live_until("t1", by_agent, { p => p.runs.len() == 2 && p.runs[1].status is .Running })?
+        assert done.runs[0].status is .Cancelled
+        assert done.runtime_requests[0].status is .Resolved
+        assert Script.calls().contains("start Which colour?\nRed")
+        let .Some(sent) = done.messages.find({ m => m.id == "async-answer:$id" }) else { assert false; return }
+        assert sent.created_by is .Agent && sent.creation_source is .Mcp
+    } }
+}

@@ -1,0 +1,230 @@
+/// `thread.fork`: a chat that goes on from another's finished run. The provider copies its own
+/// conversation when the fork's first turn starts; until then a pending transfer says from where.
+/// T3's `dispatchThreadFork`, `dispatchMessageFork` and `decideForkExecution`.
+namespace core
+
+/// The latest run may have ended a moment ago, with its checkpoint still being taken. Waited for
+/// before any lock: the capture takes the source's own.
+fn await_capture(source_id: str) needs { contracts.Threads, contracts.Outbox } fails { contracts.CommandError } {
+    try {
+        let latest: Option<contracts.Run> = .None
+        for run in contracts.Threads.records(source_id, [.Runs], contracts.RecordFilter {})?.runs {
+            if run.status is .Queued || (run.status is .Cancelled && run.started_at is .None) { continue }
+            if latest is .Some(l) && l.ordinal > run.ordinal { continue }
+            latest = .Some(run.clone())
+        }
+        if latest is .Some(run) && run.status is .Completed && run.checkpoint_id is .None { contracts.Outbox.await_settled("effect:checkpoint.capture:${run.id}")? }
+    } catch {
+        // The plan says so in its own words.
+        contracts.StoreError.ThreadNotFound { .. } => {},
+        contracts.StoreError.Failed { operation, cause } => fail contracts.CommandError.Failed { cause: "Could not $operation: $cause" },
+    }
+}
+
+/// A fork reads its source and writes its own thread, so both are held, always in the same order:
+/// two chats forked into each other must not wait for one another.
+fn threads_held(command: contracts.Command) -> Vec<str> {
+    let own = command.thread()
+    if command is .ProjectArchive(c) {
+        let all = c.thread_ids.clone()
+        all.sort()
+        return all
+    }
+    let .ThreadFork(c) = command else { return [own] }
+    let ids = [own.clone()]
+    if c.source_thread_id != own { ids.push(c.source_thread_id.clone()) }
+    ids.sort()
+    ids
+}
+
+fn plan_fork(c: contracts.ThreadForkCommand, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    if c.side_chat ?? false { fail refused(contracts.NOT_YET) }
+    let seen = contracts.Threads.records(c.source_thread_id, [.Runs, .Attempts, .ProviderThreads, .ProviderTurns, .Checkpoints], contracts.RecordFilter {})?
+    if seen.thread.deleted_at is .Some(_) { fail refused("Thread ${c.source_thread_id} was deleted.") }
+    // A deleted thread keeps its id: making it again would write over its history.
+    if contracts.Threads.thread(c.target_thread_id)? is .Some(_) { fail refused("Thread ${c.target_thread_id} already exists. Use a new thread id.") }
+    let run = forked_run(seen, c.source_point)?
+    let now = (c.created_at ?? contracts.now()).clone()
+    let made = fork_of(seen.thread, c, run.id, now)
+    if limit is .Some(_) {
+        // What the person set for their chat is not the agent's to pass on.
+        let least = least_modes(seen.thread)
+        made.runtime_mode = least.runtime_mode
+        made.interaction_mode = least.interaction_mode
+        made.next_modes = .None
+        made.next_selection = .None
+    }
+    let point = point_of(seen, run)
+    let turn = turn_of_run(seen, run)
+    let strong = is_strong(point.provider_thread_ref)
+    let pending = contracts.ContextTransfer {
+        status: .Pending, consumed_at: .None, target_provider_instance_id: .None,
+        source_token_usage: if turn is .Some(t) && strong && run.status is .Completed | .Waiting { t.token_usage.clone() } else { .None },
+        error: if strong { .None } else { .Some("Source provider thread does not expose a strong native thread ref.") },
+        ..transfer(.Fork, point, made.id, .Some(run.provider_instance_id.clone()), made.provider_instance_id, .None, c.created_by, now)?
+    }
+    plan.add(made.id, about_instance(made.provider_instance_id), now, .ThreadCreated(made.clone()))?
+    plan.add(made.id, about_instance(run.provider_instance_id), now, .ContextTransferCreated(pending))?
+}
+
+/// Where a run stands in its thread and in its provider's.
+fn point_of(seen: contracts.ThreadProjection, run: contracts.Run) -> contracts.ContextSourcePoint {
+    let owner = seen.provider_threads.find({ t => Option.Some(t.id.clone()) == run.provider_thread_id })
+    contracts.ContextSourcePoint {
+        thread_id: seen.thread.id.clone(), run_id: .Some(run.id.clone()), checkpoint_id: run.checkpoint_id.clone(), turn_item_id: .None,
+        provider_thread_ref: match owner { .Some(t) => t.native_thread_ref.clone(), .None => .None },
+        provider_turn_ref: match turn_of_run(seen, run) { .Some(t) => t.native_turn_ref.clone(), .None => .None },
+    }
+}
+
+/// The run the fork goes on from; it must have ended, one way or another.
+fn forked_run(seen: contracts.ThreadProjection, point: contracts.ThreadForkSourcePoint) -> contracts.Run fails { contracts.CommandError } {
+    let .Some(run) = run_at(seen, point) else { fail refused("No stable source run was found to fork from.") }
+    if !(run.status is .Waiting) && !is_run_over(run.status) { fail refused("Run ${run.id} has not finished, so it can't be forked from.") }
+    run
+}
+
+fn run_at(seen: contracts.ThreadProjection, point: contracts.ThreadForkSourcePoint) -> Option<contracts.Run> {
+    match point {
+        .Run { run_id } => seen.runs.find({ r => r.id == run_id }),
+        .Checkpoint { checkpoint_id } => match seen.checkpoints.find({ k => k.id == checkpoint_id }) {
+            .Some(kept) => seen.runs.find({ r => Option.Some(r.id.clone()) == kept.run_id }),
+            .None => .None,
+        },
+        .LatestStable => {
+            let last: Option<contracts.Run> = .None
+            for run in seen.runs {
+                if !(run.status is .Completed) || run.checkpoint_id is .None { continue }
+                if last is .Some(l) && l.ordinal > run.ordinal { continue }
+                last = .Some(run.clone())
+            }
+            last
+        },
+    }
+}
+
+/// The source as a chat of its own: what it is set to stays, what happened to it doesn't.
+fn fork_of(source: contracts.AppThread, c: contracts.ThreadForkCommand, run_id: str, now: str) -> contracts.AppThread {
+    let named = (c.title ?? "").trim()
+    let links: Option<Vec<contracts.ThreadPullRequestLink>> = match source.pull_requests {
+        .Some(all) => .Some([contracts.ThreadPullRequestLink { watch: .None, ..link.clone() } for link in all]),
+        .None => .None,
+    }
+    contracts.AppThread {
+        created_by: c.created_by, creation_source: c.creation_source, id: c.target_thread_id.clone(),
+        title: if named.is_empty() { "${source.title} fork" } else { named.clone() }, title_regeneration: .Some(.None), last_title_regeneration: .None, title_renamed: .Some(false),
+        active_provider_thread_id: .None, pull_requests: links,
+        lineage: contracts.AppThreadLineage { parent_thread_id: .Some(source.id.clone()), relationship_to_parent: .Some(.Fork), root_thread_id: source.lineage.root_thread_id.clone(), side_chat: c.side_chat, workflow_step: .None },
+        forked_from: .Some(.Run { thread_id: source.id.clone(), run_id: run_id.clone() }),
+        delegated_from: .None, workflow_run: .None, handoff: .None, group: .None, limit_recovery: .None, guest_share: .None,
+        created_at: now.clone(), updated_at: now.clone(), archived_at: .None, deleted_at: .None,
+        settled_override: .None, settled_at: .None, unsettled_at: .None, snoozed_until: .Some(.None), snoozed_at: .Some(.None), last_snooze_wake_at: .None,
+        pinned_at: .None, pin_order_key: .None, active_order_key: .None, active_order_at: .None, auto_settle_disabled_at: .None,
+        last_visited_at: .None, opens: .None, rollback_request_id: .None, rollback_failure: .None, rollback_unrestored: .None,
+        ..source.clone()
+    }
+}
+
+fn is_strong(native: Option<contracts.ProviderRef>) -> bool { native is .Some(r) && r.strength is .Strong && r.native_id is .Some(_) }
+
+/// The last turn of the run's own attempt.
+fn turn_of_run(seen: contracts.ThreadProjection, run: contracts.Run) -> Option<contracts.ProviderTurn> {
+    let last: Option<contracts.ProviderTurn> = .None
+    for turn in seen.provider_turns {
+        if turn.run_attempt_id is .None || turn.run_attempt_id != run.active_attempt_id { continue }
+        if last is .Some(l) && l.ordinal > turn.ordinal { continue }
+        last = .Some(turn.clone())
+    }
+    if last is .Some(_) { return last }
+    let .Some(attempt) = seen.attempts.find({ a => Option.Some(a.id.clone()) == run.active_attempt_id }) else { return .None }
+    seen.provider_turns.find({ t => Option.Some(t.id.clone()) == attempt.provider_turn_id })
+}
+
+/// What a fork's first turn is copied from, as it stands in the source.
+struct ForkedPast { seen: contracts.ThreadProjection, run: contracts.Run, thread: contracts.ProviderThread, turn: Option<contracts.ProviderTurn> }
+
+/// The fork still to be made for a thread. None: it is no fork, or it goes on by itself already.
+fn pending_fork(thread_id: str) -> Option<contracts.ContextTransfer> needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.records(thread_id, [.ContextTransfers], contracts.RecordFilter { context_transfer_statuses: .Some([.Pending]) })?.context_transfers.find({ t => t.r#type is .Fork && t.target_thread_id == thread_id })
+}
+
+fn forked_past(from: contracts.ContextTransfer) -> Option<ForkedPast> needs { contracts.Threads } fails { contracts.StoreError } {
+    if contracts.Threads.thread(from.source_thread_id)? is .None { return .None }
+    let seen = contracts.Threads.records(from.source_thread_id, [.Runs, .Attempts, .ProviderThreads, .ProviderTurns], contracts.RecordFilter {})?
+    let .Some(run) = seen.runs.find({ r => Option.Some(r.id.clone()) == from.source_point.run_id }) else { return .None }
+    let .Some(thread) = seen.provider_threads.find({ t => Option.Some(t.id.clone()) == run.provider_thread_id }) else { return .None }
+    let turn = turn_of_run(seen, run)
+    .Some(ForkedPast { seen, run, thread, turn })
+}
+
+/// How a fork's own provider thread gets the conversation so far.
+enum ForkStart {
+    /// The provider makes a copy of its own.
+    Copied { from: contracts.ProviderThreadForkedFrom },
+    /// It is told what was said.
+    Told { fork: ToldFork },
+}
+
+/// None: the thread is no fork, or nothing is left of what it came from.
+fn fork_start(thread: contracts.AppThread, instance_id: str, target_id: str, run_id: str, now: str) -> Option<ForkStart> needs { contracts.Threads, contracts.Adapters, std.sys.Random } fails { contracts.StoreError, contracts.AdapterError, std.os.Errno } {
+    if !(thread.forked_from is .Some(.Run { .. })) { return .None }
+    let .Some(from) = pending_fork(thread.id)? else { return .None }
+    let .Some(past) = forked_past(from)? else { return .None }
+    // Another provider or account, or one that can't copy up to there, must be told.
+    if past.run.provider_instance_id == instance_id && can_copy(past, contracts.Adapters.capabilities(instance_id)?) { return .Some(.Copied { from: copied_from(past) }) }
+    .Some(.Told { fork: told_fork(from, past, target_id, instance_id, run_id, now)? })
+}
+
+fn copied_from(past: ForkedPast) -> contracts.ProviderThreadForkedFrom {
+    contracts.ProviderThreadForkedFrom { provider_thread_id: past.thread.id.clone(), provider_turn_id: match past.turn { .Some(t) => .Some(t.id.clone()), .None => .None }, checkpoint_id: .None }
+}
+
+/// Whether the provider itself can copy its conversation up to that run, and nothing after it.
+fn can_copy(past: ForkedPast, able: contracts.ProviderCapabilities) -> bool {
+    // A run that failed or was stopped may have no point of its own to cut at.
+    if !(past.run.status is .Completed | .Waiting) || !is_strong(past.thread.native_thread_ref) { return false }
+    if !able.threads.can_fork_thread || !(able.identity.native_thread_ids is .Strong) { return false }
+    let later = [r.clone() for r in past.seen.runs if r.ordinal > past.run.ordinal]
+    if !able.checkpointing.provider_can_rollback_conversation && later.any({ r => r.status is .RolledBack }) { return false }
+    if later.any({ r => is_active(r.status) }) {
+        // Without a native turn to cut at, the copy would take the turn that is running too.
+        let has_cut = past.turn is .Some(t) && t.native_turn_ref is .Some(_)
+        if !(able.threads.can_fork_while_source_running ?? false) || (!has_cut && able.turns.exposes_native_turn_id) { return false }
+    }
+    let goes_on = match past.turn {
+        .Some(t) => kept_turns(past).any({ o => o.provider_thread_id == t.provider_thread_id && o.ordinal > t.ordinal }),
+        .None => !later.is_empty(),
+    }
+    !goes_on || able.threads.can_fork_from_turn
+}
+
+/// The source's turns, without those of runs taken back.
+fn kept_turns(past: ForkedPast) -> Vec<contracts.ProviderTurn> {
+    let gone: Set<str> = Set.new()
+    for a in past.seen.attempts { if past.seen.runs.any({ r => r.id == a.run_id && r.status is .RolledBack }) { let _ = gone.insert(a.id.clone()) } }
+    [t.clone() for t in past.seen.provider_turns if !(t.run_attempt_id is .Some(id) && gone.contains(id))]
+}
+
+/// Asks the provider for the copy.
+fn ask_for_fork(at: Starting, from: contracts.ProviderThreadForkedFrom, session_id: str, policy: contracts.AdapterRuntimePolicy) -> contracts.ProviderThread needs { contracts.Threads, contracts.Adapters } fails { contracts.AdapterError, contracts.StoreError } {
+    let gone = contracts.AdapterError { driver: at.provider_thread.driver.clone(), fault: .ForkThread { provider_thread_id: from.provider_thread_id.clone() }, cause: .Some("The chat it goes on from is gone.") }
+    let .Some(pending) = pending_fork(at.thread.id)? else { fail gone }
+    let .Some(past) = forked_past(pending)? else { fail gone }
+    let said = contracts.Threads.records(past.seen.thread.id, [.Messages], contracts.RecordFilter { message_ids: .Some([past.run.user_message_id.clone()]) })?.messages.find({ m => m.id == past.run.user_message_id })
+    contracts.call_for_thread(session_id, .ForkThread { input: contracts.AdapterForkThreadInput {
+        source_provider_thread: past.thread.clone(), source_provider_turns: .Some(kept_turns(past)), provider_turn_id: from.provider_turn_id.clone(),
+        message: match said { .Some(m) => .Some(contracts.AdapterMessagePick { role: m.role, text: m.text.clone(), attachments: m.attachments.clone() }), .None => .None },
+        target_thread_id: at.thread.id.clone(), owner_node_id: .None, model_selection: .Some(at.run.model_selection.clone()), runtime_policy: .Some(policy.clone()),
+    } })?
+}
+
+/// The copy is made, so its transfer is done.
+fn end_fork(at: Starting, made: contracts.ProviderThread, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    if at.provider_thread.forked_from is .None || at.provider_thread.native_thread_ref is .Some(_) { return }
+    let .Some(native) = made.native_thread_ref else { return }
+    let .Some(pending) = pending_fork(at.thread.id)? else { return }
+    plan.add(at.thread.id, about_run(at.run), now, .ContextTransferUpdated(contracts.ContextTransfer {
+        status: .Consumed, resolution: .Some(.NativeFork { provider_thread_ref: native.clone() }), error: .None,
+        target_provider_instance_id: .Some(at.run.provider_instance_id.clone()), target_run_id: .Some(at.run.id.clone()), updated_at: now.clone(), consumed_at: .Some(now.clone()), ..pending
+    }))?
+}

@@ -1,0 +1,401 @@
+/// The routes one chat needs, called over a socket as the hub calls them.
+namespace routes
+
+test "the providers are listed with what the app picks from" {
+    provide { Outside, FakeProviders(true) } {
+        let reply = ask("providers.list", "{}", PERSON)?
+        assert reply.contains("\"id\":\"claude-code\"")
+        assert reply.contains("\"ready\":true")
+        assert reply.contains("\"levels\":[\"low\",\"high\"]")
+    }
+}
+
+test "a chat starts with its first message" {
+    provide { Outside, FakeProviders(true) } {
+        let reply = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"text\":\"Hello\\nthere\",\"idempotencyKey\":\"k1\"}", PERSON)?
+        assert reply.contains("\"runId\":\"k1\"")
+        let did = World.commands()
+        assert did.len() == 2
+        let .ThreadCreate(made) = did[0] else { return broken("no thread") }
+        assert made.thread_id == "k1"
+        assert made.command_id == "command:k1:create"
+        assert made.title == "Hello"
+        assert made.runtime_mode is .FullAccess
+        let .MessageDispatch(sent) = did[1] else { return broken("no message") }
+        assert sent.message_id == "k1"
+        assert sent.text == "Hello\nthere"
+        assert sent.dispatch_mode is .StartImmediately
+        assert World.calls() == ["no limit", "no limit"]
+    }
+}
+
+test "a chat does not start with a provider that is signed out" {
+    provide { Outside, FakeProviders(false) } {
+        let reply = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"text\":\"Hello\"}", PERSON)?
+        assert reply.contains("isn't signed in")
+        assert World.commands().is_empty()
+    }
+}
+
+test "an agent starts a chat with no more than it has" {
+    provide { Outside, FakeProviders(true) } {
+        put_asker("approval-required")
+        let refused = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"text\":\"Go\",\"permission\":\"full\"}", AGENT)?
+        assert refused.contains("-32003")
+        assert World.commands().is_empty()
+        let reply = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"text\":\"Go\"}", AGENT)?
+        assert reply.contains("\"result\"")
+        let .ThreadCreate(made) = World.commands()[0] else { return broken("no thread") }
+        assert made.runtime_mode is .ApprovalRequired
+        // The core holds the chat it goes to by the same limit.
+        assert World.calls()[0] == "limit \"approval-required\" \"default\""
+    }
+}
+
+test "a caller nobody knows gets the least there is" {
+    provide { Outside, FakeProviders(true) } {
+        let reply = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"text\":\"Go\",\"permission\":\"edits\"}", "null")?
+        assert reply.contains("-32003")
+        assert World.commands().is_empty()
+    }
+}
+
+test "a message starts a reply, and waits behind one that runs" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        let first = ask("threads.send", "{\"threadId\":\"t1\",\"text\":\"One\",\"idempotencyKey\":\"k1\"}", PERSON)?
+        assert first.contains("{\"runId\":\"k1\"}")
+        put_running([])
+        let _ = ask("threads.send", "{\"threadId\":\"t1\",\"text\":\"Two\",\"idempotencyKey\":\"k2\"}", PERSON)?
+        let did = World.commands()
+        let .MessageDispatch(one) = did[0] else { return broken("no message") }
+        let .MessageDispatch(two) = did[1] else { return broken("no message") }
+        assert one.dispatch_mode is .StartImmediately
+        assert two.dispatch_mode is .QueueAfterActive
+    }
+}
+
+test "an agent's message names its chat" {
+    provide { Outside, FakeProviders(true) } {
+        put_asker("full-access")
+        put_idle([])
+        let _ = ask("threads.send", "{\"threadId\":\"t1\",\"text\":\"One\"}", AGENT)?
+        let .MessageDispatch(sent) = World.commands()[0] else { return broken("no message") }
+        assert sent.sender_thread_id == Option<str>.Some("asker")
+        assert sent.created_by is .Agent
+    }
+}
+
+const NO_CHAT: str = "{\"kind\":\"agent\",\"id\":\"claude-code\"}"
+
+test "an agent's message is never the person's, its own chat's and an unknown agent's too" {
+    provide { Outside, FakeProviders(true) } {
+        put_asker("full-access")
+        let planned = decoded<contracts.ThreadShell>(thread_json("planned", "idle", "null", "approval-required"))
+        planned.interaction_mode = .Plan
+        World.put(planned, records("planned", "idle", [], []))
+        for route in ["threads.send", "threads.steer", "threads.resume"] {
+            let _ = ask(route, "{\"threadId\":\"asker\",\"text\":\"One\"}", AGENT)?
+            let _ = ask(route, "{\"threadId\":\"planned\",\"text\":\"One\"}", NO_CHAT)?
+            let _ = ask(route, "{\"threadId\":\"planned\",\"text\":\"One\"}", "null")?
+        }
+        let did = World.commands()
+        assert did.len() == 9
+        for i in 0..did.len() {
+            let .MessageDispatch(sent) = did[i] else { return broken("no message") }
+            assert sent.created_by is .Agent && sent.creation_source is .Mcp
+            assert sent.sender_thread_id == if i % 3 == 0 { Option<str>.Some("asker") } else { .None }
+        }
+        let _ = ask("threads.start", "{\"provider\":\"claude-code\",\"cwd\":\"/tmp\",\"text\":\"Go\"}", NO_CHAT)?
+        let .ThreadCreate(made) = World.commands()[9] else { return broken("no thread") }
+        assert made.created_by is .Agent && made.creation_source is .Mcp
+        let .MessageDispatch(first) = World.commands()[10] else { return broken("no message") }
+        assert first.created_by is .Agent
+        let _ = ask("threads.send", "{\"threadId\":\"asker\",\"text\":\"Mine\"}", PERSON)?
+        let .MessageDispatch(own) = World.commands()[11] else { return broken("no message") }
+        assert own.created_by is .User && own.creation_source is .Web
+    }
+}
+
+test "stopping ends the running reply, and an idle chat has none" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        assert ask("threads.stop", "{\"threadId\":\"t1\"}", PERSON)?.contains("{\"stopped\":false}")
+        put_running([])
+        assert ask("threads.stop", "{\"threadId\":\"t1\"}", PERSON)?.contains("{\"stopped\":true}")
+        let .RunInterrupt(stopped) = World.commands()[0] else { return broken("no stop") }
+        assert stopped.run_id == "r1"
+        assert stopped.hold_queue == Option<bool>.Some(true)
+    }
+}
+
+const LEFT: str = "[{\"kind\":\"command\",\"taskId\":\"b1\",\"command\":\"pnpm dev\",\"itemId\":\"c\",\"description\":\"Start the server\"}]"
+
+test "a stop of a chat at rest ends what its last reply left running, and never its sub-agents alone" {
+    provide { Outside, FakeProviders(true) } {
+        let kept = records("t1", "completed", [reply_run("completed")], [])
+        let resting = shell("t1", "completed", "null")
+        resting.latest_run_id = .Some("r1")
+        resting.pending_background_tasks = decoded<Vec<contracts.PendingBackgroundTask>>(LEFT.replace("command\",\"taskId", "subagent\",\"taskId"))
+        World.put(resting, kept)
+        assert ask("threads.stop", "{\"threadId\":\"t1\"}", PERSON)?.contains("{\"stopped\":false}")
+        resting.pending_background_tasks = decoded<Vec<contracts.PendingBackgroundTask>>(LEFT)
+        World.put(resting, kept)
+        assert ask("threads.stop", "{\"threadId\":\"t1\",\"runId\":\"before\"}", PERSON)?.contains("{\"stopped\":false}")
+        assert ask("threads.stop", "{\"threadId\":\"t1\",\"runId\":\"m1\"}", PERSON)?.contains("{\"stopped\":true}")
+        let .RunInterrupt(stopped) = World.commands()[0] else { return broken("no stop") }
+        assert stopped.run_id == "r1"
+    }
+}
+
+test "a chat says that its agent only waits: for what it counts on after its reply, or in it for another chat" {
+    provide { Outside, FakeProviders(true) } {
+        let resting = shell("t1", "completed", "null")
+        assert !only_waits(resting, false)
+        // A server it left running holds nothing.
+        resting.pending_background_tasks = decoded<Vec<contracts.PendingBackgroundTask>>(LEFT)
+        assert !only_waits(resting, false)
+        resting.pending_background_tasks = decoded<Vec<contracts.PendingBackgroundTask>>(LEFT.replace("\"taskId", "\"awaited\":true,\"taskId"))
+        assert only_waits(resting, false)
+        resting.pending_background_tasks = decoded<Vec<contracts.PendingBackgroundTask>>(LEFT.replace("command\",\"taskId", "subagent\",\"taskId"))
+        assert only_waits(resting, false)
+        World.put(resting, records("t1", "completed", [reply_run("completed")], []))
+        assert ask("threads.list", "{}", PERSON)?.contains("\"waits\":true")
+        resting.status = .Failed
+        assert !only_waits(resting, false)
+        let busy = shell("t1", "running", "\"r1\"")
+        assert !only_waits(busy, true)
+        busy.blocked_on_thread_wait = .Some(true)
+        assert only_waits(busy, true)
+    }
+}
+
+test "a stop that names its reply never ends the one after it" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([])
+        assert ask("threads.stop", "{\"threadId\":\"t1\",\"runId\":\"before\"}", PERSON)?.contains("{\"stopped\":false}")
+        assert World.commands().is_empty()
+        assert ask("threads.stop", "{\"threadId\":\"t1\",\"runId\":\"m1\"}", PERSON)?.contains("{\"stopped\":true}")
+        let .RunInterrupt(stopped) = World.commands()[0] else { return broken("no stop") }
+        assert stopped.run_id == "r1"
+    }
+}
+
+const REQUEST: str = "{\"id\":\"q1\",\"nodeId\":\"n1\",\"providerTurnId\":null,\"nativeRequestRef\":null,\"kind\":\"command\",\"status\":\"STATUS\",\"responseCapability\":{\"type\":\"message\"},\"createdAt\":\"2026-01-02T03:04:05.000Z\",\"resolvedAt\":null}"
+
+fn put_asking(status: str) needs { World } {
+    let kept = records("t1", "running", [reply_run("running")], [item("ask", 1, "\"type\":\"approval_request\",\"requestId\":\"q1\",\"requestKind\":\"command\",\"prompt\":\"rm x\"")])
+    kept.runtime_requests.push(decoded<contracts.RuntimeRequest>(REQUEST.replace("STATUS", status)))
+    World.put(shell("t1", "running", "\"r1\""), kept)
+}
+
+test "only the person answers an approval, and once" {
+    provide { Outside, FakeProviders(true) } {
+        put_asker("full-access")
+        put_asking("pending")
+        let words = "{\"threadId\":\"t1\",\"requestId\":\"q1\",\"decision\":\"accept\"}"
+        assert ask("threads.answer", words, AGENT)?.contains("-32003")
+        assert ask("threads.answer", words, "null")?.contains("-32003")
+        assert World.commands().is_empty()
+        assert ask("threads.answer", words, PERSON)?.contains("{\"answered\":true}")
+        let .RuntimeRequestRespond(said) = World.commands()[0] else { return broken("no answer") }
+        assert said.request_id == "q1"
+        assert said.decision is .Some(.Accept)
+        put_asking("resolved")
+        assert ask("threads.answer", words, PERSON)?.contains("{\"answered\":false}")
+        assert World.commands().len() == 1
+    }
+}
+
+fn used(tool: str, answer: str) -> str {
+    "\"type\":\"dynamic_tool\",\"toolName\":\"$tool\",\"input\":{},\"output\":{\"content\":[{\"type\":\"text\",\"text\":${text_of(answer)}}]}"
+}
+
+test "a step of one of our own tools has a plain name, and another server's keeps its own" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([
+            item("a", 1, "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__intra__threads_wait\",\"input\":{}"),
+            item("b", 2, used("intra.code_pr-diff", "{}")),
+            item("c", 3, used("mcp__notes__threads_wait", "{}")),
+        ])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        assert rows.contains("\"title\":\"Wait for a chat\"") && rows.contains("\"title\":\"Read a pull request's changes\"")
+        assert rows.split("Wait for a chat").len() == 2
+    }
+}
+
+/// A handoff from Claude to `to`.
+fn handed(to: str) -> str {
+    "\"type\":\"handoff\",\"contextHandoffId\":\"h\",\"fromProviderThreadIds\":[\"p1\"],\"toProviderThreadId\":\"p2\",\"fromProviderInstanceIds\":[\"claudeAgent\"],\"toProviderInstanceId\":\"$to\",\"fromModelSelections\":[{\"instanceId\":\"claudeAgent\",\"model\":\"opus\"}],\"toModel\":\"next\",\"strategy\":\"full_thread_summary\""
+}
+
+test "a chat that goes on with another agent says from whom to whom, and one told only its own words again does not" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([item("a", 1, handed("codex")), item("b", 2, handed("claudeAgent"))])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        assert rows.split("\"kind\":\"handoff\"").len() == 2
+        assert rows.contains("\"model\":\"opus\"}],\"to\":{\"provider\":\"codex\",\"model\":\"next\"}")
+    }
+}
+
+test "a browser script's row says what it did, and shows the page without its fence" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([
+            item("a", 1, used("mcp__intra__browser_run", "2 steps\nDid: Clicked “Fees”, read “Mooring”")),
+            item("b", 2, used("mcp__intra__browser_run", "Read:\n<page-data nonce=\"n\">\nthe page\n</page-data>")),
+            item("c", 3, used("mcp__notes__add", "Did: nothing of ours")),
+            item("d", 4, "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__intra__browser_run\",\"input\":{}"),
+        ])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        // While it runs, and when its answer says nothing, it is told in plain words too, never by the tool's name.
+        assert rows.contains("\"title\":\"Working in the browser\"") && rows.contains("\"title\":\"Used the browser\"")
+        assert rows.contains("\"title\":\"Clicked “Fees”, read “Mooring”\"") && rows.contains("\"kind\":\"browser\"")
+        assert rows.contains("\"text\":\"the page\"")
+        assert !rows.contains("\"title\":\"nothing of ours\"")
+    }
+}
+
+test "a step of computer use says what it did and in which app, and keeps neither line" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([
+            item("a", 1, used("mcp__intra__computer_act", "Done.\n\nApp: /System/Applications/Notes.app\nDid: Clicked “New Note” in Notes")),
+            item("b", 2, used("mcp__intra__computer_view", "App: not a place\nDid: Looked at Notes")),
+            item("c", 3, used("mcp__notes__computer_act", "x\nApp: /Applications/Other.app\nDid: nothing of ours")),
+        ])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        assert rows.contains("\"title\":\"Clicked “New Note” in Notes\"") && rows.contains("\"kind\":\"app\"")
+        assert rows.contains("\"app\":\"/System/Applications/Notes.app\"") && !rows.contains("App: /System")
+        assert !rows.contains("\"app\":\"not a place\"") && !rows.contains("\"app\":\"/Applications/Other.app\"")
+    }
+}
+
+fn edited(name: str, diff: str, changes: str) -> str {
+    "\"type\":\"file_change\",\"fileName\":${text_of(name)},\"diffStr\":${text_of(diff)}${if changes.is_empty() { "" } else { ",\"changes\":$changes" }}"
+}
+
+/// The rows of a chat with this one step, which has ended.
+fn step_told(kind: str) -> str needs { World, intra.Routes, std.tasks.Tasks, std.sys.Unix, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let step = item("a", 1, kind)
+    step.base.status = .Completed
+    put_idle([step])
+    ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+}
+
+test "an edit is told as the hunks of each of its files" {
+    provide { Outside, FakeProviders(true) } {
+        // Claude's: one file, by its whole path.
+        let one = step_told(edited("/w/a b.ts", "--- /w/a b.ts\n+++ /w/a b.ts\n@@ -3,2 +3,2 @@\n one\n--- old\n+++ new\n", ""))?
+        assert one.contains("\"diff\":[{\"path\":\"/w/a b.ts\",\"patch\":\"@@ -3,2 +3,2 @@\\n one\\n--- old\\n+++ new\"}]")
+        // Several: changed, new with no newline at its end, deleted, moved with a change and moved alone.
+        let many = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+hi\n\\ No newline at end of file\ndiff --git a/d b/d\ndeleted file mode 100644\n--- a/d\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\ndiff --git \"a/o\\\"1\" b/m\nsimilarity index 0%\nrename from \"o\\\"1\"\nrename to m\n--- \"a/o\\\"1\"\n+++ b/m\n@@ -1 +1 @@\n-p\n+q\ndiff --git a/r b/s\nsimilarity index 100%\nrename from r\nrename to s\n"
+        let all = step_told(edited("5 files", many, ""))?
+        assert all.contains("{\"path\":\"a.ts\",\"patch\":\"@@ -1 +1 @@\\n-x\\n+y\"}")
+        assert all.contains("{\"path\":\"n\",\"patch\":\"@@ -0,0 +1 @@\\n+hi\\n\\\\ No newline at end of file\"}")
+        assert all.contains("{\"path\":\"d\",\"patch\":\"@@ -1 +0,0 @@\\n-gone\"}")
+        assert all.contains("{\"path\":\"m\",\"oldPath\":\"o\\\"1\",\"patch\":\"@@ -1 +1 @@\\n-p\\n+q\"}")
+        assert all.contains("{\"path\":\"s\",\"oldPath\":\"r\",\"patch\":\"\"}")
+        // A new file with nothing in it.
+        assert step_told(edited("e", "", "[{\"operation\":\"create\",\"path\":\"e\"}]"))?.contains("\"diff\":[{\"path\":\"e\",\"patch\":\"\"}]")
+    }
+}
+
+test "a patch that can't be understood is shown as it came" {
+    provide { Outside, FakeProviders(true) } {
+        for said in ["The file was changed.", "--- a\n+++ a\n@@ -1,9 +1 @@\n-x\n+y", "@@ function here @@\n-x\n+y", "@@ -1 +1 @@\n-x\n+y\n+more"] {
+            let row = step_told(edited("a", said, ""))?
+            assert !row.contains("\"diff\":") && row.contains("\"text\":${text_of(said)}")
+        }
+    }
+}
+
+fn reading(tool: str, input: str, output: str) -> str { "\"type\":\"dynamic_tool\",\"toolName\":\"$tool\",\"input\":$input,\"output\":$output" }
+
+test "a read is told as its lines and their numbers" {
+    provide { Outside, FakeProviders(true) } {
+        let claude = step_told(reading("Read", "{\"file_path\":\"/w/a.ts\",\"offset\":40}", "{\"type\":\"text\",\"file\":{\"filePath\":\"/w/a.ts\",\"content\":\"one\\n\\n  two\\n\",\"numLines\":4,\"startLine\":40,\"totalLines\":90}}"))?
+        assert claude.contains("\"read\":{\"path\":\"/w/a.ts\",\"start\":40,\"end\":43,\"lines\":[\"one\",\"\",\"  two\",\"\"]}")
+        let open = step_told(reading("read", "{\"filePath\":\"/w/b\"}", text_of("7: x\n8: 9: y\n\n(Showing lines 7-8 of 20. Use offset=9 to continue.)")))?
+        assert open.contains("\"start\":7,\"end\":8,\"lines\":[\"x\",\"9: y\"],\"summary\":\"(Showing lines 7-8 of 20. Use offset=9 to continue.)\"")
+        let tabs = step_told(reading("Read", "{\"file_path\":\"/w/c\"}", text_of("     1\tx\n     2\ty\n\n<system-reminder>\nnot the file's\n</system-reminder>")))?
+        assert tabs.contains("\"lines\":[\"x\",\"y\"]") && !tabs.contains("not the file's")
+        // Its own words may start with numbers.
+        assert step_told(reading("Read", "{\"file_path\":\"/w/d\",\"offset\":5}", text_of("1: x\n3: y")))?.contains("\"start\":5,\"end\":6,\"lines\":[\"1: x\",\"3: y\"]")
+        let none = step_told(reading("Read", "{\"file_path\":\"/w/e\"}", "{\"type\":\"text\",\"file\":{\"filePath\":\"/w/e\",\"content\":\"\",\"numLines\":0,\"startLine\":1,\"totalLines\":0}}"))?
+        assert none.contains("\"lines\":[],\"summary\":\"The file is empty.\"")
+    }
+}
+
+test "a very long read comes whole, and one that can't be understood is shown as it came" {
+    provide { Outside, FakeProviders(true) } {
+        let long = std.text.join(["${i + 1}\tline $i" for i in 0..20000], "\n")
+        let row = step_told(reading("Read", "{\"file_path\":\"/w/long\"}", text_of(long)))?
+        assert row.contains("\"end\":20000") && row.contains("\"line 19999\"]")
+        // Said once: not in the row's words as well.
+        assert row.split("line 19999").len() == 2
+        let odd = step_told(reading("Read", "{}", text_of("no path was said")))?
+        assert !odd.contains("\"read\":{") && odd.contains("\"text\":\"no path was said\"")
+        let other = step_told(reading("Read", "{\"file_path\":\"/w/x\"}", "{\"type\":\"file_unchanged\",\"was\":\"seen\"}"))?
+        assert !other.contains("\"read\":{") && other.contains("file_unchanged")
+    }
+}
+
+/// Where the browser's program keeps its pictures, beside the folder these tests give the agents' one.
+const KEPT: str = "/browser/data/recordings"
+
+test "a browser script's row says its tab and its picture, and keeps neither line" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([
+            item("a", 1, used("mcp__intra__browser_run", "Total: 12\nTab: 41\nPicture: $KEPT/a1/picture-5.jpg\n\nDid: Took a picture of the page")),
+            item("b", 2, used("mcp__intra__browser_run", "Tab: 42\nmore of the page\n\nDid: Read “Mooring”")),
+            // What a page wrote is no line of the program's, which says it took no picture.
+            item("d", 4, used("mcp__intra__browser_run", "Tab: 44\nPicture: $KEPT/a1/picture-6.jpg\nTab: 45\nPicture:\n\nDid: Read “Mooring”")),
+            // A file that is not one of the browser's own pictures is never shown.
+            item("e", 5, used("mcp__intra__browser_run", "Tab: 46\nPicture: /Users/someone/secret.jpg\n\nDid: Read “Mooring”")),
+            item("f", 6, used("mcp__intra__browser_run", "Tab: 47\nPicture: $KEPT/a1/../../picture-7.jpg\n\nDid: Read “Mooring”")),
+            item("g", 7, used("mcp__intra__browser_snapshot", "Tab: 48\nPicture: $KEPT/a1/picture-8.jpg\n\nDid: Read “Mooring”")),
+            item("c", 3, used("mcp__notes__add", "x\nTab: 43\nDid: nothing of ours")),
+        ])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        assert rows.contains("\"tab\":\"41\"") && rows.contains("\"picture\":\"$KEPT/a1/picture-5.jpg\"") && rows.split("\"picture\":").len() == 2
+        assert rows.contains("Total: 12") && !rows.contains("Tab: 41") && !rows.contains("picture-5.jpg\\n")
+        assert rows.contains("\"tab\":\"45\"") && rows.contains("\"tab\":\"47\"") && !rows.contains("\"tab\":\"44\"") && !rows.contains("\"tab\":\"48\"")
+        assert !rows.contains("\"tab\":\"42\"") && !rows.contains("\"tab\":\"43\"")
+    }
+}
+
+test "a picture a tool gave back or made is in its row's words, and its bytes never" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([
+            item("a", 1, "\"type\":\"dynamic_tool\",\"toolName\":\"image_gen.imagegen\",\"input\":{\"prompt\":\"A tree\"},\"output\":{\"status\":\"completed\",\"savedPath\":\"/tmp/a b.png\"}"),
+            item("b", 2, "\"type\":\"dynamic_tool\",\"toolName\":\"image_gen.imagegen\",\"input\":{},\"output\":{\"status\":\"failed\",\"failure\":{\"message\":\"No pictures left.\"}}"),
+            item("c", 3, "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__draw__make\",\"input\":{},\"output\":[{\"type\":\"text\",\"text\":\"Here\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"path\":\"/kept/c.png\"}]"),
+            item("d", 4, "\"type\":\"dynamic_tool\",\"toolName\":\"mcp__draw__make\",\"input\":{},\"output\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"c2VjcmV0\"}]"),
+        ])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        assert rows.contains("\"text\":\"![](</tmp/a b.png>)\"") && rows.contains("\"text\":\"No pictures left.\"")
+        assert rows.contains("\"text\":\"Here\\n![Picture](</kept/c.png>)\"")
+        assert !rows.contains("c2VjcmV0")
+    }
+}
+
+test "the line that says an agent ended opens its chat" {
+    provide { Outside, FakeProviders(true) } {
+        let ended = "\"type\":\"notification\",\"source\":{\"kind\":\"background_task\",\"work\":\"subagent\",\"childThreadId\":\"c1\"},\"outcome\":\"failed\",\"summary\":\"Subagent Look failed\""
+        put_idle([item("a", 1, ended), item("b", 2, ended.replace(",\"childThreadId\":\"c1\"", ""))])
+        let rows = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        assert rows.contains("\"delegation\":{\"id\":\"c1\",\"agent\":\"\",\"title\":\"Subagent Look failed\",\"state\":\"failed\",\"threadId\":\"c1\"}")
+        assert rows.split("\"delegation\"").len() == 2
+    }
+}
+
+test "a chat is read a page at a time, from its end" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([said("a", 1, "one"), said("b", 2, "two"), said("c", 3, "three")])
+        let last = ask("threads.read", "{\"thread\":\"t1\",\"limit\":2}", PERSON)?
+        assert last.contains("two") && last.contains("three") && !last.contains("\"text\":\"one\"")
+        assert last.contains("\"next\":\"b\"")
+        let first = ask("threads.read", "{\"thread\":\"t1\",\"limit\":2,\"before\":\"b\"}", PERSON)?
+        assert first.contains("\"text\":\"one\"") && !first.contains("two")
+        assert first.contains("\"next\":null")
+    }
+}

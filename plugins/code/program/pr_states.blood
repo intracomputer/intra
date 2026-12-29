@@ -1,0 +1,129 @@
+/// How pull requests stand now, for whoever watches them: all of them in one request to GitHub, so
+/// watching ten asks no more often than watching one.
+namespace program
+
+@derive(std.Json)
+struct Asked { cwd: Option<str>, url: Option<str>, number: Option<f64> }
+
+@derive(std.Json)
+struct AskedAll { prs: Vec<Asked> = [] }
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+struct Check {
+    name: str,
+    /// "pending", "success", "failure" or "cancelled".
+    status: str,
+    url: Option<str>,
+    required: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Remark { id: str, author: str, inside: bool, body: str, path: Option<str>, review: Option<str>, at: str, url: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PrState {
+    url: str,
+    repository: str,
+    number: u64,
+    title: str,
+    /// "open", "closed" or "merged".
+    state: str,
+    draft: bool,
+    head: str,
+    base: str,
+    head_sha: str,
+    /// "mergeable", "conflicting" or "unknown", which GitHub says while it works it out.
+    mergeability: str,
+    /// The account `gh` reads as.
+    viewer: str,
+    merged_by: Option<str>,
+    merge_commit: Option<str>,
+    checks: Vec<Check>,
+    remarks: Vec<Remark>,
+}
+
+@derive(std.Json)
+struct PrRead { pr: Option<PrState>, error: Option<str> }
+
+@derive(std.Json)
+struct PrStates { prs: Vec<PrRead> }
+
+/// A pull request named so that nothing in it can end up as anything but a name in the query.
+struct NamedPull { owner: str, repo: str, number: u64, origin: Option<str> }
+
+const MOST_WATCHED: u64 = 50
+
+fn is_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 100 || text == "." || text == ".." { return false }
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// "acme/app" of a GitHub address, a pull request's or a remote's.
+fn repository_in(address: str) -> Option<str> {
+    let at = address.find("github.com") catch { NotFound => return .None }
+    // Only the host itself: not a name that ends or goes on like it.
+    if at > 0 && address.byte(at - 1) != '/' && address.byte(at - 1) != '@' { return .None }
+    let rest = address[at + "github.com".len()..].clone()
+    if !rest.starts_with("/") && !rest.starts_with(":") { return .None }
+    let parts = rest[1..].clone().split("/")
+    if parts.len() < 2 { return .None }
+    let repo = if parts[1].ends_with(".git") { parts[1][0..parts[1].len() - 4].clone() } else { parts[1].clone() }
+    if is_name(parts[0]) && is_name(repo) { .Some("${parts[0]}/$repo") } else { .None }
+}
+
+fn number_in(url: str) -> Option<u64> {
+    let at = url.find("/pull/") catch { NotFound => return .None }
+    let digits = ""
+    for i in at + 6..url.len() {
+        if url.byte(i) < '0' || url.byte(i) > '9' { break }
+        digits.push(url[i..i + 1])
+    }
+    let number = std.num.parse_u64(digits) catch { _ => return .None }
+    if number > 0 && number < 1_000_000_000 { .Some(number) } else { .None }
+}
+
+fn named(asked: Asked) -> NamedPull needs { intra.Hub } fails { intra.Refusal } {
+    let origin: Option<str> = .None
+    if said(asked.cwd) is .Some(_) {
+        let cwd = cwd_of(asked.cwd)?
+        let remote = ask<Folder, Remote>("git.remote", Folder { cwd: cwd.clone() })?
+        origin = repository_in(given(remote.url))
+        if origin is .None { fail intra.bad_input("$cwd has no GitHub remote: only its pull requests can be watched") }
+    }
+    let url = given(asked.url)
+    let repository = if url.is_empty() { origin.clone() } else { repository_in(url) }
+    let number = if url.is_empty() { whole(asked.number).map({ move n => std.num.max(n, 0).to_u64() }) } else { number_in(url) }
+    let (.Some(repo), .Some(n)) = (repository, number) else { fail intra.bad_input("url: a GitHub pull request's address, or number: one of the folder's repository") }
+    if n == 0 { fail intra.bad_input("number: a pull request's number") }
+    let parts = repo.split("/")
+    NamedPull { owner: parts[0].clone(), repo: parts[1].clone(), number: n, origin }
+}
+
+fn pr_states(call: intra.Call, home: str) -> str needs { intra.Hub, std.sys.Process } fails { intra.Refusal } {
+    let asked = intra.input<AskedAll>(call)?.prs
+    if asked.is_empty() { return std.json.encode(PrStates { prs: [] }) }
+    if asked.len() > MOST_WATCHED { fail intra.bad_input("prs: $MOST_WATCHED at most") }
+    let all: Vec<NamedPull> = []
+    for one in asked { all.push(named(one)?) }
+    let parts: Vec<str> = ["viewer { login }"]
+    for at in 0..all.len() { parts.push(aliased(at, all[at], state_asked(all[at].number))) }
+    let read = gh_graph(home, "query { ${std.text.join(parts, " ")} }")?
+    let states: Vec<PrRead> = []
+    match read {
+        .Err(why) => for _ in all { states.push(PrRead { pr: .None, error: .Some(why.clone()) }) },
+        .Ok(answer) => {
+            // Being over GitHub's limit for the hour says nothing about any of them.
+            if answer.errors.any({ e => given(e.r#type) == "RATE_LIMITED" }) { fail broke("gh api graphql: over GitHub's limit for now") }
+            let viewer = if node_in(answer, "viewer") is .Some(me) { given(me.login) } else { "" }
+            for at in 0..all.len() { states.push(state_of(home, all[at], node_in(answer, "pr$at"), viewer)?) }
+        },
+    }
+    std.json.encode(PrStates { prs: states })
+}

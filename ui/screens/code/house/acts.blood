@@ -1,0 +1,637 @@
+/// What a person does to a chat from its row, its menu or a key: rename, settle, archive, pin, copy, open in an editor, delete.
+/// Ported from plugins/code/house/h-thread-*.ts.
+namespace house
+
+/// What can be undone.
+@derive(Copy, Eq)
+enum Did { Archived, Back, Deleted, Snoozed, Removed, Cleaned, Ungrouped }
+
+/// What was just done to these chats, for as long as it can be undone. One archived or deleted is only hidden until then, and so is a
+/// removed project. `from`: the removed project. `apart`: the group that was, and its place. `trees`: the worktrees that went, whose chat is in `ids`. `open`: the one that was open. `fresh`: nothing was done since, so Cmd-Z is for it.
+struct Undo { did: Did, ids: Vec<str>, seq: u64, from: Vec<str> = [], apart: Option<(code.ThreadGroup, u64)> = .None, trees: Vec<hub.CodeWorktreesCleanOutputRemoved> = [], open: str = "", fresh: bool = true }
+
+@derive(Copy, Eq, Show)
+pub enum Clip { Id, Branch, Path }
+
+/// What is done to a group of threads, by its id.
+@derive(Eq, Show)
+pub enum GroupDo {
+    /// Its menu, at the pointer.
+    Menu(str)
+    /// A new group of these, which is named at once.
+    New(Vec<str>)
+    /// These go in a group, before that one or last; and out of the one they are in.
+    Put(Vec<str>, str, str)
+    Out(Vec<str>)
+    /// It goes before that one, or last.
+    Move(str, str)
+    Rename(str)
+    Apart(str)
+    /// A new thread in it, in the box of New tab: the window opens it (`Code.wants`).
+    NewIn(str)
+}
+
+@derive(kit.Takes)
+pub enum Act {
+    Group(GroupDo)
+    /// The right press on a chat's row.
+    Menu(str)
+    /// The same from a key: it stands under the row.
+    Keyed(str)
+    /// The same under the chat's name in the header.
+    Title(str)
+    /// A side chat that goes on from this one's last finished turn; and once more, by the id it was to have.
+    Fork(str)
+    Again(str)
+    /// A chat of its own that goes on from one reply, by its chat and its run; the answer, by the chat that was open.
+    ForkAt(str, str)
+    ForkedAt(str, kit.Answer)
+    /// What was said in this fork goes back to the chat it came from, which opens.
+    MergeBack(str)
+    Merged(str, kit.Answer)
+    /// A pull request joins that chat, which is the open one.
+    LinkPr(str)
+    Forked(str, kit.Answer)
+    Landed
+    Editors(kit.Answer)
+    /// These chats are to be settled, which the window hears of. Then they go under the line of the settled ones, and what they
+    /// do goes on. And gives them their rows again.
+    Close(Vec<str>)
+    Closes(Vec<str>)
+    /// The hub would not.
+    Stay(str)
+    Reopen(Vec<str>)
+    Closed(str, kit.Answer)
+    Settle(str)
+    Unsettle(str)
+    /// Once more after a refusal, put away or not. There is nothing new to undo.
+    Resettle(str, bool)
+    Pin(str)
+    /// The same of every chat picked. A delete of many asks first, and cannot be undone.
+    PinAll(Vec<str>, bool)
+    SettleAll(Vec<str>)
+    UnsettleAll(Vec<str>)
+    AskDelete(Vec<str>)
+    /// The project of this folder is taken out; its chats stay where they are.
+    Remove(str)
+    Removed(str, kit.Answer)
+    DeleteAll
+    /// Out of the way until then, or back now.
+    Snooze(Vec<str>, str)
+    Wake(Vec<str>)
+    /// Its project's own window: the house has it.
+    EditProject(str)
+    Snoozed(str, kit.Answer)
+    Rename(str)
+    Typed(ui.InputEvent)
+    Pasted(kit.Answer)
+    /// The name stays as it was.
+    Keep
+    Retitle(str)
+    Unread(str)
+    Copy(str, Clip)
+    /// Opens the chat's folder in this editor, or in the one used last when it is "".
+    Edit(str, str)
+    Delete(str)
+    Undo
+    /// Cmd-Z is not for it any more: something else was done.
+    Passed
+    /// The time to undo is over.
+    Late(u64)
+    /// A new chat.
+    Home
+    /// A chat that was open is back, and open again.
+    Shows(str)
+    Open(str)
+    Settled(str, kit.Answer)
+    Pinned(kit.Answer)
+    Renamed(str, kit.Answer)
+    Retitled(str, kit.Answer)
+    Deleted(str, kit.Answer)
+    Edited(kit.Answer)
+    /// The worktrees of this chat whose pull request is merged go; what went; and one that is made again.
+    Clean(str)
+    Cleaned(str, kit.Answer)
+    Regrown(str, kit.Answer)
+    /// `Shared.note` was left by an answer, which the window hears of only through a message.
+    Noted
+}
+
+const UNDO_MS: u64 = 5000
+/// What was offered is let go this long after the note went.
+const LATER_MS: u64 = 250
+
+/// The note a menu's pick leaves: the next one takes its place. And the one that offers to undo.
+const NOTE: str = "thread-note"
+const UNDO_NOTE: str = "thread-undo"
+const COPIED_MS: u64 = 2500
+const REFUSED_MS: u64 = 6000
+
+/// Says what became of a chat's worktree, when that is not what the person expects.
+fn tell_tree(mut s: code.Shared, a: kit.Answer) {
+    let got = (try a.read<hub.ThreadsArchiveOutput>()).ok()
+    let .Some(o) = got else { return }
+    if o.worktree_kept is .Some(why) && !why.is_empty() { s.note = .Some(kit.Toast { id: NOTE, title: "Worktree kept", text: why.clone(), lasts: .Some(REFUSED_MS) }) }
+    if o.worktree_missing is .Some(why) && !why.is_empty() { s.note = .Some(refused("Couldn't bring its worktree back", why)) }
+}
+
+/// Whether a chat works or waits for an answer.
+fn works(s: code.Shared, id: str) -> bool { if s.thread(id) is .Some(t) { t.status == .Running || t.status == .Waiting } else { false } }
+
+fn at_work(title: str, then: str) -> kit.Toast { refused("“${kit.short(title, 60)}” is still at work", "Stop it first, then $then.") }
+
+fn refused(title: str, why: str) -> kit.Toast { kit.Toast { id: NOTE, note: .Danger, title: title.clone(), text: why.clone(), lasts: .Some(REFUSED_MS) } }
+
+struct Acts {
+    undo: Option<Undo> = .None
+    undos: u64 = 0
+    /// How many side chats were asked for, so that no two get one id.
+    forks: u64 = 0
+    /// The chat whose name is being typed, or the group (`group_name_of`), and the name.
+    renaming: Option<str> = .None
+    name: input.Input
+    /// The menu open now, and the name being typed, are the header's and not a row's.
+    under: bool = false
+    on_top: bool = false
+    keyed: bool = false
+    /// The chats that are picked, as the kit last said it (kit/pick.blood), and those the open dialog would delete.
+    picks: kit.Picks = kit.Picks {}
+    doomed: Vec<str> = []
+    /// The forks being merged back.
+    merging: Vec<str> = []
+    /// The chats whose worktrees are being removed.
+    cleaning: Vec<str> = []
+    /// The chats a new title is being written for.
+    retitling: Vec<str> = []
+    /// A chat's menu was opened, so the editors are worth asking for.
+    asked: bool = false
+    editors: Option<Vec<hub.CodeEditorsOutputEditors>> = .None
+}
+
+fn Acts.new() -> Acts { Acts { name: kit.line("") } }
+
+impl kit.Pane<code.Shared, Act> for Acts {
+    fn draw(c: Acts, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<Act>>) { () }
+    fn over(c: Acts, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<Act>>) { c.menus(s, cx, mut v) }
+    fn on(mut c: Acts, mut s: code.Shared, msg: Act, mut out: kit.Out<Act>) {
+        match msg {
+            .Group(does) => c.group_does(mut s, does, mut out)
+            .Menu(id) => { c.asked = true; c.under = false; c.keyed = false; out.open(MENU, id) }
+            .Keyed(id) => { c.asked = true; c.under = false; c.keyed = true; out.open(MENU, id) }
+            .Title(id) => { c.asked = true; c.under = true; out.open(MENU, id) }
+            .Fork(id) => {
+                let made: u64 = 0
+                for t in s.threads() { if t.parent_id == .Some(id.clone()) { made += 1 } }
+                c.forks += 1
+                let fork = "fork-$id-${made + c.forks}"
+                s.open(id)
+                s.lane = .Some(fork.clone())
+                c.fork(mut s, fork, id, mut out)
+            }
+            .MergeBack(id) => {
+                if c.merging.contains(id) { return }
+                c.merging.push(id.clone())
+                out.ask_for(id, hub.threads_merge_back(hub.ThreadsMergeBackInput { thread_id: id.clone() }), Act.Merged)
+            }
+            .Merged(id, a) => {
+                c.merging.retain({ one => one != id })
+                let got = try a.read<hub.ThreadsMergeBackOutput>()
+                match move got {
+                    .Ok(into) => {
+                        let at = into.thread.id.clone()
+                        s.note = .Some(kit.Toast { id: NOTE, note: .Success, title: "Merged back", text: "The chat is told with your next message.", lasts: .Some(REFUSED_MS) })
+                        s.put_thread(into.thread)
+                        out.send(.Open(at))
+                    }
+                    .Err(_) => { out.send(.Noted); s.note = .Some(refused("Couldn't merge back", "The chat it goes to must be at rest, with nothing waiting to be sent. Then try again.")) }
+                }
+            }
+            // The message box has the sheet: `Code.on` opens it.
+            .LinkPr(_) => ()
+            .Again(fork) => { if s.forks.get_cloned(fork) is .Some(f) { c.fork(mut s, fork, f.source, mut out) } }
+            .Forked(fork, a) => {
+                let got = try a.read<hub.ThreadsForkOutput>()
+                match move got {
+                    .Ok(made) => {
+                        let _ = s.forks.remove(fork)
+                        // The hub may name it otherwise than it was asked to: its tab is opened in the first one's place.
+                        if made.thread.id != fork {
+                            s.lane_was = fork.clone()
+                            s.lane = .Some(made.thread.id.clone())
+                            // An answer does not pass the house, which opens it: a message does.
+                            out.send(.Landed)
+                        }
+                        s.put_thread(made.thread)
+                    }
+                    .Err(_) => { if s.forks.get_cloned(fork) is .Some(f) { s.forks.insert(fork.clone(), code.Fork { source: f.source.clone(), error: .Some("Nothing was copied. Try again.") }) } }
+                }
+            }
+            .Landed => ()
+            .ForkAt(id, run) => {
+                let from = if s.place is .Chat(open) { open.clone() } else { return }
+                if s.forking { return }
+                s.forking = true
+                let title = "${title_of(s, from)} fork"
+                out.ask_for(from, hub.threads_fork(hub.ThreadsForkInput { thread_id: id.clone(), run_id: .Some(run.clone()), title: .Some(title) }), Act.ForkedAt)
+            }
+            .ForkedAt(from, a) => {
+                s.forking = false
+                let got = try a.read<hub.ThreadsForkOutput>()
+                match move got {
+                    .Ok(made) => {
+                        let id = made.thread.id.clone()
+                        s.put_thread(made.thread)
+                        // The person may have gone to another chat meanwhile. As a message, since the house gives the box the keys after one.
+                        if s.place == .Chat(from.clone()) { out.send(.Open(id)) }
+                    }
+                    .Err(_) => { out.send(.Noted); s.note = .Some(refused("Couldn't fork this response", "It can be forked once it is finished. Then try again.")) }
+                }
+            }
+            .Editors(a) => {
+                let got = a.read<hub.CodeEditorsOutput>() catch { kit.Refused { .. } => { return } }
+                let hub.CodeEditorsOutput { editors } = move got
+                c.editors = .Some(move editors)
+            }
+            // The window hears of these (`Code.wants`).
+            .Close(_) | .Stay(_) => ()
+            .EditProject(_) => ()
+            .Closes(ids) => c.close(mut s, ids, mut out)
+            .Reopen(ids) => for id in ids { let _ = s.close(id, false, mut out, Act.Closed) }
+            .Closed(id, a) => {
+                s.closed(id, a)
+                if a is .Failed { .. } {
+                    out.send(.Stay(id.clone()))
+                    s.note = .Some(refused("Couldn't settle that thread", "It is where it was. Try again."))
+                    return
+                }
+                // What is settled is done with, so it is pinned no more, as in T3 Code.
+                if s.pinned.contains(id) && s.thread(id) is .Some(t) && code.is_closed(t) {
+                    s.pin(id, false)
+                    out.ask(hub.threads_pin(hub.ThreadsPinInput { thread_id: id.clone(), pinned: false }), Act.Pinned)
+                }
+            }
+            .Settle(id) => {
+                // Its keys come here too, and archiving ends what it does.
+                if works(s, id) { s.note = .Some(at_work(title_of(s, id), "archive it")); return }
+                if s.thread(id) is .Some(t) && !t.archived { c.archive(mut s, [id.clone()], mut out) }
+            }
+            .Unsettle(id) => {
+                let title = title_of(s, id)
+                if s.settle(id, false, mut out, Act.Settled) { c.put_away(mut s, [id.clone()], title, .Back, mut out) }
+            }
+            .Resettle(id, away) => { let _ = s.settle(id, away, mut out, Act.Settled) }
+            .Settled(id, a) => {
+                s.settled(id, a)
+                out.send(.Noted)
+                if a is .Failed { code, message, field } {
+                    if s.thread(id) is .Some(t) { s.unsettled = .Some((id.clone(), !t.archived, kit.Refused { code: code.clone(), message: message.clone(), field: field.clone() })) }
+                } else {
+                    s.toasts.done("threads.archive")
+                    tell_tree(mut s, a)
+                }
+                if a is .Failed { .. } { c.take_back(mut s, .Back, [id.clone()]) }
+            }
+            .Snooze(ids, until) => {
+                for id in ids { s.snooze(id, until, mut out, Act.Snoozed) }
+                if ids.len() > 0 { c.put_away(mut s, ids.clone(), title_of(s, ids[0]), .Snoozed, mut out) }
+                out.unpick()
+            }
+            .Wake(ids) => {
+                for id in ids { s.snooze(id, "", mut out, Act.Snoozed) }
+                c.take_back(mut s, .Snoozed, ids)
+                out.unpick()
+            }
+            .Snoozed(id, a) => {
+                s.snoozed(id, a)
+                if a is .Failed { .. } {
+                    out.send(.Noted)
+                    s.note = .Some(refused("Couldn't change the snooze", "It is as it was. A chat that works or waits for you can't be snoozed."))
+                    out.refresh("threads.list")
+                    c.take_back(mut s, .Snoozed, [id.clone()])
+                }
+            }
+            .Pin(id) => c.pin(mut s, id, !s.pinned.contains(id), mut out)
+            .PinAll(ids, on) => {
+                for id in ids { c.pin(mut s, id, on, mut out) }
+                out.unpick()
+            }
+            .SettleAll(ids) => {
+                let gone = ids.filter({ id => s.thread(id) is .Some(t) && !t.archived })
+                if gone.is_empty() { return }
+                if gone.find_index({ id => works(s, id) }) is .Some(i) { s.note = .Some(at_work(title_of(s, gone[i]), "archive it")); return }
+                c.archive(mut s, gone, mut out)
+            }
+            .UnsettleAll(ids) => {
+                for id in ids { let _ = s.settle(id, false, mut out, Act.Settled) }
+                out.unpick()
+            }
+            .AskDelete(ids) => { c.doomed = ids.clone(); out.open(DELETE, "") }
+            .DeleteAll => {
+                out.unpick()
+                for id in std.mem.take(mut c.doomed) {
+                    s.hide(id, true)
+                    out.ask_for(id, hub.threads_delete(hub.ThreadsDeleteInput { thread_id: id.clone() }), Act.Deleted)
+                }
+            }
+            .Remove(path) => {
+                s.hide_project(path, true)
+                if s.list.scope().contains(path) { s.look_in([p.clone() for p in s.list.scope() if p != path], mut out) }
+                c.offer(mut s, Undo { did: .Removed, ids: [], seq: 0, from: [path.clone()] }, "Removed “${code.short_name(s.project_name(path), 60)}”", "Its folder and its threads stay as they are.", mut out)
+            }
+            .Removed(path, a) => {
+                let got = try a.read<hub.ProjectsRemoveOutput>()
+                match move got {
+                    .Ok(o) => {
+                        s.keep_project(o.project)
+                        s.tell_look(path, mut out)
+                    }
+                    .Err(_) => {
+                        s.hide_project(path, false)
+                        out.send(.Noted)
+                        s.note = .Some(refused("Couldn't remove “${code.short_name(s.project_name(path), 60)}”", "It is back among your projects. Try again."))
+                    }
+                }
+            }
+            // The hub's own list comes with the next event; a pin it refused goes back by itself.
+            .Pinned(a) => { if a is .Failed { .. } { out.refresh("threads.pinned") } }
+            .Rename(id) => {
+                if s.thread(id) is .None || c.renaming == .Some(id.clone()) { return }
+                c.name_it(id, title_of(s, id), c.under, mut out)
+            }
+            .Typed(e) => { if kit.typed(mut c.name, e, mut out, Act.Pasted) || e.kind is .Blur { c.rename(mut s, mut out) } }
+            .Pasted(a) => kit.paste(mut c.name, a)
+            .Keep => { c.renaming = .None }
+            .Renamed(said, a) => if a is .Failed { .. } {
+                out.send(.Noted)
+                let (id, had, name) = named_of(said)
+                // It may have another name by now, of a later try or from an agent.
+                if s.thread(id) is .Some(t) && t.title == name { s.name_thread(id, had) }
+                s.note = .Some(refused("Failed to rename thread", "“${kit.short(name, 60)}” was not kept. Try again."))
+                out.refresh("threads.list")
+            }
+            .Retitle(id) => {
+                if c.retitling.contains(id) { return }
+                c.retitling.push(id.clone())
+                out.ask_for(id, hub.threads_retitle(hub.ThreadsRetitleInput { thread_id: id.clone() }), Act.Retitled)
+            }
+            .Retitled(id, a) => {
+                out.send(.Noted)
+                c.retitling.retain(|x: str| -> bool { x != id })
+                let got = a.read<hub.ThreadsRetitleOutput>() catch { kit.Refused { .. } => { s.note = .Some(refused("Failed to regenerate thread title", "It keeps the title it has. Try again.")); return } }
+                if got.changed { s.name_thread(id, got.thread.title); return }
+                s.note = .Some(kit.Toast { id: NOTE, title: "Title kept", text: "The current title already fits this thread.", lasts: .Some(REFUSED_MS) })
+            }
+            .Unread(id) => s.mark_unread(id)
+            .Copy(id, what) => {
+                let .Some(text) = copied(s, id, what) else {
+                    if what == .Path { s.note = .Some(refused("Path unavailable", "This thread has no folder yet.")) }
+                    return
+                }
+                out.clip(text)
+                let title: str = match what { .Id => "Thread ID copied", .Branch => "Branch copied", .Path => "Path copied" }
+                s.note = .Some(kit.Toast { id: NOTE, note: .Success, title, text, lasts: .Some(COPIED_MS) })
+            }
+            .Edit(id, editor) => c.open_editor(mut s, id, editor, mut out)
+            .Edited(a) => { if a is .Failed { .. } { out.send(.Noted); s.note = .Some(refused("Unable to open editor", "See that it is still on this Mac and that the chat's folder is there. Then try again.")) } }
+            // The house opens the box of New tab.
+            .Home => ()
+            .Shows(id) => if s.thread(id) is .Some(_) { s.open(id) }
+            .Open(id) => s.open(id)
+            .Delete(id) => {
+                if s.thread(id) is .None { return }
+                if c.renaming == .Some(id.clone()) { c.renaming = .None }
+                let title = title_of(s, id)
+                s.hide(id, true)
+                c.put_away(mut s, [id.clone()], title, .Deleted, mut out)
+            }
+            .Deleted(id, a) => {
+                if a is .Failed { .. } {
+                    out.send(.Noted)
+                    s.hide(id, false)
+                    s.note = .Some(refused("Failed to delete thread", "“${kit.short(title_of(s, id), 60)}” is back in the list. Try again."))
+                } else { s.drop_thread(id) }
+            }
+            .Passed => { if c.undo.take() is .Some(u) { c.undo = .Some(Undo { fresh: false, ..u }) } }
+            .Undo => {
+                let .Some(u) = c.undo.take() else { return }
+                s.toasts.unsay(UNDO_NOTE)
+                if u.did == .Removed { s.hide_project(u.from[0], false) }
+                if u.apart is .Some(was) { s.group_back(was.0, was.1, mut out) }
+                for w in u.trees { out.ask_for(w.path, hub.git_worktree_add(hub.GitWorktreeAddInput { cwd: w.cwd.clone(), dest: w.path.clone(), branch: w.branch.clone(), again: .Some(true) }), Act.Regrown) }
+                for i in 0..u.ids.len() {
+                    let id = u.ids[i].clone()
+                    match u.did {
+                        .Deleted | .Archived => s.hide(id, false)
+                        .Removed | .Cleaned | .Ungrouped => ()
+                        .Snoozed => s.snooze(id, "", mut out, Act.Snoozed)
+                        .Back => { let _ = s.settle(id, true, mut out, Act.Settled) }
+                    }
+                }
+                if !u.open.is_empty() { out.send(.Shows(u.open)) }
+            }
+            .Clean(id) => {
+                if c.cleaning.contains(id) { return }
+                c.cleaning.push(id.clone())
+                out.ask_for(id, hub.code_worktrees_clean(hub.CodeWorktreesCleanInput { thread_id: id.clone() }), Act.Cleaned)
+            }
+            .Cleaned(id, a) => {
+                out.send(.Noted)
+                c.cleaning.retain({ one => one != id })
+                let got = a.read<hub.CodeWorktreesCleanOutput>() catch { kit.Refused { .. } => { s.note = .Some(refused("Couldn't remove the worktrees", "Nothing was lost. Try again.")); return } }
+                c.cleaned(mut s, id, got, mut out)
+            }
+            .Regrown(path, a) => {
+                out.refresh("code.changes")
+                if a is .Failed { message, .. } { out.send(.Noted); s.note = .Some(refused("Couldn't bring “${code.folder_name(path)}” back", message)) }
+            }
+            .Noted => ()
+            // The pointer on the note keeps it there, and with it what it offers.
+            .Late(seq) => { if c.undo is .Some(u) && u.seq == seq { if s.toasts.stands(UNDO_NOTE) { out.after(LATER_MS, .Late(seq)) } else { c.let_go(mut s, mut out) } } }
+        }
+    }
+    fn reads(c: Acts, s: code.Shared, mut r: kit.Reads<Act>) { if (c.asked || s.open_id() is .Some(_)) && !s.asleep { r.query(hub.code_editors(), Act.Editors) } }
+    fn children(mut c: Acts, mut s: code.Shared, mut all: kit.Children<Act>) { if c.renaming is .Some(id) { all.line(mut c.name, c.field_key(id)) } }
+}
+
+/// Offers in the corner to undo what was just done to these chats.
+/// Pins a chat or unpins it. Pinned, it is wanted now. Unpinned, it comes back into the open list, open and awake.
+fn Acts.pin(mut c: Acts, mut s: code.Shared, id: str, on: bool, mut out: kit.Out<Act>) {
+    let .Some(t) = s.thread(id) else { return }
+    let (asleep, shut) = (s.sleeps(t), s.put_down(t))
+    if asleep { s.snooze(id, "", mut out, Act.Snoozed) }
+    if !on && shut { let _ = s.close(id, false, mut out, Act.Closed) }
+    s.pin(id, on)
+    out.ask(hub.threads_pin(hub.ThreadsPinInput { thread_id: id.clone(), pinned: on }), Act.Pinned)
+}
+
+fn Acts.put_away(mut c: Acts, mut s: code.Shared, ids: Vec<str>, title: str, did: Did, mut out: kit.Out<Act>) {
+    let verb: str = match did { .Archived => "Archived", .Back => "Brought back", .Deleted => "Deleted", .Snoozed => "Snoozed", .Removed | .Cleaned => "Removed", .Ungrouped => "Ungrouped" }
+    let what = if ids.len() > 1 { "${ids.len()} threads" } else { "“${kit.short(title, 60)}”" }
+    c.offer(mut s, Undo { did, ids: ids.clone(), seq: 0 }, "$verb $what", "", mut out)
+}
+
+/// How many that stayed are named.
+const KEPT_MOST: u64 = 3
+
+/// Says what went and what stayed, with why.
+priv fn Acts.cleaned(mut c: Acts, mut s: code.Shared, id: str, got: hub.CodeWorktreesCleanOutput, mut out: kit.Out<Act>) {
+    let lines = ["${code.folder_name(k.path)} stays. ${k.reason}" for k in got.kept]
+    // A note is a few lines at most.
+    if lines.len() > KEPT_MOST { let rest = lines.len() - KEPT_MOST; lines.truncate(KEPT_MOST); lines.push("And $rest more.") }
+    let text = std.text.join(lines, "\n")
+    let n = got.removed.len()
+    if n == 0 {
+        s.note = .Some(kit.Toast { id: NOTE, title: if lines.is_empty() { "No worktree to remove" } else { "No worktree was removed" }, text, lasts: .Some(REFUSED_MS) })
+        return
+    }
+    c.offer(mut s, Undo { did: .Cleaned, ids: [id.clone()], trees: got.removed.clone(), seq: 0 }, if n == 1 { "Removed 1 worktree" } else { "Removed $n worktrees" }, text, mut out)
+}
+
+/// The note with Undo in it. What was offered before is let go.
+fn Acts.offer(mut c: Acts, mut s: code.Shared, move u: Undo, title: str, text: str, mut out: kit.Out<Act>) {
+    let open = if u.ids.contains(s.parted) { s.parted.clone() } else { "" }
+    c.let_go(mut s, mut out)
+    c.undos += 1
+    c.undo = .Some(Undo { seq: c.undos, open, ..u })
+    s.note = .Some(kit.Toast { id: UNDO_NOTE, title: title.clone(), text: text.clone(), undo: true, lasts: .Some(UNDO_MS) })
+    out.after(UNDO_MS + LATER_MS, .Late(c.undos))
+}
+
+/// Closes these chats, or the open one.
+priv fn Acts.close(mut c: Acts, mut s: code.Shared, ids: Vec<str>, mut out: kit.Out<Act>) {
+    if ids.is_empty() { s.home(); return }
+    if ids.len() > 1 { out.unpick() }
+    for id in ids { let _ = s.close(id, true, mut out, Act.Closed) }
+}
+
+/// What was offered for one of these is not to be had any more: it was undone elsewhere, or never came to be.
+priv fn Acts.take_back(mut c: Acts, mut s: code.Shared, did: Did, ids: Vec<str>) {
+    if c.undo is .Some(u) && u.did == did && u.ids.any({ id => ids.contains(id) }) {
+        c.undo = .None
+        s.toasts.unsay(UNDO_NOTE)
+    }
+}
+
+/// Puts chats in the archive, where they are for good only once the undo is over: archiving ends
+/// the watch of a pull request and removes the worktree, and a chat that comes back from it has only the worktree again.
+fn Acts.archive(mut c: Acts, mut s: code.Shared, ids: Vec<str>, mut out: kit.Out<Act>) {
+    let title = title_of(s, ids[0])
+    for id in ids { s.hide(id, true) }
+    c.put_away(mut s, ids, title, .Archived, mut out)
+}
+
+/// The offer is over: what was only hidden is archived or deleted now. One that began to work meanwhile is back in the list.
+fn Acts.let_go(mut c: Acts, mut s: code.Shared, mut out: kit.Out<Act>) {
+    let .Some(u) = c.undo.take() else { return }
+    if u.did == .Archived {
+        for id in u.ids {
+            s.hide(id, false)
+            if works(s, id) { s.note = .Some(refused("“${kit.short(title_of(s, id), 60)}” was not archived", "It began to work again.")) } else { let _ = s.settle(id, true, mut out, Act.Settled) }
+        }
+    }
+    if u.did == .Removed { c.remove(mut s, u.from[0], mut out) }
+    if u.did == .Deleted { for id in u.ids { out.ask_for(id, hub.threads_delete(hub.ThreadsDeleteInput { thread_id: id.clone() }), Act.Deleted) } }
+}
+
+/// Asks the hub to remove a project: it stays out of sight until the answer. One that was added again meanwhile is back.
+priv fn Acts.remove(mut c: Acts, mut s: code.Shared, path: str, mut out: kit.Out<Act>) {
+    if s.is_out(path) && s.known_id(path) is .Some(project_id) {
+        out.ask_for(path, hub.projects_remove(hub.ProjectsRemoveInput { command_id: "code:remove:$project_id:${s.now}", project_id, thread_ids: [] }), Act.Removed)
+        return
+    }
+    s.hide_project(path, false)
+}
+
+/// Begins to type the name of a chat or a group, over the one it has. `top`: in the header.
+fn Acts.name_it(mut c: Acts, id: str, had: str, top: bool, mut out: kit.Out<Act>) {
+    c.renaming = .Some(id.clone())
+    c.on_top = top
+    c.name.set(had, [], had.len())
+    c.name.select_all()
+    out.focus(c.field_key(id))
+}
+
+/// Gives the chat, or the group, the name that was typed.
+fn Acts.rename(mut c: Acts, mut s: code.Shared, mut out: kit.Out<Act>) {
+    let .Some(id) = c.renaming.take() else { return }
+    let name = c.name.text.trim()
+    if grouped_as(id) is .Some(g) {
+        if s.group(g) is .Some(was) && !name.is_empty() && name != was.title() { s.group_name(g, name, mut out) }
+        return
+    }
+    if name.is_empty() || name == title_of(s, id) { return }
+    let had = if s.thread(id) is .Some(t) { t.title.clone() } else { "" }
+    s.name_thread(id, name)
+    out.ask_for("$id\n$name\n$had", hub.threads_rename(hub.ThreadsRenameInput { thread_id: id.clone(), title: name.clone() }), Act.Renamed)
+}
+
+/// The chat a rename was asked for, the name it had and the one it was given. A name is one line.
+fn named_of(said: str) -> (str, str, str) {
+    let of = said.split("\n")
+    (of.get_cloned(0) ?? "", of.get_cloned(2) ?? "", of.get_cloned(1) ?? "")
+}
+
+/// Whether the name of this chat is being typed in its row.
+fn Acts.names(c: Acts, id: str) -> bool { c.renaming == .Some(id.clone()) && !c.on_top }
+
+/// The editor used last, or the first there is.
+fn Acts.editor(c: Acts, s: code.Shared) -> Option<hub.CodeEditorsOutputEditors> {
+    let all = c.editors ?? []
+    for e in all { if e.id == s.editor { return .Some(e.clone()) } }
+    all.get_cloned(0)
+}
+
+fn Acts.open_editor(mut c: Acts, mut s: code.Shared, id: str, editor: str, mut out: kit.Out<Act>) {
+    let path = if s.thread(id) is .Some(t) { path_of(t) } else { "" }
+    if path.is_empty() { s.note = .Some(refused("Path unavailable", "This thread has no folder yet.")); return }
+    let with = if !editor.is_empty() { editor.clone() } else if c.editor(s) is .Some(e) { e.id.clone() } else { "" }
+    if with.is_empty() { s.note = .Some(refused("Unable to open editor", "No installed editors found.")); return }
+    out.ask(hub.code_open_editor(hub.CodeOpenEditorInput { editor: with.clone(), path }), Act.Edited)
+    s.editor = with.clone()
+    out.tell(code.keep("editor/last", std.json.encode(with)))
+}
+
+/// The field in the row of the chat being renamed, or on the head of the group.
+fn name_key(id: str) -> str { if grouped_as(id) is .Some(g) { "${group_key(g)}-rename" } else { "thread-$id-rename" } }
+
+fn Acts.field_key(c: Acts, id: str) -> str { if c.on_top { TITLE_FIELD.clone() } else { name_key(id) } }
+
+fn Acts.fork(mut c: Acts, mut s: code.Shared, fork: str, source: str, mut out: kit.Out<Act>) {
+    s.forks.insert(fork.clone(), code.Fork { source: source.clone() })
+    out.ask_for(fork, hub.threads_fork(hub.ThreadsForkInput { thread_id: source.clone(), id: .Some(fork.clone()) }), Act.Forked)
+}
+
+fn title_of(s: code.Shared, id: str) -> str {
+    let .Some(t) = s.thread(id) else { return "" }
+    if t.title.is_empty() { "Untitled" } else { t.title.clone() }
+}
+
+/// One at work, or that never answered, has nothing whole to give back.
+fn can_merge(t: hub.Thread) -> bool { code.fork_of(t) is .Some(_) && t.latest_run_id is .Some(_) && t.status != .Running && t.status != .Waiting }
+
+fn merge_words(s: code.Shared, t: hub.Thread) -> str {
+    let into = title_of(s, code.fork_of(t) ?? "")
+    if into.is_empty() { "Merge back into source conversation" } else { "Merge back into $into" }
+}
+
+/// The folder a chat works in: its own copy, or the project.
+fn path_of(t: hub.Thread) -> str {
+    if t.worktree is .Some(w) && !w.is_empty() { return w.clone() }
+    if t.cwd is .Some(cwd) { cwd.clone() } else { "" }
+}
+
+fn branch_of(s: code.Shared, t: hub.Thread) -> str {
+    let .Some(g) = s.git.get_view(path_of(t)) else { return "" }
+    if g.branch is .Some(b) { b.clone() } else { "" }
+}
+
+fn copied(s: code.Shared, id: str, what: Clip) -> Option<str> {
+    let .Some(t) = s.thread(id) else { return .None }
+    let words = ""
+    match what {
+        .Id => { words = id.clone() }
+        .Branch => { words = branch_of(s, t.to_owned()) }
+        .Path => { words = path_of(t.to_owned()) }
+    }
+    if words.is_empty() { .None } else { .Some(move words) }
+}

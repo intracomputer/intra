@@ -1,0 +1,167 @@
+/// `intra <set> <route>`: every route by its name, told and called from the catalogue alone.
+namespace command
+
+/// An input of a route, as its schema says.
+struct Input { name: str, about: str, kind: str, choices: Vec<str>, required: bool }
+
+/// The running hub's sets, its own and every plug-in's; with Intra closed, the hub's own in the bundle this is in.
+fn catalogues() -> Vec<contracts.RouteSet> needs { Machine } fails { Wrong } {
+    if (try served()) is .Ok(sets) {
+        if agent_here().is_empty() { return sets.clone() }
+        // An agent is told of what it may call.
+        let its = sets.map { it => contracts.RouteSet { routes: it.routes.filter { route => route.agents }, ..it.clone() } }
+        return its.filter { it => !it.routes.is_empty() }
+    }
+    let own = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    programs.read_contract(std.path.join(std.path.parent(own) ?? "", "contract/generated")) catch { programs.ContractError { .. } => fail closed() }
+}
+
+priv fn served() -> Vec<contracts.RouteSet> needs { Machine } fails { Wrong } {
+    let (hub, _) = read_address()?
+    let answer = ask(.Get, "${hub.url}/catalogue", "", "", 2_000)?
+    let list = if answer.status == 200 { contracts.tight(answer.body) ?? "" } else { "" }
+    if !list.starts_with("[") { fail closed() }
+    let sets: Vec<contracts.RouteSet> = []
+    for raw in contracts.items(list) { sets.push(programs.read_set(raw) ?? fail closed()) }
+    sets
+}
+
+/// A route after its set: perf.routes is "perf routes", threads.list stays "providers threads.list".
+fn short(set: str, name: str) -> str { if name.starts_with("$set.") { name[set.len() + 1..name.len()].clone() } else { name.clone() } }
+
+fn is_help(arg: str) -> bool { arg == "--help" || arg == "-h" }
+
+fn asks_help(args: Vec<str>) -> bool {
+    for it in args { if is_help(it) { return true } }
+    false
+}
+
+fn wrong(why: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("intra: $why")
+    code
+}
+
+fn run(args: Vec<str>) -> u8 needs { Machine } {
+    let sets = catalogues() catch { Wrong { text, .. } => return wrong(text, 1) }
+    if args.is_empty() || is_help(args[0]) {
+        print_sets(sets)
+        return 0
+    }
+    if args[0] == "browser" && args.len() > 1 && browser(args.slice(1, args.len()), sets) is .Some(code) { return code }
+    let set = set_named(sets, args[0]) ?? return wrong("no set ${contracts.quoted(args[0])}; run intra for the list", 2)
+    if args.len() == 1 || is_help(args[1]) {
+        print_set(set, set.routes)
+        return 0
+    }
+    let route = route_named(set, args[1]) ?? return wrong("${set.name} has no route ${contracts.quoted(args[1])}; run intra ${set.name} for its routes", 2)
+    if asks_help(args) {
+        print_set(set, [route.clone()])
+        return 0
+    }
+    let input = parse_input(route, args.slice(2, args.len())) catch { Wrong { text, .. } => return wrong(text, 2) }
+    call(route.name, object_of(input)) catch { Wrong { text, .. } => return wrong(text, 1) }
+    0
+}
+
+fn set_named(sets: Vec<contracts.RouteSet>, name: str) -> Option<contracts.RouteSet> {
+    for it in sets { if it.name == name { return .Some(it.clone()) } }
+    .None
+}
+
+fn route_named(set: contracts.RouteSet, name: str) -> Option<contracts.Route> {
+    for it in set.routes { if it.name == name || it.name == "${set.name}.$name" { return .Some(it.clone()) } }
+    .None
+}
+
+fn inputs_of(route: contracts.Route) -> Vec<Input> {
+    let schema = contracts.members(route.input) ?? []
+    let required = texts(contracts.member(schema, "required") ?? "")
+    let out: Vec<Input> = []
+    for it in contracts.members(contracts.member(schema, "properties") ?? "") ?? [] {
+        let one = contracts.members(it.value) ?? []
+        out.push(Input {
+            name: it.name.clone(), about: programs.text_at(one, "description"), kind: kind_in(contracts.member(one, "type") ?? ""),
+            choices: texts(contracts.member(one, "enum") ?? ""), required: required.contains(it.name),
+        })
+    }
+    out.sort_by { (a: Input, b: Input) -> Ordering => a.name.cmp(b.name) }
+    out
+}
+
+/// The texts of a list, whatever else is in it.
+fn texts(list: str) -> Vec<str> { [std.json.decode<str>(it) ?? "" for it in contracts.items(list) if it.starts_with("\"")] }
+
+/// One name, or a nullable one's [name, "null"].
+priv fn kind_in(raw: str) -> str {
+    if raw.starts_with("\"") { return std.json.decode<str>(raw) ?? "" }
+    for it in texts(raw) { if it != "null" { return it.clone() } }
+    ""
+}
+
+fn padded(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+priv fn print_sets(sets: Vec<contracts.RouteSet>) needs { std.sys.Stdio } {
+    say("intra <set> <route> [--<input> <value>…] [--json '<input>']")
+    say("intra state      what the running Intra shows: the plug-in in front, what is open over it, plug-ins, errors, builds, windows, extensions")
+    say("intra browser …  the person's tabs: open, snapshot, goto, close; `run` for bookmarks, tabs, history and downloads too")
+    say("intra mcp        the hub's MCP door on stdio, for an agent\n")
+    for it in sets { say("  ${padded(it.name, 12)} ${text_in(it.raw, "description")}") }
+}
+
+priv fn print_set(set: contracts.RouteSet, routes: Vec<contracts.Route>) needs { std.sys.Stdio } {
+    say("${set.name} ${set.version}: ${text_in(set.raw, "description")}")
+    for route in routes {
+        let agents = if route.agents { ", agents may call" } else { "" }
+        let streams = if route.streams { ", streams" } else { "" }
+        say("\nintra ${set.name} ${short(set.name, route.name)}\n  ${route.description}\n  ${route.access}, needs ${route.permission}$agents$streams")
+        for it in inputs_of(route) {
+            let value = if !it.choices.is_empty() { " ${std.text.join(it.choices, "|")}" } else if it.kind == "boolean" { "" } else if it.kind.is_empty() { " <json>" } else { " <${it.kind}>" }
+            say("    ${padded("--${it.name}$value", 32)} ${it.about}${if it.required { " (required)" } else { "" }}")
+        }
+    }
+}
+
+/// `--<input> <value>` for each input, read by its type (a boolean alone means true), and `--json '<input>'` for several.
+priv fn parse_input(route: contracts.Route, args: Vec<str>) -> Vec<contracts.Member> fails { Wrong } {
+    let inputs = inputs_of(route)
+    let out: Vec<contracts.Member> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("--") { fail Wrong { text: "unexpected argument ${args[i]}" } }
+        let name = args[i][2..args[i].len()].clone()
+        let kind = "json"
+        if name != "json" {
+            let at = inputs.find_index { it => it.name == name } ?? fail Wrong { text: "${route.name} has no input --$name" }
+            kind = inputs[at].kind.clone()
+        }
+        i += 1
+        if kind == "boolean" {
+            let said = i < args.len() && (args[i] == "true" || args[i] == "false")
+            set(mut out, name, if said { args[i].clone() } else { "true" })
+            if said { i += 1 }
+            continue
+        }
+        if i == args.len() { fail Wrong { text: "--$name needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        if name == "json" {
+            let given = members_of(std.bytes.of_str(value)) ?? fail Wrong { text: "--json: it is not a JSON object" }
+            for it in given { set(mut out, it.name, it.value) }
+        } else if kind == "string" { set(mut out, name, contracts.quoted(value)) }
+        else {
+            let read = contracts.tight(std.bytes.of_str(value))
+            if kind == "integer" || kind == "number" {
+                let is_number = read is .Some(it) && (it.starts_with("-") || is_digit(it.byte(0)))
+                if !is_number { fail Wrong { text: "--$name: ${contracts.quoted(value)} is not a number" } }
+            }
+            set(mut out, name, read ?? fail Wrong { text: "--$name: it is not JSON" })
+        }
+    }
+    out
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

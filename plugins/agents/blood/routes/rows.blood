@@ -1,0 +1,133 @@
+/// T3's turn items as the rows a chat draws.
+namespace routes
+
+/// What the agent is told with a message and the person is not shown.
+const CONTEXT: str = "\n\n<context>\n"
+
+fn with_context(text: str, context: str) -> str { "$text$CONTEXT$context\n</context>" }
+
+fn shown_text(text: str) -> str {
+    let at = text.find(CONTEXT) catch { _ => return text.clone() }
+    text[0..at].clone()
+}
+
+/// The id a row is drawn under: a person's message keeps the id it was sent with.
+fn row_id(item: contracts.TurnItem) -> str {
+    match item.kind {
+        .UserMessage(said) => said.message_id.clone(),
+        _ => item.base.id.clone(),
+    }
+}
+
+/// The files sent with a message, each where it is kept on this machine.
+fn files_of(attachments: Vec<contracts.Attachment>) -> Vec<File> needs { contracts.Attachments } {
+    let files: Vec<File> = []
+    for one in attachments {
+        if contracts.Attachments.path(one) is .Some(path) {
+            files.push(File { path: path.clone(), name: one.name.clone(), mime_type: one.mime_type.clone(), size: one.size_bytes })
+        }
+    }
+    files
+}
+
+/// The item's row, None for one the chat doesn't draw. `reply` is the message that started the reply
+/// it belongs to, `request` the approval or question it is the card of.
+fn row_of(item: contracts.TurnItem, reply: Option<str>, request: Option<contracts.RuntimeRequest>) -> Option<Row> needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+    let base = item.base
+    let row = Row {
+        id: row_id(item), thread_id: base.thread_id.clone(), run_id: reply.clone(), ordinal: base.ordinal.to_i64(),
+        kind: "notice", status: base.status, title: base.title.clone(), text: "", streaming: false,
+        created_at: or_else(base.started_at, base.updated_at), updated_at: base.updated_at.clone(),
+        input_intent: .None, sender: .None, attachments: .None, before_token_count: .None, after_token_count: .None,
+        level: .None, request: .None, tool: .None, delegation: .None,
+    }
+    match item.kind {
+        .UserMessage(said) => {
+            row.kind = "user_message"
+            row.text = shown_text(said.text)
+            row.status = .Completed
+            row.from_app = said.from_app.clone()
+            if said.input_intent is .Steer | .PromotedQueuedToSteer { row.input_intent = .Some("steer") }
+            // As T3 Code tells them apart: what the app itself or a schedule sent is no other agent's. Nor is what an MCP server's app wrote.
+            if said.created_by is .Agent && said.from_app.is_none() && !(said.creation_source is .Server) && said.scheduled_task_id.is_none() {
+                row.sender = .Some(Sender { thread_id: said.sender_thread_id.clone() })
+            }
+            if !said.attachments.is_empty() { row.attachments = .Some(files_of(said.attachments)) }
+        },
+        .AssistantMessage(said) => {
+            row.kind = "assistant_message"
+            row.text = said.text.clone()
+            row.streaming = said.streaming
+        },
+        .Reasoning(thought) => {
+            row.kind = "reasoning"
+            row.text = thought.text.clone()
+            row.streaming = thought.streaming
+        },
+        .ProposedPlan(plan) => {
+            row.kind = "plan"
+            row.text = std.text.trim_end(plan.markdown)
+        },
+        .Compaction(done) => {
+            row.kind = "compaction"
+            row.text = or_else(done.summary, "")
+            row.before_token_count = done.before_token_count
+            row.after_token_count = done.after_token_count
+        },
+        .Handoff(given) => {
+            let to = given.to_provider_instance_id
+            let from = given.from_model_selections ?? []
+            // Told again what another chat of the same agent said: nobody new is here.
+            if !from.any({ m => m.instance_id != to }) { return .None }
+            let all = contracts.Providers.all()
+            row.kind = "handoff"
+            row.handoff = .Some(Handoff { from: [HandoffAgent { provider: provider_id(all, m.instance_id), model: m.model.clone() } for m in from], to: HandoffAgent { provider: provider_id(all, to), model: or_else(given.to_model, "") } })
+        },
+        .Error(error) => {
+            row.text = error.failure.message.clone()
+            row.status = .Failed
+        },
+        .RunInterruptResult(stopped) => {
+            row.kind = "interrupted"
+            row.text = stopped.message.clone()
+        },
+        .SystemNotice(notice) => {
+            row.text = notice.message.clone()
+            // T3 warns unless a notice says it only informs.
+            if !(notice.level is .Some(.Info)) { row.level = .Some("warning") }
+        },
+        .Notification(news) => {
+            row.text = news.summary.clone()
+            // An agent that ended while nobody waited for it: the line opens its chat.
+            if news.source.child_thread_id is .Some(child) {
+                let state = match news.outcome { .Failed => "failed", .Cancelled => "stopped", .Updated => "working", _ => "done" }
+                row.delegation = .Some(Delegation { id: child.clone(), agent: "", title: news.summary.clone(), state, thread_id: .Some(child.clone()) })
+            }
+        },
+        .ApprovalRequest(ask) => {
+            row.kind = "request"
+            row.request = .Some(approval(ask, request))
+        },
+        .UserInputRequest(ask) => {
+            row.kind = "request"
+            row.request = .Some(questions(ask, request))
+        },
+        _ => {
+            let .Some(shown) = drawn(item, browser_pictures()) else { return .None }
+            row.kind = "tool"
+            row.text = shown.text.clone()
+            row.tool = .Some(shown.tool.clone())
+            row.delegation = shown.delegation.clone()
+            if shown.did is .Some(did) {
+                row.title = .Some(did.clone())
+                let plain = shown.tool.clone()
+                plain.detail = .None
+                row.tool = .Some(plain)
+            } else if shown.called is .Some(name) {
+                // A title in words of its own stays with an app.
+                if !(shown.tool.mcp_app is .Some(_) && row.title is .Some(said) && said.trim().contains(" ")) { row.title = .Some(name.clone()) }
+            }
+        },
+    }
+    .Some(row)
+}

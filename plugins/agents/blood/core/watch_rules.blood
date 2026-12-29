@@ -1,0 +1,156 @@
+/// When news of a watched pull request is worth a wake, and what the wake says. T3's
+/// `pullRequestWatch.ts`, less its merge queue, required rebases and runs that wait for an approval.
+namespace core
+
+/// This many wakes in a row for comments alone end a watch: two bots could answer each other for ever.
+const COMMENT_WAKES: u64 = 10
+
+/// How long a commit may go without a check before the agent is told that none came.
+const NO_CHECKS_MS: i64 = 15 * 60_000
+
+enum News {
+    ChecksFailed { checks: Vec<contracts.PullRequestCheck> },
+    ChecksPassed { count: u64, required: bool },
+    ChecksFinished { passed: u64, failing: Vec<contracts.PullRequestCheck> },
+    Remarks { remarks: Vec<contracts.PullRequestRemark> },
+    NoChecks { minutes: i64 },
+    Conflicting,
+}
+
+/// What a read came to: the news, the watch as it goes on, and whether it is over, having woken the chat
+/// for comments alone too many times.
+struct Verdict { news: Vec<News>, next: contracts.ThreadPullRequestWatch, is_spent: bool, outside: u64 }
+
+fn is_red(check: contracts.PullRequestCheck) -> bool { check.status is .Failure | .Cancelled }
+
+fn is_open(check: contracts.PullRequestCheck) -> bool { check.status is .Pending }
+
+fn names_of(checks: Vec<contracts.PullRequestCheck>) -> Vec<str> { [c.name.clone() for c in checks] }
+
+/// The checks that decide whether it may be merged: the required ones, or all when none is.
+fn gate_of(checks: Vec<contracts.PullRequestCheck>) -> Vec<contracts.PullRequestCheck> {
+    let required = checks.filter({ c => c.required })
+    if required.is_empty() { checks.clone() } else { required }
+}
+
+fn is_green(gate: Vec<contracts.PullRequestCheck>) -> bool { !gate.is_empty() && gate.all({ c => !is_red(c) && !is_open(c) }) }
+
+/// The watch as it begins: what is so already is no news.
+fn new_watch(pull: contracts.PullRequestNow, at: str) -> contracts.ThreadPullRequestWatch {
+    let failed = pull.checks.filter({ c => is_red(c) })
+    let gate = gate_of(pull.checks)
+    let open = pull.checks.filter({ c => is_open(c) })
+    let is_over = is_green(gate)
+    // By GitHub's own times alone, as its clock and this one differ.
+    let through = ""
+    for r in pull.remarks { if r.at > through { through = r.at.clone() } }
+    contracts.ThreadPullRequestWatch {
+        started_at: at.clone(), head_sha: .Some(pull.head_sha.clone()), failed_checks: names_of(failed), passed: is_over, passed_checks: if is_over { names_of(gate) } else { [] },
+        owed_checks: .Some(if is_over { names_of(open) } else if open.is_empty() { [] } else { names_of(failed) }), awaiting_approval: .None, approval_announced: .None,
+        remark_ids: [r.id.clone() for r in pull.remarks if r.at == through], remarks_through: through, conflicting: pull.mergeability is .Conflicting, rebase_required: .None,
+        merge_queue_removal_id: .None, wakes: 0, awaiting_baseline: .None, checks_awaited_since: .Some(if pull.checks.is_empty() { .Some(at.clone()) } else { .None }),
+        checks_pending: .None, pushed_at: .None, until: .None, stopped_at: .None, unread: .None, outside: .None,
+    }
+}
+
+/// `watch` against how the pull request stands now, an open one.
+fn judge(watch: contracts.ThreadPullRequestWatch, pull: contracts.PullRequestNow, now: str) -> Verdict {
+    let news: Vec<News> = []
+    let next = watch.clone()
+    next.unread = .None
+    let has_moved = !pull.head_sha.is_empty() && watch.head_sha is .Some(was) && was != pull.head_sha
+    if !pull.head_sha.is_empty() { next.head_sha = .Some(pull.head_sha.clone()) }
+    if has_moved {
+        next.failed_checks = []
+        next.passed = false
+        next.passed_checks = []
+        next.owed_checks = .Some([])
+        next.conflicting = false
+        next.checks_awaited_since = .Some(.Some(now.clone()))
+    }
+    // GitHub can answer with no checks while it works them out: what was known stays.
+    if pull.checks.is_empty() { judge_silence(mut next, now, mut news) } else { judge_checks(mut next, pull.checks, mut news) }
+    judge_remarks(mut next, pull, mut news)
+    // Unknown is a merge GitHub still tries; only a clean answer takes a conflict back.
+    if pull.mergeability is .Conflicting && !next.conflicting { news.push(.Conflicting) }
+    if !(pull.mergeability is .Unknown) { next.conflicting = pull.mergeability is .Conflicting }
+    let is_talk = !news.is_empty() && news.all({ n => n is .Remarks { .. } })
+    if has_moved || (!news.is_empty() && !is_talk) { next.wakes = 0 }
+    if is_talk { next.wakes += 1 }
+    let outside = next.outside ?? 0
+    if !news.is_empty() { next.outside = .None }
+    Verdict { news, outside, is_spent: is_talk && next.wakes >= COMMENT_WAKES, next }
+}
+
+fn judge_silence(mut next: contracts.ThreadPullRequestWatch, now: str, mut news: Vec<News>) {
+    let .Some(since) = next.checks_awaited_since ?? .None else { return }
+    let waited = ms_between(since, now)
+    if waited < NO_CHECKS_MS { return }
+    news.push(.NoChecks { minutes: waited / 60_000 })
+    next.checks_awaited_since = .Some(.None)
+}
+
+fn ms_between(from: str, to: str) -> i64 {
+    let (.Ok(a), .Ok(b)) = (try std.time.parse_rfc3339(from), try std.time.parse_rfc3339(to)) else { return 0 }
+    (b.ns - a.ns) / 1_000_000
+}
+
+fn judge_checks(mut next: contracts.ThreadPullRequestWatch, checks: Vec<contracts.PullRequestCheck>, mut news: Vec<News>) {
+    next.checks_awaited_since = .Some(.None)
+    let failed = checks.filter({ c => is_red(c) })
+    let before = next.failed_checks.clone()
+    let fresh = failed.filter({ c => !before.contains(c.name) })
+    if !fresh.is_empty() { news.push(.ChecksFailed { checks: fresh.clone() }) }
+    next.failed_checks = names_of(failed)
+    let gate = gate_of(checks)
+    let has_required = gate[0].required
+    let gate_names = names_of(gate)
+    let gate_failed = gate.any({ c => is_red(c) })
+    let still_open = checks.any({ c => is_open(c) })
+    let told = next.passed_checks.clone()
+    let owed_before = next.owed_checks.clone() ?? []
+    let owed = if gate_failed || told.is_empty() { [] } else { names_of(checks.filter({ c => !c.required && owed_before.contains(c.name) })) }
+    let is_settled = failed.is_empty() && !still_open
+    let has_passed = is_green(gate)
+    next.owed_checks = .Some(owed.clone())
+    if has_passed && (told.is_empty() || gate_names.any({ name => !told.contains(name) })) {
+        news.push(.ChecksPassed { count: gate.len(), required: has_required })
+        // The others that still run are owed one wake, once all of them are over.
+        next.owed_checks = .Some(if has_required { names_of(checks.filter({ c => !c.required && is_open(c) })) } else { [] })
+    } else if is_settled && !owed.is_empty() {
+        news.push(.ChecksPassed { count: checks.len(), required: false })
+        next.owed_checks = .Some([])
+    } else if gate_failed {
+        // One told while others still run, or one that runs again, is owed a last word when all are over.
+        let runs_again = before.any({ name => !next.failed_checks.contains(name) })
+        if still_open {
+            if !owed_before.is_empty() || runs_again || !fresh.is_empty() { next.owed_checks = .Some(next.failed_checks.clone()) }
+        } else if !owed_before.is_empty() || runs_again || (!fresh.is_empty() && failed.len() < checks.len()) {
+            news.push(.ChecksFinished { passed: checks.len() - failed.len(), failing: failed.clone() })
+        }
+    }
+    next.passed = has_passed
+    // A pass told of a commit stays told while a check of it runs again, until one of them fails.
+    next.passed_checks = if gate_failed { [] } else if !has_passed { told } else if has_required { gate_names } else {
+        let all = told.clone()
+        for name in gate_names { if !all.contains(name) { all.push(name.clone()) } }
+        all
+    }
+}
+
+fn judge_remarks(mut next: contracts.ThreadPullRequestWatch, pull: contracts.PullRequestNow, mut news: Vec<News>) {
+    let me = std.text.lower(pull.viewer)
+    let fresh = pull.remarks.filter({ r => (r.at > next.remarks_through || (r.at == next.remarks_through && !next.remark_ids.contains(r.id))) && std.text.lower(r.author) != me })
+    if fresh.is_empty() { return }
+    let latest = next.remarks_through.clone()
+    for r in fresh { if r.at > latest { latest = r.at.clone() } }
+    // GitHub tells time to the second: what is said within the last one is told apart by its id.
+    let ids: Vec<str> = if latest == next.remarks_through { next.remark_ids.clone() } else { [] }
+    for r in fresh { if r.at == latest { ids.push(r.id.clone()) } }
+    next.remarks_through = latest
+    next.remark_ids = ids
+    // On a public repository anybody may write. That wakes nobody: they are counted, for when it wakes for news.
+    let known = fresh.filter({ r => r.inside })
+    if known.len() < fresh.len() { next.outside = .Some((next.outside ?? 0) + fresh.len() - known.len()) }
+    if !known.is_empty() { news.push(.Remarks { remarks: known }) }
+}

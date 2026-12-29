@@ -1,0 +1,61 @@
+/// What passes between us and Pi: one JSON record a line, both ways.
+namespace pi
+
+/// Reads and writes at once, until the process ends its output.
+fn converse(io: std.os.Fd, pid: i32, lines: std.sync.Channel<str>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str) needs { intra.Processes, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let writer = fork { write_lines(io, lines) }
+        read_lines(io, hub, session)
+        // A process that stopped talking may still hold its input open, and the writer with it.
+        let _ = intra.Processes.signal(pid, 9)
+        lines.close()
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+fn write_lines(io: std.os.Fd, lines: std.sync.Channel<str>) needs { std.sys.Net } {
+    loop {
+        let line = try { lines.recv()? } catch { _ => return }
+        // A process that is gone is noticed by the reader.
+        try { std.sys.Net.send(io, std.bytes.of_str(line).view_of())? } catch { _ => return }
+    }
+}
+
+/// Splits on `\n` only: the other separators Unicode has stand in the middle of a record.
+fn read_lines(io: std.os.Fd, hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str) needs { std.sys.Net, std.sys.Clock } {
+    let held = std.bytes.Bytes.new()
+    // What of `held` has been searched, so a long line is searched once.
+    let seen: u64 = 0
+    loop {
+        let read = try { std.sys.Net.recv(io, mut held)? } catch { _ => 0 }
+        if read == 0 { return }
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(held.view_of(), seen, held.len(), '\n')
+            if end >= held.len() { break }
+            hear(hub, session, held.view_of()[from..end])
+            from = end + 1
+            seen = from
+        }
+        seen = held.len()
+        if from > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held.view_of()[from..held.len()])
+            held = rest
+            seen = held.len()
+        }
+    }
+}
+
+fn hear(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, line: [u8]) needs { std.sys.Clock } {
+    // A line that is not JSON is not of the protocol.
+    let said = try { std.json.Value.parse_bytes(line)? } catch { _ => return }
+    let now_ms = wall_ms()
+    hub.with_mutex { mut h =>
+        let .Some(at) = h.at_now(session, now_ms) else { return }
+        let waited = h.sessions[at].heard(said)
+        // What came of it is told before the one who asked goes on.
+        h.settle(at)
+        if waited is .Some(one) { h.answer(session, one.0, one.1) }
+    }
+}

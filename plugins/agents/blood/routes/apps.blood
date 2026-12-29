@@ -1,0 +1,220 @@
+/// The app a tool of an MCP server brought into a chat (`contracts.McpApp`), T3's `McpAppRequests.ts`: its page, and what it asks
+/// of its own server. These are for Intra's own window, which stands between the page and them. Nothing here starts a provider.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AppInput {
+    thread_id: Option<str>, row_id: Option<str>, name: Option<str>, arguments: Option<str>,
+    uri: Option<str>, url: Option<str>, text: Option<str>, idempotency_key: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AppShown {
+    state: str,
+    server: str,
+    tool: str,
+    html: str = "",
+    policy: str = "",
+    reaches: Vec<str> = [],
+    frames: Vec<str> = [],
+    border: bool = false,
+    input: str = "{}",
+    result: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AppAnswer {
+    @std.Json(omit_empty: true)
+    result: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    ask: Option<AppQuestion> = .None,
+    @std.Json(omit_empty: true)
+    run_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct AppQuestion { title: str }
+
+@derive(std.Json)
+struct AppLink { url: str }
+
+@derive(std.Json)
+struct AppTold { told: bool }
+
+/// A page still being read after this long never comes: the program ended meanwhile.
+const READING_MS: i64 = 60_000
+const MOST_APP_ARGUMENTS: u64 = 262_144
+const HIDDEN: str = "This has signs in it that cannot be shown to the person."
+
+/// No agent, plug-in or device: what reaches these routes came through the window's own checks.
+fn window_only(call: intra.Call) fails { intra.Refusal } {
+    if call.caller is .Some(one) && one.kind == "person" { return }
+    fail refuse(FORBIDDEN, "Only Intra's own window may do this.")
+}
+
+/// The row and its app. A row that has none is refused.
+struct AppRow { item: contracts.TurnItem, app: contracts.McpApp }
+
+fn app_row(call: intra.Call, input: AppInput) -> AppRow needs { contracts.Threads } fails { intra.Refusal } {
+    window_only(call)?
+    let shell = shell_of(need(input.thread_id, "threadId")?)?
+    let row = need(input.row_id, "rowId")?
+    let item = try { contracts.Threads.turn_item(shell.id, row)? } catch { error => fail no_store(error) }
+    if item is .Some(found) && found.app() is .Some(app) { return AppRow { item: found.clone(), app } }
+    fail invalid("$row has no app")
+}
+
+/// `threads.app`
+fn show_app(call: intra.Call) -> str needs { Reading, std.sys.Fs } fails { intra.Refusal } {
+    let one = app_row(call, read<AppInput>(call)?)?
+    let shown = AppShown { state: "failed", server: one.app.server.clone(), tool: contracts.tool_words(one.app.tool) }
+    let .Some(page) = one.app.page else {
+        let since = one.item.base.completed_at ?? one.item.base.updated_at
+        if !one.app.no_page && std.text.cmp(contracts.now(), contracts.later(since, READING_MS) ?? "") is .Less { shown.state = "loading" }
+        return std.json.encode(shown)
+    }
+    let .Some(path) = contracts.Attachments.path(page.file) else { return std.json.encode(shown) }
+    shown.html = try { std.sys.Fs.read_text(path)? } catch { _ => return std.json.encode(shown) }
+    shown.state = "ready"
+    shown.policy = page.policy()
+    shown.reaches = page.reaches()
+    shown.frames = page.frames.clone()
+    shown.border = page.border
+    if one.item.kind is .DynamicTool(tool) {
+        if tool.input.text.starts_with("{") { shown.input = tool.input.text.clone() }
+        if tool.output is .Some(output) { shown.result = contracts.app_result(std.json.Value.parse(output.text) catch { _ => std.json.Value.Null }) }
+    }
+    std.json.encode(shown)
+}
+
+enum Said { Json { value: std.json.Value }, NeedsYes }
+
+/// Asks the app's own server, in the session the chat has. One that ended is not started again for it.
+fn ask_server(one: AppRow, move ask: contracts.AppAsk) -> Said needs { contracts.Threads, contracts.Orchestrator } fails { intra.Refusal } {
+    let gone = refuse(UNAVAILABLE, "${one.app.server} no longer answers. Send a message to start it again.")
+    let id = one.item.base.provider_thread_id ?? ""
+    let owners = try { contracts.Threads.records(one.item.base.thread_id, [.ProviderThreads], contracts.RecordFilter { provider_thread_ids: .Some([id.clone()]) })?.provider_threads } catch { error => fail no_store(error) }
+    let .Some(owner) = owners.find({ t => t.id == id }) else { fail gone }
+    let .Some(session) = owner.provider_session_id else { fail gone }
+    let answer = try { contracts.Orchestrator.ask_for_app(session, contracts.AdapterAppInput { provider_thread: owner.clone(), server: one.app.server.clone(), ask })? } catch {
+        contracts.AdapterError { driver, fault, cause } => {
+            if fault is .SessionStopped { fail gone }
+            fail broke(contracts.without_secrets(contracts.AdapterError { driver, fault, cause }.message()))
+        },
+    }
+    if answer is .AppNeedsYes { return .NeedsYes }
+    let .App { json } = answer else { fail broke("${one.app.server} gave no answer.") }
+    .Json { value: std.json.Value.parse(json) catch { _ => fail broke("${one.app.server} gave an answer that can't be read.") } }
+}
+
+/// `threads.app-call`: a tool of the app's own server. As in T3, one the server marks as only reading runs; any other needs the
+/// person's yes each time, and the provider's own rules hold for both.
+fn call_from_app(call: intra.Call) -> str needs { contracts.Threads, contracts.Orchestrator } fails { intra.Refusal } {
+    let input = read<AppInput>(call)?
+    run_tool(app_row(call, input)?, input, false)?
+}
+
+/// `allowed`: the person said yes to this very call.
+fn run_tool(one: AppRow, input: AppInput, allowed: bool) -> str needs { contracts.Threads, contracts.Orchestrator } fails { intra.Refusal } {
+    let name = need(input.name, "name")?
+    let arguments = input.arguments ?? "{}"
+    let given = std.json.Value.parse(arguments) catch { _ => fail invalid("arguments is not JSON") }
+    if !given.is_object() || arguments.len() > MOST_APP_ARGUMENTS { fail invalid("arguments must be an object of at most 256 KB") }
+    // What it asks the person for is read by them first.
+    let shown = given.encode()
+    if intra.readable(name) != name || intra.readable(shown) != shown { fail invalid(HIDDEN) }
+    // Its tools as they are now: the page is older than they may be.
+    let .Json { value: tools } = ask_server(one, .Tools)? else {
+        // A provider that does not tell them checks the tool itself, and each call needs a yes.
+        return if allowed { run_for_app(one, name, given, true)? ?? asks_first(contracts.tool_words(name)) } else { asks_first(contracts.tool_words(name)) }
+    }
+    let found: Option<std.json.Value> = .None
+    for i in 0..tools.len() { if tools.at_view(i) is .Some(tool) && tool.get_view("name") is .Some(its) && its.as_str() is .Some(word) && word == name { found = .Some(tool.to_owned()) } }
+    let .Some(tool) = found else { fail invalid("This app cannot call that tool.") }
+    if !contracts.app_may_call(tool) { fail invalid("This app cannot call that tool.") }
+    let title = title_of_tool(tool, name)
+    if !allowed && !contracts.only_reads(tool) { return asks_first(title) }
+    run_for_app(one, name, given, allowed)? ?? asks_first(title)
+}
+
+fn asks_first(title: str) -> str { std.json.encode(AppAnswer { ask: .Some(AppQuestion { title: title.clone() }) }) }
+
+/// None: a rule of the person's own says to ask first.
+fn run_for_app(one: AppRow, name: str, given: std.json.Value, allowed: bool) -> Option<str> needs { contracts.Threads, contracts.Orchestrator } fails { intra.Refusal } {
+    match ask_server(one, .Call { tool: name.clone(), arguments: contracts.Any { text: given.encode() }, allowed })? {
+        .Json { value } => .Some(std.json.encode(AppAnswer { result: .Some(contracts.app_result(value)) })),
+        .NeedsYes => .None,
+    }
+}
+
+/// Its own title, unless that shows as something else than it is.
+fn title_of_tool(tool: std.json.Value, name: str) -> str {
+    if tool.get_view("title") is .Some(title) && title.as_str() is .Some(words) && !words.trim().is_empty() && intra.readable(words) == words { return words }
+    if tool.get_view("annotations") is .Some(notes) && notes.get_view("title") is .Some(title) && title.as_str() is .Some(words) && !words.trim().is_empty() && intra.readable(words) == words { return words }
+    contracts.tool_words(name)
+}
+
+/// `threads.app-read`: something its own server has to read.
+fn read_from_app(call: intra.Call) -> str needs { contracts.Threads, contracts.Orchestrator } fails { intra.Refusal } {
+    let input = read<AppInput>(call)?
+    let one = app_row(call, input)?
+    let .Json { value } = ask_server(one, .Read { uri: need(input.uri, "uri")? })? else { fail broke("${one.app.server} gave no answer.") }
+    std.json.encode(AppAnswer { result: .Some(value.encode()) })
+}
+
+/// `threads.app-link`: whether a link the person pressed in the app may open, as it is written.
+fn link_of_app(call: intra.Call) -> str needs { contracts.Threads, contracts.Environment } fails { intra.Refusal } {
+    let input = read<AppInput>(call)?
+    let _ = app_row(call, input)?
+    let .Some(url) = contracts.app_link(need(input.url, "url")?, contracts.hub_port()) else { fail invalid("This link cannot be opened.") }
+    std.json.encode(AppLink { url })
+}
+
+/// What the app wrote, as it may be sent.
+fn words_of(input: AppInput) -> str fails { intra.Refusal } {
+    let text = need(input.text, "text")?
+    // Commands are the person's to give.
+    if text.trim().starts_with("/") { fail invalid("An app cannot send a command.") }
+    if intra.readable(text) != text { fail invalid(HIDDEN) }
+    text
+}
+
+/// `threads.app-message`: whether the person may be asked to send what the app wrote. Nothing is sent.
+fn message_from_app(call: intra.Call) -> str needs { contracts.Threads } fails { intra.Refusal } {
+    let input = read<AppInput>(call)?
+    let one = app_row(call, input)?
+    let _ = words_of(input)?
+    std.json.encode(AppAnswer { ask: .Some(AppQuestion { title: one.app.server.clone() }) })
+}
+
+/// `threads.app-yes`: the person said yes to what the app asked, a call or a message. A message counts as the app's words.
+/// The hub lets only a press in Intra's own window through (`hub/blood/trust/may.blood`).
+fn allow_app(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<AppInput>(call)?
+    let one = app_row(call, input)?
+    if input.name.is_some() { return run_tool(one, input, true)? }
+    let text = words_of(input)?
+    let shell = shell_of(one.item.base.thread_id)?
+    signed_in(runs_on(shell, .None)?)?
+    let key = key_of(input.idempotency_key)?
+    dispatch(Message { thread_id: shell.id.clone(), key: key.clone(), text, from_app: .Some(one.app.server.clone()) }, if works(shell)? { .QueueAfterActive } else { .StartImmediately }, who)?
+    std.json.encode(AppAnswer { run_id: .Some(key) })
+}
+
+/// `threads.app-context`: what the model is told with the person's next message, in place of what the app said before. Empty: nothing.
+fn tell_from_app(call: intra.Call) -> str needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { intra.Refusal } {
+    let input = read<AppInput>(call)?
+    let one = app_row(call, input)?
+    let text = input.text ?? ""
+    if text.len() > contracts.MOST_APP_WORDS { fail invalid("What an app tells the model is at most 16 KB.") }
+    let told: Option<contracts.AppWords> = if text.trim().is_empty() { .None } else { .Some(contracts.AppWords { text, at: contracts.now() }) }
+    let done = try { contracts.change_app(one.item.base.thread_id, one.item.base.id, { was => contracts.McpApp { told: told.clone(), ..was.clone() } })? } catch {
+        std.os.Errno { .. } => fail broke("The system gave no random bytes."),
+        contracts.StoreError.Failed { operation, cause } => fail broke("Could not $operation: $cause"),
+        contracts.StoreError.ThreadNotFound { thread_id } => fail invalid("no such thread: $thread_id"),
+    }
+    std.json.encode(AppTold { told: done })
+}

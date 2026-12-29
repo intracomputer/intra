@@ -1,0 +1,431 @@
+/// `<CodeSurface>`: a file, or what changed in one, as rows of code over ui/text. The kit reads, measures and colours
+/// it, and keeps where it is scrolled to and what is selected in it; a screen holds the words and says which line to show.
+namespace kit
+
+/// The words of one file: whole, as a patch over the file as it is now (`whole`, when there is one), or some of its lines.
+@derive(Eq, Hash)
+pub struct CodeDoc { pub name: str = "", patch: str = "", whole: Option<str> = .None, pub loose: Vec<text.Loose> = [], apart: bool = false, rev: u64 = 0 }
+
+pub fn CodeDoc.file(name: str, source: str) -> CodeDoc { CodeDoc { name: name.clone(), whole: .Some(source.clone()), rev: rev_of(name, "", source) } }
+
+pub fn CodeDoc.changes(name: str, patch: str, whole: Option<str>) -> CodeDoc {
+    CodeDoc { name: name.clone(), patch: patch.clone(), whole: whole.clone(), rev: rev_of(name, patch, whole.clone() ?? "") + (if whole is .Some(_) { 0 } else { 1 }) }
+}
+
+/// Lines of a file. `apart`: they do not follow each other in it.
+pub fn CodeDoc.lines(name: str, move loose: Vec<text.Loose>, apart: bool = false) -> CodeDoc {
+    let rev = std.hash.xxh64(name, if apart { 2 } else { 3 })
+    for l in loose { rev = std.hash.xxh64(l.words, std.hash.xxh64("${l.change} ${l.old} ${l.new} ${l.flag}", rev)) }
+    CodeDoc { name: name.clone(), loose, apart, rev }
+}
+
+@overflow(wrap)
+priv fn rev_of(name: str, patch: str, source: str) -> u64 { std.hash.xxh64(source, std.hash.xxh64(patch, std.hash.xxh64(name, 1))) & 0xfffffffffffffffe }
+
+/// Its patch is one of the file as it is now; else the file is shown with no change marked.
+pub fn CodeDoc.fits(d: CodeDoc) -> bool { d.whole is .None || d.patch.is_empty() || d.sheet().fits }
+
+fn CodeDoc.sheet(d: CodeDoc) -> text.Sheet {
+    if !d.loose.is_empty() { return text.Sheet.loose(d.loose, d.name, d.apart, d.rev) }
+    if d.patch.is_empty() { return text.Sheet.file(d.whole.clone() ?? "", d.name) }
+    text.Sheet.diff(d.patch, d.whole, d.name)
+}
+
+fn CodeDoc.scopes(d: CodeDoc, show: Code) -> Vec<text.Scope> { if show.pins && d.whole is .Some(words) { text.scopes(words, d.name) } else { [] } }
+
+@derive(Copy, Eq)
+pub struct Code {
+    /// Long lines wrap; else they scroll sideways.
+    pub wrap: bool = false
+    /// A line of the file to light, from 1.
+    pub flash: u32 = 0
+    /// Brings this line into view, once each time it changes.
+    pub reveal: u32 = 0
+    /// Brings this row into view when it is not, once each time it changes: the match a search stands at.
+    pub row: Option<u64> = .None
+    /// The first lines of the definitions the first line in view is in stand over it.
+    pub pins: bool = false
+    /// How many jumps deep the screen is. Each one more keeps the line at the top, for `Cx.code_left`.
+    pub deep: u64 = 0
+    /// No line can be commented on: its words start right after its sign.
+    bare: bool = false
+    /// It stands in a page that scrolls, with no strip of its changes, and leaves the page the wheel it has no use for.
+    among: bool = false
+}
+
+fn Code.gutter(c: Code) -> f32 { if c.bare { 0.0 } else { CODE_GUTTER } }
+
+/// The line that was at the top of `name`'s surface when the last of its `deep` jumps left it, from 1.
+pub fn Cx.code_left(cx: Cx, name: str, deep: u64) -> u32 {
+    let at = cx.kept.sheets.find_index(|s: Sheeted| -> bool { s.name == name && s.show.deep == deep && s.left.len() == deep })
+    if at is .Some(n) && deep > 0 { cx.kept.sheets[n].left[deep - 1] } else { 1 }
+}
+
+/// A line of a file as it is now, or a removed one of the file as it was, from 1.
+@derive(Copy, Eq, Hash, Show)
+pub struct CodeLine { pub no: u32, pub old: bool = false }
+
+/// What the row of a line is called: `src/a.ts#n12`, or `src/a.ts#old12`.
+pub fn CodeLine.key(l: CodeLine, name: str) -> str { "$name#${if l.old { "old" } else { "n" }}${l.no}" }
+
+/// What a surface shows, as its draw saw it: the words only when the kit does not have them.
+@derive(Eq)
+struct Coded { doc: Option<CodeDoc>, name: str, show: Code, notes: Vec<CodeLine> }
+
+/// A line with something under it, and how tall that was when it was last laid.
+@derive(Copy)
+struct Noted { at: CodeLine, h: f32 = 0.0 }
+
+/// A surface the kit has read. `stale` until what it shows was settled in the room it has.
+struct Sheeted {
+    id: ui.Id, part: u64, rev: u64, name: str, sheet: text.Sheet, laid: Option<text.LaidSheet> = .None
+    /// What the screen asked for, and the line still to bring into view.
+    show: Code, left: Vec<u32> = [], notes: Vec<Noted> = [], seek: u32 = 0, seek_row: Option<u64> = .None, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, stale: bool = true
+    /// The file's definitions, for `Code.pins`.
+    scopes: Vec<text.Scope> = []
+}
+
+/// How many surfaces are kept while they are out of view, each with its place.
+const CODE_KEPT: u64 = 12
+/// The marks of the whole file's changes, beside it.
+const RAIL_W: f32 = 9.0
+/// Between a line's sign and its words: the button that comments on it.
+const CODE_GUTTER: f32 = 20.0
+/// What the wash of a name that can be pressed has on either side of its letters.
+const NAME_PAD: f32 = 0.75
+
+/// Names a person can press where the code uses them. `to` gives what a press on one sends, and with Command held.
+/// None where it is no use, such as where it is defined.
+pub struct Named<Msg> { pub peek: Msg, pub jump: Msg }
+
+/// Draws `doc` in all the room there is, `on` its rows marked.
+pub fn code_surface<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, doc: CodeDoc, show: Code = Code {}, on: text.Shown = text.Shown {}) {
+    code_noted(mut v, cx, key, doc, Code { bare: true, ..show }, on, [], { move _at => .None }, { mut _v, move _at => () }, Set.new<str>(), { _name, move _at => .None })
+}
+
+/// Some lines of code in the run of a page: as tall as they are, or `most`, and then they scroll in their own room.
+/// Long ones wrap.
+pub fn loose_lines<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, doc: CodeDoc, most: f32 = 0.0) {
+    let id = v.scope_id().child("$key-room").child(key).child("$key-main").child("$key-list")
+    // Until they are laid no line is known to wrap.
+    let tall = doc.loose.len().to_f32() * text.ROW_H
+    if cx.kept.sheeted(id.bits) is .Some(n) && cx.kept.sheets[n].rev == doc.rev && cx.kept.sheets[n].laid is .Some(l) { tall = l.height(cx.kept.sheets[n].sheet) }
+    if most > 0.0 { tall = std.f32.min(tall, most) }
+    v.col("$key-room", ui.Box { w: .Fill, h: .Fixed { pt: tall } }) { mut v => code_noted(mut v, cx, key, doc, Code { bare: true, among: true, wrap: true }, text.Shown {}, [], { move _at => .None }, { mut _v, move _at => () }, Set.new<str>(), { _name, move _at => .None }) }
+}
+
+/// `code_surface` with something of the screen's under some rows: `note` draws what stands under a line of `notes`,
+/// which scrolls with the code. A "+" in the gutter of the
+/// row under the pointer sends what `take` gives for its line; a line it gives nothing for has none. The words in
+/// `names` can be pressed where `to` gives what that sends.
+pub fn code_noted<Msg>(mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, doc: CodeDoc, show: Code, on: text.Shown, notes: Vec<CodeLine>, take: |move CodeLine| -> Option<Msg>, note: |mut ui.View<Ev<Msg>>, move CodeLine| -> (), names: Set<str>, to: |str, move CodeLine| -> Option<Named<Msg>>) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let id = v.scope_id().child("$key-main").child("$key-list")
+        let at = cx.kept.sheeted(id.bits)
+        let has = if at is .Some(n) { cx.kept.sheets[n].rev == doc.rev } else { false }
+        if !has || (at is .Some(n) && (cx.kept.sheets[n].show != show || !cx.kept.sheets[n].noted(notes))) {
+            v.msgs.push(cx.keep(id, .Coded(Coded { doc: if has { .None } else { .Some(doc.clone()) }, name: doc.name.clone(), show, notes: notes.clone() })))
+        }
+        if has && at is .Some(n) { cx.kept.sheets[n].pinned(mut v, cx, key) }
+        v.row("$key-main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let clip = v.style(ui.Style { clip_children: true, cursor: .Text })
+            v.stack("$key-list", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+                v.name("$key-list", .Group, "", 0)
+                if has && at is .Some(n) && cx.kept.sheets[n].laid is .Some(l) {
+                    let c = cx.kept.sheets[n]
+                    let first = l.row_at(c.sheet, c.y)
+                    let end = first
+                    while end < c.sheet.rows.len() && l.top_of(end) < c.y + c.h { end += 1 }
+                    // What is wider than its column and set to its end starts before it: that is what moves the rows left.
+                    let across = v.open_col("across", ui.Box { w: .Fill, h: .Fill, align: .End })
+                    let moved = v.open_col("moved", ui.Box { w: .Fixed { pt: c.w + c.x }, h: .Fill })
+                    let rows = v.open_list("rows", ui.Box { w: .Fixed { pt: std.f32.max(l.width(), c.w) }, h: .Fill }, ui.ListAt { first, end, anchor: first, top: l.top_of(first) - c.y, sticky: .None, count: c.sheet.rows.len(), offset: c.y, total: l.height(c.sheet) })
+                    for ix in first..end {
+                        let line = line_at(c.sheet.rows[ix])
+                        let row = line.key(c.name)
+                        let g = v.open_col(row, ui.Box { w: .Fill, h: .Hug })
+                        v.name(row, .Group, "", 0)
+                        c.code_row(mut v, cx, row, ix, l, on, take(line), names, { name, move at => to(name, at) })
+                        if c.notes.any(|n: Noted| -> bool { n.at == line }) {
+                            let side = cx.theme.space(.S1)
+                            let under = v.open_col("$row-notes", ui.Box { w: .Fill, h: .Hug, gap: cx.theme.space(.S2), pad: ui.Insets { left: l.gutter_x(), top: side, right: side, bottom: side } })
+                            note(mut v, line)
+                            v.end(move under)
+                        }
+                        v.end(move g)
+                    }
+                    v.end(move rows)
+                    v.end(move moved)
+                    v.end(move across)
+                }
+            }
+            let scrolls = !show.among || (at is .Some(n) && cx.kept.sheets[n].laid is .Some(l) && l.height(cx.kept.sheets[n].sheet) > cx.kept.sheets[n].h)
+            v.on_input(.{ press: true, moves: false, leave: false, keys: .Held, lifts: false, focus: true }, { move e: ui.InputEvent =>
+                let .Some(n) = at else { return .Pass }
+                let c = cx.kept.sheets[n]
+                if !c.sheet.takes(e) { return .Pass }
+                let click: Option<(str, CodeLine)> = if e.kind is .Up { .. } { c.pressed(e, names) } else { .None }
+                let went: Option<Named<Msg>> = if click is .Some((word, line)) { to(word, line) } else { .None }
+                let jumps = e.mods.cmd
+                let keep = cx.act(id, .Point(move e))
+                let .Some(m) = move went else { return .Send(.Keep(keep)) }
+                let Named { peek, jump } = move m
+                .Send(.Both { keep, msg: if jumps { jump } else { peek } })
+            })
+            if scrolls { v.on_wheel(.Every, { move _e => cx.keep(id, .Turned(.Slides)) }) }
+            if !show.among { v.stack("$key-marks", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill }) { mut v =>
+                v.decorative()
+                if has && at is .Some(n) { cx.kept.sheets[n].sheet.marks(mut v, cx.theme.prose_palette(), RAIL_W, cx.kept.sheets[n].h) }
+            } }
+        }
+    }
+}
+
+/// The first line of each definition the first line in view is in.
+fn Sheeted.pinned<Msg>(c: Sheeted, mut v: ui.View<Ev<Msg>>, cx: Cx, key: str) {
+    let .Some(l) = c.laid else { return }
+    if c.scopes.is_empty() || c.sheet.rows.is_empty() { return }
+    let on = text.scopes_at(c.scopes, c.sheet.rows[l.row_at(c.sheet, c.y)].new)
+    if on.is_empty() { return }
+    col(mut v, cx, "$key-sticky", .{ depth: .Rise, radius: .Md }) { mut v =>
+        for s in on {
+            let k = "$key-sticky-${s.line}"
+            row(mut v, cx, k, .{ h: .Pt(text.ROW_H), pr: .Some(.S2), align: .Center }) { mut v =>
+                row(mut v, cx, "$k-side", .{ w: .Pt(l.gutter_x()) }) { mut v => text(mut v, cx, "$k-no", "${s.line}", .{ type: .Code, ink: .MutedForeground, w: .Pt(l.number_end()), align: .Right }) }
+                text(mut v, cx, "$k-text", s.head, .{ type: .Code, w: .Fill })
+            }
+        }
+    }
+}
+
+fn line_at(r: text.SheetRow) -> CodeLine { if r.change == .Removed { CodeLine { no: r.old, old: true } } else { CodeLine { no: r.new } } }
+
+/// One row: its ground, its words over it, and the "+" that says `take`.
+fn Sheeted.code_row<Msg>(c: Sheeted, mut v: ui.View<Ev<Msg>>, cx: Cx, key: str, ix: u64, l: text.LaidSheet, on: text.Shown, move take: Option<Msg>, names: Set<str>, to: |str, move CodeLine| -> Option<Named<Msg>>) {
+    let p = cx.theme.prose_palette()
+    let tint = c.sheet.rows[ix].tint(p, c.show.flash)
+    let line = line_at(c.sheet.rows[ix])
+    let named: Vec<text.Stretched> = []
+    let press: Vec<Named<Msg>> = []
+    for n in l.names_in(c.sheet, ix, names) {
+        let word = c.sheet.words(ix)[n.from..n.to].clone()
+        if to(word, line) is .Some(m) { named.push(n); press.push(move m) }
+    }
+    let head = v.style(ui.Style { inherit_hover: true, ..cx.theme.live(.Row, false, ui.Style { bg: tint }) })
+    v.stack("$key-headrow", ui.Box { w: .Fill, h: .Fixed { pt: l.tall(ix) } }) { mut v =>
+        v.row("$key-ground", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: text.BAR_W, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("$key-head", ui.Box { style: head, w: .Fill, h: .Fill }) { mut _v => () }
+        }
+        v.row("$key-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: c.x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("$key-line", ui.Box { w: .Fixed { pt: c.w }, h: .Fill }) { mut v =>
+                l.paint_row(c.sheet, ix, mut v, p, ui.Rect.new(c.x, c.y - l.top_of(ix), c.w, c.h), 0.0, on, named)
+            }
+        }
+        if c.sheet.rows[ix].moved > 0 {
+            let r = c.sheet.rows[ix]
+            v.row("$key-moved-place", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: l.number_end(), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("$key-moved", ui.Box { w: .Fixed { pt: l.gutter_x() - l.number_end() }, h: .Fill })
+                v.name("$key-moved", .Group, if r.change == .Removed { "Moved to line ${r.moved}" } else { "Moved from line ${r.moved}" }, 0)
+            }
+        }
+        let i: u64 = 0
+        for m in move press {
+            let word = c.sheet.words(ix)[named[i].from..named[i].to].clone()
+            let at = l.spot(c.sheet, named[i])
+            let k = "$key-sym-$word-$i"
+            i += 1
+            let Named { peek, .. } = move m
+            // It lies over the word: a button's fill hid it.
+            let look = v.style(cx.theme.live(.Row, false, ui.Style { radius: cx.theme.radius(.Md) }))
+            v.row("$k-place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: at.x - NAME_PAD, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row(k, ui.Box { style: look, w: .Fixed { pt: at.w + 2.0 * NAME_PAD }, h: .Fixed { pt: cx.theme.sizes.s_knob } }) { mut v =>
+                    pressable(mut v, k, .Button, "Symbol $word — ⌘-click to jump", 0, false, .Say(move peek))
+                    // Over it, so that a press may be the start of a drag: the surface says which it was.
+                    v.rect("$k-letters", ui.Box { w: .Fill, h: .Fill })
+                    only_hovers(mut v)
+                }
+            }
+        }
+        if move take is .Some(msg) {
+            let (shy, cap) = (v.style(cx.shy()), v.style(cx.theme.live(.Key, false, ui.Style { radius: cx.theme.radius(.Md) })))
+            let side: ui.Sizing = .Fixed { pt: cx.theme.sizes.s_knob }
+            v.row("$key-plus-place", ui.Box { style: shy, w: .Hug, h: .Hug, pad: ui.Insets { left: l.gutter_x(), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("$key-plus", ui.Box { style: cap, w: side, h: side, align: .Center, justify: .Center }) { mut v =>
+                    pressable(mut v, "$key-plus", .Button, if line.old { "Comment on old line ${line.no}" } else { "Comment on line ${line.no}" }, 0, false, .Say(move msg))
+                    icon(mut v, cx, "$key-plus-icon", .Plus, .{ size: cx.theme.sizes.s_icon_xs, ink: .Foreground })
+                }
+            }
+        }
+    }
+    // The line has the pointer's hover, not what stands under it. A press on it is the surface's.
+    only_hovers(mut v)
+}
+
+/// The piece just closed has the hover and answers nothing.
+priv fn only_hovers<Msg>(mut v: ui.View<Ev<Msg>>) {
+    v.on_input(.{ press: false, moves: false, leave: false, keys: .Never, lifts: false, focus: false }, { move _e: ui.InputEvent => ui.Reply.Pass })
+}
+
+/// Whether these are the lines it keeps room under.
+fn Sheeted.noted(s: Sheeted, notes: Vec<CodeLine>) -> bool {
+    if s.notes.len() != notes.len() { return false }
+    for i in 0..notes.len() { if s.notes[i].at != notes[i] { return false } }
+    true
+}
+
+/// Takes the lines with something under them, each as tall as it was.
+fn Sheeted.note(mut s: Sheeted, notes: Vec<CodeLine>) {
+    let now: Vec<Noted> = []
+    for at in notes { now.push(Noted { at, h: if s.notes.find_index(|n: Noted| -> bool { n.at == at }) is .Some(i) { s.notes[i].h } else { 0.0 } }) }
+    s.notes = move now
+}
+
+/// Keeps the line at the top for each jump more, and lets go of those it came back from.
+priv fn Sheeted.leave(mut s: Sheeted, deep: u64) {
+    while s.left.len() > deep { let _ = s.left.pop() catch { NotFound => 1 } }
+    let top: u32 = if s.laid is .Some(l) && !s.sheet.rows.is_empty() { std.num.max(line_at(s.sheet.rows[l.row_at(s.sheet, s.y)]).no, 1) } else { 1 }
+    while s.left.len() < deep { s.left.push(top) }
+}
+
+/// The name let go of where it was pressed, and its line.
+priv fn Sheeted.pressed(s: Sheeted, e: ui.InputEvent, names: Set<str>) -> Option<(str, CodeLine)> {
+    let .Some(l) = s.laid else { return .None }
+    let .Some(n) = s.sheet.pressed(l, names, e.x + s.x, e.y + s.y) else { return .None }
+    .Some((s.sheet.words(n.row)[n.from..n.to].clone(), line_at(s.sheet.rows[n.row])))
+}
+
+/// A press, a drag or a key on a surface. Returns what it copied.
+fn Kept.point_code(mut k: Kept, id: u64, part: u64, e: ui.InputEvent) -> Option<str> {
+    let .Some(n) = k.sheeted(id) else { return .None }
+    let .Some(l) = std.mem.replace(mut k.sheets[n].laid, .None) else { return .None }
+    let did = k.sheets[n].sheet.on(l, e, e.x + k.sheets[n].x, e.y + k.sheets[n].y)
+    k.sheets[n].laid = .Some(move l)
+    k.bump(part)
+    if did is .Copy { text } { .Some(text.clone()) } else { .None }
+}
+
+/// How far a wheel moved it.
+@derive(Copy, Eq)
+struct Slid { x: i64, y: i64 }
+
+fn Kept.sheeted(k: Kept, id: u64) -> Option<u64> { k.sheets.find_index(|s: Sheeted| -> bool { s.id.bits == id }) }
+
+/// Takes the words a draw declared. The same file read again keeps its place.
+priv fn Kept.take_code(mut k: Kept, id: ui.Id, part: u64, c: Coded) {
+    let at = k.sheeted(id.bits)
+    let show = c.show
+    if at is .Some(n) {
+        k.sheets[n].part = part
+        k.sheets[n].stale = true
+        if k.sheets[n].show.reveal != show.reveal || k.sheets[n].show.deep != show.deep { k.sheets[n].seek = show.reveal }
+        k.sheets[n].leave(show.deep)
+        if k.sheets[n].show.row != show.row { k.sheets[n].seek_row = show.row }
+        k.sheets[n].show = show
+        k.sheets[n].note(c.notes)
+        let .Some(doc) = c.doc else { return }
+        let was = std.mem.replace(mut k.sheets[n].sheet, doc.sheet())
+        if k.sheets[n].name == c.name { k.sheets[n].sheet.keep(move was) } else {
+            k.sheets[n].name = c.name.clone()
+            k.sheets[n].x = 0.0
+            k.sheets[n].y = 0.0
+            k.sheets[n].seek = show.reveal
+        }
+        k.sheets[n].rev = doc.rev
+        k.sheets[n].scopes = doc.scopes(show)
+        k.sheets[n].laid = .None
+    } else if c.doc is .Some(doc) {
+        k.sheets.push(Sheeted { left: [1u32 for _ in 0..show.deep], notes: [Noted { at } for at in c.notes], id, part, rev: doc.rev, name: c.name.clone(), sheet: doc.sheet(), scopes: doc.scopes(show), show, seek: show.reveal, seek_row: show.row })
+    }
+}
+
+/// Before the words are measured: takes what the frame's draws declared.
+fn Kept.hear_code<Msg>(mut k: Kept, scene: ui.Scene<Ev<Msg>>) {
+    if scene.routing.current is .Some(block) {
+        for m in scene.bindings[block].msgs { if m is .Keep(a) && a.to is .Coded(c) { k.take_code(ui.Id { bits: a.id }, a.part, c) } }
+    }
+    let gone: Vec<u64> = []
+    for s in k.sheets { if scene.slab.v.decl.find(s.id) is .None { gone.push(s.id.bits) } }
+    if gone.len() > CODE_KEPT { let first = gone[0]; k.sheets.retain(|s: Sheeted| -> bool { s.id.bits != first }) }
+}
+
+/// Lends the ones whose words or font are not as they were laid.
+fn Kept.lend_code(mut k: Kept, t: Theme, mut lent: Vec<LentSheet>) {
+    let face = text.Face { font: t.font(.CodeDense), line: t.role(.CodeDense).line }
+    for s in mut k.sheets {
+        if s.laid is .Some(l) && l.fits(s.sheet, face) { continue }
+        lent.push(LentSheet { id: s.id.bits, face, gutter: s.show.gutter(), sheet: std.mem.replace(mut s.sheet, text.Sheet {}), laid: .None })
+        s.stale = true
+    }
+}
+
+/// After layout: fits each in the room it was given. True when one is not as it was drawn.
+fn Kept.settle_code<Msg>(mut k: Kept, scene: ui.Scene<Ev<Msg>>) -> bool {
+    let parts: Vec<u64> = []
+    for s in mut k.sheets {
+        let .Some(node) = scene.slab.v.decl.find(s.id) else { continue }
+        let room = scene.slab.laid.target[node.to_u64()]
+        if s.w != room.w || s.h != room.h { s.w = room.w; s.h = room.h; s.stale = true }
+        if s.measure_notes(scene) { s.stale = true }
+        if !s.stale || s.laid is .None { continue }
+        s.settle()
+        parts.push(s.part)
+    }
+    for p in parts { k.bump(p) }
+    parts.len() > 0
+}
+
+/// How tall what stands under its rows was laid; one out of view stays as it was. True when one is another height.
+priv fn Sheeted.measure_notes<Msg>(mut s: Sheeted, scene: ui.Scene<Ev<Msg>>) -> bool {
+    let rows = s.id.child("across").child("moved").child("rows")
+    let grew = false
+    for n in mut s.notes {
+        let row = n.at.key(s.name)
+        let .Some(node) = scene.slab.v.decl.find(rows.child(row).child("$row-notes")) else { continue }
+        let h = scene.slab.laid.target[node.to_u64()].h
+        if n.h != h { n.h = h; grew = true }
+    }
+    grew
+}
+
+priv fn Sheeted.settle(mut s: Sheeted) {
+    let .Some(l) = std.mem.replace(mut s.laid, .None) else { return }
+    // The row at the top stays there when lines wrap anew.
+    let top = l.row_at(s.sheet, s.y)
+    let within = s.y - l.top_of(top)
+    l.wrap(s.sheet, if s.show.wrap { s.w } else { 0.0 })
+    l.rooms = []
+    for n in s.notes { if s.sheet.row_of(n.at.no, n.at.old) is .Some(row) { l.rooms.push(text.Room { row, h: n.h }) } }
+    s.y = l.top_of(top) + within
+    // Once there is room to show it in.
+    if s.h > 0.0 {
+        if s.seek > 0 && s.sheet.row_of(s.seek) is .Some(ix) { s.y = l.top_of(ix) - std.f32.floor(s.h / 3.0) }
+        s.seek = 0
+        if s.seek_row is .Some(ix) && ix < s.sheet.rows.len() {
+            let top = l.top_of(ix)
+            if top < s.y || top + text.ROW_H > s.y + s.h { s.y = top - std.f32.floor(s.h / 3.0) }
+        }
+        s.seek_row = .None
+    }
+    s.laid = .Some(move l)
+    s.clamp()
+    s.stale = false
+}
+
+/// Stays inside the words, and colours the rows in view.
+priv fn Sheeted.clamp(mut s: Sheeted) {
+    let .Some(l) = std.mem.replace(mut s.laid, .None) else { return }
+    s.y = std.f32.max(std.f32.min(s.y, l.height(s.sheet) - s.h), 0.0)
+    s.x = if s.show.wrap { 0.0 } else { std.f32.max(std.f32.min(s.x, l.width() - s.w), 0.0) }
+    l.reach(s.sheet, s.y, s.y + s.h)
+    s.laid = .Some(move l)
+}
+
+/// The wheel moved over surface `id`. True when it moved.
+fn Kept.slide(mut k: Kept, id: u64, by: Slid) -> bool {
+    let .Some(n) = k.sheeted(id) else { return false }
+    let (x, y) = (k.sheets[n].x, k.sheets[n].y)
+    k.sheets[n].x = x + ui.engine.points(by.x)
+    k.sheets[n].y = y + ui.engine.points(by.y)
+    k.sheets[n].clamp()
+    k.sheets[n].x != x || k.sheets[n].y != y
+}

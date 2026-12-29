@@ -1,0 +1,166 @@
+/// The versions of the hub and its plug-ins: `<root>/plugins/<version>/` holds one bundle, the layout of the app's
+/// Resources/intra, and `<root>/plugins/current` links to the one served. A delivery writes a new folder and renames a
+/// fresh link over `current`.
+namespace deliver
+
+/// What the Mac's file system does that `std.sys.Fs` has no word for.
+pub shareable extern service Links {
+    priv fn clone(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    priv fn hard(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link";
+    priv fn soft(target: std.ffi.CStr, at: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink";
+}
+
+pub struct Trouble { pub cause: str }
+
+fn io_trouble(what: str, error: std.sys.IoError) -> Trouble {
+    let why = match error.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "file exists",
+        .NotDir => "not a directory",
+        .NotEmpty => "directory not empty",
+        .Other { code } => "error $code",
+        _ => "input/output error",
+    }
+    Trouble { cause: "$what: $why" }
+}
+
+pub const CURRENT: str = "current"
+
+/// A bundle's version file: `<commit> <unix seconds>`. The commit names its folder, so nothing else is taken for one.
+pub struct Version { pub sha: str, pub time: i64 }
+
+pub fn read_version(bundle: str) -> Version needs { std.sys.Fs } fails { Trouble } {
+    let path = "$bundle/version"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail Trouble { cause: "$path: not text" },
+        error => fail io_trouble(path, error),
+    }
+    let bad = Trouble { cause: "$path: want \"<sha> <time>\"" }
+    let words = text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ")
+    words.retain { word => !word.is_empty() }
+    if words.len() != 2 || !is_commit(words[0]) { fail bad }
+    let time = std.num.parse_i64(words[1]) catch { _ => fail bad }
+    Version { sha: words[0].clone(), time }
+}
+
+fn is_commit(text: str) -> bool {
+    if text.len() < 7 || text.len() > 40 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// The folder `current` names.
+pub fn current_version(deliveries: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.resolve(std.path.join(deliveries, CURRENT)) catch { error => fail io_trouble("no current delivery in $deliveries", error) }
+}
+
+pub bundle Placing = { Links, std.sys.Fs, std.sys.Process, std.sys.Random }
+
+/// Copies the app's bundle in and makes it current when nothing is, or the bundle is newer than what is. A delivery
+/// newer than the app stays.
+pub fn seed(deliveries: str, bundle: str) needs { Placing } fails { Trouble } {
+    let from = read_version(bundle)?
+    let served = try { read_version(current_version(deliveries)?)? }
+    if served is .Ok(it) && it.time >= from.time { return }
+    place(deliveries, bundle, from)?
+}
+
+/// The app's own bundle is current again, when a delivery isn't let in.
+pub fn restore(deliveries: str, bundle: str) needs { Placing } fails { Trouble } { place(deliveries, bundle, read_version(bundle)?)? }
+
+priv fn place(deliveries: str, bundle: str, from: Version) needs { Placing } fails { Trouble } {
+    let folder = std.path.join(deliveries, from.sha)
+    if !(std.sys.Fs.exists(folder) ?? false) {
+        make_private(deliveries)?
+        let made = "$folder.seed${random_name()?}"
+        std.sys.Fs.create_dir_mode(made, 0o700) catch { error => fail io_trouble(made, error) }
+        errdefer { let _ = try std.sys.Fs.remove_tree(made) }
+        // -c clones on APFS, so a copy costs no disk and a few milliseconds.
+        copy_bundle(bundle, made)?
+        if (try current_version(deliveries)) is .Ok(served) { let _ = share(served, made)? }
+        let moved = try std.sys.Fs.rename(made, folder)
+        if moved is .Err(error) {
+            // Another hub placed the same version meanwhile.
+            if !(std.sys.Fs.exists(folder) ?? false) { fail io_trouble(folder, error) }
+            let _ = try std.sys.Fs.remove_tree(made)
+        }
+    }
+    flip(deliveries, from.sha)?
+}
+
+/// The folder and those above it, each only for its owner.
+priv fn make_private(path: str) needs { std.sys.Fs } fails { Trouble } {
+    if path.is_empty() || path == "/" || (std.sys.Fs.exists(path) ?? false) { return }
+    make_private(std.path.parent(path) ?? "")?
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { error => if error.kind != .Exists { fail io_trouble(path, error) } }
+}
+
+priv fn random_name() -> str needs { std.sys.Random } fails { Trouble } {
+    let bytes = std.sys.Random.bytes(6) catch { _ => fail Trouble { cause: "no random bytes" } }
+    std.enc.hex_str(bytes)
+}
+
+priv const COPY_NS: u64 = 120_000_000_000
+
+priv fn copy_bundle(bundle: str, into: str) needs { std.sys.Process } fails { Trouble } {
+    let copy = std.sys.Command { program: "/bin/cp", args: ["-Rc", "$bundle/", into.clone()], cwd: "/", env: .Some(["PATH=/usr/bin:/bin"]), stdout: .Null, stderr: .Capture, timeout_ns: COPY_NS }
+    let done = std.sys.run_bytes(copy, 65_536) catch { _ => fail Trouble { cause: "seed $bundle: it was not copied in time" } }
+    if done.timed_out || !(done.status is .Code { code: 0 }) { fail Trouble { cause: "seed $bundle: ${std.text.from_utf8_lossy(done.stderr.view_of()).trim()}" } }
+}
+
+/// Points `current` at a version folder, by a fresh link renamed over the old.
+pub fn flip(deliveries: str, version: str) needs { Links, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let made = std.path.join(deliveries, ".$CURRENT.${std.sys.Process.pid()}")
+    let _ = try std.sys.Fs.remove(made)
+    link_soft(version, made)?
+    std.sys.Fs.rename(made, std.path.join(deliveries, CURRENT)) catch { error => fail io_trouble("$deliveries/$CURRENT", error) }
+}
+
+pub fn link_soft(target: str, at: str) needs { Links } fails { Trouble } {
+    provide { std.mem.Arena } {
+        try { let _ = Links.soft(std.ffi.CStr.from_str(target)?, std.ffi.CStr.from_str(at)?)? } catch {
+            std.os.Errno { code } => fail io_trouble(at, std.sys.io_of(code, at)),
+            std.Malformed { .. } => fail Trouble { cause: "$at: not a path" },
+        }
+    }
+}
+
+/// How many versions stay, newest first, beside the current one and those a program runs from.
+priv const KEPT: u64 = 5
+/// Ends the name of a folder that is being removed, renamed first so no half of a version stays.
+priv const PRUNED: str = ".pruned"
+
+/// Removes the older versions. Only folders whose version file names them: builds and seeds on their way stay.
+pub fn prune(deliveries: str, using: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
+    let keep: Vec<str> = []
+    if (try current_version(deliveries)) is .Ok(folder) { keep.push(std.path.file_name(folder) ?? "") }
+    let real = std.sys.Fs.resolve(deliveries) ?? deliveries.clone()
+    for folder in using {
+        for place in [deliveries.clone(), real.clone()] {
+            if !folder.starts_with("$place/") { continue }
+            let rest = folder[place.len() + 1..folder.len()].clone()
+            keep.push(rest.split("/")[0].clone())
+        }
+    }
+    let entries = std.sys.Fs.list(deliveries) catch { error => fail io_trouble(deliveries, error) }
+    let gone: Vec<str> = []
+    let versions: Vec<Version> = []
+    for entry in entries {
+        if entry.name.ends_with(PRUNED) { gone.push(entry.name.clone()) }
+        if entry.kind != .Dir || entry.name.starts_with(".") { continue }
+        if (try read_version(std.path.join(deliveries, entry.name))) is .Ok(it) && it.sha == entry.name { versions.push(it) }
+    }
+    versions.sort_by { a, b => if a.time == b.time { b.sha.cmp(a.sha) } else { b.time.cmp(a.time) } }
+    for i in 0..versions.len() {
+        let name = versions[i].sha.clone()
+        if i < KEPT || keep.contains(name) { continue }
+        let aside = ".$name$PRUNED"
+        std.sys.Fs.rename(std.path.join(deliveries, name), std.path.join(deliveries, aside)) catch { error => fail io_trouble(name, error) }
+        gone.push(aside)
+    }
+    for name in gone { std.sys.Fs.remove_tree(std.path.join(deliveries, name)) catch { error => fail io_trouble(name, error) } }
+}

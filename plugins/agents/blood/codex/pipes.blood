@@ -1,0 +1,83 @@
+/// What passes between us and an app-server: one JSON frame a line, both ways.
+namespace codex
+
+/// Reads and writes at once, until the process ends its output.
+fn converse(io: std.os.Fd, pid: i32, lines: std.sync.Channel<str>, hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str) needs { intra.Processes, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    scope {
+        let writer = fork { write_lines(io, lines) }
+        read_frames(io, hub, session)
+        // A process that stopped talking may still hold its input open, and the writer with it.
+        let _ = intra.Processes.signal(pid, 9)
+        lines.close()
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+fn write_lines(io: std.os.Fd, lines: std.sync.Channel<str>) needs { std.sys.Net } {
+    loop {
+        let line = try { lines.recv()? } catch { _ => return }
+        // A process that is gone is noticed by the reader.
+        try { std.sys.Net.send(io, std.bytes.of_str(line).view_of())? } catch { _ => return }
+    }
+}
+
+/// Reads to the end of the process's output, one frame a line, however long the line is.
+fn read_frames(io: std.os.Fd, hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let held = std.bytes.Bytes.new()
+    // What of `held` has been searched, so a long line is searched once.
+    let seen: u64 = 0
+    loop {
+        let read = try { std.sys.Net.recv(io, mut held)? } catch { _ => 0 }
+        if read == 0 { return }
+        let from: u64 = 0
+        while find_line_end(held.view_of(), seen) is .Some(end) {
+            hear(hub, session, held.view_of()[from..end])
+            from = end + 1
+            seen = from
+        }
+        seen = held.len()
+        if from > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(held.view_of()[from..held.len()])
+            held = rest
+            seen = held.len()
+        }
+    }
+}
+
+fn find_line_end(bytes: [u8], from: u64) -> Option<u64> {
+    let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+    if end < bytes.len() { .Some(end) } else { .None }
+}
+
+fn hear(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, line: [u8]) needs { std.sys.Clock, std.sys.Fs } {
+    // A line that is not JSON is not of the protocol.
+    let frame = try { std.json.Value.parse_bytes(line)? } catch { _ => return }
+    // Its file is read here, where no one waits for the hub.
+    if text_in(frame, "method") == .Some("item/completed") && made_unshown(in_it(in_it(frame, "params"), "item")) { frame = without_picture(frame) }
+    let now_ms = wall_ms()
+    hub.with_mutex { mut h => h.heard(session, frame, now_ms) }
+}
+
+fn Hub.heard(mut h: Hub, session: str, frame: std.json.Value, now_ms: i64) {
+    let .Some(at) = h.at_now(session, now_ms) else { return }
+    let said = in_it(frame, "params")
+    let id = in_it(frame, "id")
+    if text_in(frame, "method") is .Some(method) {
+        if id.is_null() { h.sessions[at].notified(method, said) } else { h.sessions[at].asked(id.encode(), method, said) }
+        h.settle(at)
+        return
+    }
+    let .Some(request) = count_in(frame, "id") else { return }
+    let reply: Reply = match frame.get_view("error") {
+        .Some(error) => .Refused { code: whole_in(error, "code") ?? 0, message: text_in(error, "message") ?? "" },
+        .None => .Result { value: in_it(frame, "result") },
+    }
+    h.sessions[at].start_answered(request, reply)
+    h.sessions[at].steer_answered(request, reply)
+    h.sessions[at].terminals_listed(request, reply)
+    h.sessions[at].agent_model_told(request, reply)
+    // What came of it is told before the one who asked goes on.
+    h.settle(at)
+    h.answer(session, "request:$request", reply)
+}

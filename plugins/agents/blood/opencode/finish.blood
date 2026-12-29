@@ -1,0 +1,181 @@
+/// How a turn ends: everything open in it is closed, its row and its chat's say so, and the core hears
+/// it is over last of all.
+namespace opencode
+
+/// How the turn ended, for one that isn't over yet.
+struct Ending { session: str, turn_id: str, terminal: Terminal, broken: bool = false }
+
+/// What is left to ask once the lock is let go.
+enum After {
+    Nothing,
+    End { ending: Ending },
+    /// OpenCode asks for an app's call, which the person said yes to.
+    Allow { session: str, ask: Ask },
+    /// OpenCode asks something in a turn that is over.
+    Refuse { session: str, ask: Ask },
+    /// OpenCode asks what the app can't show.
+    Unshowable { session: str, form: str, what: str },
+    Models { directory: str },
+    /// A command began to run, in this shell of OpenCode's.
+    Output { tool: str, shell: str, directory: str },
+    /// An agent may still have the rules of another mode.
+    Rules { session: str },
+    /// What OpenCode does there was stopped already.
+    Interrupt { sessions: Vec<str> },
+}
+
+fn end_turn(desk: Desk, id: str, ending: Ending) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    // The last count needs the size of the model.
+    let lacks = desk.on(id) { mut open => if ending.broken || !(ending.terminal is .Completed) { Option<str>.None } else { open.lacks_window(ending.session, ending.turn_id) } }
+    let missing = lacks ?? Option<str>.None
+    if missing is .Some(directory) { read_models(desk, id, directory) }
+    let later = desk.on(id) { mut open => open.finish(ending) } ?? Option<str>.None
+    if later is .Some(directory) && missing is .None { Work.give(.Models { id: id.clone(), directory: directory.clone() }) }
+}
+
+/// The folder whose models must be asked for to say how full the chat is.
+fn Open.lacks_window(open: Open, session: str, turn_id: str) -> Option<str> {
+    let .Some(at) = open.turn(session) else { return .None }
+    let directory = open.folder(open.turns[at].input.runtime_policy)
+    if open.turns[at].row.id != turn_id || open.turns[at].last is .None { return .None }
+    if open.window(directory, open.turns[at].input.model_selection.model) is .Some(_) { .None } else { .Some(directory) }
+}
+
+fn Open.folder(open: Open, policy: contracts.AdapterRuntimePolicy) -> str { policy.cwd.clone() ?? open.row.cwd.clone() }
+
+/// Ends the turn. The answer is a folder whose models are not known, for the next one.
+fn Open.finish(mut open: Open, ending: Ending) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let .Some(place) = open.turn(ending.session) else { return .None }
+    if open.turns[place].row.id != ending.turn_id { return .None }
+    for steer in open.turns[place].steers.clone() {
+        if open.chat(ending.session) is .Some(at) && !open.chats[at].stranded.contains(steer.inbox_id) { open.chats[at].stranded.push(steer.inbox_id.clone()) }
+    }
+    for request in open.pending.clone() {
+        // An agent in the background goes on, and so does what it asks.
+        let stays = !(ending.terminal is .Failed { .. }) && open.above(request.session).any({ c => open.calls[c].background })
+        if request.session == ending.session || (request.request.provider_turn_id == .Some(ending.turn_id.clone()) && !stays) { open.settle(request.request.id, false) }
+    }
+    let .Some(taken) = open.turns.try_remove(place) else { return .None }
+    let turn = taken
+    let ended: contracts.TurnItemStatus = match ending.terminal { .Completed => .Completed, .Interrupted => .Interrupted, .Failed { .. } => .Failed }
+    let failed: Option<contracts.ProviderFailure> = match ending.terminal { .Failed { failure } => .Some(failure.clone()), _ => Option<contracts.ProviderFailure>.None }
+    let now = contracts.now()
+    for at in 0..turn.blocks.len() { tell_block(mut open.out, mut turn, at, false, now) }
+    for at in 0..turn.tools.len() { show_tool(mut open.out, mut turn, at, if ended == .Completed { .Completed } else { .Interrupted }, nothing_given()) }
+    for n in [one.n for one in open.calls if one.turn_id == ending.turn_id && is_working(one.row.status)] {
+        let .Some(c) = open.call_at(n) else { continue }
+        if open.calls[c].background && ended != .Failed { continue }
+        open.settle_call(n, match ended { .Completed => .Completed, .Interrupted => .Interrupted, _ => .Failed }, .None)
+    }
+    show_compaction(mut open.out, mut turn, if ended == .Failed { .Failed } else { .Interrupted }, .None)
+    show_retry(mut open.out, mut turn, ended, failed)
+
+    let directory = open.folder(turn.input.runtime_policy)
+    let window = open.window(directory, turn.input.model_selection.model)
+    let done = contracts.now()
+    let dropped: Option<bool> = if ended == .Interrupted && turn.unsent { .Some(true) } else { .None }
+    let row = turn.row.clone()
+    row.status = match ended { .Completed => .Completed, .Interrupted => .Interrupted, _ => .Failed }
+    row.completed_at = .Some(done.clone())
+    row.prompt_dropped = dropped
+    row.turn_token_usage = .Some(turn.spent(ended == .Completed))
+    row.token_usage = match turn.last { .Some(step) => .Some(step.usage(window, done)), .None => .None }
+    let retained = [one.request.id.clone() for one in open.pending if one.request.provider_turn_id == .Some(turn.row.id.clone())]
+    let kept: Option<Vec<str>> = if retained.len() == 0 { .None } else { .Some(retained) }
+    if open.calls.any({ one => one.turn_id == turn.row.id && is_working(one.row.status) }) { open.past.push(turn.clone()) }
+    if !turn.scope.is_empty() { tell_kid_root(mut open.out, turn, ended, .Some(done.clone())) }
+    open.out.tell(contracts.AdapterEvent.ProviderTurnUpdated { driver: ID.clone(), thread_id: .Some(turn.input.thread_id.clone()), provider_turn: row, retained_runtime_request_ids: kept.clone() })
+    // An agent's turn is no run: its call says how it ended.
+    if !turn.scope.is_empty() {
+        open.kid_turn_over(ending.session, turn, ending.terminal)
+        return .None
+    }
+    if open.chat(ending.session) is .Some(at) {
+        open.chats[at].thread.status = if ending.broken { .Error } else { .Idle }
+        open.chats[at].thread.updated_at = done.clone()
+        open.tell_thread(at)
+    }
+    open.set_status(open.status(), .None)
+    let disposition: contracts.AdapterThreadDisposition = if ending.broken { .Broken } else { .Reusable }
+    match failed {
+        .Some(failure) => {
+            let ordinal = turn.place(terminal_failure(turn))
+            open.out.tell(contracts.AdapterEvent.TurnTerminalFailed {
+                driver: ID.clone(),
+                provider_thread_id: turn.row.provider_thread_id.clone(),
+                provider_turn_id: turn.row.id.clone(),
+                run_ordinal: turn.input.run_ordinal,
+                failure_item_ordinal: ordinal,
+                failure_item_id: .None,
+                failure: failure.clone(),
+                rate_limited: .None,
+                model_cooldown: .None,
+                retry: match turn.retry { .Some(retry) => .Some(retry.retry.clone()), .None => .None },
+                retry_started_at: match turn.retry { .Some(retry) => .Some(retry.started_at.clone()), .None => .None },
+                thread_disposition: disposition,
+                prompt_dropped: dropped,
+                child_turns_continue: .None,
+                retained_runtime_request_ids: kept.clone(),
+            })
+        },
+        .None => open.out.tell(contracts.AdapterEvent.TurnTerminalCompleted {
+            driver: ID.clone(),
+            provider_thread_id: turn.row.provider_thread_id.clone(),
+            provider_turn_id: turn.row.id.clone(),
+            run_ordinal: turn.input.run_ordinal,
+            status: if ended == .Completed { .Completed } else { .Interrupted },
+            failure: .None,
+            reason: .None,
+            thread_disposition: disposition,
+            permission_denied: .None, prompt_dropped: dropped,
+            retained_runtime_request_ids: kept.clone(),
+        }),
+    }
+    if window is .None && !ending.broken { .Some(directory) } else { .None }
+}
+
+/// What to do about a turn that ended: nothing yet, while a steer it was given is still unread.
+fn Open.ended(mut open: Open, session: str, terminal: Terminal) -> After {
+    let .Some(at) = open.turn(session) else { return .Nothing }
+    if terminal is .Completed && open.waits_for_steer(session) {
+        open.turns[at].held = .Some(terminal.clone())
+        return .Nothing
+    }
+    .End(Ending { session: session.clone(), turn_id: open.turns[at].row.id.clone(), terminal: terminal.clone() })
+}
+
+fn Open.waits_for_steer(open: Open, session: str) -> bool {
+    let .Some(at) = open.turn(session) else { return false }
+    let stranded: Vec<str> = match open.chat(session) { .Some(chat) => open.chats[chat].stranded.clone(), .None => [] }
+    open.turns[at].steers.any({ steer => !stranded.contains(steer.inbox_id) })
+}
+
+/// The same for a turn that ended before, now that a steer is gone.
+fn Open.ended_if_settled(mut open: Open, session: str) -> After {
+    let .Some(at) = open.turn(session) else { return .Nothing }
+    let .Some(terminal) = open.turns[at].held.clone() else { return .Nothing }
+    if open.waits_for_steer(session) { return .Nothing }
+    .End(Ending { session: session.clone(), turn_id: open.turns[at].row.id.clone(), terminal })
+}
+
+const MODELS_MS: u64 = 5_000
+
+/// Learns a folder's models, unless someone is at it.
+fn read_models(desk: Desk, id: str, directory: str) needs { Wire, contracts.AdapterEvents } {
+    let key = folder_key(directory)
+    let at = desk.on(id) { mut open =>
+        if open.asking.contains(key) { Option<Connection>.None } else {
+            open.asking.push(key.clone())
+            Option<Connection>.Some(open.at.clone())
+        }
+    } ?? Option<Connection>.None
+    let .Some(connection) = at else { return }
+    let offers = try { read_offers(connection, directory, MODELS_MS)? } catch { Refused { .. } => [] }
+    let _ = desk.on(id) { mut open =>
+        open.asking.retain({ one => one != key })
+        if offers.len() > 0 {
+            open.models.retain({ one => one.directory != key })
+            open.models.push(KnownModels { directory: key.clone(), offers: offers.clone() })
+        }
+    }
+}

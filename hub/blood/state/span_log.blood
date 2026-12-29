@@ -1,0 +1,186 @@
+/// Every span the hub measured, one JSON line each in <root>/perf/spans.jsonl (docs/PERF.md). A call only queues
+/// its record; one task writes them, and wakes only when there are some.
+namespace state
+
+const LOG_QUEUE: u64 = 4096
+const LOG_MOST: u64 = 8_388_608
+/// spans.jsonl and three older ones.
+const LOG_FILES: u64 = 4
+const FLUSH_NS: u64 = 500_000_000
+const SAMPLE_NS: u64 = 30_000_000_000
+
+/// Nothing a person wrote goes in here: names only, and they are cleaned when written.
+pub struct Record {
+    /// Unix milliseconds; 0: when it is written.
+    pub at: i64 = 0,
+    /// "hub", "shell", or the plug-in whose page reported it.
+    pub house: str = "hub",
+    pub span: str,
+    pub detail: str = "",
+    pub route: str = "",
+    pub plugin: str = "",
+    pub ns: i64 = 0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub rss_mb: f64 = 0.0,
+    pub cpu: f64 = 0.0,
+    pub programs: u64 = 0,
+    pub live: u64 = 0,
+    pub dropped: u64 = 0,
+    pub over: bool = false,
+    pub failed: bool = false,
+}
+
+pub shareable service SpanLog {
+    /// Never waits: with the queue full the record is dropped and counted.
+    fn add(record: Record);
+    /// The next record; none after `ns` without one (0: however long it takes) or once it is closed.
+    fn next(ns: u64) -> Option<Record>;
+    fn dropped() -> u64;
+    fn close();
+    fn closed() -> bool;
+}
+
+layer SpanLog.Queued: SpanLog needs { std.sys.Clock } {
+    let queue: std.sync.Channel<Record> = std.sync.Channel.new(LOG_QUEUE)
+    defer release_queue(move queue)
+    let lost: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    fn add(record: Record) {
+        let at = if record.at == 0 { std.sys.Clock.wall().ns / 1_000_000 } else { record.at }
+        if queue.try_send(Record { at, ..record.clone() }).is_err() { lost.with_mutex { mut n => n += 1 } }
+    }
+    fn next(ns: u64) -> Option<Record> {
+        if ns == 0 { return (try queue.recv()).ok() }
+        queue.recv_timeout(ns).ok()
+    }
+    fn dropped() -> u64 { lost.with_mutex { mut n => std.mem.replace(mut n, 0) } }
+    fn close() { queue.close() }
+    fn closed() -> bool { queue.is_closed() && queue.len() == 0 }
+}
+
+priv fn release_queue(move queue: std.sync.Channel<Record>) { queue.release() }
+
+/// The records of one finished call.
+fn log_call(timed: contracts.Timed) needs { SpanLog } {
+    SpanLog.add(Record { span: "rpc.call", route: timed.route.clone(), plugin: timed.plugin.clone(), ns: took(timed), bytes_in: timed.bytes_in, bytes_out: timed.bytes_out, over: over_budget(timed), failed: timed.error != "" })
+    for it in timed.spans {
+        SpanLog.add(Record { span: "rpc.span.${kind_name(it.kind)}", detail: it.name.clone(), route: timed.route.clone(), plugin: timed.plugin.clone(), ns: it.end_ns - it.start_ns, bytes_in: it.bytes })
+    }
+}
+
+/// A name safe to write: nothing after `?` or `#`, no run of 40 letters or digits (it may be a token), 80 at most.
+fn safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let run: u64 = 0
+    for c in name.chars() {
+        if c == '?' || c == '#' { break }
+        let plain = c < 128 && (letter(c.to_u8()) || digit(c.to_u8()))
+        run = if plain { run + 1 } else { 0 }
+        if run >= 40 { continue }
+        if out.len() >= 80 { break }
+        if plain || c == '.' || c == '_' || c == '-' || c == ':' || c == '/' || c == ' ' { out.push_byte(c.to_u8()) } else { out.push_byte('_') }
+    }
+    out.to_str() ?? ""
+}
+
+/// Four decimals, as a number in JSON.
+priv fn round4(x: f64) -> str { plain_number((x * 10_000.0 + (if x < 0.0 { -0.5 } else { 0.5 })).to_i64().to_f64() / 10_000.0) }
+
+priv fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    if out.view_of()[out.len() - 1] != '{' { out.push_byte(',') }
+    out.push_str("\"$name\":$value")
+}
+
+fn log_line(it: Record) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ts\":${it.at},\"house\":${contracts.quoted(safe_name(it.house))},\"span\":${contracts.quoted(safe_name(it.span))}")
+    for pair in [("dur_ms", round4(ms_of(it.ns))), ("rss_mb", round4(it.rss_mb)), ("cpu_pct", round4(it.cpu))] { if pair.1 != "0" { put_field(mut out, pair.0, pair.1) } }
+    out.push_str(",\"meta\":{")
+    for pair in [("detail", safe_name(it.detail)), ("route", safe_name(it.route)), ("plugin", safe_name(it.plugin))] { if pair.1 != "" { put_field(mut out, pair.0, contracts.quoted(pair.1)) } }
+    for pair in [("bytes_in", it.bytes_in), ("bytes_out", it.bytes_out), ("programs", it.programs), ("live_agents", it.live), ("dropped", it.dropped)] { if pair.1 > 0 { put_field(mut out, pair.0, "${pair.1}") } }
+    if it.over { put_field(mut out, "over_budget", "true") }
+    if it.failed { put_field(mut out, "failed", "true") }
+    out.push_str("}}\n")
+    out.to_str() ?? ""
+}
+
+/// Writes what is queued until the log is closed and empty. The hub runs without it when its folder can't be made.
+fn write_spans(most: u64) needs { contracts.Here, contracts.Serving, SpanLog, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let folder = std.path.join(contracts.Here.setup().root, "perf")
+    try { make_folder(folder)? } catch { Trouble { .. } => return }
+    rotate_logs(folder)
+    let size: u64 = 0
+    let sampled = std.sys.Clock.now()
+    while !SpanLog.closed() {
+        let .Some(first) = SpanLog.next(0) else { break }
+        // What comes in the next half second goes out in the same write.
+        let text = log_line(first)
+        let until = std.sys.Clock.now() + FLUSH_NS
+        while std.sys.Clock.now() < until && text.len() < 65_536 {
+            let .Some(record) = SpanLog.next(until - std.num.min(std.sys.Clock.now(), until - 1)) else { if SpanLog.closed() { break } else { continue } }
+            text.push(log_line(record))
+        }
+        // A sample only while calls keep coming.
+        if std.sys.Clock.now() - sampled >= SAMPLE_NS {
+            sampled = std.sys.Clock.now()
+            text.push(log_line(sample()))
+        }
+        let dropped = SpanLog.dropped()
+        if dropped > 0 { text.push(log_line(Record { at: std.sys.Clock.wall().ns / 1_000_000, span: "log.dropped", dropped })) }
+        size += text.len()
+        append_log(folder, text)
+        if size >= most {
+            rotate_logs(folder)
+            size = 0
+        }
+    }
+}
+
+priv fn append_log(folder: str, text: str) needs { std.sys.Fs } {
+    // A line lost to a full disk is not worth more than itself.
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(folder, "spans.jsonl")), .Append, 0o600)?
+        let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn rotate_logs(folder: str) needs { std.sys.Fs } {
+    for back in 1..LOG_FILES {
+        let i = LOG_FILES - back
+        let from = if i == 1 { "spans.jsonl" } else { "spans.${i - 1}.jsonl" }
+        let _ = try std.sys.Fs.rename(std.path.join(folder, from), std.path.join(folder, "spans.$i.jsonl"))
+    }
+}
+
+@derive(std.Json)
+priv struct ProgramSeen { up: bool = false, @std.Json(rename: "memoryBytes") memory: u64 = 0 }
+
+@derive(std.Json)
+priv struct ProgramsSeen { programs: Vec<ProgramSeen> = [] }
+
+/// The hub's own memory and processor use, and its programs'.
+priv fn sample() -> Record needs { contracts.Serving, std.sys.Clock, std.sys.Process } {
+    let it = Record { at: std.sys.Clock.wall().ns / 1_000_000, span: "process.sample" }
+    let programs = try { std.json.decode<ProgramsSeen>(contracts.Serving.stats())?.programs.clone() } catch { std.json.Bad { .. } => Vec.new<ProgramSeen>() }
+    for one in programs {
+        it.programs += 1
+        if one.up { it.live += 1 }
+        it.rss_mb += one.memory.to_f64() / 1_048_576.0
+    }
+    let (rss, cpu) = own_use()
+    it.rss_mb += rss
+    it.cpu = cpu
+    it
+}
+
+/// Resident memory in MB and the processor's share, from one ps; zeros when it can't say.
+priv fn own_use() -> (f64, f64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    for arg in ["-o", "rss=,%cpu=", "-p", "${std.sys.Process.pid()}"] { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096) catch { _ => return (0.0, 0.0) }
+    let words = [it.clone() for it in (std.text.from_utf8_slice(out.stdout) ?? "").trim().split(" ") if it != ""]
+    if words.len() < 2 { return (0.0, 0.0) }
+    ((std.num.parse_f64(words[0]) ?? 0.0) / 1024.0, std.num.parse_f64(words[1]) ?? 0.0)
+}

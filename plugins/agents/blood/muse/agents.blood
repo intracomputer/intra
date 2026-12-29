@@ -1,0 +1,233 @@
+/// Muse's subagents and workflows. A subagent has a chat of its own here; a workflow's agents are rows.
+namespace muse
+
+/// Items that may go on past their turn are kept track of until they end.
+fn Session.watch(mut s: Session, t: u64, item: Item, status: contracts.TurnItemStatus) {
+    let was = s.watched.find_index { one => one.0 == item.id }
+    let turn = s.turns[t].native.clone()
+    if status == .Running {
+        if was is .None { s.watched.push((item.id.clone(), turn)) }
+    } else if was is .Some(at) {
+        let _ = s.watched.try_remove(at)
+        if s.active != turn {
+            s.finished.push(contracts.BackgroundWorkReport {
+                kind: if item.kind == "subagent" { .Subagent } else { .Command },
+                label: one_of(item.text_of("objective"), one_of(item.text_of("entryId"), item.text_of("fallbackText"))),
+                outcome: match status { .Completed => .Completed, .Cancelled => .Cancelled, _ => .Failed },
+            })
+        }
+    }
+    s.tell_watched()
+}
+
+fn task_id(item: Item) -> str {
+    if item.kind == "subagent" { return item.text_of("childSessionId") ?? item.text_of("subagentId") ?? item.id.clone() }
+    item.id.clone()
+}
+
+/// Lists what runs in the thread, when that changed.
+fn Session.tell_watched(mut s: Session) {
+    let tasks: Vec<contracts.PendingBackgroundTask> = []
+    for one in s.watched {
+        let .Some(t) = s.turn_at(one.1) else { continue }
+        let .Some(i) = s.turns[t].items.find_index({ item => item.id == one.0 }) else { continue }
+        let item = s.turns[t].items[i].clone()
+        tasks.push(contracts.PendingBackgroundTask {
+            kind: if item.kind == "subagent" { "subagent" } else { "background_task" }, task_id: task_id(item), command: .None, item_id: .None, source_thread_id: .None,
+            description: one_of(item.text_of("objective"), one_of(item.text_of("entryId"), item.text_of("fallbackText"))), parent_task_id: .None, native_item_id: .None,
+            run_id: .None, awaited: .None, needs_user_action: .None, needs_user_action_at: .None, child_thread_id: .None, provider_instance_id: .None,
+        })
+    }
+    let .Some(thread) = s.thread.clone() else { return }
+    if thread.pending_background_tasks == tasks { return }
+    let next = thread.clone()
+    next.pending_background_tasks = tasks
+    s.thread = .Some(next)
+    s.tell_thread()
+}
+
+/// Ends all that still runs past its turn, and every question of Muse's.
+fn Session.settle_watched(mut s: Session, status: contracts.TurnItemStatus) {
+    for one in s.watched.clone() {
+        if s.turn_at(one.1) is .Some(t) && s.turns[t].items.find_index({ item => item.id == one.0 }) is .Some(i) { s.publish(t, i, .Some(status)) }
+    }
+    s.watched = []
+    s.tell_watched()
+    while !s.pending.is_empty() { s.resolve(0, .Cancelled) }
+}
+
+/// The time an agent first ended: it stays that, however often it is said again.
+fn Session.ended_at(mut s: Session, key: str, status: contracts.TurnItemStatus) -> Option<str> {
+    let at = s.ends.find_index { one => one.0 == key }
+    if status == .Running || status == .Pending {
+        if at is .Some(i) { let _ = s.ends.try_remove(i) }
+        return .None
+    }
+    if at is .Some(i) { return .Some(s.ends[i].1.clone()) }
+    s.ends.push((key.clone(), s.now.clone()))
+    .Some(s.now.clone())
+}
+
+/// What an agent is called: its first name, or the last one a later word gave.
+fn Session.title_of(mut s: Session, key: str, named: Option<str>, otherwise: str) -> str {
+    let at = s.titles.find_index { one => one.0 == key }
+    if named is .Some(name) {
+        match at { .Some(i) => s.titles[i] = (key.clone(), name.clone()), .None => s.titles.push((key.clone(), name.clone())) }
+        return name.clone()
+    }
+    if at is .Some(i) { return s.titles[i].1.clone() }
+    s.titles.push((key.clone(), otherwise.clone()))
+    otherwise.clone()
+}
+
+fn agent_status(status: contracts.TurnItemStatus) -> contracts.SubagentStatus {
+    match status {
+        .Idle => .Idle, .Pending => .Pending, .Running => .Running, .Waiting => .Waiting, .Completed => .Completed, .Failed => .Failed,
+        .Cancelled => .Cancelled, .Interrupted => .Interrupted,
+    }
+}
+
+/// The row of an agent, whether it is a subagent or one of a workflow.
+struct Agent { key: str, task: str, parent: str, title: str, prompt: str, result: Option<str>, child: Option<str>, ended: Option<str>, under: Option<str> }
+
+fn Session.tell_agent(mut s: Session, t: u64, agent: Agent, status: contracts.TurnItemStatus) {
+    let base = s.base(t, agent.key, status)
+    let id = base.node_id.clone() ?? ""
+    base.title = .Some(agent.title.clone())
+    base.native_item_ref = .Some(native_ref(agent.task))
+    base.completed_at = agent.ended.clone()
+    base.parent_item_id = agent.under.clone()
+    let instance = s.instance_id.clone()
+    let root = s.turns[t].input.root_node_id.clone()
+    let row = contracts.Subagent {
+        id: id.clone(), thread_id: base.thread_id.clone(), run_id: base.run_id.clone(), parent_node_id: agent.parent.clone(), origin: .ProviderNative,
+        created_by: .Agent, driver: DRIVER, provider_instance_id: instance.clone(), provider_thread_id: base.provider_thread_id.clone(),
+        child_thread_id: agent.child.clone(), remote_child: .None, native_task_ref: .Some(native_ref(agent.task)), prompt: agent.prompt.clone(),
+        title: .Some(agent.title.clone()), model: .None, model_selection: .None, executed_model: .None, completion_wake: .None, completion_delivery: .None,
+        cancelled_run_id: .None, status: agent_status(status), parked: .None, progress: .None, workflow: .None, result: agent.result.clone(),
+        started_at: base.started_at.clone(), completed_at: agent.ended.clone(), updated_at: s.now.clone(), prompt_omitted: .None, result_omitted: .None,
+    }
+    s.tell(.SubagentUpdated { driver: DRIVER, subagent: row, session_scoped: .None })
+    s.tell_node(contracts.ExecutionNode {
+        id: id.clone(), thread_id: base.thread_id.clone(), run_id: base.run_id.clone(), parent_node_id: .Some(agent.parent.clone()), root_node_id: root, kind: .Subagent,
+        status: node_status(status), counts_for_run: false, provider_thread_id: base.provider_thread_id.clone(), provider_turn_id: base.provider_turn_id.clone(),
+        native_item_ref: .Some(native_ref(agent.task)), runtime_request_id: .None, checkpoint_scope_id: .None, started_at: base.started_at.clone(), completed_at: agent.ended.clone(),
+    })
+    s.tell_item(move base, .Subagent(contracts.SubagentItem {
+        subagent_id: id, origin: .ProviderNative, driver: DRIVER, provider_instance_id: instance, child_thread_id: agent.child.clone(), remote_child: .None,
+        prompt: agent.prompt.clone(), progress: .None, result: agent.result.clone(), prompt_omitted: .None, result_omitted: .None,
+    }))
+}
+
+fn Session.publish_agent(mut s: Session, t: u64, item: Item, status: contracts.TurnItemStatus) {
+    let prompt = item.text_of("objective") ?? item.text_of("fallbackText") ?? ""
+    let key = "subagent:${item.id}"
+    let ended = s.ended_at(key, status)
+    let parent_title = s.turns[t].input.app_thread.title.clone()
+    let title = s.title_of(key, .None, contracts.agent_chat_title(parent_title, item.text_of("role"), prompt, s.children.len() + 1))
+    let result = in_it(item.said, "result")
+    let said = one_of(text_in(result, "text"), text_in(result, "summary"))
+    let answer: Option<str> = if said is .None && status == .Failed { item.text_of("failureReason") } else { said }
+    let identity = s.identity(t, item.id)
+    let node = contracts.provider_item_id("node", DRIVER, identity)
+    if s.children.find_index({ one => one.item == item.id }) is .None && item.text_of("childSessionId") is .Some(native) {
+        s.child_begun(t, item.id, native, node, title, prompt, status)
+    }
+    let child = s.children.find_index { one => one.item == item.id }
+    let child_id: Option<str> = match child { .Some(c) => .Some(s.children[c].app.id.clone()), .None => .None }
+    let root = s.turns[t].input.root_node_id.clone()
+    s.tell_agent(t, Agent { key: item.id.clone(), task: task_id(item), parent: root, title, prompt, result: answer.clone(), child: child_id, ended, under: .None }, status)
+    let .Some(c) = child else { return }
+    if s.children[c].status != status { s.tell_child_root(c, status) }
+    let settled = status != .Running && status != .Pending
+    if settled && answer is .Some(words) && !words.trim().is_empty() && s.children[c].result != words {
+        s.children[c].result = words.clone()
+        s.tell_child_message(c, .Assistant, words, "result", 2)
+    }
+}
+
+fn Session.child_begun(mut s: Session, t: u64, item: str, native: str, node: str, title: str, prompt: str, status: contracts.TurnItemStatus) {
+    let id = contracts.subagent_thread_id(DRIVER, native, .Some(s.instance_id.clone()))
+    let input = s.turns[t].input.clone()
+    let row = contracts.Subagent {
+        id: node.clone(), thread_id: input.thread_id.clone(), run_id: .Some(input.run_id.clone()), parent_node_id: input.root_node_id.clone(), origin: .ProviderNative,
+        created_by: .Agent, driver: DRIVER, provider_instance_id: s.instance_id.clone(), provider_thread_id: .None, child_thread_id: .Some(id.clone()),
+        remote_child: .None, native_task_ref: .Some(native_ref(native)), prompt: prompt.clone(), title: .Some(title.clone()), model: .None, model_selection: .Some(input.model_selection.clone()),
+        executed_model: .None, completion_wake: .None, completion_delivery: .None, cancelled_run_id: .None, status: agent_status(status), parked: .None,
+        progress: .None, workflow: .None, result: .None, started_at: .Some(s.now.clone()), completed_at: .None, updated_at: s.now.clone(),
+        prompt_omitted: .None, result_omitted: .None,
+    }
+    let app = contracts.agent_chat(input.app_thread, row, id, title)
+    app.provider_instance_id = s.instance_id.clone()
+    let root = contracts.provider_item_id("node", DRIVER, "${s.instance_id}:child:$native:thread-root")
+    s.children.push(Child { item: item.clone(), app: app.clone(), root, status })
+    let c = s.children.len() - 1
+    s.tell(.AppThreadCreated { driver: DRIVER, app_thread: app, create_only: .None })
+    s.tell_child_root(c, status)
+    if !prompt.is_empty() { s.tell_child_message(c, .User, prompt, "prompt", 1) }
+}
+
+fn Session.tell_child_root(mut s: Session, c: u64, status: contracts.TurnItemStatus) {
+    s.children[c].status = status
+    let child = s.children[c].clone()
+    let running = status == .Running || status == .Pending
+    s.tell_node(contracts.ExecutionNode {
+        id: child.root.clone(), thread_id: child.app.id.clone(), run_id: .None, parent_node_id: .None, root_node_id: child.root.clone(), kind: .RootTurn,
+        status: node_status(status), counts_for_run: false, provider_thread_id: .None, provider_turn_id: .None, native_item_ref: .None,
+        runtime_request_id: .None, checkpoint_scope_id: .None, started_at: .Some(child.app.created_at.clone()),
+        completed_at: if running { .None } else { .Some(s.now.clone()) },
+    })
+}
+
+fn Session.tell_child_message(mut s: Session, c: u64, role: contracts.ConversationMessageRole, text: str, suffix: str, ordinal: u64) {
+    let child = s.children[c].clone()
+    let identity = "${s.instance_id}:child:${child.app.id}:$suffix"
+    let message_id = contracts.provider_item_id("message", DRIVER, identity)
+    let sender: Option<str> = if role == .User { child.app.lineage.parent_thread_id.clone() } else { .None }
+    s.tell_message(child.app.id.clone(), .None, .Some(child.root.clone()), message_id.clone(), role, text, false, s.now.clone(), sender.clone())
+    let base = contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: contracts.provider_item_id("turn-item", DRIVER, identity), thread_id: child.app.id.clone(), run_id: .None, node_id: .Some(child.root.clone()),
+        provider_thread_id: .None, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None, ordinal, status: .Completed, title: .None,
+        started_at: .Some(s.now.clone()), completed_at: .Some(s.now.clone()), updated_at: s.now.clone(),
+    }
+    if role == .User {
+        s.tell_item(move base, .UserMessage(contracts.UserMessageItem {
+            created_by: .Agent, creation_source: .Provider, message_id, scheduled_task_id: .None, sender_thread_id: sender, linked_sender: .None, idle_compaction: .None,
+            workflow_script: .None, fresh_context: .None, input_intent: .TurnStart, text: text.clone(), text_omitted: .None, context: .None, attachments: [], model_switch: .None,
+        }))
+    } else {
+        s.tell_item(move base, .AssistantMessage(contracts.AssistantMessageItem {
+            phase: .None, delivery: .None, message_id, text: text.clone(), text_omitted: .None, attachments: .None, media_sizes: .None, streaming: false,
+        }))
+    }
+}
+
+fn Session.publish_workflow_agents(mut s: Session, t: u64, item: Item, workflow: contracts.TurnItemStatus) {
+    let parent = contracts.provider_item_id("node", DRIVER, s.identity(t, item.id))
+    let under = contracts.provider_item_id("turn-item", DRIVER, s.identity(t, item.id))
+    // The last word of each child is its state now.
+    let latest: Vec<std.json.Value> = []
+    for child in items_in(item.said, "children") {
+        let id = text_in(child, "childId") ?? ""
+        if latest.find_index({ one => text_in(one, "childId") == .Some(id.clone()) }) is .Some(at) { latest[at] = child.clone() } else { latest.push(child.clone()) }
+    }
+    for n in 0..latest.len() {
+        let child = latest[n].clone()
+        let id = text_in(child, "childId") ?? ""
+        let terminal = text_in(child, "terminal")
+        // Muse marks a failed attempt with `failureKind`, even when its terminal is `completed`.
+        let status: contracts.TurnItemStatus = match terminal {
+            .Some(how) => if how == "completed" && text_in(child, "failureKind") is .None { .Completed } else if how == "cancelled" { .Cancelled } else { .Failed },
+            .None => if workflow != .Running { workflow } else if text_in(child, "status") == .Some("scheduled") { .Pending } else { .Running },
+        }
+        let key = "${item.id}:${id}:${whole_in(child, "attempt") ?? 0}"
+        let ended = s.ended_at(key, status)
+        // Later revisions drop the label.
+        let title = s.title_of(key, said_in(child, "label"), "Agent ${n + 1}")
+        s.tell_agent(t, Agent {
+            key: "${item.id}:agent:$id", task: id, parent: parent.clone(), title: title.clone(), prompt: title,
+            result: one_of(text_in(child, "failureReason"), text_in(child, "failureKind")), child: .None, ended, under: .Some(under.clone()),
+        }, status)
+    }
+}

@@ -1,0 +1,289 @@
+/// Signing in and out from the app, one at a time and only when a person asks. In a chat `agy` would
+/// open a browser by itself; its own `--login` prints the page's link and reads the code the page
+/// shows. While either is under way no other `agy` starts on that account.
+namespace antigravity
+
+const LASTS_MS: i64 = 300_000
+/// Who asked waits for the link, and not for long.
+const LINK_MS: i64 = 50_000
+const BUSY: str = "Antigravity sign-in or sign-out is in progress. Try again after it finishes."
+const OVER: str = "This sign-in is no longer active. Start sign-in again."
+const CANCELLED: str = "Google sign-in was cancelled."
+const UNFINISHED: str = "Antigravity could not finish Google sign-in. Start sign-in again."
+const NOT_OUT: str = "Antigravity sign-out failed. Try again."
+
+enum SignInStep {
+    Idle,
+    Starting,
+    /// The page to sign in on. Told to who asked for it, never listed.
+    Waiting { page: Page },
+    Checking,
+    Failed { why: str },
+}
+
+struct Now {
+    /// The account of the last one.
+    target: Option<contracts.Home> = .None,
+    /// Counts the sign-ins, so that who waits for one knows its own.
+    number: u64 = 0,
+    step: SignInStep = .Idle,
+    running: bool = false,
+    /// No other `agy` may start on it.
+    alone: bool = false,
+    left: bool = false,
+    stopped: bool = false,
+    /// Pasted, and not yet given to the CLI.
+    code: Option<str> = .None,
+}
+
+fn Now.is_for(now: Now, id: str) -> bool { match now.target { .Some(home) => home.id == id, .None => false } }
+
+/// Whether an `agy` may not start on an account now.
+fn Now.holds(now: Now, home: contracts.Home) -> bool { now.alone && now.is_for(home.id) }
+
+pub shareable service SignIn {
+    priv fn now() -> Now;
+    /// Begins one; none while another, or a sign-out, is under way.
+    priv fn enter(home: contracts.Home) -> Option<u64>;
+    priv fn step(step: SignInStep);
+    priv fn give(pasted: str) fails { contracts.ProviderError };
+    /// The code, once.
+    priv fn take_code() -> Option<str>;
+    /// Asks the one under way to end, and forgets how the last one went.
+    priv fn leave();
+    priv fn end(why: Option<str>);
+    /// Keeps every other `agy` from starting on it. False: somebody does already.
+    priv fn hold(home: contracts.Home) -> bool;
+    priv fn release();
+    /// Waits for the next one to run. False once the program stops.
+    priv fn next() -> bool;
+    priv fn close();
+}
+
+pub layer SignIn.One: SignIn {
+    let state: std.sync.Shared<std.sync.Mutex<Now>> = std.sync.Shared.new_mutex(Now {})
+    defer drop_now(move state)
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+
+    fn now() -> Now { state.with_mutex { mut now => now.clone() } }
+    fn enter(home: contracts.Home) -> Option<u64> {
+        let number = state.with_mutex { mut now =>
+            if now.running || now.alone || now.stopped { Option<u64>.None } else {
+                now = Now { target: .Some(home.clone()), number: now.number + 1, step: .Starting, running: true, alone: true }
+                .Some(now.number)
+            }
+        }
+        if number.is_some() { let _ = bell.send(true) }
+        number
+    }
+    fn step(step: SignInStep) { state.with_mutex { mut now => now.step = step.clone() } }
+    fn give(pasted: str) fails { contracts.ProviderError } {
+        let refused = state.with_mutex { mut now =>
+            if !now.running || now.left { Option<str>.Some(OVER) } else {
+                match now.step {
+                    .Waiting { page } => match answer_for(page, pasted) {
+                        .Some(code) => { now.code = .Some(code.clone()); now.step = .Checking; Option<str>.None },
+                        .None => Option<str>.Some("Paste the code from the Antigravity page, or that page's full URL."),
+                    },
+                    .Checking => Option<str>.Some("The sign-in response was already sent. Wait for Google to finish."),
+                    _ => Option<str>.Some("Wait for the Google sign-in link before you send a code."),
+                }
+            }
+        }
+        if refused is .Some(why) { fail no(why) }
+    }
+    fn take_code() -> Option<str> { state.with_mutex { mut now => { let code = now.code.clone(); now.code = .None; code } } }
+    fn leave() { state.with_mutex { mut now => if now.running { now.left = true } else { now.step = .Idle } } }
+    fn end(why: Option<str>) {
+        state.with_mutex { mut now =>
+            now.running = false
+            now.alone = false
+            now.code = .None
+            now.step = if now.left { .Idle } else { match why { .Some(words) => .Failed { why: words.clone() }, .None => .Idle } }
+        }
+    }
+    fn hold(home: contracts.Home) -> bool {
+        state.with_mutex { mut now =>
+            let free = !now.alone && !now.running && !now.stopped
+            if free { now.alone = true; now.target = .Some(home.clone()) }
+            free
+        }
+    }
+    fn release() { state.with_mutex { mut now => now.alone = false } }
+    fn next() -> bool { bell.recv() catch { _ => false } }
+    fn close() {
+        state.with_mutex { mut now => { now.stopped = true; now.left = true } }
+        bell.close()
+    }
+}
+
+fn drop_now(move state: std.sync.Shared<std.sync.Mutex<Now>>) { std.sync.Shared.release_mutex(move state) }
+
+fn no(reason: str) -> contracts.ProviderError { contracts.ProviderError { reason: reason.clone() } }
+
+/// As the list tells it: nothing when none is under way and the last one went well.
+fn told_sign_in(now: Now) -> Option<contracts.Any> {
+    let o = acp.Obj {}
+    match now.step {
+        .Idle => return .None,
+        .Starting => o.put("step", "starting"),
+        .Waiting { .. } => o.put("step", "waiting"),
+        .Checking => o.put("step", "checking"),
+        .Failed { why } => { o.put("step", "failed"); o.put("message", why) },
+    }
+    o.put("provider", match now.target { .Some(home) => home.id.clone(), .None => DRIVER.clone() })
+    .Some(contracts.Any { text: o.done() })
+}
+
+/// Starts one and answers its page. Asked again while it waits, the same page.
+fn start_sign_in(id: str) -> str needs { SignIn, contracts.Homes, contracts.ProviderNews, std.sys.Clock } fails { contracts.ProviderError } {
+    let home = contracts.home_of(DRIVER, id)?
+    if home.removed { fail no(contracts.REMOVED_HOME) }
+    let before = SignIn.now()
+    if before.is_for(home.id) && before.step is .Waiting { page } { return page.url.clone() }
+    let .Some(number) = SignIn.enter(home) else { fail no(BUSY) }
+    contracts.ProviderNews.changed()
+    loop {
+        let now = SignIn.now()
+        if now.number != number || now.left { fail no(CANCELLED) }
+        match now.step {
+            .Waiting { page } => return page.url.clone(),
+            .Failed { why } => fail no(why),
+            .Idle => fail no(CANCELLED),
+            _ => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+}
+
+/// Returns once the CLI is gone.
+fn cancel_sign_in() needs { SignIn, contracts.ProviderNews, std.sys.Clock } {
+    let before = SignIn.now()
+    if !before.running && before.step is .Idle { return }
+    SignIn.leave()
+    until_over(before.number)
+    contracts.ProviderNews.changed()
+}
+
+fn until_over(number: u64) needs { SignIn, std.sys.Clock } {
+    loop {
+        let now = SignIn.now()
+        if !now.running || now.number != number { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+/// Runs each sign-in that is asked for, to its end.
+fn keep_signing_in() needs { SignIn, Catalog, acp.Connections, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    while SignIn.next() {
+        let .Some(home) = SignIn.now().target else { continue }
+        let why: Option<str> = try { log_in(home)?; check_account(home)?; .None } catch { error => .Some(error.reason.clone()) }
+        SignIn.end(why)
+        contracts.ProviderNews.changed()
+    }
+}
+
+/// `agy` says it signed in; only a chat's worth of models proves it.
+fn check_account(home: contracts.Home) needs { SignIn, Catalog } fails { contracts.ProviderError } {
+    SignIn.step(.Checking)
+    SignIn.release()
+    if SignIn.now().left { fail no(CANCELLED) }
+    Catalog.look_again(home)
+    if Catalog.seen(home.instance).message is .Some(why) { fail no(if why == SIGNED_OUT { UNFINISHED } else { why }) }
+}
+
+fn log_in(home: contracts.Home) needs { SignIn, acp.Connections, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { contracts.ProviderError } {
+    acp.end_all(home.instance, "Antigravity is being signed in to again.")
+    let start = on_profile(profile_of(home), contracts.Folders.scratch(), ["--login"]) catch { trouble => fail no(trouble.words) }
+    // With no display it only prints its link.
+    start.env = [one.clone() for one in start.env if !one.starts_with("DISPLAY=") && !one.starts_with("WAYLAND_DISPLAY=")]
+    let child = try { intra.Processes.start(start)? } catch { _ => fail no("Could not start Antigravity sign-in.") }
+    let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let why = attended(child.pid, child.io, lines)
+    // It said its last word a moment before it is over.
+    let tries: u64 = 0
+    while why.is_none() && tries < 60 && !intra.Processes.ended(child) { tries += 1; std.sys.Clock.sleep(std.time.millis(50)) }
+    let code = intra.Processes.reap(move child)
+    std.sync.Channel.release(move lines)
+    if why is .Some(words) { fail no(words) }
+    if code != 0 { fail no(UNFINISHED) }
+}
+
+fn attended(pid: i32, io: std.os.Fd, lines: std.sync.Channel<str>) -> Option<str> needs { SignIn, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let why: Option<str> = .None
+    scope {
+        let reader = fork { read_lines(io, lines) }
+        why = talk_through(io, lines)
+        if why.is_some() { let _ = intra.Processes.signal(pid, 9) }
+        std.tasks.Task.join_ok(move reader)
+    }
+    why
+}
+
+/// Hands its link on, and the code to it when it comes; why it did not end by itself. Its input is held
+/// open until then.
+fn talk_through(io: std.os.Fd, lines: std.sync.Channel<str>) -> Option<str> needs { SignIn, contracts.ProviderNews, std.sys.Clock, std.sys.Net } {
+    let began = wall_ms()
+    let shown = false
+    loop {
+        if SignIn.now().left { return .Some(CANCELLED) }
+        let took = wall_ms() - began
+        if !shown && took >= LINK_MS { return .Some("Antigravity could not reach Google. Check this Mac's network connection, then start sign-in again.") }
+        if took >= LASTS_MS { return .Some("Google sign-in expired. Start sign-in again.") }
+        if SignIn.take_code() is .Some(code) { let _ = try std.sys.Net.send(io, std.bytes.of_str("$code\n").view_of()) }
+        let line = lines.recv_timeout(50_000_000).ok() ?? continue
+        if line == ENDED { return .None }
+        if shown || !line.starts_with("https://accounts.google.com/") { continue }
+        let .Some(page) = page_in(line) else { return .Some("Antigravity returned an invalid Google sign-in link.") }
+        shown = true
+        SignIn.step(.Waiting { page })
+        contracts.ProviderNews.changed()
+    }
+}
+
+/// No line says this: a line has no end in it.
+const ENDED: str = "\n"
+
+fn read_lines(io: std.os.Fd, lines: std.sync.Channel<str>) needs { std.sys.Net } {
+    let held = std.bytes.Bytes.new()
+    loop {
+        let read = try { std.sys.Net.recv(io, mut held)? } catch { _ => 0 }
+        let bytes = held.view_of()
+        let from: u64 = 0
+        let rest = std.bytes.Bytes.new()
+        for at in 0..bytes.len() {
+            if bytes[at] == '\n' { let _ = lines.send((std.text.from_utf8_slice(bytes[from..at]) ?? "").trim()); from = at + 1 }
+        }
+        rest.push_bytes(bytes[from..bytes.len()])
+        held = rest
+        if read == 0 { break }
+    }
+    let _ = lines.send(ENDED.clone())
+}
+
+/// Signs an account out. An added one goes with its folder; the first stays, to sign in to again.
+fn take_out(id: str) needs { SignIn, Catalog, acp.Agent, acp.Connections, contracts.Homes, contracts.Environment, contracts.Folders, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    let home = contracts.home_of(DRIVER, id)?
+    if home.removed { return }
+    let now = SignIn.now()
+    if now.running && !now.is_for(home.id) { fail no(BUSY) }
+    cancel_sign_in()
+    if !SignIn.hold(home) { fail no(BUSY) }
+    defer SignIn.release()
+    acp.end_all(home.instance, "Antigravity was signed out.")
+    let added = home.folder is .Some(_)
+    // One nobody signed in to has nothing to forget.
+    if !added || (find_agy().is_some() && Catalog.seen(home.instance).message != .Some(SIGNED_OUT)) { sign_out(home)? }
+    if added { contracts.drop_home(home)? }
+    Catalog.signed_out(home.instance)
+}
+
+/// Has `agy` forget the account, on a process that is not signed in to it.
+fn sign_out(home: contracts.Home) needs { acp.Agent, acp.Connections, contracts.Environment, contracts.Folders, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    let session = contracts.new_id("question", [DRIVER, "sign-out"]) catch { _ => fail no(NOT_OUT) }
+    defer acp.Connections.end(session, .None)
+    let start = on_profile(profile_of(home), contracts.Folders.scratch(), []) catch { trouble => fail no(trouble.words) }
+    let hello = acp.greet(DRIVER, session, home.instance, start, true) catch { _ => fail no(NOT_OUT) }
+    if acp.in_it(acp.in_it(acp.in_it(hello, "agentCapabilities"), "auth"), "logout").is_null() { fail no("This Antigravity version does not support sign-out. Get the newest from antigravity.google.") }
+    let _ = acp.ask(DRIVER, session, "logout", "{}") catch { _ => fail no(NOT_OUT) }
+}

@@ -1,0 +1,133 @@
+/// The messages waiting behind the running reply. The app names one by its message id; T3 names it by
+/// the queued run it will become.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct QueueInput { thread_id: Option<str>, run_id: Option<str>, text: Option<str>, to_index: Option<u64>, idempotency_key: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Steered { run_id: str, message_id: str, steered: bool }
+
+@derive(std.Json)
+struct Taken { taken: bool }
+
+@derive(std.Json)
+struct SentNow { sent: bool }
+
+@derive(std.Json)
+struct Moved { moved: bool }
+
+/// Puts a message into the running reply, or starts one when nothing runs.
+fn steer(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<SendInput>(call)?
+    let shell = shell_of(need(input.thread_id, "threadId")?)?
+    let key = key_of(input.idempotency_key)?
+    // For the reply it starts, when the one it was meant for ends before it comes. It is what the person picked there.
+    if input.permission.is_some() { the_person(call, "Only the person may set how a chat runs.")? }
+    let modes = modes_asked(input.permission, .None, who)?
+    let mode: contracts.DispatchMode = .StartImmediately
+    let reply: Option<str> = .None
+    if shell.active_run_id is .Some(active) {
+        mode = .SteerActive { target_run_id: active.clone() }
+        reply = reply_of(shell)?
+    }
+    let files: Vec<Sent> = if input.attachments is .Some(given) { given.clone() } else { [] }
+    dispatch(Message { thread_id: shell.id.clone(), key: key.clone(), text: or_else(input.text, ""), context: input.context.clone(), files, modes, by_person: is_the_person(call) }, mode, who)?
+    std.json.encode(Steered { run_id: or_else(reply, key), message_id: key.clone(), steered: reply.is_some() })
+}
+
+/// Lets a held queue go on, with one more message when the call has one.
+fn resume(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<QueueInput>(call)?
+    if input.text.is_some() { return send(call, who)? }
+    let shell = shell_of(need(input.thread_id, "threadId")?)?
+    let waiting = waiting_in(runs_of(shell.id)?)
+    if waiting.is_empty() { fail invalid("nothing waits in this thread") }
+    run(.QueueResume(contracts.QueueResumeCommand { command_id: queue_id(input)?, thread_id: shell.id.clone() }), who)?
+    std.json.encode(RunAnswer { run_id: waiting[0].user_message_id.clone() })
+}
+
+fn queue_id(input: QueueInput) -> str needs { std.sys.Random } fails { intra.Refusal } { command_id(key_of(input.idempotency_key)?, "queue") }
+
+/// The message the call names, in its place among those the chat shows (`View.dress`); none when it no longer waits.
+struct Waiting { shell: contracts.ThreadShell, queue: Vec<contracts.Run>, at: Option<u64> }
+
+fn named_waiting(input: QueueInput) -> Waiting needs { contracts.Threads } fails { intra.Refusal } {
+    let shell = shell_of(need(input.thread_id, "threadId")?)?
+    let wanted = need(input.run_id, "runId")?
+    let all = waiting_in(runs_of(shell.id)?)
+    let ids = [run.user_message_id.clone() for run in all]
+    let messages = try { contracts.Threads.records(shell.id, [.Messages], contracts.RecordFilter { message_ids: .Some(ids) })?.messages.clone() } catch { error => fail no_store(error) }
+    let queue = all.filter({ run => !messages.any({ m => m.id == run.user_message_id && m.is_automatic() }) })
+    let at = queue.find_index({ run => run.user_message_id == wanted })
+    Waiting { shell, queue, at }
+}
+
+fn cancel_waiting(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<QueueInput>(call)?
+    let found = named_waiting(input)?
+    let .Some(at) = found.at else { return std.json.encode(Taken { taken: true }) }
+    run(.QueuedRunCancel(contracts.QueuedRunCancelCommand { command_id: queue_id(input)?, thread_id: found.shell.id.clone(), run_id: found.queue[at].id.clone() }), who)?
+    std.json.encode(Taken { taken: false })
+}
+
+/// How often a held message looks whether its editor is still there.
+priv const HOLDING_MS: i64 = 200
+
+/// Keeps a waiting message from going out while its call stays open: the person writes it again. Cancel, the
+/// chat left and a window gone all end the call, so none of them leaves it held.
+fn hold_waiting(call: intra.Call, mut out: intra.Stream) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<QueueInput>(call)?
+    let found = named_waiting(input)?
+    let .Some(at) = found.at else { return std.json.encode(Taken { taken: true }) }
+    let (thread_id, run_id) = (found.shell.id.clone(), found.queue[at].id.clone())
+    contracts.Orchestrator.begin_edit(thread_id, run_id)
+    defer { contracts.Orchestrator.end_edit(thread_id, run_id) }
+    if out.tell("held", std.json.encode(Taken { taken: false })) {
+        while out.alive() && !std.tasks.scope_cancelled() { std.time.sleep(std.time.millis(HOLDING_MS)) }
+    }
+    "null"
+}
+
+fn edit_waiting(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<QueueInput>(call)?
+    let text = need(input.text, "text")?
+    let found = named_waiting(input)?
+    let .Some(at) = found.at else { return std.json.encode(Taken { taken: true }) }
+    run(.QueuedRunEdit(contracts.QueuedRunEditCommand {
+        model_selection: .None, context: .None, command_id: queue_id(input)?, thread_id: found.shell.id.clone(),
+        run_id: found.queue[at].id.clone(), text, attachments: .None,
+    }), who)?
+    std.json.encode(Taken { taken: false })
+}
+
+fn send_now(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<QueueInput>(call)?
+    let found = named_waiting(input)?
+    let .Some(at) = found.at else { return std.json.encode(SentNow { sent: false }) }
+    let (id, thread_id, queued) = (queue_id(input)?, found.shell.id.clone(), found.queue[at].id.clone())
+    let command: contracts.Command = if found.shell.active_run_id is .Some(active) {
+        .QueuedMessagePromoteToSteer(contracts.QueuedMessagePromoteToSteerCommand { command_id: id, thread_id, queued_run_id: queued, target_run_id: active.clone(), unattended: .None })
+    } else {
+        .QueuedRunStart(contracts.QueuedRunStartCommand { command_id: id, thread_id, run_id: queued })
+    }
+    run(command, who)?
+    std.json.encode(SentNow { sent: true })
+}
+
+fn move_waiting(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<QueueInput>(call)?
+    let .Some(to) = input.to_index else { fail invalid("toIndex is required") }
+    let found = named_waiting(input)?
+    let .Some(from) = found.at else { return std.json.encode(Moved { moved: false }) }
+    if from == std.num.min(to, found.queue.len() - 1) { return std.json.encode(Moved { moved: false }) }
+    // Its place among the others, itself taken out.
+    let next = if to < from { to } else { to + 1 }
+    let before: Option<str> = if next < found.queue.len() { .Some(found.queue[next].id.clone()) } else { .None }
+    run(.QueuedRunReorder(contracts.QueuedRunReorderCommand {
+        command_id: queue_id(input)?, thread_id: found.shell.id.clone(), run_id: found.queue[from].id.clone(), before_run_id: before,
+    }), who)?
+    std.json.encode(Moved { moved: true })
+}

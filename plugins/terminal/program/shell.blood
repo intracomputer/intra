@@ -1,0 +1,147 @@
+/// One shell on its own pty: what it said, its screen, and what it has yet to be told.
+namespace program
+
+const HANGUP: i32 = 1
+
+/// What one look at a shell takes at most, so one that floods leaves the others their turn.
+const TURN: u64 = 65_536
+
+/// What terminal.read can still give back.
+const SAID_MAX: u64 = 262_144
+
+/// What the person typed waits as long as it must; replies nobody reads do not pile up.
+const REPLIES_WAIT_MAX: u64 = 65_536
+
+struct Said { kept: std.bytes.Bytes, end: u64 }
+
+fn Said.add(mut said: Said, more: [u8]) {
+    said.kept.push_bytes(more)
+    said.end += more.len
+    if said.kept.len() <= 2 * SAID_MAX { return }
+    let tail = std.bytes.Bytes.with_capacity(2 * SAID_MAX + TURN)
+    tail.push_bytes(said.kept.view_of()[said.kept.len() - SAID_MAX..said.kept.len()])
+    said.kept = move tail
+}
+
+/// The text after byte `after` of all it ever said, as far as it is kept.
+fn Said.since(said: Said, after: Option<i64>) -> str {
+    let oldest = said.end - std.num.min(said.kept.len(), SAID_MAX)
+    let asked = if after is .Some(at) && at > 0 { at.to_u64() } else { 0u64 }
+    let from = std.num.clamp(asked, oldest, said.end)
+    let len = said.kept.len()
+    std.text.from_utf8_lossy(said.kept.view_of()[len - (said.end - from)..len])
+}
+
+linear struct Shell {
+    pty: pty.Pty,
+    fd: i32,
+    said: Said,
+    screen: Screen,
+    /// Bytes for the shell its pty has not taken, from `sent` on.
+    typed: std.bytes.Bytes,
+    sent: u64,
+    /// The pty has nothing more to say, ever.
+    over: bool,
+    /// The person typed something that no Enter has taken yet: the line may not be empty.
+    typed_on: bool,
+}
+
+fn Shell.open(command: str, cwd: str, env: Vec<(str, str)>) -> Shell needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions { cwd: cwd.clone(), env: .Clear(env.clone()), size: pty.WinSize.new(24, 80) }
+    let made = pty.Pty.spawn(command, ["-l"], options)?
+    let fd = made.wait_handle().as_raw_fd() ?? -1
+    try { std.os.fcntl_nonblocking(fd, true)? } catch {
+        std.os.Errno { code } => {
+            let _ = pty.Pty.kill_and_close(move made)
+            fail std.sys.io_of(code, command)
+        },
+    }
+    Shell {
+        pty: move made, fd, said: Said { kept: std.bytes.Bytes.new(), end: 0 }, screen: Screen.new(),
+        typed: std.bytes.Bytes.new(), sent: 0, over: false, typed_on: false,
+    }
+}
+
+/// Takes in what it has said since the last look, and answers its programs' questions.
+fn Shell.hear(mut shell: Shell, now: u64) needs { pty.PtySys, std.os.Libc } {
+    let heard = std.bytes.Bytes.new()
+    while heard.len() < TURN && !shell.over {
+        let more = try { shell.pty.read_some(mut heard)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { shell.over = true }
+                break
+            },
+        }
+        if more == 0 { shell.over = true }
+    }
+    if heard.is_empty() { return }
+    shell.said.add(heard.view_of())
+    shell.screen.feed(heard.view_of(), now)
+    shell.reply()
+}
+
+fn Shell.reply(mut shell: Shell) needs { pty.PtySys, std.os.Libc } {
+    let replies = shell.screen.replies()
+    if replies.is_empty() || shell.typed.len() - shell.sent > REPLIES_WAIT_MAX { return }
+    shell.tell(replies.view_of())
+}
+
+fn Shell.tell(mut shell: Shell, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    shell.typed.push_bytes(bytes)
+    shell.flush()
+}
+
+/// Gives the pty what it takes now; the rest goes when it has room again.
+fn Shell.flush(mut shell: Shell) needs { pty.PtySys, std.os.Libc } {
+    while shell.is_waiting() {
+        let took = try { shell.pty.write_some(shell.typed.view_of()[shell.sent..shell.typed.len()])? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { return }
+                break
+            },
+        }
+        shell.sent += took
+    }
+    shell.typed.clear()
+    shell.sent = 0
+}
+
+fn Shell.is_waiting(shell: Shell) -> bool { shell.sent < shell.typed.len() }
+
+/// Whether a command line typed now would be that line and nothing else: the shell lives, waits at its prompt in `cwd`
+/// with nothing half typed, and has nothing running.
+fn Shell.is_free(mut shell: Shell, cwd: str, now: u64) -> bool needs { Kernel, pty.PtySys, std.os.Libc } {
+    !shell.over && !shell.typed_on && !shell.is_waiting() && shell.is_alive(now)
+        && is_idle(shell.fd, shell.pty.process_id().raw().to_i32(), cwd)
+}
+
+/// Whether the shell itself still runs. Once it does not, its last words are taken in first.
+fn Shell.is_alive(mut shell: Shell, now: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if shell.pty.try_wait() is .None { return true }
+    shell.hear(now)
+    false
+}
+
+fn Shell.resize(mut shell: Shell, cols: u64, rows: u64) needs { pty.PtySys, std.os.Libc } {
+    shell.screen.resize(cols, rows)
+    let _ = try shell.pty.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+    shell.reply()
+}
+
+/// Hangs up as a closed window does: the shell saves its history and ends its own jobs, and a job the
+/// person let go of runs on. One that does not leave in time is ended.
+fn Shell.close(move shell: Shell) needs { pty.PtySys, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    let Shell { pty: line, .. } = move shell
+    if line.try_wait() is .None {
+        let _ = try std.sys.ProcSys.send_signal(line.process_id().raw().to_i32(), HANGUP)
+        let until = std.sys.Clock.now() + 800_000_000
+        let last = std.bytes.Bytes.new()
+        while line.try_wait() is .None && std.sys.Clock.now() < until {
+            // Its last output has to go somewhere, or it cannot end.
+            let _ = try line.read_some(mut last)
+            last.clear()
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    let _ = pty.Pty.kill_and_close(move line)
+}

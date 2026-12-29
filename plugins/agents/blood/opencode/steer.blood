@@ -1,0 +1,122 @@
+/// A turn changed as it runs: told more, or stopped.
+namespace opencode
+
+fn steer_turn(desk: Desk, id: str, input: contracts.AdapterSteerInput) needs { Wire, contracts.AgentTools, Work, contracts.Attachments, contracts.AdapterEvents, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { contracts.AdapterError } {
+    let session = session_of(input.provider_thread)?
+    let inbox_id = steer_id(session, input.message.message_id)
+    let steer = Steer { inbox_id: inbox_id.clone(), thread_id: input.thread_id.clone(), run_id: input.run_id.clone(), message_id: input.message.message_id.clone() }
+    let words = message_words(input.message)
+    let taken = desk.on(id) { mut open => open.take_steer(session, input.provider_turn_id, steer) } ?? { fail not_open() }
+    let directory = taken? ?? { return }
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    let body = "{\"id\":${quote(inbox_id)},\"text\":${quote(words)},\"delivery\":\"steer\"${extras(at, directory, input.thread_id, input.message)}}"
+    try { let _ = Wire.ask(at, .Post, "/api/session/$session/prompt", body, LOAD_MS)? } catch {
+        refused => {
+            let after = desk.on(id) { mut open => open.lose_steer(session, inbox_id, refused.is_clear()) } ?? After.Nothing
+            if after is .End(ending) { end_turn(desk, id, ending) }
+            fail contracts.AdapterError {
+                driver: ID.clone(), cause: .Some(refused.detail.clone()),
+                fault: .Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: input.provider_turn_id.clone() },
+            }
+        },
+    }
+    // A command that can go on by itself lets the model read this now.
+    let yields = desk.on(id) { mut open =>
+        match open.turn(session) {
+            .Some(place) => !open.turns[place].interrupted && open.turns[place].steers.any({ one => one.inbox_id == inbox_id }) && open.turns[place].tools.any({ one => one.can_background }),
+            .None => false,
+        }
+    } ?? false
+    if yields { let _ = try Wire.ask(at, .Post, "/api/session/$session/background", "", REPLY_MS) }
+}
+
+/// Keeps the steer with its turn. The answer is the turn's folder; none for a steer OpenCode has read.
+fn Open.take_steer(mut open: Open, session: str, turn_id: str, steer: Steer) -> Result<Option<str>, contracts.AdapterError> {
+    let place = open.turn(session)
+    if place is .Some(at) && open.turns[at].row.id == turn_id && !open.turns[at].interrupted {
+        if open.turns[at].settled_inbox.contains(steer.inbox_id) { return .Ok(.None) }
+        if !open.turns[at].steers.any({ one => one.inbox_id == steer.inbox_id }) { open.turns[at].steers.push(steer.clone()) }
+        if open.chat(session) is .Some(chat) {
+            let left = open.chats[chat].stranded.filter({ one => one != steer.inbox_id })
+            open.chats[chat].stranded = left
+        }
+        open.out.steer(steer, .Pending)
+        return .Ok(.Some(open.folder(open.turns[at].input.runtime_policy)))
+    }
+    .Err(protocol("OpenCode turn $turn_id is not active"))
+}
+
+/// OpenCode refused the steer, or may have it still when it didn't say.
+fn Open.lose_steer(mut open: Open, session: str, inbox_id: str, refused: bool) -> After {
+    let .Some(at) = open.turn(session) else { return .Nothing }
+    if refused {
+        let left = open.turns[at].steers.filter({ one => one.inbox_id != inbox_id })
+        open.turns[at].steers = left
+    } else if open.chat(session) is .Some(chat) && !open.chats[chat].stranded.contains(inbox_id) {
+        open.chats[chat].stranded.push(inbox_id.clone())
+    }
+    open.ended_if_settled(session)
+}
+
+/// What the turn was when OpenCode said it had nothing to stop.
+enum Idle { Gone, Held, Unsent, Running }
+
+fn interrupt_turn(desk: Desk, id: str, input: contracts.AdapterInterruptInput) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } fails { contracts.AdapterError } {
+    let session = session_of(input.provider_thread)?
+    let turn = input.provider_turn_id.clone()
+    // The person's Stop ends what runs in the background too; a steer lets it run.
+    if input.request_runtime_restart == .Some(true) { stop_background(desk, id, session) }
+    if !desk.mark_interrupted(id, session, turn, true) { return }
+    let .Some(at) = desk.at(id) else { return }
+    let stopped = try { is_on(Wire.ask(at, .Post, "/api/session/$session/interrupt", "", REPLY_MS)?, "interrupted") } catch {
+        refused => {
+            if refused.timed_out {
+                let runs = desk.on(id) { mut open => open.has_turn(session, turn) } ?? false
+                if !runs { return }
+                fail contracts.AdapterError { driver: ID.clone(), fault: .InterruptTimeout { provider_turn_id: turn, timeout_ms: REPLY_MS } }
+            }
+            let _ = desk.mark_interrupted(id, session, turn, false)
+            fail contracts.AdapterError { driver: ID.clone(), fault: .Interrupt { provider_turn_id: turn }, cause: .Some(refused.detail.clone()) }
+        },
+    }
+    let ending = Ending { session: session.clone(), turn_id: turn.clone(), terminal: .Interrupted }
+    if stopped {
+        // With no stream, nothing else will say that it ended.
+        let blind = desk.on(id) { mut open =>
+            let lost = open.broken is .Some(_) && open.has_turn(session, turn)
+            if lost { open.unsettle(session) }
+            lost
+        } ?? false
+        if blind { end_turn(desk, id, ending) }
+        return
+    }
+    let state = desk.on(id) { mut open =>
+        match open.turn(session) {
+            .Some(place) if open.turns[place].row.id == turn => if open.turns[place].held is .Some(_) { open.unsettle(session); Idle.Held } else if open.turns[place].unsent { Idle.Unsent } else { Idle.Running },
+            _ => Idle.Gone,
+        }
+    } ?? Idle.Gone
+    match state {
+        .Gone => {},
+        .Held => {
+            end_turn(desk, id, ending)
+            take_back_steers(desk, id, at, session)
+        },
+        .Unsent => end_turn(desk, id, ending),
+        .Running => {
+            let _ = desk.mark_interrupted(id, session, turn, false)
+            fail protocol("OpenCode session $session had nothing running to stop")
+        },
+    }
+}
+
+fn Open.has_turn(open: Open, session: str, turn_id: str) -> bool { match open.turn(session) { .Some(at) => open.turns[at].row.id == turn_id, .None => false } }
+
+/// False: that turn isn't running.
+fn Desk.mark_interrupted(desk: Desk, id: str, session: str, turn_id: str, on: bool) -> bool needs { contracts.AdapterEvents } {
+    desk.on(id) { mut open =>
+        let runs = open.has_turn(session, turn_id)
+        if runs && open.turn(session) is .Some(at) { open.turns[at].interrupted = on }
+        runs
+    } ?? false
+}

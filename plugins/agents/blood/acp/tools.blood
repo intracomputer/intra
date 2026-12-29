@@ -1,0 +1,246 @@
+/// The rows of tool calls: commands, files read and changed, searches, and all else by its name.
+namespace acp
+
+fn Session.tool_told(mut s: Session, t: u64, update: std.json.Value) {
+    let .Some(id) = said_in(update, "toolCallId") else { return }
+    for i in 0..s.turns[t].tools.len() {
+        if s.turns[t].tools[i].id != id { continue }
+        let before = s.turns[t].tools[i].clone()
+        let words = before.words()
+        s.turns[t].tools[i].merge(update)
+        s.credit_read(t, i)
+        if s.turns[t].tools[i].is_news(.Some(before)) { s.tell_tool(t, i, .None) }
+        s.tell_output(t, i, words)
+        return
+    }
+    s.pause_text(t)
+    let tool = Tool { id: id.clone(), item: "${s.turns[t].native}:tool:$id" }
+    tool.merge(update)
+    let _ = tool.is_news(.None)
+    s.turns[t].tools.push(tool)
+    let last = s.turns[t].tools.len() - 1
+    s.credit_read(t, last)
+    s.tell_tool(t, last, .None)
+    s.tell_output(t, last, .None)
+}
+
+/// What a running command printed so far. An agent sends all of it again each time it grows.
+fn Session.tell_output(mut s: Session, t: u64, i: u64, before: Option<str>) {
+    let tool = s.turns[t].tools[i].clone()
+    if tool.kind != "execute" || tool.is_over() { return }
+    let .Some(words) = tool.words() else { return }
+    if before == .Some(words.clone()) { return }
+    let driver = s.driver.clone()
+    s.tell(.CommandOutputDelta { driver, thread_id: s.in_turn(t).thread_id, item_id: contracts.provider_item_id("turn-item", s.driver, tool.item), chunk: words, replace: .Some(true) })
+}
+
+/// A file may be asked for before the call that reads it is told.
+fn Session.credit_read(mut s: Session, t: u64, i: u64) {
+    if s.turns[t].tools[i].through_us && !s.turns[t].tools[i].asked_us {
+        let path = s.turns[t].tools[i].path() ?? ""
+        for n in 0..s.turns[t].reads.len() {
+            if s.turns[t].reads[n].0 != path { continue }
+            s.turns[t].tools[i].asked_us = true
+            s.turns[t].tools[i].got = s.turns[t].reads[n].1
+            let _ = s.turns[t].reads.try_remove(n)
+            break
+        }
+    }
+    s.turns[t].tools[i].settle_read()
+}
+
+/// Answers a file it asked for, and ends the oldest call that waits for it.
+fn Session.served(mut s: Session, rpc: str, path: str, content: Option<str>, trouble: Option<Trouble>) {
+    if trouble is .Some(why) { s.refuse(rpc, why.code, why.words) } else { s.answer(rpc, "{\"content\":${std.json.encode(content ?? "")}}") }
+    if s.turns.is_empty() { return }
+    s.turns[0].reads.push((path.clone(), content is .Some(_)))
+    for i in 0..s.turns[0].tools.len() {
+        if !s.turns[0].tools[i].through_us || s.turns[0].tools[i].asked_us || s.turns[0].tools[i].is_over() || s.turns[0].tools[i].path() != .Some(path.clone()) { continue }
+        s.credit_read(0, i)
+        if s.turns[0].tools[i].got { s.tell_tool(0, i, .None) }
+        return
+    }
+}
+
+/// `ended`: how it ended, when the agent never said.
+fn Session.tell_tool(mut s: Session, t: u64, i: u64, ended: Option<contracts.TurnItemStatus>) {
+    let tool = s.turns[t].tools[i].clone()
+    let status = ended ?? match tool.status {
+        "pending" => contracts.TurnItemStatus.Pending,
+        "completed" => contracts.TurnItemStatus.Completed,
+        // Some answer a stop by failing the tools that ran.
+        "failed" => if s.turns[t].interrupting { contracts.TurnItemStatus.Interrupted } else { contracts.TurnItemStatus.Failed },
+        _ => contracts.TurnItemStatus.Running,
+    }
+    let shown = tool.row(is_over(status))
+    s.tell_row(t, tool.item, .ToolCall, status, shown.title, shown.kind)
+}
+
+struct Shown { title: Option<str>, kind: contracts.TurnItemKind }
+
+fn Tool.row(tool: Tool, over: bool) -> Shown {
+    let title = if tool.title.is_empty() { Option<str>.None } else { Option<str>.Some(tool.title.clone()) }
+    match tool.kind {
+        "execute" => Shown { title, kind: .CommandExecution(contracts.CommandExecutionItem {
+            input: tool.command() ?? tool.title, description: said_in(tool.input, "description"), output: if over { tool.words() } else { .None }, output_omitted: .None,
+            output_indicates_failure: .None, exit_code: if over { exit_code(tool.output) } else { .None }, monitor: .None, completion_wake: .None,
+        }) },
+        "edit" | "delete" | "move" => Shown { title, kind: .FileChange(tool.file_change()) },
+        "read" => {
+            let path = tool.path()
+            Shown {
+                title: .Some(match path { .Some(name) => "Read ${name.trim()}", .None => if tool.title.is_empty() { "Read file" } else { tool.title.clone() } }),
+                kind: .DynamicTool(contracts.DynamicToolItem {
+                    tool_name: .Some("Read"), viewed_image_path: if is_image(path ?? "") { path.clone() } else { .None },
+                    input: tool.read_input(path), output: tool.given(), output_omitted: .None,
+                }),
+            }
+        },
+        "search" => if tool.searches_web() { tool.web_search() } else { tool.file_search() },
+        "fetch" => {
+            let address = match first_text(tool.input, ["url"]) { .Some(url) => Option.Some(url), .None => tool.path() }
+            Shown { title, kind: .WebSearch(contracts.WebSearchItem {
+                patterns: match address { .Some(url) => .Some([url.trim()]), .None => .None },
+                results: match address { .Some(url) => .Some([contracts.WebSearchResult { title: .None, url: .Some(url.trim()), snippet: tool.words() }]), .None => .None },
+            }) }
+        },
+        _ => Shown { title: title.clone(), kind: .DynamicTool(contracts.DynamicToolItem {
+            tool_name: if title is .Some(_) { title } else { contracts.unless_blank(.Some(tool.kind.clone())) }, viewed_image_path: .None,
+            input: contracts.Any { text: if tool.input.is_null() { "{}" } else { tool.input.encode() } }, output: tool.given(), output_omitted: .None,
+        }) },
+    }
+}
+
+/// What it gave back, as a row keeps it.
+fn Tool.given(tool: Tool) -> Option<contracts.Any> {
+    let pictures = tool.pictures()
+    if !pictures.is_empty() {
+        let words = if contracts.unless_blank(tool.words()) is .Some(said) { "{\"type\":\"text\",\"text\":${std.json.encode(said)}}," } else { "" }
+        return .Some(contracts.Any { text: "{\"content\":[$words${std.text.join(pictures, ",")}]}" })
+    }
+    if tool.words() is .Some(words) { return .Some(contracts.Any { text: std.json.encode(words) }) }
+    if tool.output.is_null() { .None } else { .Some(contracts.Any { text: tool.output.encode() }) }
+}
+
+/// The pictures it gave back: in the call's own content, or else in what the tool answered.
+fn Tool.pictures(tool: Tool) -> Vec<str> {
+    let found: Vec<str> = []
+    for one in tool.content {
+        let block = in_it(one, "content")
+        if contracts.picture_block(block) is .Some(_) { found.push(block.encode()) }
+    }
+    if !found.is_empty() { return found }
+    // A server's answer comes bare or under `result`.
+    let answer = if in_it(tool.output, "result").is_object() { in_it(tool.output, "result") } else { tool.output.clone() }
+    if !contracts.has_picture(answer) { return [] }
+    let blocks = if answer.is_array() { answer } else { in_it(answer, "content") }
+    for i in 0..blocks.len() { if blocks.at_view(i) is .Some(block) && contracts.picture_block(block.to_owned()) is .Some(_) { found.push(block.encode()) } }
+    found
+}
+
+fn Tool.read_input(tool: Tool, path: Option<str>) -> contracts.Any {
+    if path is .Some(name) && first_text(tool.input, PATH_KEYS.split(" ")) is .None {
+        let whole = Obj {}
+        if tool.input is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "path" { whole.raw(keys[i], values[i].encode()) } } }
+        whole.put("path", name)
+        return contracts.Any { text: whole.done() }
+    }
+    contracts.Any { text: if tool.input.is_object() { tool.input.encode() } else { "{}" } }
+}
+
+fn is_image(path: str) -> bool {
+    let name = std.text.lower(path.trim())
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif"] { if name.ends_with(end) { return true } }
+    false
+}
+
+fn exit_code(output: std.json.Value) -> Option<i64> {
+    for key in ["exitCode", "exit_code", "code"] { if whole_in(output, key) is .Some(code) { return .Some(code) } }
+    .None
+}
+
+/// A lone edit is shown by its words; what several edits did, the checkpoint shows.
+fn Tool.file_change(tool: Tool) -> contracts.FileChangeItem {
+    let diffs = tool.diffs()
+    let path = tool.path()
+    let lone = diffs.len() == 1 && tool.paths.len() <= 1 && !in_it(diffs[0], "newText").is_null()
+    let is_new = lone && in_it(diffs[0], "oldText").is_null()
+    contracts.FileChangeItem {
+        file_name: (path ?? if tool.title.is_empty() { "File change" } else { tool.title.clone() }).trim(),
+        additions: .None, deletions: .None, diff_str: .None,
+        old_str: if lone && !is_new { text_in(diffs[0], "oldText") } else { .None },
+        new_str: if lone { text_in(diffs[0], "newText") } else { .None },
+        operation: match tool.kind {
+            "delete" => .Some(.Delete),
+            "move" => .Some(.Move),
+            _ => if is_new { .Some(.Create) } else if lone { .Some(.Edit) } else { .None },
+        },
+        changes: .None,
+    }
+}
+
+fn Tool.searches_web(tool: Tool) -> bool {
+    match std.text.lower(text_in(tool.input, "variant") ?? "") { "xsearch" | "websearch" | "web_search" | "search_web" | "web-search" => return true, _ => {} }
+    let title = std.text.lower(tool.title)
+    title.starts_with("web search") || title.starts_with("search the web") || title.ends_with("web_search") || title.ends_with("search_web")
+}
+
+fn Tool.web_search(tool: Tool) -> Shown {
+    let query = first_text(tool.input, ["query", "search_query", "q"])
+    let results: Vec<contracts.WebSearchResult> = []
+    for word in (tool.words() ?? "").replace("\n", " ").replace("\"", " ").replace("<", " ").replace(">", " ").split(" ") {
+        if results.len() == MOST_RESULTS { break }
+        let found = word.find("http") catch { _ => continue }
+        let url = without_marks(word[found..word.len()].clone())
+        if !(url.starts_with("http://") || url.starts_with("https://")) || results.any({ one => one.url == .Some(url.clone()) }) { continue }
+        results.push(contracts.WebSearchResult { title: .None, url: .Some(url), snippet: .None })
+    }
+    Shown {
+        title: .Some(match query { .Some(words) => "Web search: ${words.trim()}", .None => "Web search" }),
+        kind: .WebSearch(contracts.WebSearchItem { patterns: match query { .Some(words) => .Some([words.trim()]), .None => .None }, results: if results.is_empty() { .None } else { .Some(results) } }),
+    }
+}
+
+/// An address without the marks of the sentence it ends.
+fn without_marks(url: str) -> str {
+    let end = url.len()
+    let closes = url.contains("(")
+    while end > 0 {
+        let last = url.byte(end - 1)
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == ']' || (last == ')' && !closes) { end -= 1 } else { break }
+    }
+    url[0..end].clone()
+}
+
+const MOST_RESULTS: u64 = 100
+
+fn Tool.file_search(tool: Tool) -> Shown {
+    let query = first_text(tool.input, ["pattern", "query", "searchTerm", "regex", "Query", "Pattern"])
+    let path = tool.path()
+    let results: Vec<contracts.FileSearchResult> = []
+    if path is .Some(root) {
+        for line in (tool.words() ?? "").lines() {
+            if results.len() == MOST_RESULTS { break }
+            if line.trim().is_empty() { continue }
+            // `path:line:text`; any other line is told as it is.
+            let parts = std.text.splitn(line, ":", 3)
+            let number = if parts.len() == 3 && !parts[0].is_empty() { std.num.parse_u64(parts[1].trim()) ?? 0 } else { 0 }
+            results.push(if number == 0 { contracts.FileSearchResult { file_name: root.trim(), line: .None, column: .None, preview: .Some(line.clone()) } } else {
+                contracts.FileSearchResult { file_name: parts[0].clone(), line: .Some(number), column: .None, preview: .Some(parts[2].clone()) }
+            })
+        }
+    }
+    let title = match (query, path) {
+        (.Some(words), .Some(root)) => "Searched ${words.trim()} in ${last_name(root)}",
+        (.Some(words), .None) => "Searched ${words.trim()}",
+        (.None, .Some(root)) => "Searched in ${last_name(root)}",
+        _ => if tool.title.is_empty() { "Searched" } else { tool.title.clone() },
+    }
+    Shown { title: .Some(title), kind: .FileSearch(contracts.FileSearchItem { pattern: if query is .Some(_) { query.clone() } else { path.clone() }, results: if results.is_empty() { .None } else { .Some(results) } }) }
+}
+
+fn last_name(path: str) -> str {
+    let last = path.trim()
+    for part in path.split("/") { if !part.trim().is_empty() { last = part.trim() } }
+    last
+}

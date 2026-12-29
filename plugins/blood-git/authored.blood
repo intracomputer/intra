@@ -1,0 +1,180 @@
+/// The files a range of checkpoints changed by itself, without those a pull, a merge or a rebase
+/// brought. T3's `GitVcsDriver.checkpoints.listAuthoredPaths`.
+namespace git
+
+/// How many of HEAD's last moves are looked at before every reflog is.
+const HEAD_MOVES: u64 = 512
+const SHA_CHUNK: u64 = 256
+
+/// One move of a ref: the commit it went to, and why.
+struct Moved { commit: str, fetched: bool, subject: str }
+
+/// None: HEAD is where it was, so everything that changed is the range's own.
+fn authored_paths(cwd: str, from: str, to: str) -> Option<Vec<str>> needs { Command } fails { GitError } {
+    let heads = lines_of(cwd, ["log", "--no-walk=unsorted", "--format=%ct %P", "$from^{commit}", "$to^{commit}"], "")?
+    if heads.len() != 2 { return .None }
+    let first = heads[0].split(" ")
+    let last = heads[1].split(" ")
+    // A checkpoint without a parent was taken before the first commit.
+    if first.len() < 2 || last.len() < 2 || first[1].is_empty() || last[1].is_empty() || first[1] == last[1] { return .None }
+    let since = first[0].clone()
+    let start = first[1].clone()
+    let end = last[1].clone()
+
+    // What was not committed at either end, and the commits HEAD moved off.
+    let paths = paths_of(cwd, ["diff", start.clone(), "$from^{commit}"], "")?
+    for path in paths_of(cwd, ["diff", end.clone(), "$to^{commit}"], "")? { paths.push(path.clone()) }
+    for path in commit_paths(cwd, ["$end..$start"], "")? { paths.push(path.clone()) }
+
+    let recent = lines_of(cwd, ["rev-list", "--max-age=$since", "$start..$end"], "")?
+    let brought = try { imported(cwd, since, start, unproven(cwd, since, recent))? } catch {
+        // Without readable reflogs every recent commit counts as made here.
+        _ => Set.new<str>(),
+    }
+    let own = recent.filter { commit => !brought.contains(commit) }
+    if !own.is_empty() { for path in commit_paths(cwd, ["--no-walk=unsorted", "--stdin"], input_of(own))? { paths.push(path.clone()) } }
+    .Some(paths)
+}
+
+/// A merge's own files are those it settled by hand, not the ones it took as they were.
+fn commit_paths(cwd: str, which: Vec<str>, input: str) -> Vec<str> needs { Command } fails { GitError } {
+    let args: Vec<str> = ["log"]
+    for one in which { args.push(one.clone()) }
+    args.push("--format=")
+    args.push("--diff-merges=remerge")
+    paths_of(cwd, args, input)?
+}
+
+/// The commits HEAD's own last moves don't show to be made here.
+fn unproven(cwd: str, since: str, commits: Vec<str>) -> Vec<str> needs { Command } {
+    if commits.is_empty() || commits.len() > HEAD_MOVES { return commits.clone() }
+    let moves = lines_of(cwd, ["log", "--walk-reflogs", "--max-count=$HEAD_MOVES", "HEAD", "--since=@$since", "--format=%H %gD %gs"], "") ?? []
+    let made: Set<str> = Set.new()
+    for line in moves {
+        let moved = moved_of(line)
+        if is_creation(moved) { made.insert(moved.commit.clone()) }
+    }
+    commits.filter { commit => !made.contains(commit) }
+}
+
+/// Those a fetch delivered since then, and that no reflog shows this repository making.
+fn imported(cwd: str, since: str, start: str, commits: Vec<str>) -> Set<str> needs { Command } fails { GitError } {
+    let none: Set<str> = Set.new()
+    if commits.is_empty() { return none }
+    let remotes = refs_with(cwd, commits, "refs/remotes")?
+    if remotes.is_empty() { return none }
+    let tips: Vec<str> = []
+    for moved in moves_of(cwd, since, [], remotes)? {
+        // A push tells of commits that were here already.
+        if moved.fetched && moved.subject != "update by push" && !tips.contains(moved.commit) { tips.push(moved.commit.clone()) }
+    }
+    if tips.is_empty() { return none }
+    tips.push("^$start")
+    let asked_of: Set<str> = Set.new()
+    for commit in commits { asked_of.insert(commit.clone()) }
+    let fetched = lines_of(cwd, ["rev-list", "--max-age=$since", "--stdin"], input_of(tips))?.filter { commit => asked_of.contains(commit) }
+    if fetched.is_empty() { return none }
+    // One made here and pushed comes back with another branch. `--all` without `refs/*` is every
+    // worktree's HEAD, which may have left the commit it made.
+    let brought: Set<str> = Set.new()
+    for commit in fetched { brought.insert(commit.clone()) }
+    for moved in moves_of(cwd, since, ["--exclude=refs/*", "--all"], refs_with(cwd, fetched, "refs/heads")?)? {
+        if is_creation(moved) { let _ = brought.remove(moved.commit) }
+    }
+    brought
+}
+
+/// The refs that hold any of the commits. Only the oldest are asked for: who holds one's child holds it.
+fn refs_with(cwd: str, commits: Vec<str>, within: str) -> Vec<str> needs { Command } fails { GitError } {
+    let known: Set<str> = Set.new()
+    for commit in commits { known.insert(commit.clone()) }
+    let oldest: Vec<str> = []
+    for line in lines_of(cwd, ["rev-list", "--no-walk=unsorted", "--parents", "--stdin"], input_of(commits))? {
+        let ids = line.split(" ")
+        if !ids.slice(1, ids.len()).any({ parent => known.contains(parent) }) { oldest.push(ids[0].clone()) }
+    }
+    let refs: Vec<str> = []
+    let at: u64 = 0
+    while at < oldest.len() {
+        let args: Vec<str> = ["for-each-ref", "--format=%(refname)"]
+        for commit in oldest.slice(at, std.num.min(at + SHA_CHUNK, oldest.len())) { args.push("--contains"); args.push(commit.clone()) }
+        args.push(within.clone())
+        for name in lines_of(cwd, args, "")? { if !refs.contains(name) { refs.push(name.clone()) } }
+        at += SHA_CHUNK
+    }
+    refs
+}
+
+/// Each ref is named: walking all of a large repository's reflogs takes most of a minute.
+/// `--max-age` reads each move's own time, where `--since` would guess at a date.
+fn moves_of(cwd: str, since: str, more: Vec<str>, refs: Vec<str>) -> Vec<Moved> needs { Command } fails { GitError } {
+    let args: Vec<str> = ["log", "--walk-reflogs"]
+    for one in more { args.push(one.clone()) }
+    // A ref may be pruned before it is read.
+    for one in ["--max-age=$since", "--format=%H %gD %gs", "--ignore-missing", "--stdin"] { args.push(one.clone()) }
+    [moved_of(line) for line in lines_of(cwd, args, input_of(refs))?]
+}
+
+fn moved_of(line: str) -> Moved {
+    let one = line.find(" ") ?? line.len()
+    let rest = line[std.num.min(one + 1, line.len())..]
+    let two = rest.find(" ") ?? rest.len()
+    Moved { commit: line[..one].clone(), fetched: rest.starts_with("refs/remotes/"), subject: rest[std.num.min(two + 1, rest.len())..].clone() }
+}
+
+/// Whether the move made its commit. A reason not known here counts as making it.
+fn is_creation(moved: Moved) -> bool { !moved.fetched && !only_moves(std.text.ascii_lower_str(moved.subject)) }
+
+/// The reasons that only point a ref at a commit that was there.
+fn only_moves(subject: str) -> bool {
+    if subject.is_empty() { return true }
+    for word in ["checkout", "reset", "branch", "clone", "fetch"] { if has_word(subject, word) { return true } }
+    let colon = subject.find(":") ?? 0
+    if subject[colon..].starts_with(": ") {
+        for step in ["(start)", "(finish)", "(abort)", "(reset)"] { if subject[..colon].ends_with(step) { return true } }
+    }
+    if !subject.ends_with(": fast-forward") || subject.contains("(") || subject.contains(")") { return false }
+    for word in ["merge", "pull", "rebase", "cherry-pick"] { if has_word(subject, word) { return true } }
+    false
+}
+
+/// Whether it begins with the whole word.
+fn has_word(text: str, word: str) -> bool {
+    if !text.starts_with(word) { return false }
+    if text.len() == word.len() { return true }
+    let next = text.byte(word.len())
+    !((next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_')
+}
+
+fn input_of(lines: Vec<str>) -> str { "${std.text.join(lines, "\n")}\n" }
+
+/// A list cut short would tell of fewer than there are.
+fn listed(cwd: str, args: Vec<str>, input: str) -> str needs { Command } fails { GitError } {
+    // The person may have signatures or folder-relative paths shown.
+    let ran = Command.run(Ask { cwd: cwd.clone(), args: command_of(OURS, command_of(["-c", "log.showSignature=false", "-c", "diff.relative=false"], args)), input: input.clone(), limit: DIFF_BYTES })
+    if ran.cut || !ran.ok() { fail ran.error() }
+    ran.text()
+}
+
+fn lines_of(cwd: str, args: Vec<str>, input: str) -> Vec<str> needs { Command } fails { GitError } {
+    [line.clone() for line in listed(cwd, args, input)?.split("\n") if !line.is_empty()]
+}
+
+fn paths_of(cwd: str, args: Vec<str>, input: str) -> Vec<str> needs { Command } fails { GitError } {
+    let whole = args.clone()
+    for one in ["--name-only", "-z", "--no-renames", "--no-ext-diff"] { whole.push(one.clone()) }
+    [path.clone() for path in listed(cwd, whole, input)?.split("\0") if !path.is_empty()]
+}
+
+/// The files changed between two checkpoints here. A pull or a rebase can change thousands it did not write.
+pub fn own_changes(cwd: str, from: str, to: str) -> Vec<ChangedFile> needs { Git, std.sys.Random, std.sys.Stdio } fails { GitError, std.sys.IoError } {
+    let files = Git.changed_files(cwd, from, to)?
+    let paths = try { Git.authored_paths(cwd, from, to)? } catch {
+        // Better too many files than none.
+        error => { std.sys.Stdio.eprintln("git: a range of checkpoints lists what a pull brought too: ${error.stderr}"); Option<Vec<str>>.None },
+    }
+    let .Some(authored) = paths else { return files }
+    let own: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for path in authored { own.insert(path.clone(), true) }
+    files.filter { f => own.contains(f.path) || (f.previous_path is .Some(before) && own.contains(before)) }
+}

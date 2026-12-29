@@ -1,0 +1,290 @@
+/// The agents themselves: started, read, written to and ended.
+namespace acp
+
+pub shareable service Connections {
+    /// `apart`: it answers a question of ours, and the core never hears of it.
+    fn start(driver: str, session: str, instance_id: str, start: intra.Start, apart: bool) fails { intra.SpawnError, std.sys.IoError, std.os.Errno };
+    fn ask(session: str, method: str, params: str, timeout_ms: u64) -> Reply;
+    /// Sends a turn's message. The answer to it is the turn's end, which `turn:<id>` names.
+    fn begin(session: str, input: contracts.AdapterTurnInput, prompt: str) -> bool;
+    /// Begins a turn that only sums the chat up, by this request.
+    fn compact(session: str, input: contracts.AdapterTurnInput, method: str) -> bool;
+    fn say(session: str, method: str, params: str);
+    /// Changes what is known. None: there is no such session.
+    fn step(session: str, step: Step) -> Option<Stepped>;
+    /// Waits until what a key names is over. False: it still isn't.
+    fn wait(session: str, key: str, timeout_ms: u64) -> bool;
+    /// Ends one. `why`: it broke, and the core is told.
+    fn end(session: str, why: Option<str>);
+    /// Ends one that was let go. Another of its name may be there by now, and is left alone.
+    fn end_let_go(session: str);
+
+    /// Every one of an account that has a process, and whether a turn is under way in it.
+    fn sessions(instance_id: str) -> Vec<(str, bool)>;
+
+    /// The slice's own tasks: false when the program is stopping already.
+    fn open() -> bool;
+    /// Waits for an agent to serve. False: no more come.
+    fn waiting() -> bool;
+    fn serve();
+    /// Hands on what the sessions said, until all is handed on.
+    fn tell();
+    /// Does what is due by itself: text to tell, a process to kill.
+    fn tick();
+    /// Every agent ended: the other tasks may end.
+    fn quiet();
+    fn closed();
+    /// The program is asked to stop.
+    fn stopping() -> bool;
+    /// Ends every agent and returns once the tasks are over.
+    fn stop();
+}
+
+pub layer Connections.Kept: Connections needs { intra.Processes, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, contracts.AdapterEvents, contracts.Folders, Agent } {
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    defer drop_news(move news)
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let hub: std.sync.Shared<std.sync.Mutex<Hub>> = new_hub(news, bell)
+    defer drop_hub(move hub)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_jobs(move jobs)
+    let knock: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move knock)
+    let over: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move over)
+
+    fn start(driver: str, session: str, instance_id: str, start: intra.Start, apart: bool) fails { intra.SpawnError, std.sys.IoError, std.os.Errno } {
+        let key = std.crypto.SipKey.random()?
+        let child = intra.Processes.start(start)?
+        let lines: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let about = Agent.about(driver)
+        if apart { about.goes_on = false }
+        hub.with_mutex { mut h =>
+            h.sessions.push(Session { id: session.clone(), instance_id: instance_id.clone(), key, apart, driver: driver.clone(), about })
+            h.wires.push_linear(Wire { session: session.clone(), pid: child.pid, sink: lines.sink() })
+        }
+        give(jobs, Job { driver: driver.clone(), session: session.clone(), child, lines })
+        // The program stops: nothing serves it any more, so it is ended where it waits.
+        if knock.send(true).is_err() { drop_queued(jobs); hub.with_mutex { mut h => h.gone(session) } }
+    }
+
+    fn ask(session: str, method: str, params: str, timeout_ms: u64) -> Reply { ask_and_wait(hub, session, method, params, timeout_ms) }
+
+    fn begin(session: str, input: contracts.AdapterTurnInput, prompt: str) -> bool { begin_with(hub, session) { mut s => s.begin_turn(input, prompt) } }
+
+    fn compact(session: str, input: contracts.AdapterTurnInput, method: str) -> bool { begin_with(hub, session) { mut s => s.begin_compaction(input, method) } }
+
+    fn say(session: str, method: str, params: str) {
+        hub.with_mutex { mut h => if h.find(session) is .Some(at) { h.sessions[at].say(method, params); h.settle(at) } }
+    }
+
+    fn step(session: str, step: Step) -> Option<Stepped> {
+        let now_ms = wall_ms()
+        let (done, asked) = hub.with_mutex { mut h =>
+            match h.at_now(session, now_ms) {
+                .Some(at) => {
+                    let done = h.sessions[at].step(step)
+                    h.settle(at)
+                    (Option<Stepped>.Some(done), h.left_outside(session))
+                },
+                .None => (Option<Stepped>.None, Vec.new<Outside>()),
+            }
+        }
+        for one in asked { answer_outside(hub, session, one) }
+        done
+    }
+
+    fn wait(session: str, key: str, timeout_ms: u64) -> bool {
+        let mine: std.sync.Channel<Reply> = std.sync.Channel.unbounded()
+        let over = hub.with_mutex { mut h =>
+            let over = match h.find(session) { .Some(at) => h.sessions[at].is_over(key), .None => true }
+            if !over { h.waiters.push_linear(Waiter { session: session.clone(), key: key.clone(), sink: mine.sink() }) }
+            over
+        }
+        let ended = over || mine.recv_timeout(timeout_ms * 1_000_000).ok() is .Some(_)
+        std.sync.Channel.release(move mine)
+        ended
+    }
+
+    fn end(session: str, why: Option<str>) {
+        let now_ms = wall_ms()
+        let pid = hub.with_mutex { mut h => h.end(session, why, now_ms) }
+        let _ = intra.Processes.signal(pid, 15)
+    }
+
+    fn end_let_go(session: str) {
+        let now_ms = wall_ms()
+        let pid = hub.with_mutex { mut h => if h.find(session) is .Some(at) && h.sessions[at].is_let_go { h.end(session, .None, now_ms) } else { 0 } }
+        let _ = intra.Processes.signal(pid, 15)
+    }
+
+    fn sessions(instance_id: str) -> Vec<(str, bool)> { hub.with_mutex { mut h => [(one.id.clone(), !one.turns.is_empty()) for one in h.sessions if one.instance_id == instance_id] } }
+
+    fn open() -> bool {
+        hub.with_mutex { mut h =>
+            if !h.stopping { h.open = true }
+            h.open
+        }
+    }
+
+    fn waiting() -> bool { knock.recv() catch { _ => false } }
+
+    fn serve() {
+        let .Ok(job) = jobs.try_recv() else { return }
+        let Job { driver, session, child, lines } = move job
+        converse(child.io, child.pid, lines, hub, driver, session)
+        // Forgotten first, so that nobody signals a process that is no longer ours.
+        hub.with_mutex { mut h => h.gone(session) }
+        let _ = intra.Processes.reap(move child)
+        std.sync.Channel.release(move lines)
+    }
+
+    fn tell() {
+        loop {
+            let next = try { news.recv()? } catch { _ => return }
+            contracts.AdapterEvents.tell(next.session, next.said.clone())
+        }
+    }
+
+    fn tick() {
+        loop {
+            let now_ms = wall_ms()
+            let late: Vec<i32> = []
+            let next = hub.with_mutex { mut h => h.tick(now_ms, mut late) }
+            for pid in late { let _ = intra.Processes.signal(pid, 9) }
+            let looks = hub.with_mutex { mut h => h.left_for_later() }
+            for one in looks { answer_outside(hub, one.0, one.1) }
+            if !looks.is_empty() { continue }
+            if next == NEVER {
+                let _ = try { bell.recv()? } catch { _ => return }
+            } else if next > now_ms {
+                let _ = bell.recv_timeout((next - now_ms).to_u64() * 1_000_000).ok()
+            }
+        }
+    }
+
+    fn quiet() { news.close(); bell.close() }
+
+    fn closed() { let _ = over.send(true) }
+
+    fn stopping() -> bool { hub.with_mutex { mut h => h.stopping } }
+
+    fn stop() {
+        let now_ms = wall_ms()
+        let sessions: Vec<str> = []
+        let served = hub.with_mutex { mut h =>
+            h.stopping = true
+            for session in h.sessions { sessions.push(session.id.clone()) }
+            h.open
+        }
+        knock.close()
+        for session in sessions {
+            let pid = hub.with_mutex { mut h => h.end(session, .None, now_ms) }
+            let _ = intra.Processes.signal(pid, 15)
+        }
+        if served { let _ = over.recv() catch { _ => false } }
+    }
+}
+
+fn begin_with(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, begins: (mut Session) -> bool) -> bool needs { std.sys.Clock, std.sys.Fs, contracts.Folders, Agent } {
+    let now_ms = wall_ms()
+    let (begun, asked) = hub.with_mutex { mut h =>
+        match h.at_now(session, now_ms) {
+            .Some(at) => {
+                let begun = begins(mut h.sessions[at])
+                h.settle(at)
+                (begun, h.left_outside(session))
+            },
+            .None => (false, Vec.new<Outside>()),
+        }
+    }
+    for one in asked { answer_outside(hub, session, one) }
+    begun
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The session's place, with the moment its next step happens at.
+fn Hub.at_now(mut h: Hub, session: str, now_ms: i64) -> Option<u64> {
+    let .Some(at) = h.find(session) else { return .None }
+    h.sessions[at].now_ms = now_ms
+    h.sessions[at].now = moment(now_ms)
+    .Some(at)
+}
+
+/// Marks a session as ending and answers its process.
+fn Hub.end(mut h: Hub, session: str, why: Option<str>, now_ms: i64) -> i32 {
+    let .Some(at) = h.at_now(session, now_ms) else { return 0 }
+    if why is .Some(words) && !h.sessions[at].closing { h.sessions[at].fail(words) }
+    h.sessions[at].close()
+    h.settle(at)
+    h.pid(session)
+}
+
+fn Hub.pid(h: Hub, session: str) -> i32 {
+    for wire in h.wires.view_linear() { if wire.session == session { return wire.pid } }
+    0
+}
+
+/// Does what is due, and answers when something is next.
+fn Hub.tick(mut h: Hub, now_ms: i64, mut late: Vec<i32>) -> i64 {
+    let next = NEVER
+    // Nothing told while this runs needs to ring.
+    h.armed = 0
+    for i in 0..h.sessions.len() {
+        if h.sessions[i].due() <= now_ms {
+            h.sessions[i].now_ms = now_ms
+            h.sessions[i].now = moment(now_ms)
+            if h.sessions[i].kill_at is .Some(at) && at <= now_ms {
+                h.sessions[i].kill_at = .None
+                late.push(h.pid(h.sessions[i].id.clone()))
+            }
+            h.sessions[i].wake()
+            h.settle(i)
+        }
+        let due = h.sessions[i].due()
+        if due < next { next = due }
+    }
+    h.armed = next
+    next
+}
+
+fn ask_and_wait(hub: std.sync.Shared<std.sync.Mutex<Hub>>, session: str, method: str, params: str, timeout_ms: u64) -> Reply needs { std.sys.Clock } {
+    let mine: std.sync.Channel<Reply> = std.sync.Channel.unbounded()
+    let key = hub.with_mutex { mut h =>
+        match h.find(session) {
+            .Some(at) => {
+                let id = h.sessions[at].ask(method, params)
+                h.waiters.push_linear(Waiter { session: session.clone(), key: "request:$id", sink: mine.sink() })
+                h.settle(at)
+                "request:$id"
+            },
+            .None => "",
+        }
+    }
+    if key.is_empty() { std.sync.Channel.release(move mine); return .Gone }
+    let reply = mine.recv_timeout(timeout_ms * 1_000_000).ok() ?? Reply.Silent
+    // Nobody waits any more.
+    if reply is .Silent { hub.with_mutex { mut h => h.answer(session, key, .Silent) } }
+    std.sync.Channel.release(move mine)
+    reply
+}
+
+fn new_hub(news: std.sync.Channel<News>, bell: std.sync.Channel<bool>) -> std.sync.Shared<std.sync.Mutex<Hub>> {
+    std.sync.Shared.new_mutex(Hub { sessions: [], wires: Vec.new_linear(), waiters: Vec.new_linear(), armed: NEVER, news: news.sink(), bell: bell.sink(), open: false, stopping: false })
+}
+
+fn give(jobs: std.sync.Channel<Job>, move job: Job) needs { intra.Processes } {
+    match move jobs.send(move job) {
+        .Ok(_) => {},
+        .Err(refused) => match move refused { .Closed { item } => drop_job(move item), .Full { item } => drop_job(move item) },
+    }
+}
+
+fn drop_queued(jobs: std.sync.Channel<Job>) needs { intra.Processes } {
+    loop {
+        let .Ok(job) = jobs.try_recv() else { return }
+        drop_job(move job)
+    }
+}

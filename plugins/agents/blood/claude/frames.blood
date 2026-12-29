@@ -1,0 +1,205 @@
+/// What each line of the CLI means.
+namespace claude
+
+fn on_line(mut s: Session, line: str) needs { contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, std.sys.Clock, std.sys.Random } {
+    // A line that isn't JSON is a stray print of something the CLI ran.
+    let v = std.json.Value.parse(line) catch { _ => return }
+    let kind = text_or(v, "type")
+    if !echoes(v).is_empty() { s.answered = true }
+    if kind == "command_lifecycle" || s.answered { s.echoes = true }
+    if kind == "result" { note_result(mut s, v) }
+    match kind {
+        "control_response" => on_answer(mut s, v),
+        "control_request" => on_request(mut s, v),
+        "control_cancel_request" => withdraw(mut s, text_or(v, "request_id")),
+        "" | "keep_alive" | "transcript_mirror" => {},
+        _ => match std.mem.replace(mut s.turn, .None) {
+            .Some(t) => {
+                if t.process == s.process {
+                    if s.active { if !is_wakes(mut s, mut t, v) { on_frame(mut s, mut t, v) } } else { on_agents_frame(mut s, mut t, v) }
+                }
+                s.turn = .Some(t)
+            },
+            .None => {},
+        },
+    }
+}
+
+/// The CLI answers something we asked.
+fn on_answer(mut s: Session, v: std.json.Value) needs { contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, std.sys.Clock, std.sys.Random } {
+    let .Some(response) = v.get_view("response") else { return }
+    let .Some(asked) = s.controls.remove(text_or(response, "request_id")) else { return }
+    let failed = text_or(response, "subtype") == "error"
+    match asked {
+        .Begin => {
+            if failed {
+                s.fault = contracts.without_secrets(text_or(response, "error"))
+                s.ending = true
+                return
+            }
+            if response.get_view("response") is .Some(said) { note_app_skills(mut s, said) }
+            let servers = if s.live is .Some(live) { live.servers.clone() } else { "" }
+            if servers.is_empty() { begin(mut s); return }
+            // They hold secrets: this line and the servers' own memory are the only places they are.
+            s.servers_by = std.sys.Clock.now() + SERVERS_NS
+            s.controls.insert(SERVERS_ASK.clone(), .Servers)
+            s.outbox.push("{\"request_id\":\"$SERVERS_ASK\",\"type\":\"control_request\",\"request\":{\"subtype\":\"mcp_set_servers\",\"servers\":$servers}}")
+        },
+        // The chat works without the ones that failed.
+        .Servers => {
+            tell_refused(s, response, failed)
+            begin(mut s)
+        },
+        .Statuses => if response.get_view("response") is .Some(said) { tell_servers(mut s, said) },
+        .Interrupt => s.ending = true,
+        .StopAgent { task } => if failed { agent_stops_late(mut s, 0, task) },
+        .AppOf { tool, output } => if !failed { tell_app(s, tool, output, response) },
+        .ForApp { ask } => on_app_answer(mut s, ask, response, failed),
+        .Other => {},
+    }
+}
+
+/// From here on it hears what the person says.
+fn begin(mut s: Session) {
+    s.servers_by = 0
+    match std.mem.replace(mut s.live, .None) {
+        .Some(live) => {
+            live.begun = true
+            for line in std.mem.replace(mut live.held, []) { s.outbox.push(line.clone()) }
+            live.servers = if live.servers.is_empty() { "" } else { "{}" }
+            s.live = .Some(live)
+        },
+        .None => {},
+    }
+}
+
+/// The servers the CLI would not take at all: it never lists them. Why is left out: it may quote what it
+/// was given.
+fn tell_refused(s: Session, response: std.json.Value, all: bool) needs { contracts.AgentTools, contracts.Folders } {
+    let .Some(live) = s.live else { return }
+    let given = std.json.Value.parse(live.servers) catch { _ => return }
+    let .Object { keys, .. } = given else { return }
+    for name in keys.view_of() {
+        let refused_one = if response.get_view("response") is .Some(said) && said.get_view("errors") is .Some(errors) { errors.get_view(name).is_some() } else { false }
+        if all || refused_one { contracts.AgentTools.started(live.thread_id, name, .Failed) }
+    }
+}
+
+/// How each connected server started, for the chat to say of one that did not. One that still starts is
+/// asked about again after the next turn.
+fn tell_servers(mut s: Session, said: std.json.Value) needs { contracts.AgentTools, contracts.Folders } {
+    let thread = if s.live is .Some(live) { live.thread_id.clone() } else { return }
+    let .Some(all) = said.get_view("mcpServers") else { return }
+    if !all.is_array() { return }
+    for i in 0..all.len() {
+        let .Some(one) = all.at_view(i) else { continue }
+        if text_or(one, "scope") == "claudeai" { continue }
+        match text_or(one, "status") {
+            "pending" => s.asked_servers = false,
+            "connected" => contracts.AgentTools.started(thread, text_or(one, "name"), .Started),
+            "needs-auth" => contracts.AgentTools.started(thread, text_or(one, "name"), .NeedsSignIn),
+            "failed" => contracts.AgentTools.started(thread, text_or(one, "name"), .Failed),
+            _ => {},
+        }
+    }
+}
+
+/// The tool call whose agent said this, when it is not the turn itself.
+fn parent_of(v: std.json.Value) -> Option<str> { text_at(v, "parent_tool_use_id") }
+
+/// Between turns only the agents still going are heard.
+fn on_agents_frame(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    if parent_of(v) is .Some(parent) {
+        if text_or(v, "type") != "stream_event" { on_agent_message(mut s, mut t, v, parent) }
+        return
+    }
+    if text_or(v, "type") != "system" { keep_frame(mut s, t, v); return }
+    if text_or(v, "subtype").starts_with("task_") { on_task(mut s, mut t, v) } else if is_agents_block(v) { on_blocked(mut s, mut t, v) } else { keep_frame(mut s, t, v) }
+}
+
+fn on_task(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    match text_or(v, "subtype") {
+        "task_started" => on_task_started(mut s, mut t, v),
+        "background_tasks_changed" => on_work_list(mut s, t, v),
+        "task_progress" => on_task_progress(mut s, mut t, v),
+        "task_notification" => { note_ended(mut s, t, v); on_task_over(mut s, mut t, v) },
+        _ => {},
+    }
+}
+
+fn on_frame(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    steers_heard(s, mut t, v)
+    if parent_of(v) is .Some(parent) {
+        if text_or(v, "type") != "stream_event" { on_agent_message(mut s, mut t, v, parent) }
+        return
+    }
+    match text_or(v, "type") {
+        "stream_event" => { recovered(s, mut t); on_stream(mut s, mut t, v) },
+        "assistant" => {
+            recovered(s, mut t)
+            on_message(mut s, mut t, v)
+            on_tool_uses(mut s, mut t, v, .None)
+            on_tool_results(mut s, mut t, v, .None)
+        },
+        "user" => on_tool_results(mut s, mut t, v, .None),
+        "rate_limit_event" => on_limit(mut s, mut t, v),
+        "system" => on_system(mut s, mut t, v),
+        "result" => on_result(mut s, mut t, v),
+        _ => {},
+    }
+}
+
+/// The provider answered again after it refused.
+fn recovered(s: Session, mut t: Turn) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if t.retry.is_none() { return }
+    tell_retry(s, t, .Completed)
+    t.retry = .None
+}
+
+fn on_system(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    if on_compaction(mut s, mut t, v) { return }
+    match text_or(v, "subtype") {
+        "init" => {
+            let first = if s.live is .Some(live) { !live.ready } else { false }
+            if first { note_version(mut s, v) }
+            note_app_skills(mut s, v)
+            s.known.insert(t.native_thread.clone())
+            if first { note_auto(mut s, mut t, v) }
+            match std.mem.replace(mut s.live, .None) { .Some(live) => { live.ready = true; s.live = .Some(live) }, .None => {} }
+        },
+        "api_retry" => on_retry(s, mut t, v),
+        "permission_denied" => on_blocked(mut s, mut t, v),
+        "informational" | "model_refusal_fallback" => {
+            let words = text_or(v, "content")
+            let quiet = text_or(v, "level") == "info" || (words.starts_with("Stop says: ") && !flag_at(v, "prevent_continuation"))
+            if !quiet && !words.is_empty() { tell_notice(s, mut t, text_or(v, "uuid"), words, words, .Strong) }
+        },
+        _ => on_task(mut s, mut t, v),
+    }
+}
+
+fn on_result(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    // A steer cuts an answer off and keeps its text; only a retry replaces one.
+    t.stopped.clear()
+    // A CLI that never names the prompt it answers: only the end of a task's news is surely not ours.
+    if if t.woke || s.echoes { is_other_turns(t, v) } else { is_empty_wake(v) } { return }
+    if !t.woke && text_under(v, "origin", "kind") == .Some("task-notification") { s.wake.reports = [] }
+    add_tokens(mut t, v)
+    add_spent(mut s, mut t, v)
+    // A steer the CLI cut its answer for: the same turn goes on with it.
+    if is_aborted(v) && !t.interrupted && !t.steers.is_empty() { finish_texts(mut s, mut t, .Interrupted); return }
+    let ending = ending_of(t, v)
+    let said = text_or(v, "result")
+    if ending.status is .Completed && !t.spoke && !flag_at(v, "is_error") && text_or(v, "local_command") != "compact" { t.fallback = said }
+    // No turn of the model and no session: the prompt went nowhere.
+    let never_began = if s.live is .Some(live) { !live.ready && !live.resumed } else { false }
+    if ending.status is .Failed && number_at(v, "num_turns") == .Some(0) && never_began {
+        ending.dropped = true
+        s.ending = true
+    }
+    if !s.asked_servers && (if s.live is .Some(live) { !live.servers.is_empty() } else { false }) {
+        s.asked_servers = true
+        let _ = s.ask("mcp_status", "", .Statuses)
+    }
+    finalize(mut s, mut t, ending)
+}

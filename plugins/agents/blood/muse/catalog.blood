@@ -1,0 +1,169 @@
+/// What Muse says of itself: its version and models. Asked of a host that can run and change
+/// nothing, and each answer stands for a while.
+namespace muse
+
+struct KnownModel { id: str, name: str, levels: Vec<str>, is_default: bool }
+
+struct Seen {
+    program: Option<str> = .None,
+    version: Option<str> = .None,
+    /// The default first.
+    models: Vec<KnownModel> = [],
+    /// Why nothing can run.
+    message: Option<str> = .None,
+    /// When it was read, in ms. None: not yet.
+    read_ms: Option<i64> = .None,
+}
+
+struct Every { seen: Seen, wanted: bool = false }
+
+const STANDS_MS: i64 = 300_000
+const NOTHING_STANDS_MS: i64 = 20_000
+const LEVELS: str = "low,medium,high,xhigh,max"
+const NO_CATALOG: str = "Muse Code could not read the model catalog. Check your Muse installation and run `muse login`."
+const NO_MODELS: str = "Muse Code returned no models. Run `muse login` and refresh."
+
+fn Seen.is_due(s: Seen, now_ms: i64) -> bool {
+    match s.read_ms {
+        .None => true,
+        .Some(at) => now_ms - at >= if s.message is .None { STANDS_MS } else { NOTHING_STANDS_MS },
+    }
+}
+
+pub shareable service Catalog {
+    fn seen() -> Seen;
+    /// Asks the slice's own task to look again, when it is time to.
+    fn want();
+    /// That task waits here. False: the program stops.
+    fn waiting() -> bool;
+    /// Looks, unless what is known still stands.
+    fn look();
+    /// The model to ask for. None: nothing is known to choose from.
+    fn model(selected: str) -> Option<str>;
+    /// The effort a turn runs at: the one chosen if the model takes it.
+    fn effort(model: str, chosen: Option<str>) -> Option<str>;
+    fn stop();
+}
+
+pub layer Catalog.Kept: Catalog needs { Hosts, contracts.Environment, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let known: std.sync.Shared<std.sync.Mutex<Every>> = std.sync.Shared.new_mutex(Every { seen: Seen {} })
+    defer drop_known(move known)
+    // One looks at a time.
+    let turn: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+    defer drop_turn(move turn)
+
+    fn seen() -> Seen {
+        let seen = known.with_mutex { mut all => all.seen.clone() }
+        if seen.read_ms is .None { seen.program = find_muse() }
+        seen
+    }
+
+    fn want() {
+        let now = wall_ms()
+        let ring = known.with_mutex { mut all =>
+            let due = !all.wanted && all.seen.is_due(now)
+            if due { all.wanted = true }
+            due
+        }
+        if ring { let _ = bell.send(true) }
+    }
+
+    fn waiting() -> bool { bell.recv() catch { _ => false } }
+
+    fn look() {
+        turn.with_mutex { mut _busy =>
+            let now = wall_ms()
+            let before = known.with_mutex { mut all => { all.wanted = false; all.seen.clone() } }
+            if before.is_due(now) {
+                let seen = read_seen()
+                seen.read_ms = .Some(wall_ms())
+                known.with_mutex { mut all => all.seen = seen.clone() }
+                contracts.ProviderNews.changed()
+            }
+        }
+    }
+
+    fn model(selected: str) -> Option<str> {
+        let models = known.with_mutex { mut all => all.seen.models.clone() }
+        if !selected.is_empty() && selected != "auto" { return .Some(selected.clone()) }
+        if models.is_empty() { .None } else { .Some(models[0].id.clone()) }
+    }
+
+    fn effort(model: str, chosen: Option<str>) -> Option<str> {
+        let models = known.with_mutex { mut all => all.seen.models.clone() }
+        let levels: Vec<str> = LEVELS.split(",")
+        if models.find_index({ one => one.id == model }) is .Some(at) { levels = models[at].levels.clone() }
+        if chosen is .Some(level) && levels.contains(level) { return .Some(level.clone()) }
+        if levels.contains("high") { .Some("high") } else if levels.is_empty() { .None } else { .Some(levels[0].clone()) }
+    }
+
+    fn stop() { bell.close() }
+}
+
+/// Starts a host that can do nothing, asks it, and ends it.
+fn read_seen() -> Seen needs { Hosts, contracts.Environment, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let program = find_muse()
+    if program is .None { return Seen { message: .Some(MISSING) } }
+    let seen = Seen { program }
+    let session = new_id() catch { _ => return seen }
+    let cwd = home_folder()
+    open_apart(session, cwd)
+    defer Hosts.end(session)
+    try {
+        let _ = launch(session, "", cwd, ["serve", "--disable-shell", "--disable-write", "--no-session-log"])?
+        let answer = answered("model/list", Hosts.send(session, .Ask { method: "model/list", params: "{}", command: "" }, START_MS))?
+        seen.models = models_of(answer)
+        seen.version = text_in(in_it(answer, "serverInfo"), "version")
+        if seen.models.is_empty() { seen.message = .Some(NO_MODELS) }
+    } catch { _ => seen.message = .Some(NO_CATALOG) }
+    seen
+}
+
+fn models_of(answer: std.json.Value) -> Vec<KnownModel> {
+    let out: Vec<KnownModel> = []
+    if text_in(answer, "providerId") != .Some("meta") { return out }
+    for model in items_in(answer, "models") {
+        let id = text_in(model, "modelId") ?? ""
+        if id.is_empty() || text_in(model, "providerId") != .Some("meta") || out.find_index({ one => one.id == id }) is .Some(_) { continue }
+        let levels: Vec<str> = [one.as_str() ?? "" for one in items_in(model, "variants") if one.as_str() is .Some(_)]
+        if levels.is_empty() { levels = LEVELS.split(",") }
+        let label = text_in(model, "displayLabel") ?? id.clone()
+        if label.is_empty() || (label == id && id.starts_with("muse-")) { label = titled(id) }
+        let one = KnownModel { id, name: label, levels, is_default: model.get_view("isDefault") is .Some(flag) && flag.as_bool() == .Some(true) }
+        out.push(one)
+    }
+    if out.find_index({ one => one.is_default }) is .Some(at) && at > 0 {
+        let first: Vec<KnownModel> = [out[at].clone()]
+        for i in 0..out.len() { if i != at { first.push(out[i].clone()) } }
+        return first
+    }
+    out
+}
+
+/// `muse-spark-1.3` reads `Muse Spark 1.3`.
+fn titled(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = true
+    for byte in std.bytes.of_str(id) {
+        let lower = byte >= 'a' && byte <= 'z'
+        out.push_byte(if byte == '-' { ' ' } else if start && lower { byte - 32 } else { byte })
+        start = byte == '-'
+    }
+    out.to_str() catch { _ => id.clone() }
+}
+
+/// A session nothing of the person's reaches: it can't run or write, and nothing it says is told.
+fn open_apart(session: str, cwd: str) needs { Hosts, std.sys.Clock } {
+    let now = contracts.now()
+    let row = contracts.ProviderSession {
+        id: session.clone(), driver: DRIVER, provider_instance_id: DRIVER, status: .Ready, cwd: cwd.clone(), model: .None, capabilities: capabilities_of_muse(),
+        extension_statuses: [], startup_phase: .None, startup_phase_thread_id: .None, created_at: now.clone(), updated_at: now, last_error: .None,
+    }
+    Hosts.open_session(session, DRIVER, row, .ApprovalRequired, true)
+}
+
+fn drop_known(move known: std.sync.Shared<std.sync.Mutex<Every>>) { std.sync.Shared.release_mutex(move known) }
+
+fn drop_turn(move turn: std.sync.Shared<std.sync.Mutex<bool>>) { std.sync.Shared.release_mutex(move turn) }

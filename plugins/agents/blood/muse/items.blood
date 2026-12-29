@@ -1,0 +1,201 @@
+/// What Muse says of an item, and the rows it becomes.
+namespace muse
+
+fn item_of(said: std.json.Value) -> Item {
+    Item {
+        id: text_in(said, "itemId") ?? "", kind: text_in(said, "kind") ?? "", revision: whole_in(said, "revision") ?? 1,
+        status: text_in(said, "status") ?? "", said: said.clone(), text: text_in(said, "text") ?? "",
+        summary: [part.as_str() ?? "" for part in items_in(said, "summary")], output: text_in(said, "visibleOutput") ?? "",
+    }
+}
+
+fn Item.text_of(item: Item, key: str) -> Option<str> { text_in(item.said, key) }
+
+fn is_command(item: Item) -> bool {
+    if item.kind == "userShell" { return true }
+    let tool = std.text.lower(item.text_of("tool") ?? "")
+    tool.contains("shell") || tool.contains("bash") || tool.contains("exec_command")
+}
+
+fn status_of(item: Item) -> contracts.TurnItemStatus {
+    if item.status == "inProgress" { return if item.kind == "subagent" && item.text_of("controlStatus") == .Some("resultReady") { .Completed } else { .Running } }
+    if item.status == "cancelled" { return .Cancelled }
+    let declined = item.kind == "compaction" && item.text_of("outcome") != .None && item.text_of("outcome") != .Some("compacted")
+    if item.status == "completed" && !declined { .Completed } else { .Failed }
+}
+
+/// A newer revision of an item, or the first. A command's later ones may leave out its tool and words.
+fn Session.item_said(mut s: Session, t: u64, method: str, said: std.json.Value) {
+    let item = item_of(said)
+    if item.id.is_empty() { return }
+    let at = s.turns[t].items.find_index { one => one.id == item.id }
+    if at is .Some(i) {
+        let old = s.turns[t].items[i].clone()
+        if old.revision >= item.revision { return }
+        item.streamed = old.streamed
+        if old.kind == item.kind && is_command(old) && (item.text_of("tool") is .None || item.text_of("tool") == old.text_of("tool")) {
+            let merged = Obj {}
+            for key in ["tool", "args"] {
+                if item.text_of(key) is .None && old.text_of(key) is .Some(value) { merged.put(key, value) }
+            }
+            item.said = with_keys(item.said, merged)
+        }
+    }
+    let output = item.kind == "agentMessage" || item.kind == "reasoning" || item.kind == "toolCall"
+    if method == "item/started" && output { s.settle_retries(t, .Completed) }
+    let i = match at {
+        .Some(i) => { s.turns[t].items[i] = item.clone(); i },
+        .None => { s.turns[t].items.push(item.clone()); s.turns[t].items.len() - 1 },
+    }
+    s.publish(t, i, .None)
+}
+
+/// A frame's object with a few keys more.
+fn with_keys(said: std.json.Value, more: Obj) -> std.json.Value {
+    if more.text.len() == 1 { return said.clone() }
+    let text = said.encode()
+    let whole = "${text[0..text.len() - 1]},${more.text[1..more.text.len()]}}"
+    try { std.json.Value.parse(whole)? } catch { _ => said.clone() }
+}
+
+fn Session.delta_said(mut s: Session, t: u64, said: std.json.Value) {
+    let id = text_in(said, "itemId") ?? ""
+    let .Some(i) = s.turns[t].items.find_index({ one => one.id == id }) else { return }
+    if s.turns[t].items[i].status != "inProgress" { return }
+    let delta = text_in(said, "delta") ?? ""
+    let field = text_in(said, "field") ?? "text"
+    if field == "text" {
+        s.turns[t].items[i].text.push(delta)
+    } else if field == "output" || field == "visibleOutput" {
+        s.turns[t].items[i].output.push(delta)
+        if is_command(s.turns[t].items[i]) { s.stream_output(t, i, delta); return }
+    } else if field.starts_with("summary.") {
+        let n = std.num.parse_u64(field[8..field.len()]) catch { _ => return }
+        if n >= 100 { return }
+        while s.turns[t].items[i].summary.len() <= n { s.turns[t].items[i].summary.push("") }
+        s.turns[t].items[i].summary[n].push(delta)
+    } else {
+        return
+    }
+    s.turns[t].items[i].dirty = true
+    if s.flush_at == NEVER { s.flush_at = s.now_ms + FLUSH_MS }
+}
+
+/// A stored update repeats the whole output; who watches the row gets only the chunk.
+fn Session.stream_output(mut s: Session, t: u64, i: u64, delta: str) {
+    let first = !s.turns[t].items[i].streamed
+    s.turns[t].items[i].streamed = true
+    let key = s.turns[t].items[i].id.clone()
+    let item_id = contracts.provider_item_id("turn-item", DRIVER, s.identity(t, key))
+    let chunk = if first { s.turns[t].items[i].output.clone() } else { delta.clone() }
+    let thread_id = s.turns[t].input.thread_id.clone()
+    s.tell(.CommandOutputDelta { driver: DRIVER, thread_id, item_id, chunk, replace: if first { .Some(true) } else { .None } })
+}
+
+fn has_own_rows(tool: str) -> bool { tool == "write_todos" || tool == "request_user_input" || tool == "workflow" }
+
+/// `end`: the status to close it with, when the turn or the host ended it.
+fn Session.publish(mut s: Session, t: u64, i: u64, end: Option<contracts.TurnItemStatus>) {
+    let item = s.turns[t].items[i].clone()
+    // The reminder children run on every model step: housekeeping, not work.
+    if item.kind == "userMessage" || item.kind == "reminderChild" { return }
+    if item.kind == "toolCall" && has_own_rows(item.text_of("tool") ?? "") && item.status != "failed" { return }
+    let status = end ?? status_of(item)
+    if item.kind == "subagent" || item.kind == "workflow" { s.watch(t, item, status) }
+    if item.kind == "subagent" { s.publish_agent(t, item, status); return }
+    let base = s.base(t, item.id, status)
+    base.title = item.text_of("tool")
+    let text = text_of(item)
+    let streaming = status == .Running
+    let node_kind: contracts.ExecutionNodeKind = match item.kind { "agentMessage" => .AssistantMessage, "reasoning" => .Reasoning, _ => .ToolCall }
+    let node = base.clone()
+    s.tell_node_of(t, node, node_kind)
+    if item.kind == "agentMessage" {
+        let message_id = contracts.provider_item_id("message", DRIVER, s.identity(t, item.id))
+        s.tell_message(base.thread_id.clone(), base.run_id.clone(), base.node_id.clone(), message_id.clone(), .Assistant, text, streaming, base.started_at ?? s.now.clone(), .None)
+        s.tell_item(move base, .AssistantMessage(contracts.AssistantMessageItem {
+            phase: .None, delivery: .None, message_id, text, text_omitted: .None, attachments: .None, media_sizes: .None, streaming,
+        }))
+    } else if item.kind == "reasoning" {
+        s.tell_item(move base, .Reasoning(contracts.ReasoningItem { text, text_omitted: .None, streaming }))
+    } else if item.kind == "compaction" {
+        s.tell_item(move base, .Compaction(contracts.CompactionItem { driver: .Some(DRIVER), summary: if text.is_empty() { item.text_of("reason") } else { .Some(text) }, before_token_count: .None, after_token_count: .None }))
+    } else {
+        s.tell_tool(move base, item, status)
+    }
+    if item.kind == "workflow" { s.publish_workflow_agents(t, item, status) }
+}
+
+fn text_of(item: Item) -> str {
+    if !item.text.is_empty() { return item.text.clone() }
+    if !item.summary.is_empty() { return std.text.join(item.summary, "\n") }
+    item.text_of("fallbackText") ?? ""
+}
+
+fn Session.tell_message(mut s: Session, thread_id: str, run_id: Option<str>, node_id: Option<str>, id: str, role: contracts.ConversationMessageRole, text: str, streaming: bool, at: str, sender: Option<str>) {
+    s.tell(.MessageUpdated { driver: DRIVER, message: contracts.ConversationMessage {
+        notification: .None, created_by: .Agent, creation_source: .Provider, scheduled_task_id: .None, follows_thread_selection: .None,
+        sender_thread_id: sender.clone(), linked_sender: .None, idle_compaction: .None, workflow_script: .None, id: id.clone(), thread_id: thread_id.clone(), run_id: run_id.clone(), node_id: node_id.clone(), role,
+        text: text.clone(), context: .None, attachments: [], media_sizes: .None, streaming, created_at: at.clone(), updated_at: s.now.clone(), delegated_completion: .None,
+    } })
+}
+
+/// The first of these keys of the call's words that is a text.
+fn arg(args: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for key in keys { if text_in(args, key) is .Some(value) { return .Some(value) } }
+    .None
+}
+
+fn Session.tell_tool(mut s: Session, move base: contracts.TurnItemBase, item: Item, status: contracts.TurnItemStatus) {
+    let raw = item.text_of("args") ?? ""
+    // Words still streaming may not be JSON yet.
+    let args = try { std.json.Value.parse(raw)? } catch { _ => std.json.Value.Null }
+    let name = item.text_of("tool") ?? item.kind.clone()
+    let title = if item.kind == "workflow" { item.text_of("entryId") ?? "Workflow" } else { name.clone() }
+    let detail: Option<str> = if status == .Failed { .Some(item.text_of("failureReason") ?? "Muse reported ${item.status}.") } else { .None }
+    base.title = .Some(if detail is .Some(words) { "$title: $words" } else { title })
+    let text = if !item.output.is_empty() { item.output.clone() } else { text_in(in_it(item.said, "result"), "summary") ?? fallback_text(item) }
+    let output = match detail { .Some(words) => if text.is_empty() { words.clone() } else { "$words\n$text" }, .None => text.clone() }
+    if is_command(item) {
+        let exit = whole_in(item.said, "exitCode")
+        s.tell_item(move base, .CommandExecution(contracts.CommandExecutionItem {
+            input: item.text_of("commandText") ?? arg(args, ["command", "cmd"]) ?? raw, description: said_in(args, "description"),
+            output: .Some(output), output_omitted: .None, output_indicates_failure: .None, exit_code: exit, monitor: .None, completion_wake: .None,
+        }))
+        return
+    }
+    let low = std.text.lower(name)
+    if item.kind == "toolCall" && (low.contains("write") || low.contains("edit") || low.contains("patch")) && arg(args, ["file_path", "path", "filePath"]) is .Some(file) && !file.trim().is_empty() {
+        s.tell_item(move base, .FileChange(contracts.FileChangeItem {
+            file_name: file.trim().clone(), additions: .None, deletions: .None, diff_str: arg(args, ["diff", "patch", "diffStr"]),
+            old_str: arg(args, ["old_string", "old_str", "oldStr", "oldText"]), new_str: arg(args, ["new_string", "new_str", "newStr", "newText", "content"]),
+            operation: .None, changes: .None,
+        }))
+        return
+    }
+    if item.kind == "toolCall" && (low.contains("web") || low.contains("browse") || low.contains("fetch")) {
+        let query = arg(args, ["query", "url", "pattern"]) ?? ""
+        let results: Vec<contracts.WebSearchResult> = []
+        if name == "web_search" && detail is .None {
+            let found = try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+            for one in items_in(found, "results") { results.push(contracts.WebSearchResult { title: said_in(one, "title"), url: said_in(one, "url"), snippet: said_in(one, "snippet") }) }
+        }
+        if results.is_empty() && !output.is_empty() { results.push(contracts.WebSearchResult { title: .None, url: arg(args, ["url"]), snippet: .Some(output) }) }
+        s.tell_item(move base, .WebSearch(contracts.WebSearchItem {
+            patterns: if query.trim().is_empty() { .None } else { .Some([query.trim().clone()]) },
+            results: if results.is_empty() { .None } else { .Some(results) },
+        }))
+        return
+    }
+    let input = if args.is_null() { std.json.encode(raw) } else { args.encode() }
+    s.tell_item(move base, .DynamicTool(contracts.DynamicToolItem {
+        tool_name: .Some(name), viewed_image_path: .None, input: contracts.Any { text: input },
+        output: .Some(contracts.Any { text: std.json.encode(output) }), output_omitted: .None,
+    }))
+}
+
+fn fallback_text(item: Item) -> str {
+    if !item.text.is_empty() { return item.text.clone() }
+    if !item.summary.is_empty() { return std.text.join(item.summary, "\n") }
+    item.text_of("finalSummary") ?? item.text_of("fallbackText") ?? item.text_of("objective") ?? ""
+}

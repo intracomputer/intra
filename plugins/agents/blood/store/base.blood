@@ -1,0 +1,129 @@
+/// The one open database, and how everything here reads and writes it.
+namespace store
+
+/// Hands out the database, opened and brought to the newest schema at the first call that needs it.
+pub shareable service Base {
+    fn hold() -> std.sync.Shared<std.sync.Mutex<Vec<native.Db>>> fails { contracts.StoreError };
+}
+
+pub layer Base.Kept: Base needs { contracts.Folders, native.Sqlite, std.sys.Fs } {
+    // Empty until opened, so a program that can't open it still answers, and says why.
+    let state: std.sync.Shared<std.sync.Mutex<Vec<native.Db>>> = std.sync.Shared.new_mutex(Vec.new_linear())
+    defer let_go(move state)
+    fn hold() -> std.sync.Shared<std.sync.Mutex<Vec<native.Db>>> fails { contracts.StoreError } {
+        state.with_mutex { mut all => if all.len() == 0 { all.push_linear(open_at(contracts.Folders.data())?) } }
+        state.share()
+    }
+}
+
+priv fn let_go(move state: std.sync.Shared<std.sync.Mutex<Vec<native.Db>>>) needs { native.Sqlite } {
+    state.release_mutex_with { move all => all.drain_with { move db => native.Db.close(move db) } }
+}
+
+priv fn open_at(folder: str) -> native.Db needs { native.Sqlite, std.sys.Fs } fails { contracts.StoreError } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let db = native.Db.open(std.path.join(folder, "threads.sqlite"))?
+        errdefer native.Db.close(move db)
+        set_up(db)?
+        db
+    } catch {
+        std.sys.IoError { .. } => fail contracts.StoreError.Failed { operation: "open the threads database", cause: "could not create $folder" },
+        native.SqlError { message, .. } => fail contracts.StoreError.Failed { operation: "open the threads database", cause: message.clone() },
+        Broken { cause } => fail contracts.StoreError.Failed { operation: "open the threads database", cause: cause.clone() },
+    }
+}
+
+priv fn set_up(db: native.Db) needs { native.Sqlite } fails { native.SqlError, Broken } {
+    db.script("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?
+    if number(db, "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'", [])? == 0 {
+        db.script("PRAGMA auto_vacuum = INCREMENTAL;")?
+    }
+    // Deleted text is overwritten, not left in the file's free space. FULL would sync every commit;
+    // NORMAL syncs at the log's checkpoints,
+    // and a write waits for one: every 16 MB, where SQLite's own 4 MB took a fifth of a busy chat's time.
+    db.script("PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON; PRAGMA wal_autocheckpoint = 4000; PRAGMA journal_size_limit = 134217728; PRAGMA temp_store = FILE;")?
+    migrate(db)?
+    db.script("PRAGMA temp_store = MEMORY; CREATE TEMP TABLE prompt_anchors (key TEXT PRIMARY KEY, sequence INTEGER NOT NULL);")?
+}
+
+/// Why a read or a write stopped, before it is known what it was for.
+priv struct Broken { cause: str }
+
+/// One statement, its rows.
+priv fn ask(db: native.Db, sql: str, args: Vec<native.Sql>) -> Vec<Vec<native.Sql>> needs { native.Sqlite } fails { Broken } {
+    try { db.rows(sql, args)? } catch { native.SqlError { message, .. } => fail Broken { cause: message.clone() } }
+}
+
+/// One statement whose rows nobody reads.
+priv fn tell(db: native.Db, sql: str, args: Vec<native.Sql>) needs { native.Sqlite } fails { Broken } { let _ = ask(db, sql, args)? }
+
+/// The first value of the first row, as a whole number; 0 when there is none.
+priv fn number(db: native.Db, sql: str, args: Vec<native.Sql>) -> i64 needs { native.Sqlite } fails { Broken } {
+    let rows = ask(db, sql, args)?
+    if rows.len() == 0 { 0 } else { int_of(rows[0][0]) }
+}
+
+/// The first value of the first row, as text. None: no row, or a NULL.
+priv fn word(db: native.Db, sql: str, args: Vec<native.Sql>) -> Option<str> needs { native.Sqlite } fails { Broken } {
+    let rows = ask(db, sql, args)?
+    if rows.len() == 0 { .None } else { text_of(rows[0][0]) }
+}
+
+/// The first column of every row, as text.
+priv fn words(db: native.Db, sql: str, args: Vec<native.Sql>) -> Vec<str> needs { native.Sqlite } fails { Broken } {
+    [text_of(row[0]) ?? "" for row in ask(db, sql, args)?]
+}
+
+priv fn int_of(value: native.Sql) -> i64 { match value { .Int(n) => n, _ => 0 } }
+priv fn text_of(value: native.Sql) -> Option<str> {
+    match value { .Text(text) => .Some(text.clone()), .Null => .None, .Int(n) => .Some("$n"), .Real(n) => .Some("$n") }
+}
+priv fn text(value: str) -> native.Sql { .Text(value.clone()) }
+priv fn maybe(value: Option<str>) -> native.Sql { match value { .Some(text) => .Text(text.clone()), .None => .Null } }
+priv fn count(value: u64) -> native.Sql { .Int(value.to_i64()) }
+
+priv fn decoded<T: std.Json>(json: str) -> T fails { Broken } {
+    try { std.json.decode<T>(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail Broken { cause: "a stored row doesn't read: expected $expected at $at" },
+    }
+}
+
+/// A list bound as one JSON argument: `column IN (SELECT value FROM json_each(?))`.
+priv fn list(values: Vec<str>) -> native.Sql { .Text(std.json.encode(values)) }
+
+/// Reads on the open database, alone with it until `work` ends. `work` is `{ db => try … }`. To the
+/// compiler the answer borrows what the closure was given, so a caller that keeps it clones it.
+priv fn reading<R>(operation: str, work: (native.Db) -> Result<R, Broken>) -> R needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    let held = Base.hold()?
+    defer let_go(move held)
+    answer(operation, held.with_mutex { mut all => apply(all[0], work) })?
+}
+
+priv fn apply<R>(db: native.Db, work: (native.Db) -> Result<R, Broken>) -> Result<R, Broken> { work(db) }
+
+/// Writes in one transaction: all of what `work` does, or none when it fails.
+priv fn writing<R>(operation: str, work: (native.Db) -> Result<R, Broken>) -> R needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    let held = Base.hold()?
+    defer let_go(move held)
+    answer(operation, held.with_mutex { mut all => try transaction(all[0], work) })?
+}
+
+priv fn answer<R>(operation: str, move result: Result<R, Broken>) -> R fails { contracts.StoreError } {
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail contracts.StoreError.Failed { operation: operation.clone(), cause: error.cause.clone() },
+    }
+}
+
+priv fn transaction<R>(db: native.Db, work: (native.Db) -> Result<R, Broken>) -> R needs { native.Sqlite } fails { Broken } {
+    tell(db, "BEGIN IMMEDIATE", [])?
+    let failed = try {
+        let result = work(db)?
+        tell(db, "COMMIT", [])?
+        return result
+    } catch { error => error }
+    // Why it failed is what matters; SQLite may have rolled back by itself.
+    let _ = try tell(db, "ROLLBACK", [])
+    fail failed
+}

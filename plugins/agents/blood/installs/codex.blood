@@ -1,0 +1,147 @@
+/// Codex, laid out as its maker's own installer does, so it keeps itself new.
+namespace installs
+
+const CODEX_AT: str = "https://releases.openai.com/codex"
+const CODEX_TARGET: str = "aarch64-apple-darwin"
+const CODEX_BYTES: u64 = 600_000_000
+/// What the archive may hold once unpacked.
+const UNPACKED_BYTES: u64 = 2_000_000_000
+const UNPACKED_FILES: u64 = 2_000
+
+fn codex() -> Maker { Maker { name: "Codex", team: "2DC432GLL2", program: "codex" } }
+
+fn install_codex() needs { Fetch, Seal, contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Process } fails { contracts.ProviderError } {
+    let maker = codex()
+    let home = home()?
+    let root = "$home/.codex/packages/standalone"
+    let current = "$root/current"
+    let commands: Vec<str> = ["codex", "codex-code-mode-host"]
+    must_be_free(home, current)?
+    for name in commands { must_be_free(home, "$home/.local/bin/$name")? }
+    let version = codex_version(Fetch.text("$CODEX_AT/channels/latest") ?? "")
+    if !is_version(version) { fail unreachable_maker(maker) }
+    let release = "$root/releases/$version-$CODEX_TARGET"
+    must_be_free(home, release)?
+    let archive_name = "codex-package-$CODEX_TARGET.tar.gz"
+    let sum = sum_of(Fetch.text("$CODEX_AT/releases/$version/codex-package_SHA256SUMS") ?? "", archive_name)
+    if !is_sum(sum) { fail unreachable_maker(maker) }
+    let folder = private_folder("codex")?
+    defer clear(folder)
+    let archive = "$folder/archive.tar.gz"
+    if !Fetch.file("$CODEX_AT/releases/$version/$archive_name", archive, CODEX_BYTES) { fail unreachable_maker(maker) }
+    if !is_whole(archive, sum) { fail broken_download(maker) }
+    let package = "$folder/package"
+    unpack(archive, package, maker)?
+    let programs: Vec<str> = []
+    find_programs(package, mut programs, maker)?
+    if !programs.contains("$package/bin/codex") || !programs.contains("$package/bin/codex-code-mode-host") { fail broken_download(maker) }
+    if !Seal.holds("$package/bin/codex", maker) || !Seal.all_hold(programs, maker) { fail wrong_seal(maker) }
+    put_codex(home, package, release, commands, maker)?
+}
+
+/// The folder whole at once, then the links to it. A link is never made over something. When one can't be made, what was
+/// put before it goes again.
+fn put_codex(home: str, package: str, release: str, commands: Vec<str>, maker: Maker) needs { std.sys.Fs } fails { contracts.ProviderError } {
+    let root = "$home/.codex/packages/standalone"
+    let bin = "$home/.local/bin"
+    let made: Vec<str> = []
+    try {
+        std.sys.Fs.make_dir_all("$root/releases")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.symlink("bin/codex", "$package/codex")?
+    } catch { _ => fail not_placed(maker) }
+    must_be_free(home, release)?
+    try { std.sys.Fs.rename(package, release)? } catch { _ => fail not_placed(maker) }
+    let links: Vec<(str, str)> = [("$root/current", release.clone())]
+    for name in commands { links.push(("$bin/$name", "$root/current/bin/$name")) }
+    for pair in links {
+        let (link, target) = pair
+        if (try std.sys.Fs.symlink(target, link)).is_ok() { made.push(link.clone()); continue }
+        for one in made { let _ = try std.sys.Fs.remove(one) }
+        clear(release)
+        fail not_placed(maker)
+    }
+    // Codex follows the newest release from here on. Without it the person updates it by hand.
+    let _ = try std.sys.write_text("$root/auto-update-version", file_name(release))
+}
+
+fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+fn codex_version(release: str) -> str {
+    let all = std.json.Value.parse(release) catch { _ => return "" }
+    let .Some(tag) = all.get_view("tag_name") else { return "" }
+    (tag.as_str() ?? "").strip_prefix("rust-v") catch { _ => "" }
+}
+
+fn sum_of(sums: str, name: str) -> str {
+    for line in sums.lines() { if line.len() == name.len() + 66 && line.ends_with("  $name") { return line[0..64].clone() } }
+    ""
+}
+
+/// Unpacks it, once its list says that it holds plain files and folders alone, or links between them, in its own folder and of a size to expect.
+fn unpack(archive: str, into: str, maker: Maker) needs { contracts.Environment, std.sys.Fs, std.sys.Process } fails { contracts.ProviderError } {
+    let .Some(listed) = ran("/usr/bin/tar", ["--numeric-owner", "-tvf", archive.clone()], "/", 60) else { fail broken_download(maker) }
+    if !is_plain_list(std.text.from_utf8(listed) ?? "") { fail broken_download(maker) }
+    try { std.sys.Fs.create_dir_mode(into, 493)? } catch { _ => fail not_placed(maker) }
+    // What its list doesn't show isn't unpacked either.
+    if ran("/usr/bin/tar", ["--no-mac-metadata", "--no-xattrs", "--no-acls", "-xf", archive.clone(), "-C", into.clone()], "/", 120).is_none() { fail broken_download(maker) }
+}
+
+const PLAIN: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-/@ "
+
+/// One line for each: "-rwxr-xr-x  0 501 20 302923248 Dec 22 22:26 bin/codex".
+fn is_plain_list(list: str) -> bool {
+    let lines = list.trim().lines()
+    if lines.is_empty() || lines.len() > UNPACKED_FILES { return false }
+    let bytes: u64 = 0
+    for line in lines {
+        let words = line.split(" ").filter { word => !word.is_empty() }
+        if words.len() < 9 || !(line.starts_with("-") || line.starts_with("d") || line.starts_with("l")) { return false }
+        let size = std.num.parse_u64(words[4]) catch { _ => return false }
+        if size > UNPACKED_BYTES { return false }
+        bytes += size
+        if bytes > UNPACKED_BYTES { return false }
+        let ends = std.text.join(words.slice(8, words.len()), " ").split(" -> ")
+        if ends.len() != (if line.starts_with("l") { 2 } else { 1 }) { return false }
+        for name in ends { if !is_plain_name(name) { return false } }
+    }
+    true
+}
+
+fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || "/$name/".contains("/../") { return false }
+    for i in 0..name.len() { if name.byte(i) >= 128 || !PLAIN.contains(name[i..i + 1]) { return false } }
+    true
+}
+
+/// Every program and library in a folder, by what the file is and not by its name or its bits.
+fn find_programs(folder: str, mut found: Vec<str>, maker: Maker) needs { std.sys.Fs } fails { contracts.ProviderError } {
+    let entries = std.sys.Fs.list(folder) catch { _ => fail broken_download(maker) }
+    for entry in entries {
+        let path = "$folder/${entry.name}"
+        match entry.kind {
+            .Dir => find_programs(path, mut found, maker)?,
+            .File => if is_program(path) { found.push(path) },
+            _ => fail broken_download(maker),
+        }
+    }
+}
+
+/// A Mach-O file starts with one of these, whatever machine it is for.
+const MACH_O: [str; 6] = ["feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "cafebabf"]
+
+fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return true }
+    let first = std.sys.Fs.read_exact_at(fd, 0, 4) catch { _ => [] }
+    std.sys.Fs.close_quiet(move fd)
+    let text = ""
+    for b in first {
+        let high = (b >> 4).to_u64()
+        let low = (b & 15).to_u64()
+        text.push(HEX[high..high + 1])
+        text.push(HEX[low..low + 1])
+    }
+    for one in MACH_O { if one == text { return true } }
+    // A script runs as it is and can't be signed, so one is never let in.
+    text.starts_with("2321")
+}

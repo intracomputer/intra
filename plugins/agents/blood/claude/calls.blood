@@ -1,0 +1,134 @@
+/// A tool call from its start to its answer.
+namespace claude
+
+fn tell_tool(s: Session, tool: Tool, o: Output, status: contracts.TurnItemStatus, never_ran: Option<str>) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let span = Span { started_at: tool.started_at.clone(), now: if tool.ended_at.is_empty() { contracts.now() } else { tool.ended_at.clone() }, done: !(status is .Running) }
+    tell_node(s, node_of(tool.place, tool.id, .ToolCall, node_status(status), span))
+    let base = base_of(tool.place, tool.id, tool.ordinal, status, tool_title(tool), span)
+    base.tool_non_execution_kind = never_ran.clone()
+    if tool_kind(tool.name) is .Other && tool.shown is .Some(shown) {
+        base.tool_icon = shown.icon.clone()
+        base.tool_source = shown.source.clone()
+    }
+    tell_item(s, base, tool_item(tool, o, status))
+}
+
+fn tool_index(t: Turn, id: str) -> Option<u64> { t.tools.find_index { tool => tool.id == id } }
+
+/// Starts a call once. A request for approval may come before the message that has the tool's own
+/// words, so the message tells it again with them.
+fn start_tool(mut s: Session, mut t: Turn, id: str, name: str, input: std.json.Value, parent: Option<str>, shown: Option<Shown>) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if tool_index(t, id) is .Some(at) {
+        if shown.is_none() || t.tools[at].shown.is_some() { return }
+        t.tools[at].shown = shown.clone()
+        tell_tool(s, t.tools[at], Output {}, .Running, .None)
+        return
+    }
+    let place = t.place()
+    let ordinal: u64 = 0
+    if parent is .Some(owner) && agent_by_tool(s, owner) is .Some(at) {
+        place = s.agents[at].place()
+        ordinal = s.agents[at].next_ordinal()
+    } else {
+        ordinal = t.ordinal(id)
+    }
+    let tool = Tool { id: id.clone(), name: name.clone(), input: input.clone(), place, ordinal, started_at: contracts.now(), shown: shown.clone() }
+    tell_tool(s, tool, Output {}, .Running, .None)
+    t.tools.push(tool)
+}
+
+fn on_tool_uses(mut s: Session, mut t: Turn, v: std.json.Value, parent: Option<str>) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let .Some(message) = v.get_view("message") else { return }
+    let .Some(content) = message.get_view("content") else { return }
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        if !text_or(block, "type").ends_with("tool_use") { continue }
+        let id = text_or(block, "id")
+        if parent.is_none() { t.asked.insert(id.clone(), text_or(message, "id")) }
+        let name = text_or(block, "name")
+        let input = if block.get_view("input") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+        if name == "Agent" { s.launches.insert(id, AgentCall { input, owner: parent.clone() ?? "" }); continue }
+        if name == "TodoWrite" && parent.is_none() { tell_todos(mut s, mut t, id, todo_steps(input)) }
+        start_tool(mut s, mut t, id, name, input, parent, .Some(shown_as(name, tool_meta(v, id))))
+    }
+}
+
+fn tool_meta(v: std.json.Value, id: str) -> Option<std.json.Value> {
+    let .Some(all) = v.get_view("tool_use_meta") else { return .None }
+    for i in 0..all.len() { if all.at_view(i) is .Some(one) && text_or(one, "id") == id { return .Some(one.to_owned()) } }
+    .None
+}
+
+/// Whether a result says the call failed.
+fn is_error(block: std.json.Value) -> bool {
+    let kind = text_or(block, "type")
+    if kind == "tool_result" || kind == "mcp_tool_result" { return flag_at(block, "is_error") }
+    (text_under(block, "content", "type") ?? "").ends_with("_tool_result_error")
+}
+
+fn on_tool_results(mut s: Session, mut t: Turn, v: std.json.Value, parent: Option<str>) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let .Some(message) = v.get_view("message") else { return }
+    let .Some(content) = message.get_view("content") else { return }
+    if !content.is_array() { return }
+    let results: Vec<std.json.Value> = []
+    for i in 0..content.len() { if content.at_view(i) is .Some(block) && text_or(block, "type").ends_with("tool_result") { results.push(block.to_owned()) } }
+    for block in results {
+        let id = text_or(block, "tool_use_id")
+        if parent == .Some(id.clone()) { continue }
+        let o = Output { content: if block.get_view("content") is .Some(said) { .Some(said.to_owned()) } else { .None } }
+        if results.len() == 1 && text_or(v, "type") == "user" && v.get_view("tool_use_result") is .Some(record) && !record.is_null() { o.record = .Some(record.to_owned()) }
+        let failed = is_error(block)
+        let known = tool_index(t, id)
+        if parent.is_none() { note_past(mut t, id, if known is .Some(at) { t.tools[at].name.clone() } else { "" }, failed) }
+        if known.is_none() && agent_by_tool(s, id) is .Some(at) {
+            if failed || !still_going(o) { agent_answered(mut s, mut t, at, o, failed) }
+            continue
+        }
+        if known.is_none() {
+            let kind = text_or(block, "type")
+            start_tool(mut s, mut t, id, if kind == "tool_result" { "tool" } else { kind.replace("_tool_result", "") }, std.json.Value.parse("{}") catch { _ => std.json.Value.Null }, parent, .None)
+        }
+        let .Some(at) = tool_index(t, id) else { continue }
+        if o.record is .Some(record) && text_at(record, "backgroundTaskId") is .Some(task) {
+            note_work(mut s, t, .Command, task, .Some(at), first_text(t.tools[at].input, ["description", "command"]))
+        }
+        let never_ran = never_ran_kind(v, id)
+        let status: contracts.TurnItemStatus = match never_ran ?? "" {
+            "cancelled" => .Cancelled,
+            "interrupted" => .Interrupted,
+            word => if !failed { .Completed } else if word == "user-rejected" && t.interrupted { .Interrupted } else { .Failed },
+        }
+        t.tools[at].ended_at = contracts.now()
+        tell_tool(s, t.tools[at], o, status, never_ran)
+        if t.tools[at].name == "SendUserMessage" && parent.is_none() && !failed && never_ran.is_none() { say_sent(s, mut t, id, text_or(t.tools[at].input, "message")) }
+        // As in T3: an agent's own tools show none.
+        if status is .Completed && parent.is_none() { look_for_app(mut s, t.tools[at], o) }
+        let _ = try t.tools.remove(at)
+    }
+}
+
+/// The words it sent the person with a tool are its answer: what it writes after only names them.
+fn say_sent(s: Session, mut t: Turn, tool: str, words: str) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if words.trim().is_empty() { return }
+    let at = open_text(mut t, "$tool:message", false)
+    t.texts[at].text = words.clone()
+    t.texts[at].done = true
+    t.spoke = true
+    tell_text(s, t, at, .Completed, true)
+}
+
+/// Why a call never ran, when the CLI says so.
+fn never_ran_kind(v: std.json.Value, id: str) -> Option<str> {
+    let .Some(all) = v.get_view("tool_result_meta") else { return .None }
+    for i in 0..all.len() { if all.at_view(i) is .Some(one) && text_or(one, "id") == id { return text_at(one, "non_execution_kind") } }
+    .None
+}
+
+/// Ends the calls still open in a thread, or all of them.
+fn end_tools(s: Session, mut t: Turn, thread: Option<str>, status: contracts.TurnItemStatus) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let kept: Vec<Tool> = []
+    for tool in std.mem.replace(mut t.tools, []) {
+        if thread is .Some(id) && id != tool.place.thread { kept.push(tool.clone()) } else { tell_tool(s, tool, Output {}, status, .None) }
+    }
+    t.tools = kept
+}

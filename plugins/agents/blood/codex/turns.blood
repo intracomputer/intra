@@ -1,0 +1,117 @@
+/// How a turn begins, and what counts as one of ours.
+namespace codex
+
+fn native_thread(thread: contracts.ProviderThread) -> Option<str> {
+    match thread.native_thread_ref { .Some(known) => known.native_id.clone(), .None => .None }
+}
+
+/// The turn as it is stored: running with no end, over with one.
+fn Session.provider_turn(s: Session, t: u64, status: contracts.ProviderTurnStatus, ended: Option<str>) -> contracts.ProviderTurn {
+    contracts.ProviderTurn {
+        id: s.turns[t].id.clone(),
+        provider_thread_id: s.turns[t].provider_thread_id.clone(),
+        node_id: s.turns[t].input.root_node_id.clone(),
+        run_attempt_id: if s.turns[t].agent is .Some(_) { .None } else { .Some(s.turns[t].input.attempt_id.clone()) },
+        native_turn_ref: .Some(native_ref(s.turns[t].native)),
+        native_thread_ref: .None,
+        ordinal: s.turns[t].input.provider_turn_ordinal,
+        status,
+        started_at: .Some(s.turns[t].started_at.clone()),
+        completed_at: ended.clone(),
+        token_usage: .None, turn_token_usage: .None, model: .None, prompt_dropped: .None,
+    }
+}
+
+fn Session.tell_turn(mut s: Session, t: u64, move turn: contracts.ProviderTurn) {
+    let thread_id = s.turns[t].input.thread_id.clone()
+    s.tell(.ProviderTurnUpdated { driver: DRIVER, thread_id: .Some(thread_id), provider_turn: turn, retained_runtime_request_ids: s.agents_ask(t) })
+}
+
+/// Makes a turn of Codex's the run's.
+fn Session.register(mut s: Session, start: Start, native: str, started_at: str, begun: bool) {
+    if s.turn_at(native) is .Some(_) { return }
+    s.heed_mode(start.thread, start.input.runtime_policy.runtime_mode)
+    s.turns.push(Turn {
+        native: native.clone(),
+        id: contracts.provider_turn_id(DRIVER, native),
+        thread: start.thread.clone(),
+        provider_thread_id: start.input.provider_thread.id.clone(),
+        input: start.input.clone(),
+        started_at: started_at.clone(),
+        begun,
+        prompt_pending: if start.has_prompt == .Some(true) { .Some(true) } else { .None },
+        again: start.again.clone(),
+        interrupting: start.stop,
+        positions: std.SecureMap.with_key(s.key),
+        phases: std.SecureMap.with_key(s.key),
+        denials: std.SecureMap.with_key(s.key),
+    })
+    let t = s.turns.len() - 1
+    let turn = s.provider_turn(t, .Running, .None)
+    s.tell_turn(t, move turn)
+    if start.after is .Some(before) { s.go_on_from(t, before) }
+    if begun && start.stop { s.ask_interrupt(t) }
+}
+
+/// What was allowed in one mode is not in another.
+fn Session.heed_mode(mut s: Session, native: str, mode: contracts.RuntimeMode) {
+    let thread = s.thread_at(native)
+    if s.threads[thread].allowed_mode == .Some(mode) { return }
+    s.threads[thread].allowed = []
+    s.threads[thread].allowed_mode = .Some(mode)
+}
+
+/// `turn/started`: a turn of ours or of an agent's, or one Codex began by itself, which is not the run's.
+fn Session.turn_started(mut s: Session, said: std.json.Value) {
+    let turn = in_it(said, "turn")
+    let native = text_in(turn, "id") ?? ""
+    if s.turn_at(native) is .Some(t) {
+        s.turns[t].begun = true
+        if s.turns[t].interrupting { s.ask_interrupt(t) }
+        return
+    }
+    let thread = text_in(said, "threadId") ?? ""
+    for i in 0..s.starts.len() {
+        if s.starts[i].thread == thread {
+            let start = s.starts[i].clone()
+            let _ = s.starts.try_remove(i)
+            let at = s.moment_in(turn, "startedAt", 1000)
+            s.register(start, native, at, true)
+            return
+        }
+    }
+    let at = s.moment_in(turn, "startedAt", 1000)
+    if s.agent_at(thread) is .Some(a) { s.agent_turn_started(a, native, at) } else { s.early.push(EarlyTurn { thread, turn: native, at }) }
+}
+
+/// The answer to `turn/start`. A notification may have registered the turn, and even ended it.
+fn Session.start_answered(mut s: Session, request: u64, reply: Reply) {
+    for i in 0..s.starts.len() {
+        if s.starts[i].request == request {
+            let start = s.starts[i].clone()
+            // A compaction's answer names no turn: `turn/started` does.
+            let .Result { value } = reply else {
+                let _ = s.starts.try_remove(i)
+                let words = match reply { .Refused { message, .. } => message.clone(), _ => "Codex App Server process exited." }
+                s.never_began(start, words)
+                return
+            }
+            let turn = in_it(value, "turn")
+            let .Some(native) = text_in(turn, "id") else { return }
+            let _ = s.starts.try_remove(i)
+            let at = s.moment_in(turn, "startedAt", 1000)
+            s.register(start, native, at, whole_in(turn, "startedAt") is .Some(_))
+            return
+        }
+    }
+}
+
+/// Codex takes an interrupt only once the turn began; `turn_started` sends one that came before.
+fn Session.ask_interrupt(mut s: Session, t: u64) { s.interrupt_native(s.turns[t].thread.clone(), s.turns[t].native.clone()) }
+
+fn Session.interrupt_native(mut s: Session, thread: str, turn: str) {
+    let params = Obj {}
+    params.put("threadId", thread)
+    params.put("turnId", turn)
+    let _ = s.ask("turn/interrupt", params.done())
+}

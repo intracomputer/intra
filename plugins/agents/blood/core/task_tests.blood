@@ -1,0 +1,287 @@
+/// Tasks a thread gives other threads: each is told of once, however it ends.
+namespace core
+
+fn give(parent: str, request_id: str, text: str, waited: bool) -> contracts.TaskToDelegate {
+    contracts.TaskToDelegate { parent_thread_id: parent.clone(), request_id: request_id.clone(), task: text.clone(), title: .None, model_selection: .None, runtime_mode: .None, interaction_mode: .None, waited }
+}
+
+/// The wakes a chat was told, in the words the provider got.
+fn wakes_of(p: contracts.ThreadProjection) -> Vec<str> { [m.text.clone() for m in p.messages if m.delegated_completion is .Some(_)] }
+
+fn count_told(p: contracts.ThreadProjection, task_id: str) -> u64 { wakes_of(p).filter({ w => w.contains(task_id) }).len() }
+
+fn is_told(p: contracts.ThreadProjection, task_id: str) -> bool { p.subagents.any({ t => t.id == task_id && has_delivery(t, .Delivered) }) }
+
+test "a task given while its chat replies joins that reply once it ends, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let task = contracts.DelegatedTasks.delegate(give("t1", "one", "hello", false), .None)?
+        // A quick child may be done before the answer is made; then nothing is left to wait for.
+        assert task.child_thread_id != "t1" && (task.next is .Some(_) || task.status is .Completed)
+        // The same request is the same task.
+        assert contracts.DelegatedTasks.delegate(give("t1", "one", "hello", false), .None)?.task_id == task.task_id
+        let p = once("t1", { p => is_told(p, task.task_id) })?
+        assert p.runs.len() == 1
+        assert p.runs[0].status is .Running
+        assert count_told(p, task.task_id) == 1
+        assert wakes_of(p)[0].ends_with("[completed]:\nHello!")
+        assert p.turn_items.any({ i => i.kind is .Notification(n) && n.summary == "Delegated task \"hello\" finished" })
+        assert p.turn_items.any({ i => i.kind is .Subagent(s) && i.base.status is .Completed && s.result == Option.Some("Hello!") })
+        let child = thread_now(task.child_thread_id)? ?? fail Missing { what: "no child" }
+        assert child.thread.lineage.parent_thread_id == Option.Some("t1")
+        assert contracts.DelegatedTasks.status("t1", task.task_id)?.map({ move t => t.status }) == Option.Some(.Completed)
+        // One with a checkout of its own works there; any other, where its parent does.
+        assert child.thread.worktree_path is .None
+        let apart = contracts.TaskToDelegate { workspace_strategy: .Some(.ExistingWorktree { worktree_path: folder.path(), branch: .Some("intra/task-1") }), ..give("t1", "apart", "hello", false) }
+        let away = thread_now(contracts.DelegatedTasks.delegate(apart, .None)?.child_thread_id)? ?? fail Missing { what: "no child" }
+        assert away.thread.worktree_path == Option.Some(folder.path()) && away.thread.branch == Option.Some("intra/task-1")
+        // Only the chat that gave it may read it.
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "hello", "fake"), .None)?
+        assert contracts.DelegatedTasks.status("t2", task.task_id)? is .None
+    } } }
+}
+
+test "tasks that end after their chat's reply wake it, a failed one too, and none twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let good = contracts.DelegatedTasks.delegate(give("t1", "good", "work", false), .None)?
+        let bad = contracts.DelegatedTasks.delegate(give("t1", "bad", "ask", false), .None)?
+        let child = once(good.child_thread_id, { p => has_command(p) })?
+        let asking = once(bad.child_thread_id, { p => asks(p) })?
+        assert contracts.DelegatedTasks.status("t1", bad.task_id)?.map({ move t => t.pending_approval is .Some(_) }) == Option.Some(true)
+        finish_turn(session_of(p), turn_of("t1")?)
+        let _ = once("t1", { p => over(p, 0) })?
+        finish_turn(session_of(child), turn_of(good.child_thread_id)?)
+        let _ = once("t1", { p => is_told(p, good.task_id) })?
+        contracts.AdapterEvents.tell(session_of(asking), .Ended)
+        let all = once("t1", { p => is_told(p, bad.task_id) && !p.runs.any({ r => is_active(r.status) }) })?
+        assert count_told(all, good.task_id) == 1
+        assert count_told(all, bad.task_id) == 1
+        assert wakes_of(all)[1].contains("[failed]:\nProvider event stream ended without a root terminal.")
+        assert !all.runs.any({ r => r.delegated_completion is .Some(c) && c.delivery is .Some(_) })
+    } } }
+}
+
+test "a task that is waited for answers its caller and wakes nobody, unless the wait ended first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let heard = contracts.DelegatedTasks.delegate(give("t1", "one", "hello", true), .None)?
+        let .Some(done) = contracts.DelegatedTasks.wait("t1", heard.task_id, 10_000)? else { fail Missing { what: "no task" } }
+        assert done.status is .Completed
+        assert done.summary == Option.Some("Hello!")
+        let left = contracts.DelegatedTasks.delegate(give("t1", "two", "work", true), .None)?
+        let child = once(left.child_thread_id, { p => has_command(p) })?
+        assert contracts.DelegatedTasks.wait("t1", left.task_id, 20)?.map({ move t => t.status }) == Option.Some(.Running)
+        contracts.DelegatedTasks.wake_when_done("t1", left.task_id, "two")?
+        contracts.DelegatedTasks.wake_when_done("t1", left.task_id, "two")?
+        finish_turn(session_of(child), turn_of(left.child_thread_id)?)
+        let p = once("t1", { p => is_told(p, left.task_id) })?
+        assert count_told(p, left.task_id) == 1
+        assert count_told(p, heard.task_id) == 0
+    } } }
+}
+
+test "a task never has more than its caller, and only a chat at work gives one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let above = try contracts.DelegatedTasks.delegate(give("t1", "one", "hello", false), .Some(HOLD))
+        assert above is .Err(.AboveLimit)
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "hello", "fake"), .None)?
+        let _ = once("t2", { p => over(p, 0) })?
+        let idle = try contracts.DelegatedTasks.delegate(give("t2", "one", "hello", false), .None)
+        assert idle is .Err(.Refused { .. })
+        assert thread_now("t2")?.map({ move p => p.subagents.len() }) == Option.Some(0)
+    } } }
+}
+
+test "a chat hears, once, of a task the restart cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), StandInGit, Script.Memory, StandInTitles } {
+        let task_id = ""
+        let child_id = ""
+        provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+            let work = fork { run() }
+            defer {
+                stop()
+                std.tasks.Task.join_ok(move work)
+            }
+            make_project()?
+            let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+            let p = once("t1", { p => has_command(p) })?
+            let task = contracts.DelegatedTasks.delegate(give("t1", "one", "work", false), .None)?
+            task_id = task.task_id.clone()
+            child_id = task.child_thread_id.clone()
+            let _ = once(task.child_thread_id, { p => has_command(p) })?
+            finish_turn(session_of(p), turn_of("t1")?)
+            let _ = once("t1", { p => over(p, 0) })?
+        } }
+        // The task goes on after the restart, and tells its chat when it is done, not that it was cut.
+        provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+            let work = fork { run() }
+            defer {
+                stop()
+                std.tasks.Task.join_ok(move work)
+            }
+            let child = once(child_id, { p => works_on_command(p, 1) })?
+            assert count_told(once("t1", { _ => true })?, task_id) == 0
+            finish_turn(session_of(child), turn_of(child_id)?)
+            let p = once("t1", { p => is_told(p, task_id) })?
+            assert count_told(p, task_id) == 1
+            assert !wakes_of(p)[0].contains("[cancelled]")
+        } }
+        // Another start tells nothing again.
+        let _ = live_until("t2", create("c3", "t2", "hello", "fake"), { p => over(p, 0) })?
+        assert live_until("t1", message("c4", "t1", "hello"), { p => over(p, 2) })?.runs.len() == 3
+    } }
+}
+
+test "a cancel stops the task, what waits there and all it gave, and wakes nobody; the person's stop is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let child = contracts.DelegatedTasks.delegate(give("t1", "one", "work", false), .None)?
+        let _ = once(child.child_thread_id, { p => has_command(p) })?
+        let under = contracts.DelegatedTasks.delegate(give(child.child_thread_id, "one", "work", false), .None)?
+        let _ = once(under.child_thread_id, { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(message("c2", child.child_thread_id, "hello"), .None)?
+
+        // Only the chat that gave it may cancel it.
+        assert contracts.DelegatedTasks.cancel(under.child_thread_id, child.task_id, "x", .None, .Agent, .None)? is .None
+        // A caller with less than any thread of the tree stops none of it.
+        let above = try contracts.DelegatedTasks.cancel("t1", child.task_id, "x", .None, .Agent, .Some(HOLD))
+        assert above is .Err(.AboveLimit)
+        assert contracts.DelegatedTasks.cancel("t1", child.task_id, "x", .Some("not needed"), .Agent, .None)? is .Some(.Requested)
+        let stopped = once(child.child_thread_id, { p => !p.runs.any({ r => is_active(r.status) || r.status is .Queued }) })?
+        assert result_of(stopped) == "not needed"
+        assert stopped.runs[1].status is .Cancelled
+        let _ = once(under.child_thread_id, { p => over(p, 0) })?
+        let told = once("t1", { p => p.subagents[0].status is .Interrupted })?
+        assert wakes_of(told).is_empty()
+        assert contracts.DelegatedTasks.cancel("t1", child.task_id, "y", .None, .Agent, .None)? is .Some(.Ended { status: .Interrupted })
+
+        let other = contracts.DelegatedTasks.delegate(give("t1", "two", "work", false), .None)?
+        let _ = once(other.child_thread_id, { p => has_command(p) })?
+        assert contracts.DelegatedTasks.cancel("t1", other.task_id, "z", .None, .Person, .None)? is .Some(.Requested)
+        // Its thread is at rest, and so the list says it too.
+        let _ = once(other.child_thread_id, { p => over(p, 0) })?
+        assert contracts.DelegatedTasks.under("t1")?.any({ a => a.id == other.task_id && a.status is .Interrupted })
+        let after = once("t1", { p => is_told(p, other.task_id) })?
+        assert wakes_of(after).len() == 1
+        assert wakes_of(after)[0].contains("[interrupted]")
+        finish_turn(session_of(p), turn_of("t1")?)
+        let _ = once("t1", { p => over(p, 0) })?
+    } } }
+}
+
+test "a task whose thread is archived is over, though the person's message waits there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let task = contracts.DelegatedTasks.delegate(give("t1", "one", "work", false), .None)?
+        let run = once(task.child_thread_id, { p => has_command(p) })?.runs[0].id.clone()
+        let _ = contracts.Orchestrator.dispatch(message("c2", task.child_thread_id, "hello"), .None)?
+        let _ = contracts.Orchestrator.dispatch(stop_and_hold("c3", task.child_thread_id, run), .None)?
+        let _ = once(task.child_thread_id, { p => over(p, 0) })?
+        // The person's next words are the task's next work, for as long as its thread is there.
+        assert contracts.DelegatedTasks.status("t1", task.task_id)? is .Some(t) && !is_final_task(t.status)
+        let _ = contracts.Orchestrator.dispatch(archive("c4", task.child_thread_id), .None)?
+        let told = once("t1", { p => is_told(p, task.task_id) })?
+        assert count_told(told, task.task_id) == 1
+    } } }
+}
+
+test "a provider that goes on by itself gets a run for it after the turn, and one taken back is let go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let reports: Vec<contracts.BackgroundWorkReport> = [contracts.BackgroundWorkReport { kind: .Command, label: .Some("sleep 9"), outcome: .Failed }, contracts.BackgroundWorkReport { kind: .Subagent, label: .Some("Look"), outcome: .Completed }]
+        contracts.AdapterEvents.tell(session_of(p), .Wake { thread_id: "t1", provider_thread_id: p.provider_threads[0].id.clone(), reports: reports.clone(), detail: .None })
+        let _ = once("t1", { p => p.runs.len() == 2 && p.runs[1].status is .Queued })?
+        finish_turn(session_of(p), turn_of("t1")?)
+        let after = once("t1", { p => p.runs.len() == 2 && p.runs[1].status is .Running })?
+        assert after.turn_items.any({ i => i.kind is .Notification(n) && n.outcome is .Failed && n.summary == "Command \"sleep 9\" failed and subagent \"Look\" finished" })
+        // The run is told as running before the provider is asked.
+        let _ = once("t1", { p => Script.calls().contains("start Background task completed.") })?
+        assert Script.calls().contains("start Background task completed.")
+        // One that a cancel takes back before it begins.
+        contracts.AdapterEvents.tell(session_of(p), .Wake { thread_id: "t1", provider_thread_id: p.provider_threads[0].id.clone(), reports: reports.clone(), detail: .None })
+        let _ = once("t1", { p => p.runs.len() == 3 })?
+        drop_waiting("t1")?
+        assert once("t1", { p => p.runs[2].status is .Cancelled })?.runs[2].started_at is .None
+        assert Script.calls().filter({ c => c == "drop wake" }).len() == 1
+        // One that went into the person's own turn.
+        contracts.AdapterEvents.tell(session_of(p), .Wake { thread_id: "t1", provider_thread_id: p.provider_threads[0].id.clone(), reports, detail: .None })
+        let _ = once("t1", { p => p.runs.len() == 4 && p.runs[3].status is .Queued })?
+        contracts.AdapterEvents.tell(session_of(p), .WakeOver { thread_id: "t1" })
+        let _ = once("t1", { p => p.runs[3].status is .Cancelled && p.runs[3].started_at is .None && p.runs[1].status is .Running })?
+    } } }
+}

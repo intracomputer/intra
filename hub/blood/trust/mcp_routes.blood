@@ -1,0 +1,341 @@
+/// mcpservers.*: the servers the person connected. No answer holds a key, a token or a value: only the hand-over does,
+/// for the program that runs the agents. An agent only asks, and what it asked for is done as the person saw it or not
+/// at all.
+namespace trust
+
+const MCP_ROUTES: [str; 17] = [
+    "mcpservers.list", "mcpservers.add", "mcpservers.update", "mcpservers.remove", "mcpservers.set-enabled", "mcpservers.add-account",
+    "mcpservers.remove-account", "mcpservers.rename-account", "mcpservers.set-active-account", "mcpservers.connect-key", "mcpservers.disconnect-account",
+    "mcpservers.connect-oauth-start", "mcpservers.connect-oauth-poll", "mcpservers.connect-oauth-cancel", "mcpservers.request", "mcpservers.resolve-request",
+    "mcpservers.hand-over",
+]
+
+/// Every route's input: each reads its own part.
+@derive(std.Json)
+priv struct McpInput {
+    id: str = "", serverId: str = "", accountId: str = "", flowId: str = "",
+    name: Option<str> = .None, kind: Option<str> = .None, url: Option<str> = .None, command: Option<str> = .None, auth: Option<str> = .None,
+    args: Option<Vec<str>> = .None, env: Map<str, str> = Map.new(), headers: Map<str, str> = Map.new(),
+    enabled: Option<bool> = .None, allow: Option<bool> = .None, seen: str = "",
+    key: str = "", clientId: str = "", clientSecret: str = "", scopes: Vec<str> = [],
+    action: str = "", from: str = "", reason: str = "", envKeys: Vec<str> = [], headerKeys: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ToldAccount { id: str, name: str, active: bool, hasSecret: bool }
+@derive(std.Json)
+priv struct ToldServer {
+    id: str, name: str, kind: str, url: str, command: str, args: Vec<str>, envKeys: Vec<str>, auth: str, headerKeys: Vec<str>,
+    enabled: bool, status: str, accounts: Vec<ToldAccount>, activeAccountId: str, thisDeviceOnly: bool,
+    @std.Json(omit_empty: true)
+    missingKeys: Vec<str> = [],
+}
+@derive(std.Json)
+priv struct AskedServer { kind: str, command: str, args: Vec<str>, url: str, auth: str, envKeys: Vec<str>, headerKeys: Vec<str> }
+@derive(std.Json)
+priv struct ToldRequest {
+    id: str, action: str, serverId: str, serverName: str, from: str, reason: str, status: str, message: str,
+    @std.Json(omit_empty: true)
+    asker: Option<McpAsker> = .None,
+    @std.Json(omit_empty: true)
+    server: Option<AskedServer> = .None,
+    @std.Json(omit_empty: true)
+    digest: str = "",
+}
+@derive(std.Json)
+priv struct ServerOutput { server: ToldServer }
+@derive(std.Json)
+priv struct ListOutput { servers: Vec<ToldServer>, requests: Vec<ToldRequest> }
+@derive(std.Json)
+priv struct RemoveOutput { removed: bool }
+@derive(std.Json)
+priv struct CancelOutput { cancelled: bool }
+@derive(std.Json)
+priv struct StartOutput { flowId: str, authorizeUrl: str, redirectUrl: str }
+@derive(std.Json)
+priv struct PollOutput {
+    status: str, message: str,
+    @std.Json(omit_empty: true)
+    server: Option<ToldServer> = .None,
+}
+@derive(std.Json)
+priv struct RequestOutput {
+    request: ToldRequest,
+    @std.Json(omit_empty: true)
+    server: Option<ToldServer> = .None,
+}
+
+priv fn given(it: Option<str>, or: str) -> str { if it is .Some(text) { text.clone() } else { or.clone() } }
+priv fn all_given(it: Option<Vec<str>>, or: Vec<str>) -> Vec<str> { if it is .Some(all) { all.clone() } else { or.clone() } }
+priv fn without_server(all: Vec<McpServer>, id: str) -> Vec<McpServer> { [it.clone() for it in all if it.id != id] }
+priv fn without_account(all: Vec<McpAccount>, id: str) -> Vec<McpAccount> { [it.clone() for it in all if it.id != id] }
+priv fn joined(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for it in b { out.push(it.clone()) }
+    out
+}
+
+priv fn told_server(it: McpServer) -> ToldServer {
+    ToldServer {
+        id: it.id.clone(), name: it.name.clone(), kind: it.kind.clone(), url: it.url.clone(), command: it.command.clone(), args: it.args.clone(),
+        envKeys: names_of(it.env, it.waitingEnv), auth: it.auth.clone(), headerKeys: names_of(it.headers, it.waitingHeaders),
+        enabled: it.enabled, status: it.status(),
+        accounts: [ToldAccount { id: one.id.clone(), name: one.name.clone(), active: one.id == it.activeAccountId, hasSecret: one.has_secret() } for one in it.accounts],
+        activeAccountId: it.activeAccountId.clone(), thisDeviceOnly: it.kind == "local",
+        missingKeys: names_of(Map.new(), joined(it.waitingEnv, it.waitingHeaders)),
+    }
+}
+priv fn as_told(it: McpServer) -> str { std.json.encode(ServerOutput { server: told_server(it) }) }
+
+/// The result, as JSON text.
+fn mcp_call(call: contracts.Call) -> str needs { McpBook, Renewing, Mac, Web, std.sys.Clock } fails { contracts.Refusal } {
+    let route = call.route.clone()
+    let it: McpInput = std.json.decode(without_nulls(contracts.compact(std.bytes.of_str(call.params)) ?? "")) catch { _ => fail contracts.bad_input("$route: this is not its input") }
+    match route {
+        "mcpservers.list" => listed()?
+        "mcpservers.add" => as_told(added(it)?)
+        "mcpservers.update" => as_told(changed(it.id) { mut server => update(mut server, it)? }?)
+        "mcpservers.remove" => {
+            change_servers { mut file =>
+                let _ = file.server(it.id)?
+                file.servers = without_server(file.servers, it.id)
+            }?
+            std.json.encode(RemoveOutput { removed: true })
+        }
+        "mcpservers.set-enabled" => {
+            let .Some(on) = it.enabled else { fail contracts.bad_input("enabled is true or false") }
+            as_told(changed(it.id) { mut server => switch(mut server, on)? }?)
+        }
+        "mcpservers.add-account" => {
+            let id = new_id("a")?
+            as_told(changed(it.serverId) { mut server =>
+                let name = given(it.name, "").trim()
+                free_name(server, "", name)?
+                server.accounts.push(McpAccount { id: id.clone(), name })
+            }?)
+        }
+        "mcpservers.remove-account" => {
+            let id = new_id("a")?
+            as_told(changed(it.serverId) { mut server =>
+                let _ = account_in(server, it.accountId)?
+                server.accounts = without_account(server.accounts, it.accountId)
+                if server.accounts.is_empty() { server.accounts.push(McpAccount { id: id.clone() }) }
+                if server.account("").is_none() { server.activeAccountId = server.accounts[0].id.clone() }
+            }?)
+        }
+        "mcpservers.rename-account" => as_told(changed(it.serverId) { mut server =>
+            let account = account_in(server, it.accountId)?
+            account.name = given(it.name, "").trim()
+            free_name(server, account.id, account.name)?
+            server.put(account)
+        }?)
+        "mcpservers.set-active-account" => as_told(changed(it.serverId) { mut server => server.activeAccountId = account_in(server, it.accountId)?.id }?)
+        "mcpservers.connect-key" => {
+            if it.key.trim().is_empty() { fail contracts.bad_input("paste the API key or token") }
+            as_told(changed(it.serverId) { mut server => server.put(McpAccount { key: it.key.clone(), status: "connected", ..active_or(server, it.accountId)? }) }?)
+        }
+        "mcpservers.disconnect-account" => as_told(changed(it.serverId) { mut server =>
+            let account = active_or(server, it.accountId)?
+            server.put(McpAccount { id: account.id, name: account.name })
+        }?)
+        "mcpservers.connect-oauth-start" => {
+            let (flow, url) = start_sign_in(it.serverId, it.accountId, it.clientId, it.clientSecret, it.scopes)?
+            std.json.encode(StartOutput { flowId: flow.id, authorizeUrl: url, redirectUrl: flow.redirect })
+        }
+        "mcpservers.connect-oauth-poll" => {
+            let (status, message, server) = poll_sign_in(it.flowId)
+            std.json.encode(PollOutput { status, message, server: if server is .Some(one) { .Some(told_server(one)) } else { .None } })
+        }
+        "mcpservers.connect-oauth-cancel" => std.json.encode(CancelOutput { cancelled: McpBook.end(it.flowId) })
+        "mcpservers.request" => std.json.encode(RequestOutput { request: asked(it, call.by)? })
+        "mcpservers.resolve-request" => resolved(it)?
+        "mcpservers.hand-over" => hand_over_servers()?
+        _ => fail contracts.refusal(contracts.NO_ROUTE, "no route \"$route\"")
+    }
+}
+
+/// One server changed, and as it is then.
+priv fn changed(id: str, change: |mut McpServer| -> () fails E) -> McpServer needs { McpBook } fails { E, contracts.Refusal } {
+    change_servers { mut file =>
+        let server = file.server(id)?
+        change(mut server)?
+        file.put(server)
+        server
+    }?
+}
+
+priv fn account_in(server: McpServer, id: str) -> McpAccount fails { contracts.Refusal } {
+    if id.is_empty() { fail contracts.bad_input("no such MCP server or account") }
+    active_or(server, id)?
+}
+/// The active one when `id` is empty.
+priv fn active_or(server: McpServer, id: str) -> McpAccount fails { contracts.Refusal } { server.account(id) ?? fail contracts.bad_input("no such MCP server or account") }
+
+priv fn free_name(server: McpServer, but: str, name: str) fails { contracts.Refusal } {
+    if name.is_empty() { return }
+    for it in server.accounts {
+        if it.id != but && std.text.lower(it.name) == std.text.lower(name) { fail contracts.Refusal { field: "name", ..contracts.bad_input("You already have an account called \"$name\".") } }
+    }
+}
+
+priv fn added(it: McpInput) -> McpServer needs { McpBook, Mac } fails { contracts.Refusal } {
+    let account = McpAccount { id: new_id("a")? }
+    let server = McpServer {
+        id: new_id("s")?, name: given(it.name, ""), kind: given(it.kind, ""), url: given(it.url, ""), command: given(it.command, ""), args: all_given(it.args, []), env: it.env.clone(), headers: it.headers.clone(),
+        auth: given(it.auth, ""), enabled: true, activeAccountId: account.id.clone(), accounts: [account],
+    }
+    check_server(server)?
+    change_servers { mut file => file.servers.push(server.clone()) }?
+    server
+}
+
+priv fn update(mut server: McpServer, it: McpInput) fails { contracts.Refusal } {
+    let waited = server.is_waiting()
+    server.name = given(it.name, server.name)
+    server.kind = given(it.kind, server.kind)
+    server.url = given(it.url, server.url)
+    server.command = given(it.command, server.command)
+    server.auth = given(it.auth, server.auth)
+    server.args = all_given(it.args, server.args)
+    check_server(server)?
+    server.env = values_after(server.env, server.waitingEnv, it.env)
+    server.headers = values_after(server.headers, server.waitingHeaders, it.headers)
+    server.waitingEnv = still_waiting(server.waitingEnv, server.env)
+    server.waitingHeaders = still_waiting(server.waitingHeaders, server.headers)
+    // The person let it in; it only waited for these.
+    if waited && !server.is_waiting() { server.enabled = true }
+}
+
+priv fn switch(mut server: McpServer, on: bool) fails { contracts.Refusal } {
+    if on && server.is_waiting() { fail contracts.bad_input("Give each of its variables and headers a value first") }
+    server.enabled = on
+}
+
+priv fn listed() -> str needs { McpBook } fails { contracts.Refusal } {
+    let (file, _) = McpBook.read()?
+    let out = ListOutput { servers: [told_server(it) for it in file.servers], requests: [] }
+    for it in file.requests { if it.status == "pending" { out.requests.push(told_request(file, it)) } }
+    for it in file.requests { if it.status != "pending" { out.requests.push(told_request(file, it)) } }
+    std.json.encode(out)
+}
+
+/// What would run or be reached if the person says yes. None: nothing more than before, or nobody can say.
+priv fn asked_server(file: McpFile, it: McpRequest) -> Option<AskedServer> {
+    if it.status != "pending" { return .None }
+    if it.action == "add" { return .Some(AskedServer { kind: it.kind.clone(), command: it.command.clone(), args: it.args.clone(), url: it.url.clone(), auth: it.auth.clone(), envKeys: it.envKeys.clone(), headerKeys: it.headerKeys.clone() }) }
+    if it.action != "enable" { return .None }
+    let server = file.server(it.serverId) catch { _ => return .None }
+    .Some(AskedServer { kind: server.kind.clone(), command: server.command.clone(), args: server.args.clone(), url: server.url.clone(), auth: server.auth.clone(), envKeys: names_of(server.env, server.waitingEnv), headerKeys: names_of(server.headers, server.waitingHeaders) })
+}
+
+/// Names what the person is shown and the saved values they aren't. "" when there is nothing to show.
+priv fn digest_of_request(file: McpFile, it: McpRequest) -> str needs { McpBook } {
+    let .Some(shown) = asked_server(file, it) else { return "" }
+    let saved = if it.action == "enable" { file.server(it.serverId) catch { _ => return "" } } else { McpServer {} }
+    McpBook.digest("${std.json.encode(it)} ${std.json.encode(shown)} ${std.json.encode(saved)}")
+}
+
+priv fn told_request(file: McpFile, it: McpRequest) -> ToldRequest needs { McpBook } {
+    ToldRequest {
+        id: it.id.clone(), action: it.action.clone(), serverId: it.serverId.clone(), serverName: it.serverName.clone(), from: it.from.clone(), reason: it.reason.clone(),
+        status: it.status.clone(), message: it.message.clone(), asker: it.asker.clone(), server: asked_server(file, it), digest: digest_of_request(file, it),
+    }
+}
+
+/// Keeps what an agent asks for; nothing else changes.
+priv fn asked(it: McpInput, by: contracts.Admitted) -> ToldRequest needs { McpBook, Mac } fails { contracts.Refusal } {
+    if !one_of(["add", "remove", "enable", "disable"], it.action) { fail contracts.bad_input("action is add, remove, enable or disable") }
+    let new = McpRequest {
+        id: new_id("r")?, action: it.action.clone(), serverId: it.serverId.clone(), from: it.from.clone(), reason: it.reason.clone(), status: "pending",
+        asker: .Some(McpAsker { kind: by.caller.kind.clone(), id: by.caller.id.clone(), thread: by.caller.thread.clone() }),
+    }
+    if it.action == "add" {
+        new.serverId = ""
+        new.name = given(it.name, "")
+        new.kind = given(it.kind, "")
+        new.auth = given(it.auth, "none")
+        // Only what its kind uses: the rest would be shown and never be so.
+        if new.kind == "local" {
+            new.command = given(it.command, "")
+            new.args = all_given(it.args, [])
+            new.envKeys = names_of(Map.new(), it.envKeys)
+        } else {
+            new.url = given(it.url, "")
+            new.headerKeys = names_of(Map.new(), it.headerKeys)
+        }
+        check_server(server_asked(new, "", ""))?
+        for text in joined([new.name.clone(), new.command.clone()], joined(new.args, joined(new.envKeys, new.headerKeys))) {
+            for c in text.chars() { if is_hidden(c) { fail contracts.bad_input("a server's name, command, arguments and keys are shown to the person, so they hold no hidden characters") } }
+        }
+        for name in joined(new.envKeys, new.headerKeys) { if name.is_empty() || name.contains("=") || name.contains(":") || name.contains(" ") { fail contracts.bad_input("envKeys and headerKeys are names only") } }
+    }
+    change_servers { mut file =>
+        let saved = try file.server(new.serverId)
+        new.serverName = if saved is .Ok(server) { server.name.clone() } else { given(it.name, "") }
+        file.requests.push(new.clone())
+        told_request(file, new)
+    }?
+}
+
+/// The server an add makes: off while the names it asked for wait for the person's values.
+priv fn server_asked(it: McpRequest, id: str, account: str) -> McpServer {
+    McpServer {
+        id: id.clone(), name: it.name.clone(), kind: it.kind.clone(), url: it.url.clone(), command: it.command.clone(), args: it.args.clone(), auth: it.auth.clone(),
+        enabled: it.envKeys.is_empty() && it.headerKeys.is_empty(), accounts: [McpAccount { id: account.clone() }], activeAccountId: account.clone(),
+        waitingEnv: it.envKeys.clone(), waitingHeaders: it.headerKeys.clone(),
+    }
+}
+
+/// Does what was asked, or notes the no. An add or an enable only as the person saw it: `seen` names that.
+priv fn resolved(it: McpInput) -> str needs { McpBook, Mac } fails { contracts.Refusal } {
+    let .Some(allow) = it.allow else { fail contracts.bad_input("allow is true or false") }
+    let (id, account) = (new_id("s")?, new_id("a")?)
+    let out = change_servers { mut file =>
+        let at: u64 = 0
+        while at < file.requests.len() && file.requests[at].id != it.id { at += 1 }
+        if at == file.requests.len() { fail contracts.bad_input("no such MCP server or account") }
+        let request = file.requests[at].clone()
+        let server: Option<McpServer> = .None
+        if request.status == "pending" {
+            if allow && (request.action == "add" || request.action == "enable") && asked_server(file, request).is_some() {
+                let now = digest_of_request(file, request)
+                if !Mac.same(std.bytes.of_str(now), std.bytes.of_str(it.seen)) { fail contracts.refusal(contracts.CHANGED, "What this would run is not what you were shown. Look at it again.") }
+            }
+            if !allow { request.status = "declined" } else {
+                let done = try apply(mut file, mut request, id, account)
+                match done {
+                    .Ok(one) => {
+                        server = one.clone()
+                        request.status = "done"
+                    }
+                    .Err(refusal) => {
+                        request.status = "failed"
+                        request.message = refusal.message.clone()
+                    }
+                }
+            }
+            file.requests[at] = request.clone()
+        }
+        RequestOutput { request: told_request(file, request), server: if server is .Some(one) { .Some(told_server(one)) } else { .None } }
+    }?
+    std.json.encode(out)
+}
+
+priv fn apply(mut file: McpFile, mut it: McpRequest, id: str, account: str) -> Option<McpServer> fails { contracts.Refusal } {
+    if it.action == "add" {
+        let server = server_asked(it, id, account)
+        check_server(server)?
+        it.serverId = id.clone()
+        it.serverName = server.name.clone()
+        file.servers.push(server.clone())
+        return .Some(server)
+    }
+    let server = file.server(it.serverId) catch { _ => fail contracts.bad_input("that server is gone") }
+    if it.action == "remove" {
+        file.servers = without_server(file.servers, server.id)
+        return .None
+    }
+    switch(mut server, it.action == "enable")?
+    file.put(server)
+    .Some(server)
+}

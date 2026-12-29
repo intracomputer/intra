@@ -1,0 +1,358 @@
+/// The small apps MCP servers bring to the chats on the page (`threads.app`), as T3 Code's `McpAppFrame.tsx` holds them: what
+/// each says through its bridge, what the hub does of it, and what the person is asked first. The page of an app runs in the
+/// window (ui/host/apps.blood), and all it says is a wish.
+namespace code
+
+@derive(Copy, Eq, Hash, Show)
+pub enum McpIs { Loading, Shown, Failed, Stopped, Closed }
+
+/// An app as its card shows it.
+@derive(Eq, Hash)
+pub struct McpCard {
+    pub id: str
+    pub server: str
+    pub tool: str
+    pub is: McpIs = .Loading
+    pub tall: u64 = 0
+    /// It stands beside the chat.
+    pub large: bool = false
+    /// Its server did not answer it the last time.
+    pub gone: bool = false
+    /// What it last handed to the model.
+    pub told: str = ""
+}
+
+/// What an app wants the person to say yes to.
+@derive(Eq, Hash)
+pub struct McpAsk {
+    /// Names it for its buttons.
+    pub id: str
+    pub server: str
+    /// The tool's title; "" when it is a message to send.
+    pub tool: str = ""
+    /// The tool's arguments, or the message, whole.
+    pub words: str
+    priv app: str
+    priv call: str
+    priv name: str = ""
+}
+
+struct McpApp {
+    id: str
+    server: str
+    tool: str
+    is: McpIs = .Loading
+    came: bool = false
+    tall: f32 = bridge.FIRST_TALL
+    w: u64 = 0
+    h: u64 = 0
+    /// Its server no longer answers: the chat's last turn as it was then, as the next one starts it again.
+    gone: Option<str> = .None
+    /// The person said no to it: it asks again only after a press in it.
+    shy: bool = false
+    /// Its wish to stand otherwise, until it does.
+    turning: str = ""
+    bridge: bridge.Bridge
+}
+
+/// What the hub does for an app now.
+@derive(Eq)
+struct McpCall { n: u64, app: str, call: str, what: McpDoes, pressed: bool = false }
+@derive(Eq)
+enum McpDoes { Tool { name: str, arguments: str }, Read, Message(str), Yes, Context, Link }
+
+pub struct McpApps {
+    /// This is the window's chat, which shows them.
+    pub on: bool = false
+    all: Vec<McpApp> = []
+    asks: Vec<McpAsk> = []
+    calls: Vec<McpCall> = []
+    look: str = ""
+    /// The one that stands beside the chat.
+    large: str = ""
+    /// One that wants to, or wants to be back in its line, for the house to do.
+    pub turn: Option<(str, bool)> = .None
+    n: u64 = 0
+}
+
+/// Apps kept in mind. One that is not is loaded again when it is drawn.
+/// The hub's code when an app's server no longer answers.
+const GONE: str = "-32004"
+const MCP_KEPT: u64 = 16
+const MCP_AGAIN_MS: u64 = 700
+
+@derive(std.Json)
+struct McpNews { id: str = "", look: str = "", said: str = "", pressed: bool = false, w: u64 = 0, h: u64 = 0 }
+@derive(std.Json)
+struct McpPage { id: str, html: str, policy: str, reaches: Vec<str>, frames: Vec<str> }
+@derive(std.Json)
+struct McpSay { id: str, say: str }
+@derive(std.Json)
+struct McpId { id: str }
+
+/// An app is known by its chat and its row.
+pub fn mcp_id(r: hub.Row) -> str { "${r.thread_id} ${r.id}" }
+
+priv fn parts(id: str) -> (str, str) {
+    let at = id.find(" ") catch { _ => return ("", "") }
+    (id[..at].clone(), id[at + 1..].clone())
+}
+
+/// The last turn of the chat an app is in.
+priv fn Shared.mcp_run(s: Shared, id: str) -> str { if s.thread(parts(id).0) is .Some(t) { t.latest_run_id.clone() ?? "" } else { "" } }
+
+/// The app of a row; none when it brought none.
+pub fn Shared.mcp_card(s: Shared, r: hub.Row) -> Option<McpCard> {
+    let .Some(t) = r.tool else { return .None }
+    let .Some(app) = t.mcp_app else { return .None }
+    let id = mcp_id(r)
+    let card = McpCard { server: app.server.clone(), tool: r.title.clone() ?? t.name.clone(), tall: bridge.FIRST_TALL.to_u64(), told: app.told.clone() ?? "", large: s.mcp.large == id, id: id.clone() }
+    if s.mcp.at(id) is .Some(i) {
+        let a = s.mcp.all[i]
+        card.is = if a.is == .Shown && !a.came { .Loading } else { a.is }
+        card.tall = a.tall.to_u64()
+        card.gone = a.gone == Option<str>.Some(s.mcp_run(id))
+    }
+    .Some(card)
+}
+
+/// The server of an app, and the tool that brought it.
+pub fn Shared.mcp_named(s: Shared, id: str) -> Option<(str, str)> { if s.mcp.at(id) is .Some(i) { .Some((s.mcp.all[i].server.clone(), s.mcp.all[i].tool.clone())) } else { .None } }
+
+/// The oldest thing an app asks of the person, in the open chat or the one beside it.
+pub fn Shared.mcp_ask(s: Shared) -> Option<McpAsk> {
+    for a in s.mcp.asks {
+        let (thread, _) = parts(a.app)
+        if s.open_id() == .Some(thread) || (s.beside is .Some(f) && f.id == thread) { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn McpApps.at(m: McpApps, id: str) -> Option<u64> { m.all.find_index({ a => a.id == id }) }
+
+priv fn McpApps.room(m: McpApps, i: u64) -> bridge.Room { bridge.Room { w: m.all[i].w, h: m.all[i].h, large: m.large == m.all[i].id } }
+
+/// Which app stands beside the chat now; "" for none.
+pub fn Shared.mcp_large(mut s: Shared, id: str) { s.mcp.large = id.clone() }
+
+/// Loads an app again that was closed, stopped or never came.
+pub fn Shared.mcp_again<M>(mut s: Shared, id: str, mut out: kit.Out<M>) {
+    out.tell_outside(kit.route("apps.drop", McpId { id: id.clone() }))
+    s.mcp.forget(id)
+}
+
+priv fn McpApps.forget(mut m: McpApps, id: str) {
+    m.all.retain({ a => a.id != id })
+    m.asks.retain({ a => a.app != id })
+    m.calls.retain({ c => c.app != id })
+}
+
+/// Says to the app what its bridge has for it, and lets go of the asks nobody waits for any more.
+priv fn Shared.mcp_say<M>(mut s: Shared, i: u64, mut out: kit.Out<M>) {
+    let id = s.mcp.all[i].id.clone()
+    let words = s.mcp.all[i].bridge.say()
+    for say in words { out.tell_outside(kit.route("apps.tell", McpSay { id: id.clone(), say: say.clone() })) }
+    let waits = s.mcp.all[i].bridge.waiting_for()
+    s.mcp.asks.retain({ a => a.app != id || waits.contains(a.call) })
+    s.mcp.calls.retain({ c => c.app != id || waits.contains(c.call) })
+}
+
+/// What the window says of the apps it runs.
+fn Shared.mcp_hear(mut s: Shared, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Event { name, json } = a else { return }
+    let news = std.json.decode<McpNews>(json) catch { std.json.Bad { .. } => { return } }
+    if name == "look" {
+        s.mcp.look = news.look.clone()
+        for i in 0..s.mcp.all.len() {
+            let room = s.mcp.room(i)
+            s.mcp.all[i].bridge.moved(news.look, room)
+            s.mcp_say(i, mut out)
+        }
+        return
+    }
+    if name == "wants" { s.mcp_load(news.id, mut out); return }
+    let .Some(i) = s.mcp.at(news.id) else { return }
+    match name {
+        "came" => { s.mcp.all[i].came = true }
+        "failed" => s.mcp_ends(i, .Failed, mut out)
+        "stopped" => s.mcp_ends(i, .Stopped, mut out)
+        "room" => {
+            s.mcp.all[i].w = news.w
+            s.mcp.all[i].h = news.h
+            let room = s.mcp.room(i)
+            s.mcp.all[i].bridge.moved(s.mcp.look, room)
+            let turning = std.mem.replace(mut s.mcp.all[i].turning, "")
+            if !turning.is_empty() { s.mcp.all[i].bridge.stands(turning) }
+            s.mcp_say(i, mut out)
+        }
+        "says" => {
+            let wish = s.mcp.all[i].bridge.hear(news.said)
+            if move wish is .Some(w) { s.mcp_wish(i, w, news.pressed, mut out) }
+            if s.mcp.at(news.id) is .Some(n) { s.mcp_say(n, mut out) }
+        }
+        _ => ()
+    }
+}
+
+priv fn Shared.mcp_ends(mut s: Shared, i: u64, is: McpIs, mut out: kit.Out<Msg>) {
+    let id = s.mcp.all[i].id.clone()
+    if s.mcp.large == id {
+        // What became of it stands in its card.
+        s.mcp.turn = .Some((id.clone(), false))
+        out.send(.McpTurn)
+    }
+    s.mcp.all[i].is = is
+    s.mcp.asks.retain({ a => a.app != id })
+    s.mcp.calls.retain({ c => c.app != id })
+}
+
+/// Asks the hub for the page of an app that is drawn.
+priv fn Shared.mcp_load(mut s: Shared, id: str, mut out: kit.Out<Msg>) {
+    let (thread, row) = parts(id)
+    if thread.is_empty() { return }
+    // An app that stood somewhere keeps its height, so the chat does not jump while it comes back.
+    let tall = if s.mcp.at(id) is .Some(i) { s.mcp.all[i].tall } else { bridge.FIRST_TALL }
+    s.mcp.forget(id)
+    while s.mcp.all.len() >= MCP_KEPT { let _ = try s.mcp.all.remove(0) }
+    s.mcp.all.push(McpApp { id: id.clone(), server: "", tool: "", tall, bridge: bridge.Bridge.new("{}", "", "", bridge.Room {}) })
+    out.ask_for(id, hub.threads_app(.{ thread_id: thread, row_id: row }), Msg.McpPage)
+}
+
+fn Shared.mcp_page(mut s: Shared, id: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Some(i) = s.mcp.at(id) else { return }
+    let got = a.read<hub.ThreadsAppOutput>() catch { kit.Refused { .. } => { s.mcp_ends(i, .Failed, mut out); return } }
+    match got.state {
+        .Loading => out.after(MCP_AGAIN_MS, .McpAgain(id.clone()))
+        .Failed | .Unknown => s.mcp_ends(i, .Failed, mut out)
+        .Ready => {
+            s.mcp.all[i].is = .Shown
+            s.mcp.all[i].came = false
+            s.mcp.all[i].server = got.server.clone()
+            s.mcp.all[i].tool = got.tool.clone()
+            let room = s.mcp.room(i)
+            s.mcp.all[i].bridge = bridge.Bridge.new(got.input, got.result, s.mcp.look, room)
+            out.tell_outside(kit.route("apps.page", McpPage { id: id.clone(), html: got.html.clone(), policy: got.policy.clone(), reaches: got.reaches.clone(), frames: got.frames.clone() }))
+        }
+    }
+}
+
+/// Its page was still being read.
+fn Shared.mcp_page_again(mut s: Shared, id: str, mut out: kit.Out<Msg>) {
+    let .Some(i) = s.mcp.at(id) else { return }
+    if s.mcp.all[i].is != .Loading { return }
+    let (thread, row) = parts(id)
+    out.ask_for(id, hub.threads_app(.{ thread_id: thread, row_id: row }), Msg.McpPage)
+}
+
+/// Whether the chat waits for the person: nothing goes over it then.
+priv fn Shared.mcp_busy(s: Shared) -> bool { s.waiting() is .Some(_) || s.mcp_ask() is .Some(_) || s.computer_ask() is .Some(_) || s.work_ask() is .Some(_) || s.secrets.len() > 0 }
+
+priv fn Shared.mcp_wish(mut s: Shared, i: u64, wish: bridge.Wish, pressed: bool, mut out: kit.Out<Msg>) {
+    let id = s.mcp.all[i].id.clone()
+    let (thread, row) = parts(id)
+    match wish {
+        .Tall(h) => { s.mcp.all[i].tall = h }
+        .Close => {
+            out.tell_outside(kit.route("apps.drop", McpId { id: id.clone() }))
+            s.mcp_ends(i, .Closed, mut out)
+        }
+        .Large { id: call, on } => {
+            // Only the person makes it large, and never over something they are asked.
+            if on && (!pressed || s.mcp_busy()) { s.mcp.all[i].bridge.stands(call); return }
+            s.mcp.turn = .Some((id, on))
+            // An answer does not pass the house, which has the panel: a message does.
+            out.send(.McpTurn)
+            if on { s.mcp.all[i].turning = call.clone(); return }
+            s.mcp.large = ""
+            let room = s.mcp.room(i)
+            s.mcp.all[i].bridge.moved(s.mcp.look, room)
+            s.mcp.all[i].bridge.stands(call)
+        }
+        .Link { id: call, url } => {
+            if !pressed { s.mcp.all[i].bridge.refuse(call, bridge.ONLY_BY_CLICK); return }
+            s.mcp_ask_hub(id, call, .Link, pressed, hub.threads_app_link(.{ thread_id: thread, row_id: row, url: url.clone() }), mut out)
+        }
+        .Read { id: call, uri } => s.mcp_ask_hub(id, call, .Read, pressed, hub.threads_app_read(.{ thread_id: thread, row_id: row, uri: uri.clone() }), mut out)
+        .Context { id: call, text } => s.mcp_ask_hub(id, call, .Context, pressed, hub.threads_app_context(.{ thread_id: thread, row_id: row, text: text.clone() }), mut out)
+        .Call { id: call, name, arguments } => s.mcp_ask_hub(id, call, .Tool { name: name.clone(), arguments: arguments.clone() }, pressed, hub.threads_app_call(.{ thread_id: thread, row_id: row, name: name.clone(), arguments: .Some(arguments.clone()) }), mut out)
+        .Message { id: call, text } => s.mcp_ask_hub(id, call, .Message(text.clone()), pressed, hub.threads_app_message(.{ thread_id: thread, row_id: row, text: text.clone() }), mut out)
+    }
+}
+
+priv fn Shared.mcp_ask_hub(mut s: Shared, app: str, call: str, what: McpDoes, pressed: bool, move at: kit.Route, mut out: kit.Out<Msg>) { out.ask_for(s.mcp.expect(app, call, what, pressed), move at, Msg.McpDone) }
+
+/// Keeps in mind what the hub is asked for, and names it.
+priv fn McpApps.expect(mut m: McpApps, app: str, call: str, what: McpDoes, pressed: bool) -> str {
+    m.n += 1
+    m.calls.push(McpCall { n: m.n, app: app.clone(), call: call.clone(), what: what.clone(), pressed })
+    "${m.n}"
+}
+
+/// An app the person said no to does not ask again by itself.
+priv fn Shared.mcp_ask_person(mut s: Shared, i: u64, call: str, name: str, title: str, words: str, pressed: bool) {
+    if s.mcp.all[i].shy && !pressed { s.mcp.all[i].bridge.refuse(call, bridge.DECLINED); return }
+    s.mcp.all[i].shy = false
+    s.mcp.n += 1
+    s.mcp.asks.push(McpAsk { id: "app-${s.mcp.n}", server: s.mcp.all[i].server.clone(), tool: if title.is_empty() { name.clone() } else { title.clone() }, words: words.clone(), app: s.mcp.all[i].id.clone(), call: call.clone(), name: name.clone() })
+}
+
+/// The hub did what an app wished, or did not.
+pub fn Shared.mcp_done<M>(mut s: Shared, n: str, a: kit.Answer, mut out: kit.Out<M>) {
+    let .Some(at) = s.mcp.calls.find_index({ c => "${c.n}" == n }) else { return }
+    let .Some(c) = (try s.mcp.calls.remove(at)).ok() else { return }
+    let .Some(i) = s.mcp.at(c.app) else { return }
+    if a is .Failed { code, message, .. } {
+        if code == GONE && !(c.what is .Link) { s.mcp.all[i].gone = .Some(s.mcp_run(c.app)) }
+        s.mcp.all[i].bridge.refuse(c.call, message)
+        s.mcp_say(i, mut out)
+        return
+    }
+    match c.what {
+        .Link => if (try a.read<hub.ThreadsAppLinkOutput>()).ok() is .Some(link) {
+            hub.open_page(kit.Went { href: link.url.clone() }, mut out)
+            s.mcp.all[i].bridge.grant(c.call, "{}")
+        }
+        .Message(text) => s.mcp_ask_person(i, c.call, "", "", text, c.pressed)
+        .Yes | .Context => s.mcp.all[i].bridge.grant(c.call, "{}")
+        .Read => if (try a.read<hub.ThreadsAppReadOutput>()).ok() is .Some(read) {
+            s.mcp.all[i].gone = .None
+            s.mcp.all[i].bridge.grant(c.call, read.result)
+        }
+        .Tool { name, arguments } => if (try a.read<hub.ThreadsAppCallOutput>()).ok() is .Some(did) {
+            s.mcp.all[i].gone = .None
+            if did.result is .Some(result) { s.mcp.all[i].bridge.grant(c.call, result) }
+            else if did.ask is .Some(ask) { s.mcp_ask_person(i, c.call, name, one_line(ask.title), arguments, c.pressed) }
+        }
+    }
+    s.mcp_say(i, mut out)
+}
+
+/// A name from outside, in one line and no longer than one.
+priv fn one_line(s: str) -> str {
+    let one = std.text.join([w.clone() for w in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") if !w.is_empty()], " ")
+    if one.len() > 80 { "${one[..one.floor_char_boundary(80)]}…" } else { one }
+}
+
+/// The person's answer to what an app asks. What the hub does then goes to `mcp_done`.
+pub fn Shared.mcp_answer<M: kit.Takes>(mut s: Shared, id: str, yes: bool, mut out: kit.Out<M>, to: fn(move str, move kit.Answer) -> M) {
+    let .Some(at) = s.mcp.asks.find_index({ a => a.id == id }) else { return }
+    let .Some(ask) = (try s.mcp.asks.remove(at)).ok() else { return }
+    let .Some(i) = s.mcp.at(ask.app) else { return }
+    if !yes {
+        // What it asked besides goes with it.
+        let rest = [a.call.clone() for a in s.mcp.asks if a.app == ask.app]
+        s.mcp.all[i].shy = true
+        s.mcp.all[i].bridge.refuse(ask.call, bridge.DECLINED)
+        for call in rest { s.mcp.all[i].bridge.refuse(call, bridge.DECLINED) }
+        s.mcp_say(i, mut out)
+        return
+    }
+    let (thread, row) = parts(ask.app)
+    if ask.name.is_empty() {
+        let n = s.mcp.expect(ask.app, ask.call, .Yes, true)
+        out.ask_for(n, hub.threads_app_yes(.{ thread_id: thread, row_id: row, text: .Some(ask.words.clone()) }), to)
+        return
+    }
+    let n = s.mcp.expect(ask.app, ask.call, .Tool { name: ask.name.clone(), arguments: ask.words.clone() }, true)
+    out.ask_for(n, hub.threads_app_yes(.{ thread_id: thread, row_id: row, name: .Some(ask.name.clone()), arguments: .Some(ask.words.clone()) }), to)
+}

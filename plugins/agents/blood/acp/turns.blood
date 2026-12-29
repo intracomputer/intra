@@ -1,0 +1,186 @@
+/// How a turn begins and ends. The agent has no name for one: it is the time from a message sent to
+/// the answer to it.
+namespace acp
+
+fn Session.begin_turn(mut s: Session, input: contracts.AdapterTurnInput, prompt: str) -> bool {
+    if s.closing || s.native.is_empty() || !s.turns.is_empty() { return false }
+    let request = s.ask("session/prompt", "{\"sessionId\":${std.json.encode(s.native)},\"prompt\":$prompt}")
+    s.news += 1
+    s.open_turn(input, [request])
+    s.answer_kept()
+    true
+}
+
+fn Session.begin_compaction(mut s: Session, input: contracts.AdapterTurnInput, method: str) -> bool {
+    if s.closing || s.native.is_empty() || !s.turns.is_empty() { return false }
+    let request = s.ask(method, "{\"sessionId\":${std.json.encode(s.native)}}")
+    s.news += 1
+    s.open_turn(input, [request])
+    s.turns[0].compacts = true
+    s.tell_compaction(.Running)
+    true
+}
+
+fn Session.tell_compaction(mut s: Session, status: contracts.TurnItemStatus) {
+    let title = match status { .Running => "Compacting context", .Completed => "Context compacted", .Failed => "Context compaction failed", _ => "Context compaction stopped" }
+    let item = "${s.turns[0].native}:compaction"
+    let driver: Option<str> = .Some(s.driver.clone())
+    s.tell_row(0, item, .System, status, .Some(title), .Compaction(contracts.CompactionItem { driver, summary: .None, before_token_count: .None, after_token_count: .None }))
+}
+
+/// How summing the chat up ended. The model knows no more what the app told it before.
+fn Session.compacted(mut s: Session, reply: Reply) {
+    let done = reply is .Result { value } && is_true(value, "success")
+    if done { s.guide = ""; s.notes = [] }
+    let stopped = s.turns[0].interrupting
+    s.tell_compaction(if done { .Completed } else if stopped { .Interrupted } else { .Failed })
+    if done || stopped { s.end_turn(0, if done { .Completed } else { .Interrupted }, .None, .Null); return }
+    s.end_turn(0, .Failed, .Some(contracts.provider_failure(.Some("${s.about.name} could not compact the conversation."), .None, .ProviderError, .None, .None)), .Null)
+}
+
+fn Session.open_turn(mut s: Session, input: contracts.AdapterTurnInput, requests: Vec<u64>) {
+    s.policy = .Some(input.runtime_policy.clone())
+    s.wake.muted = false
+    s.wake.of = .Some((input.thread_id.clone(), input.provider_thread.id.clone()))
+    let native = "${s.native}:${input.attempt_id}"
+    s.turns.push(Turn {
+        native: native.clone(), id: contracts.provider_turn_id(s.driver, native), provider_thread_id: input.provider_thread.id.clone(), input: input.clone(),
+        started_at: s.now.clone(), requests: requests.clone(), positions: std.SecureMap.with_key(s.key),
+    })
+    let turn = s.provider_turn(0, .Running, .None)
+    s.tell_turn(0, move turn)
+}
+
+/// The turn as it is stored: running with no end, over with one.
+fn Session.provider_turn(s: Session, t: u64, status: contracts.ProviderTurnStatus, ended: Option<str>) -> contracts.ProviderTurn {
+    contracts.ProviderTurn {
+        id: s.turns[t].id.clone(),
+        provider_thread_id: s.turns[t].provider_thread_id.clone(),
+        node_id: s.turns[t].input.root_node_id.clone(),
+        run_attempt_id: .Some(s.turns[t].input.attempt_id.clone()),
+        native_turn_ref: .Some(match s.turns[t].prompt { .Some(name) => native_ref(s.driver, name, .Strong), .None => native_ref(s.driver, s.turns[t].native, .Weak) }),
+        native_thread_ref: .None,
+        ordinal: s.turns[t].input.provider_turn_ordinal,
+        status,
+        started_at: .Some(s.turns[t].started_at.clone()),
+        completed_at: ended.clone(),
+        token_usage: s.fullness(), turn_token_usage: .None, model: .None, prompt_dropped: .None,
+    }
+}
+
+fn Session.tell_turn(mut s: Session, t: u64, move turn: contracts.ProviderTurn) {
+    let thread_id = s.turns[t].input.thread_id.clone()
+    let driver = s.driver.clone()
+    s.tell(.ProviderTurnUpdated { driver, thread_id: .Some(thread_id), provider_turn: turn, retained_runtime_request_ids: .None })
+}
+
+/// Why a turn ended before its answer did.
+fn unfinished(reason: str) -> Option<str> {
+    match reason {
+        "refusal" => .Some("The agent refused this request. The agent's next turn won't include this message or its reply."),
+        "max_tokens" => .Some("The agent stopped because its reply reached the output token limit."),
+        "max_turn_requests" => .Some("The agent stopped because it reached its request limit for this turn."),
+        _ => .None,
+    }
+}
+
+/// The answer to a message. The turn is over with the last one.
+fn Session.prompt_answered(mut s: Session, request: u64, reply: Reply) {
+    if s.turns.is_empty() { return }
+    s.steer_named(request, reply)
+    if !s.turns[0].requests.contains(request) || reply is .Silent || reply is .Gone { return }
+    if s.turns[0].compacts { s.compacted(reply); return }
+    // There is nothing left to stop.
+    s.turns[0].stop_at = .None
+    s.turns[0].requests = [one for one in s.turns[0].requests if one != request]
+    // It was done with the first message before it showed anything of it.
+    s.worked()
+    if reply is .Result { value } {
+        s.turns[0].answered = true
+        s.turns[0].usage = with_usage(s.turns[0].usage, in_it(value, "usage"))
+    }
+    if s.marked_answered(request, reply) { return }
+    let refused = reply is .Refused { .. } && s.steer_refused(request)
+    if !s.turns[0].requests.is_empty() {
+        // It let go of what it did, for the message sent after.
+        if !s.turns[0].interrupting && reply is .Result { value } && text_in(value, "stopReason") == .Some("cancelled") { s.began_anew() }
+        return
+    }
+    if s.about.steers_by_stop && !s.turns[0].interrupting && s.steers_follow() { return }
+    let usage = s.turns[0].usage.clone()
+    if s.turns[0].interrupting { s.end_turn(0, .Interrupted, .None, usage); return }
+    if refused && s.turns[0].answered { s.answered_all(usage); return }
+    match reply {
+        .Result { value } => {
+            let reason = text_in(value, "stopReason") ?? "end_turn"
+            if reason == "cancelled" { s.end_turn(0, .Interrupted, .None, usage) } else {
+                match unfinished(reason) { .Some(words) => s.end_turn(0, .Failed, .Some(contracts.provider_failure(.Some(words), .Some(reason), .ProviderError, .None, .None)), usage), .None => s.answered_all(usage) }
+            }
+        },
+        .Refused { code, message } => {
+            let class: contracts.ProviderFailureClass = if code == NEEDS_SIGN_IN && s.about.sign_in_method is .Some(_) { .PermissionError } else { .ProviderError }
+            s.end_turn(0, .Failed, .Some(contracts.provider_failure(.Some(message.clone()), .Some("$code"), class, .None, .None)), usage)
+        },
+        _ => {},
+    }
+}
+
+/// Its calls that still run are over, and what it says of them after is of no turn.
+fn Session.tools_over(mut s: Session, t: u64, status: contracts.TurnItemStatus) {
+    for i in 0..s.turns[t].tools.len() {
+        if s.turns[t].tools[i].is_over() || s.past.contains(s.turns[t].tools[i].id) { continue }
+        s.past.push(s.turns[t].tools[i].id.clone())
+        s.tell_tool(t, i, .Some(status))
+    }
+}
+
+fn Session.began_anew(mut s: Session) {
+    s.drop_questions()
+    s.close_text(0, .Interrupted)
+    s.tools_over(0, .Interrupted)
+    s.helpers_over()
+    s.read_steers()
+    s.turns[0].replying = false
+}
+
+fn Session.end_turn(mut s: Session, t: u64, status: contracts.ProviderTurnStatus, failure: Option<contracts.ProviderFailure>, usage: std.json.Value) {
+    let completed = status == .Completed
+    s.drop_questions()
+    if status != .Interrupted {
+        s.steers_over(.Completed)
+        if completed && s.about.waits_for_helpers { s.helpers_rest() }
+        if !s.about.goes_on { s.helpers_over() }
+    } else {
+        s.helpers_over()
+        s.wake.muted = true
+    }
+    s.close_text(t, if completed { .Completed } else { .Interrupted })
+    if completed { s.tell_final(t) }
+    s.tools_over(t, if completed { .Completed } else { .Interrupted })
+    let row = s.provider_turn(t, status, .Some(s.now.clone()))
+    row.model = .Some(s.turns[t].input.model_selection.model.clone())
+    row.turn_token_usage = .Some(spent(usage, completed, s.about.cache_apart, s.turns[t].input.model_selection.model))
+    s.tell_turn(t, move row)
+    let driver = s.driver.clone()
+    let provider_thread_id = s.turns[t].provider_thread_id.clone()
+    let provider_turn_id = s.turns[t].id.clone()
+    let run_ordinal = s.turns[t].input.run_ordinal
+    match failure {
+        .Some(why) => {
+            let ordinal = s.place(t, "terminal-failure:$provider_turn_id").ordinal
+            s.tell(.TurnTerminalFailed {
+                driver, provider_thread_id, provider_turn_id, run_ordinal, failure_item_ordinal: ordinal, failure_item_id: .None, failure: why.clone(),
+                rate_limited: .None, model_cooldown: .None, retry: .None, retry_started_at: .None, thread_disposition: .Reusable, prompt_dropped: .None,
+                child_turns_continue: .None, retained_runtime_request_ids: .None,
+            })
+        },
+        .None => s.tell(.TurnTerminalCompleted {
+            driver, provider_thread_id, provider_turn_id, run_ordinal, status: if completed { .Completed } else { .Interrupted },
+            failure: .None, reason: .None, thread_disposition: .Reusable, permission_denied: .None, prompt_dropped: .None, retained_runtime_request_ids: .None,
+        }),
+    }
+    s.over.push("turn:${s.turns[t].native}")
+    let closes = s.turns[t].closes
+    let _ = s.turns.try_remove(t)
+    if closes { s.let_go() }
+}

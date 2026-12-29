@@ -1,0 +1,220 @@
+/// Soft edges (`Style.soft`): all that a box holds loses its own opacity towards an edge past which it goes on, as under a CSS
+/// `mask-image`. Nothing is laid over it, so what the box stands on, of whatever colour, stays as it is. Each piece that reaches
+/// into an edge names a clip that says so (`ClipRect.softs`), and the shaders do the rest, with no pass and no texture.
+namespace ui
+
+/// How the edges of a box that scrolls or cuts its children are: nowhere deeper than `deep` points, 0 for none, and than
+/// `share` of the box's length that way. The other four are how much is out of sight past each side: with none it is not
+/// soft, and it comes to its depth over the first `SOFT_OVER` points. A `scroll` and a `list` know their own `top` and `bottom`, and
+/// a box that only cuts knows whether it does at its foot.
+@derive(Eq, Hash, Copy)
+pub struct Soft {
+    pub deep: f32 = 0.0
+    pub share: f32 = 1.0
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
+    /// How far a `scroll` has gone when its top is sharp once more, for what must be read there: it is soft again the further
+    /// it is from that, either way.
+    pub sharp: Option<f32> = .None
+    /// It goes in dots, fewer and fewer towards the edge (an ordered dither), and not evenly.
+    pub dots: bool = false
+}
+
+/// arene's: its edges come over the first 6rem of scrolling.
+pub const SOFT_OVER: f32 = 96.0
+
+/// How deep an edge of a box `long` that way is with `past` points out of sight.
+@budget(max_heap_allocs: 0)
+pub fn Soft.depth(s: ui.Soft, long: f32, past: f32) -> f32 {
+    if !(s.deep > 0.0 && long > 0.0 && past > 0.5) { return 0.0 }
+    let u = ui.clamp01(past / SOFT_OVER)
+    std.f32.min(s.deep, long * s.share) * u * u * (3.0 - 2.0 * u)
+}
+
+namespace ui.engine
+
+/// The rows inside a box with soft edges, `lo` its own, and how deep each edge is: left, top, right, bottom. Less than 0: so deep, in dots.
+@derive(Copy)
+pub struct SoftAt { lo: u32, hi: u32, at: ui.Rect, deep: [f32; 4] }
+
+/// The deepest they may stand in each other: a clip has room for so many (`ClipRect.softs`). One below that is sharp.
+const SOFT_DEPTH: u64 = 4
+
+@derive(Copy)
+struct OpenSoft { at: SoftAt = SoftAt { lo: 0u32, hi: 0u32, at: ui.Rect.zero(), deep: [0.0; 4] }, first: Marks = Marks {} }
+
+/// Whether something in box `i` goes on past its foot.
+@budget(max_heap_allocs: 0)
+priv fn cuts_below(decl: Decl, laid: Laid, i: u64) -> bool {
+    let foot = laid.target[i].bottom() + 0.5
+    for j in i + 1..decl.end[i].to_u64() { if decl.parent[j].to_u64() == i && laid.target[j].bottom() > foot { return true } }
+    false
+}
+
+/// Notes row `i` when one of its edges is soft in this frame.
+@budget(max_heap_allocs: 0)
+fn note_soft(decl: Decl, laid: Laid, eph: Ephemera, t_ns: u64, i: u64, mut shown: Shown) {
+    let s = shown.style[i].soft
+    if !(s.deep > 0.0) { return }
+    let (above, below) = scrolled_past(decl, laid, eph, t_ns, i)
+    if above >= 0.0 { s = ui.Soft { top: if s.sharp is .Some(at) { std.f32.min(above, std.f32.abs(above - at)) } else { above }, bottom: below, ..s } }
+    else {
+        if !decl.clips_children(i) { return }
+        // It does not scroll, so there is nothing to ease over: what it cuts at its foot fades to the full depth.
+        if cuts_below(decl, laid, i) { s = ui.Soft { bottom: ui.SOFT_OVER, ..s } }
+    }
+    let (at, _) = inner_clip_box(shown.style[i], shown.presented[i])
+    let deep = [s.depth(at.w, s.left), s.depth(at.h, s.top), s.depth(at.w, s.right), s.depth(at.h, s.bottom)]
+    if !(deep[0] + deep[1] + deep[2] + deep[3] > 0.0) { return }
+    if s.dots { deep = [0.0 - deep[0], 0.0 - deep[1], 0.0 - deep[2], 0.0 - deep[3]] }
+    shown.softs.push(SoftAt { lo: i.to_u32(), hi: decl.end[i], at, deep })
+}
+
+/// Whether what spans this box reaches into an edge.
+@budget(max_heap_allocs: 0)
+priv fn SoftAt.takes(s: SoftAt, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    let (l, t, r, b) = (s.deep[0].abs(), s.deep[1].abs(), s.deep[2].abs(), s.deep[3].abs())
+    (l > 0.0 && x0 < s.at.x + l) || (t > 0.0 && y0 < s.at.y + t) || (r > 0.0 && x1 > s.at.right() - r) || (b > 0.0 && y1 > s.at.bottom() - b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn SoftAt.takes_rect(s: SoftAt, v: simd<f32, 4>, pad: f32) -> bool {
+    let r = std.simd.f32x4.to_array(v)
+    s.takes(r[0] - pad, r[1] - pad, r[0] + r[2] + pad, r[1] + r[3] + pad)
+}
+
+/// How far past its box a quad paints: its shadow.
+@budget(max_heap_allocs: 0)
+priv fn shadow_reach(q: QuadInst) -> f32 {
+    if q.kind != QUAD_RECT && q.kind != QUAD_LAYER { return 2.0 }
+    let h = std.simd.f16x4.to_array(q.shadow)
+    h[0].to_f32().abs() * 2.5 + h[1].to_f32().abs() + h[2].to_f32().abs() + 2.0
+}
+
+/// The slot of `c` with this box's edges as well; `MAX_CLIPS` when it is to stay as it is.
+@budget(max_heap_allocs: 0)
+priv fn SoftAt.slot(s: SoftAt, c: Cut, mut fb: FrameBuffers) -> u32 {
+    let at = if is_no_clip(c.at) { s.at } else { c.at }
+    if !(at.w > 0.0 && at.h > 0.0) || c.n >= SOFT_DEPTH { return MAX_CLIPS.to_u32() }
+    let softs = c.softs
+    softs[c.n] = SoftEdge { at: s.at, deep: s.deep }
+    fb.slot_of(Cut { at, softs, n: c.n + 1, ..c })
+}
+
+/// Gives what the frame holds from `first` on this box's edges.
+@budget(max_heap_allocs: 0)
+priv fn soften_span(mut fb: FrameBuffers, first: Marks, s: SoftAt) {
+    let end = fb.marks()
+    let none = MAX_CLIPS.to_u32()
+    for i in first.quads..end.quads {
+        let q = fb.quads[i]
+        if !s.takes_rect(q.rect, shadow_reach(q)) { continue }
+        let slot = s.slot(quad_cut(q.flags, q.clip, fb.clips, 0), mut fb)
+        if slot != none { fb.quads[i] = q.with_clip_ix(slot) }
+    }
+    for k in 0..fb.live_targets.len() {
+        let q = fb.live_targets[k].quad.to_u64()
+        if q < first.quads || q >= end.quads { continue }
+        fb.live_targets[k].flags = fb.quads[q].flags
+        fb.live_targets[k].expected = fb.quads[q]
+    }
+    for i in first.tris..end.tris {
+        let t = fb.tris[i]
+        let (a, b, c) = (std.simd.f32x2.to_array(t.a), std.simd.f32x2.to_array(t.b), std.simd.f32x2.to_array(t.c))
+        if !s.takes(std.f32.min(a[0], std.f32.min(b[0], c[0])) - 2.0, std.f32.min(a[1], std.f32.min(b[1], c[1])) - 2.0, std.f32.max(a[0], std.f32.max(b[0], c[0])) + 2.0, std.f32.max(a[1], std.f32.max(b[1], c[1])) + 2.0) { continue }
+        let m = std.simd.u32x4.to_array(t.meta)
+        let slot = s.slot(cut_at(fb.clips, 0, m[0]), mut fb)
+        if slot != none { fb.tris[i] = TriInst { meta: std.simd.u32x4.from_array([slot, m[1], m[2], m[3]]), ..t } }
+    }
+    for i in first.images..end.images {
+        let im = fb.images[i]
+        if !s.takes_rect(im.rect, 1.0) { continue }
+        let slot = s.slot(quad_cut(im.flags, im.clip, fb.clips, 0), mut fb)
+        if slot != none { fb.images[i] = im.with_clip_ix(slot) }
+    }
+    for i in first.strokes..end.strokes {
+        let t = fb.strokes[i]
+        let (x0, y0, x1, y1) = ui.canvas.stroke_bounds(t, 0.0, 0.0)
+        if !s.takes(x0, y0, x1, y1) { continue }
+        let m = std.simd.u32x4.to_array(t.meta)
+        let slot = s.slot(cut_at(fb.clips, 0, m[0]), mut fb)
+        if slot != none { fb.strokes[i] = StrokeInst { meta: std.simd.u32x4.from_array([slot, m[1], m[2], m[3]]), ..t } }
+    }
+    for i in first.icons..end.icons {
+        let t = fb.icons[i]
+        if !s.takes_rect(t.rect, 2.0) { continue }
+        let slot = s.slot(lane_cut((t.kind & ICON_CLIP_INDEX) != 0u8, t.clip, fb.clips, 0), mut fb)
+        if slot != none { fb.icons[i] = t.cut_by(slot) }
+    }
+    for i in first.runs..end.runs {
+        let t = fb.runs[i]
+        let sh = std.simd.f32x2.to_array(t.shift)
+        let r = std.simd.f32x4.to_array(t.rect)
+        // Letters reach out of their line, by less than their size.
+        let pad = t.size_milli.to_f32() / 16.0
+        let bent = !std.simd.boolx4.all(t.bend == std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]))
+        if !bent && !s.takes(r[0] + sh[0] - pad, r[1] + sh[1] - pad, r[0] + sh[0] + r[2] + pad, r[1] + sh[1] + r[3] + pad) { continue }
+        let slot = s.slot(lane_cut((t.align & RUN_CLIP_INDEX) != 0u8, t.clip, fb.clips, 0), mut fb)
+        if slot != none { fb.runs[i] = t.cut_by(slot) }
+    }
+}
+
+/// Opens the boxes whose rows are to come. Their own surface is drawn by now, and stays whole.
+@budget(max_heap_allocs: 0)
+fn start_softs(shown: Shown, row: u64, mut bands: DrawBands, fb: FrameBuffers) {
+    while bands.soft_cur < shown.softs.len() && shown.softs[bands.soft_cur].lo.to_u64() < row {
+        if bands.soft_n < SOFT_DEPTH {
+            bands.softs[bands.soft_n] = OpenSoft { at: shown.softs[bands.soft_cur], first: fb.marks() }
+            bands.soft_n += 1
+        }
+        bands.soft_cur += 1
+    }
+}
+
+/// The next row after `row` where such a box's rows start or end, or `end`.
+@budget(max_heap_allocs: 0)
+fn next_soft(shown: Shown, bands: DrawBands, row: u64, end: u64) -> u64 {
+    let stop = end
+    if bands.soft_cur < shown.softs.len() { stop = std.num.min<u64>(stop, shown.softs[bands.soft_cur].lo.to_u64() + 1) }
+    if bands.soft_n > 0 { stop = std.num.min<u64>(stop, bands.softs[bands.soft_n - 1].at.hi.to_u64()) }
+    std.num.max<u64>(stop, row + 1)
+}
+
+/// What a box that ends does to all it holds.
+@derive(Copy, Eq)
+priv enum Ending { None, Soft, Fade, Warp }
+
+/// Ends every box whose rows end by `row`, the innermost first: a box's thumb lies in what holds it, and not under its own soft edges.
+@budget(max_heap_allocs: 0)
+fn end_boxes(decl: Decl, shown: Shown, theme: ui.tokens.Theme, row: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    let below = std.u64.MAX
+    loop {
+        let (what, lo): (Ending, u64) = (.None, 0)
+        if bands.soft_n > 0 {
+            let s = bands.softs[bands.soft_n - 1].at
+            if s.hi.to_u64() <= row { what = .Soft; lo = s.lo.to_u64() + 1 }
+        }
+        if bands.fade_n > 0 {
+            let f = bands.fades[bands.fade_n - 1].at
+            if f.hi.to_u64() <= row && (what == .None || f.lo.to_u64() >= lo) { what = .Fade; lo = f.lo.to_u64() }
+        }
+        if bands.open_n > 0 {
+            let w = shown.warps[bands.open[bands.open_n - 1].ix]
+            if w.hi.to_u64() <= row && (what == .None || w.lo.to_u64() > lo || what == .Soft && w.lo.to_u64() == lo) { what = .Warp; lo = w.lo.to_u64() }
+        }
+        end_bars(shown, row, if what == .None { 0 } else { lo }, below, mut bands, mut fb)
+        below = lo
+        match what {
+            .None => break
+            .Soft => {
+                bands.soft_n -= 1
+                soften_span(mut fb, bands.softs[bands.soft_n].first, bands.softs[bands.soft_n].at)
+            }
+            .Fade => end_fade(decl, shown, theme, mut bands, mut fb)
+            .Warp => end_warp(decl, shown, mut bands, mut fb)
+        }
+    }
+    bands.bar_done = std.num.max<u64>(bands.bar_done, row)
+}

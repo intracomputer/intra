@@ -1,0 +1,206 @@
+/// A form an agent asks a person to fill in: its questions, and the answers put in the form's own types.
+/// Ported from T3 Code's elicitationForm.ts.
+namespace acp
+
+/// What a person may pick: what the answer says, and what the agent is told for it.
+pub struct Pick { pub key: str, pub value: str }
+
+pub enum FieldKind {
+    Text { may_be_empty: bool },
+    Number { whole: bool },
+    Flag,
+    One { choices: Vec<Pick> },
+    Many { choices: Vec<Pick>, least: u64, most: Option<u64> },
+}
+
+pub struct Field {
+    pub id: str,
+    pub kind: FieldKind,
+    pub required: bool,
+    /// The text field that takes what the person wrote instead of a choice.
+    pub other: Option<str> = .None,
+}
+
+pub struct Form { pub questions: Vec<contracts.UserInputQuestion>, pub fields: Vec<Field> }
+
+struct Parsed { kind: FieldKind, options: Vec<contracts.UserInputQuestionOption> = [] }
+
+/// None: something in it can't be asked, and the form is declined.
+pub fn form_of(schema: std.json.Value, message: str) -> Option<Form> {
+    let required = texts_in(schema, "required")
+    let entries = entries_in(schema, "properties")
+    let parsed: Vec<Parsed> = []
+    let fields: Vec<Field> = []
+    for entry in entries {
+        // An answer comes back under the id without space around it.
+        if entry.key.is_empty() || entry.key.trim() != entry.key { return .None }
+        let .Some(one) = parsed_field(entry.value) else { return .None }
+        fields.push(Field { id: entry.key.clone(), kind: one.kind.clone(), required: required.contains(entry.key) })
+        parsed.push(one)
+    }
+    let folded: Vec<str> = []
+    for i in 0..fields.len() {
+        if fields[i].required || !(fields[i].kind is .One { .. }) { continue }
+        for name in ["${fields[i].id}__other", "${fields[i].id}_other"] {
+            if fields[i].other is .Some(_) || !fields.any({ one => one.id == name && !one.required && one.kind is .Text { .. } }) { continue }
+            fields[i].other = .Some(name.clone())
+            folded.push(name.clone())
+        }
+    }
+    let questions: Vec<contracts.UserInputQuestion> = []
+    for i in 0..fields.len() {
+        if folded.contains(fields[i].id) { continue }
+        questions.push(question_of(fields[i], parsed[i].options, entries[i].value, message, questions.len() + 1))
+    }
+    if questions.is_empty() { return .None }
+    let kept = [one.clone() for one in fields if !folded.contains(one.id)]
+    .Some(Form { questions, fields: kept })
+}
+
+fn question_of(field: Field, options: Vec<contracts.UserInputQuestionOption>, property: std.json.Value, message: str, number: u64) -> contracts.UserInputQuestion {
+    let writes = field.other is .Some(_) || match field.kind { .Text { .. } | .Number { .. } => true, _ => false }
+    let least: u64 = match field.kind { .Many { least, .. } => least, _ => 0 }
+    let many = field.kind is .Many { .. }
+    contracts.UserInputQuestion {
+        id: field.id.clone(), header: said_in(property, "title") ?? "Question $number", question: said_in(property, "description") ?? message.clone(), options: options.clone(),
+        multi_select: if many { .Some(true) } else { .None }, min_selections: if least > 1 { .Some(least) } else { .None },
+        allow_custom_answer: if writes { .None } else { .Some(false) }, initial_answer: .None,
+        required: if !many && !field.required { .Some(false) } else if least > 0 && field.required { .Some(true) } else { .None }, secret: .None,
+    }
+}
+
+fn parsed_field(property: std.json.Value) -> Option<Parsed> {
+    match text_in(property, "type") ?? "" {
+        "string" => {
+            let titled = !in_it(property, "oneOf").is_null()
+            if !titled && in_it(property, "enum").is_null() { return .Some(Parsed { kind: .Text { may_be_empty: (whole_in(property, "minLength") ?? 0) <= 0 } }) }
+            let options = if titled { titled_options(items_in(property, "oneOf")) } else { plain_options(items_in(property, "enum")) }
+            if options.is_empty() { .None } else { .Some(Parsed { kind: .One { choices: choices_of(options) }, options }) }
+        },
+        "array" => {
+            let items = in_it(property, "items")
+            let options = if text_in(items, "type") == .Some("string") { plain_options(items_in(items, "enum")) } else if in_it(items, "type").is_null() { titled_options(items_in(items, "anyOf")) } else { [] }
+            let least = count_in(property, "minItems") ?? 0
+            let most = count_in(property, "maxItems")
+            if options.is_empty() || least > options.len() || (most ?? least) < least || most == .Some(0) { return .None }
+            .Some(Parsed { kind: .Many { choices: choices_of(options), least, most }, options })
+        },
+        "boolean" => .Some(Parsed { kind: .Flag, options: [option_of_text("true", "Yes", "true"), option_of_text("false", "No", "false")] }),
+        "number" => .Some(Parsed { kind: .Number { whole: false } }),
+        "integer" => .Some(Parsed { kind: .Number { whole: true } }),
+        _ => .None,
+    }
+}
+
+fn option_of_text(label: str, description: str, value: str) -> contracts.UserInputQuestionOption {
+    contracts.UserInputQuestionOption { label: label.clone(), description: description.clone(), value: .Some(value.clone()), preview: .None }
+}
+
+fn choices_of(options: Vec<contracts.UserInputQuestionOption>) -> Vec<Pick> { [same_pick(one.value ?? one.label) for one in options] }
+
+fn same_pick(value: str) -> Pick { Pick { key: value.clone(), value: value.clone() } }
+
+/// Empty when any of them can't be a choice.
+fn plain_options(values: Vec<std.json.Value>) -> Vec<contracts.UserInputQuestionOption> {
+    let options: Vec<contracts.UserInputQuestionOption> = []
+    for value in values {
+        let .Some(text) = value.as_str() else { return [] }
+        let label = if text.trim().is_empty() { std.json.encode(text) } else { text.trim() }
+        options.push(option_of_text(label, label, text))
+    }
+    told_apart(options)
+}
+
+fn titled_options(entries: Vec<std.json.Value>) -> Vec<contracts.UserInputQuestionOption> {
+    let options: Vec<contracts.UserInputQuestionOption> = []
+    for entry in entries {
+        let .Some(value) = text_in(entry, "const") else { return [] }
+        let label = said_in(entry, "title") ?? said_in(entry, "const") ?? std.json.encode(value)
+        options.push(option_of_text(label, said_in(entry, "description") ?? label, value))
+    }
+    told_apart(options)
+}
+
+/// Two choices that read the same show what the agent calls them; when those still do, all of them.
+fn told_apart(options: Vec<contracts.UserInputQuestionOption>) -> Vec<contracts.UserInputQuestionOption> {
+    let some = [if options.count({ other => other.label == one.label }) > 1 { quoted(one) } else { one.clone() } for one in options]
+    for one in some { if some.count({ other => other.label == one.label }) > 1 { return [quoted(each) for each in options] } }
+    some
+}
+
+fn quoted(option: contracts.UserInputQuestionOption) -> contracts.UserInputQuestionOption {
+    let label = std.json.encode(option.value ?? "")
+    option_of_text(label, if option.description == option.label { label } else { option.description }, option.value ?? "")
+}
+
+/// What the agent is answered. An answer that does not fit its field is left out, and the form is called
+/// off when that leaves out one it needs.
+pub fn Form.answer(form: Form, answers: Map<str, contracts.Any>) -> str {
+    let content = Obj {}
+    for field in form.fields {
+        let given = match answers.lookup(field.id) { .Some(any) => std.json.Value.parse(any.text) catch { _ => std.json.Value.Null }, .None => std.json.Value.Null }
+        if !field.write(given, mut content) && field.required { return "{\"action\":\"cancel\"}" }
+    }
+    "{\"action\":\"accept\",\"content\":${content.done()}}"
+}
+
+/// False: there is no answer that fits.
+fn Field.write(field: Field, given: std.json.Value, mut content: Obj) -> bool {
+    match field.kind {
+        .Text { may_be_empty } => {
+            let .Some(text) = given.as_str() else { return false }
+            if text.is_empty() && !may_be_empty { return false }
+            content.put(field.id, text)
+            true
+        },
+        .Number { whole } => {
+            let number = match given.as_f64() { .Some(n) => Option<f64>.Some(n), .None => number_of(given.as_str() ?? "") }
+            let .Some(n) = number else { return false }
+            let round = n.to_i64()
+            if whole && round.to_f64() != n { return false }
+            content.raw(field.id, if round.to_f64() == n { "$round" } else { std.json.encode(n) })
+            true
+        },
+        .Flag => {
+            let flag = match given.as_bool() { .Some(on) => Option<bool>.Some(on), .None => match given.as_str() ?? "" { "true" => Option<bool>.Some(true), "false" => Option<bool>.Some(false), _ => Option<bool>.None } }
+            let .Some(on) = flag else { return false }
+            content.raw(field.id, if on { "true" } else { "false" })
+            true
+        },
+        .One { choices } => {
+            let .Some(text) = given.as_str() else { return false }
+            if value_of(choices, text) is .Some(value) { content.put(field.id, value); return true }
+            let .Some(other) = field.other else { return false }
+            if text.is_empty() { return false }
+            content.put(other, text)
+            true
+        },
+        .Many { choices, least, most } => {
+            let picked: Vec<str> = []
+            let written: Vec<str> = []
+            let said: Vec<str> = if given.is_array() { texts_of(given) } else { [given.as_str() ?? ""] }
+            for one in said {
+                if value_of(choices, one) is .Some(value) { if !picked.contains(value) { picked.push(value.clone()) } } else if !one.is_empty() { written.push(one.clone()) }
+            }
+            if field.other is .Some(other) && !written.is_empty() { content.put(other, std.text.join(written, "\n")) }
+            // None picked is an answer; only ones nobody offered are not.
+            if !given.is_array() || (picked.is_empty() && given.len() > 0) { return false }
+            if picked.len() < least || picked.len() > (most ?? picked.len()) { return false }
+            content.raw(field.id, json_texts(picked))
+            true
+        },
+    }
+}
+
+fn texts_of(list: std.json.Value) -> Vec<str> {
+    let texts: Vec<str> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(one) && one.as_str() is .Some(text) { texts.push(text.clone()) } }
+    texts
+}
+
+fn value_of(choices: Vec<Pick>, key: str) -> Option<str> {
+    for one in choices { if one.key == key { return .Some(one.value.clone()) } }
+    .None
+}
+
+fn number_of(text: str) -> Option<f64> { try { .Some(std.num.parse_f64(text.trim())?) } catch { _ => .None } }

@@ -1,0 +1,304 @@
+/// A message on its way to a chat, kept in <root>/runs/<id>.json before it is sent: a provider that dies or a hub that
+/// is killed resumes it, a bounded number of times, and what was finished is never sent again.
+namespace state
+
+const TRIES: u64 = 6
+/// What the person's Stop leaves on the runs it cancels; such a send answers as a stopped turn, not a failure.
+const STOPPED: str = "stopped by the person"
+
+/// One call to a program. `input` is JSON text.
+pub struct Step { pub id: str, pub tool: str, pub input: str = "", pub caller: contracts.Caller }
+
+/// A finished step. `output` is JSON text; empty once the run is over.
+pub struct StepDone { pub id: str, pub output: str = "", pub finished_at: str }
+
+pub struct Tried { pub id: str, pub times: u64 }
+
+pub struct Run {
+    pub id: str,
+    pub thread: str = "",
+    pub provider: str = "providers",
+    pub steps: Vec<Step> = [],
+    pub done: Vec<StepDone> = [],
+    pub tried: Vec<Tried> = [],
+    pub most: u64 = TRIES,
+    /// "running", "waiting" (cut off; it resumes), "completed", "failed" or "cancelled".
+    pub status: str = "running",
+    pub error: str = "",
+    pub worktree: str = "",
+    pub branch: str = "",
+    pub created_at: str = "",
+    pub updated_at: str = "",
+}
+
+/// What to do next for a run.
+pub enum Turn {
+    Try { step: Step, time: u64 },
+    /// `output`: of its last step, when this call finished it.
+    Over { run: Run },
+}
+
+pub shareable service Runs {
+    /// Kept before anything is sent. This hub executes it from now on, so a resume leaves it alone.
+    fn create(run: Run) fails { Trouble };
+    /// The next step not done, its attempt counted on disk, or how the run ended.
+    fn next(id: str) -> Turn fails { Trouble };
+    /// The step's answer is kept, and the run is over with its last one.
+    fn finished(id: str, step: str, output: str) -> Run fails { Trouble };
+    /// The step was cut off. `last`: no more tries.
+    fn cut_off(id: str, why: str, last: bool) -> Run fails { Trouble };
+    fn read(id: str) -> Run fails { Trouble };
+    /// The runs an earlier hub left, oldest first; this hub then has them. One that doesn't read is left as it is.
+    fn take_pending() -> Vec<str>;
+    fn cancel(id: str, why: str) fails { Trouble };
+    /// Cancels every run of the thread it can, then fails with the first it could not: that one would still be sent.
+    fn cancel_thread(thread: str, why: str) fails { Trouble };
+    /// How often the person stopped the thread: a send that finds it moved was stopped meanwhile.
+    fn stops(thread: str) -> u64;
+    fn stopped(thread: str);
+    fn over(id: str);
+    /// Waits, less when the hub ends; false then.
+    fn wait(ns: u64) -> bool;
+    fn end();
+}
+
+priv struct Hold { ours: Set<str>, stops: Vec<Tried> = [] }
+
+layer Runs.Kept: Runs needs { contracts.Here, contracts.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let hold: std.sync.Shared<std.sync.Mutex<Hold>> = std.sync.Shared.new_mutex(empty_hold())
+    let ending: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new(std.sync.WaitFlag.new())
+    fn create(run: Run) fails { Trouble } { hold.with_mutex { mut it => create_run(mut it, run)? } }
+    fn next(id: str) -> Turn fails { Trouble } { hold.with_mutex { mut _it => next_turn(id)? } }
+    fn finished(id: str, step: str, output: str) -> Run fails { Trouble } { hold.with_mutex { mut _it => finish_step(id, step, output)? } }
+    fn cut_off(id: str, why: str, last: bool) -> Run fails { Trouble } { hold.with_mutex { mut _it => cut_run(id, why, last)? } }
+    fn read(id: str) -> Run fails { Trouble } { load_run(id)? }
+    fn take_pending() -> Vec<str> { hold.with_mutex { mut it => pending_runs(mut it) } }
+    fn cancel(id: str, why: str) fails { Trouble } { hold.with_mutex { mut _it => { let _ = cancel_run(load_run(id)?, why)? } } }
+    fn cancel_thread(thread: str, why: str) fails { Trouble } { hold.with_mutex { mut _it => cancel_runs(thread, why)? } }
+    fn stops(thread: str) -> u64 { hold.with_mutex { mut it => times_of(it.stops, thread) } }
+    fn stopped(thread: str) { hold.with_mutex { mut it => add_time_of(mut it.stops, thread) } }
+    fn over(id: str) { hold.with_mutex { mut it => { let _ = it.ours.remove(id) } } }
+    fn wait(ns: u64) -> bool { !ending.with { flag => flag.wait_timeout(ns) } }
+    fn end() { ending.with { flag => flag.notify_all() } }
+}
+
+priv fn empty_hold() -> Hold { Hold { ours: Set.new() } }
+
+fn times_of(all: Vec<Tried>, id: str) -> u64 {
+    for it in all { if it.id == id { return it.times } }
+    0
+}
+
+fn add_time_of(mut all: Vec<Tried>, id: str) {
+    for it in mut all {
+        if it.id == id {
+            it.times += 1
+            return
+        }
+    }
+    all.push(Tried { id: id.clone(), times: 1 })
+}
+
+fn is_over(run: Run) -> bool { run.status == "completed" || run.status == "failed" || run.status == "cancelled" }
+
+priv fn run_path(id: str) -> str needs { contracts.Here } fails { Trouble } {
+    let fits = !id.is_empty() && id.len() <= 128 && id.byte(0) != '.' && id.byte(0) != '-' && id.byte(0) != '_' && !id.contains("..")
+    if fits { for i in 0..id.len() { let c = id.byte(i); if !letter(c) && !digit(c) && c != '.' && c != '_' && c != '-' { fail trouble("run id ${contracts.quoted(id)} is not usable") } } }
+    else { fail trouble("run id ${contracts.quoted(id)} is not usable") }
+    std.path.join(std.path.join(contracts.Here.setup().root, "runs"), "$id.json")
+}
+
+/// Local time as Go writes it: to the nanosecond, without the zeros at its end.
+fn local_time() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + offset * 1_000_000_000 })
+    if offset == 0 { return text }
+    let east = if offset < 0 { -offset } else { offset }
+    let hours = east / 3600
+    let minutes = east % 3600 / 60
+    "${text[0..text.len() - 1]}${if offset < 0 { "-" } else { "+" }}${if hours < 10 { "0" } else { "" }}$hours:${if minutes < 10 { "0" } else { "" }}$minutes"
+}
+
+fn run_text(it: Run) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${contracts.quoted(it.id)},\"threadId\":${contracts.quoted(it.thread)},\"provider\":${contracts.quoted(it.provider)},\"steps\":[")
+    for i in 0..it.steps.len() {
+        if i > 0 { out.push_byte(',') }
+        let step = it.steps[i]
+        out.push_str("{\"id\":${contracts.quoted(step.id)},\"tool\":${contracts.quoted(step.tool)}")
+        if step.input != "" { out.push_str(",\"input\":"); out.push_str(step.input) }
+        out.push_str(",\"caller\":${written(step.caller)}}")
+    }
+    out.push_str("],\"done\":{")
+    for i in 0..it.done.len() {
+        if i > 0 { out.push_byte(',') }
+        contracts.put_text(mut out, it.done[i].id)
+        out.push_str(":{")
+        if it.done[i].output != "" { out.push_str("\"output\":"); out.push_str(it.done[i].output); out.push_byte(',') }
+        out.push_str("\"finishedAt\":${contracts.quoted(it.done[i].finished_at)}}")
+    }
+    out.push_str("},\"attempts\":{")
+    for i in 0..it.tried.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("${contracts.quoted(it.tried[i].id)}:${it.tried[i].times}")
+    }
+    out.push_str("},\"maxAttempts\":${it.most},\"status\":${contracts.quoted(it.status)}")
+    if it.error != "" { out.push_str(",\"lastError\":${contracts.quoted(it.error)}") }
+    if it.worktree != "" { out.push_str(",\"worktree\":${contracts.quoted(it.worktree)}") }
+    if it.branch != "" { out.push_str(",\"branch\":${contracts.quoted(it.branch)}") }
+    out.push_str(",\"createdAt\":${contracts.quoted(it.created_at)},\"updatedAt\":${contracts.quoted(it.updated_at)}}")
+    out.to_str() ?? ""
+}
+
+priv fn save_run(run: Run) needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let path = run_path(run.id)?
+    make_folder(std.path.parent(path) ?? "")?
+    let next = run.clone()
+    next.updated_at = local_time()
+    if is_over(next) {
+        // Nothing resumes it, so what was said does not stay on disk after its chat is deleted.
+        for step in mut next.steps { step.input = "" }
+        for one in mut next.done { one.output = "" }
+    }
+    let t = Tally {}
+    write_file(mut t, path, run_text(next))?
+}
+
+priv fn load_run(id: str) -> Run needs { contracts.Here, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let path = run_path(id)?
+    let t = Tally {}
+    let .Some(text) = read_words(mut t, path)? else { fail trouble("run $id: no such file or directory") }
+    run_in(text) ?? fail trouble("run $id: not readable")
+}
+
+priv fn text_at(all: Vec<contracts.Member>, name: str) -> str {
+    let raw = contracts.member(all, name) ?? ""
+    if !raw.starts_with("\"") { return "" }
+    std.json.decode<str>(raw) ?? ""
+}
+
+priv fn number_at(all: Vec<contracts.Member>, name: str) -> u64 { std.num.parse_u64(contracts.member(all, name) ?? "0") ?? 0 }
+
+/// The members of the object `name` holds.
+priv fn under(all: Vec<contracts.Member>, name: str) -> Vec<contracts.Member> { contracts.members(contracts.member(all, name) ?? "") ?? [] }
+
+fn run_in(text: str) -> Option<Run> {
+    let .Some(clean) = contracts.compact(text) else { return .None }
+    let .Some(all) = contracts.members(clean) else { return .None }
+    let run = Run {
+        id: text_at(all, "id"), thread: text_at(all, "threadId"), provider: text_at(all, "provider"), most: number_at(all, "maxAttempts"),
+        status: text_at(all, "status"), error: text_at(all, "lastError"), worktree: text_at(all, "worktree"), branch: text_at(all, "branch"),
+        created_at: text_at(all, "createdAt"), updated_at: text_at(all, "updatedAt"),
+    }
+    if run.id == "" || run.status == "" { return .None }
+    if run.most == 0 { run.most = TRIES }
+    for one in contracts.items(contracts.member(all, "steps") ?? "[]") {
+        let step = contracts.members(one) ?? []
+        let caller = under(step, "caller")
+        run.steps.push(Step { id: text_at(step, "id"), tool: text_at(step, "tool"), input: (contracts.member(step, "input") ?? "").clone(), caller: contracts.Caller { kind: text_at(caller, "kind"), id: text_at(caller, "id"), thread: text_at(caller, "thread") } })
+    }
+    for one in under(all, "done") {
+        let what = contracts.members(one.value) ?? []
+        run.done.push(StepDone { id: one.name.clone(), output: (contracts.member(what, "output") ?? "").clone(), finished_at: text_at(what, "finishedAt") })
+    }
+    for one in under(all, "attempts") { run.tried.push(Tried { id: one.name.clone(), times: std.num.parse_u64(one.value) ?? 0 }) }
+    .Some(run)
+}
+
+priv fn create_run(mut hold: Hold, run: Run) needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if std.sys.Fs.exists(run_path(run.id)?) ?? false { fail trouble("create run ${run.id}: already exists") }
+    save_run(Run { created_at: local_time(), id: run.id.clone(), thread: run.thread.clone(), provider: run.provider.clone(), steps: run.steps.clone(), most: run.most })?
+    let _ = hold.ours.insert(run.id.clone())
+}
+
+priv fn step_done(run: Run, id: str) -> bool {
+    for one in run.done { if one.id == id { return true } }
+    false
+}
+
+priv fn next_turn(id: str) -> Turn needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let run = load_run(id)?
+    if is_over(run) { return .Over { run } }
+    for step in run.steps.clone() {
+        if step_done(run, step.id) { continue }
+        if times_of(run.tried, step.id) >= run.most {
+            run.status = "failed"
+            save_run(run)?
+            return .Over { run }
+        }
+        // Counted before it is sent: a crash from here on comes back to this step with this try spent.
+        add_time_of(mut run.tried, step.id)
+        run.status = "running"
+        run.error = ""
+        save_run(run)?
+        return .Try { step: step.clone(), time: times_of(run.tried, step.id) }
+    }
+    run.status = "completed"
+    run.error = ""
+    save_run(run)?
+    .Over { run }
+}
+
+priv fn finish_step(id: str, step: str, output: str) -> Run needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let run = load_run(id)?
+    if is_over(run) { return run }
+    run.done.push(StepDone { id: step.clone(), output: contracts.compact(output) ?? "null", finished_at: local_time() })
+    if run.done.len() == run.steps.len() { run.status = "completed" }
+    save_run(run)?
+    run
+}
+
+priv fn cut_run(id: str, why: str, last: bool) -> Run needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let run = load_run(id)?
+    if is_over(run) { return run }
+    run.error = why.clone()
+    run.status = if last { "failed" } else { "waiting" }
+    save_run(run)?
+    run
+}
+
+priv fn cancel_run(run: Run, why: str) -> bool needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if is_over(run) { return false }
+    let next = run.clone()
+    next.status = "cancelled"
+    next.error = why.clone()
+    save_run(next)?
+    true
+}
+
+/// Every kept run that reads; the others are named in the log and left as they are.
+priv fn kept_runs() -> Vec<Run> needs { contracts.Here, contracts.Log, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let all: Vec<Run> = []
+    for path in json_files(std.path.join(contracts.Here.setup().root, "runs"))? {
+        let t = Tally {}
+        let text = try { read_words(mut t, path)? ?? "" } catch { Trouble { .. } => "" }
+        match run_in(text) { .Some(run) => all.push(run.clone()), .None => contracts.Log.line("hub: $path is not a readable run; it was left as it is") }
+    }
+    all
+}
+
+priv fn cancel_runs(thread: str, why: str) needs { contracts.Here, contracts.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let failed: Option<str> = .None
+    for run in kept_runs()? {
+        if run.thread != thread { continue }
+        try { let _ = cancel_run(run, why)? } catch { Trouble { what } => if failed.is_none() { failed = .Some(what.clone()) } }
+    }
+    if failed is .Some(what) { fail trouble(what) }
+}
+
+priv fn pending_runs(mut hold: Hold) -> Vec<str> needs { contracts.Here, contracts.Log, std.sys.Fs, std.sys.Clock } {
+    let all = kept_runs() catch {
+        Trouble { what } => {
+            contracts.Log.line("hub: the messages an earlier hub left are not resumed: $what")
+            return []
+        },
+    }
+    all.retain { run => !is_over(run) }
+    all.sort_by { a, b => made_at(a).cmp(made_at(b)) }
+    let ids: Vec<str> = []
+    for run in all { if hold.ours.insert(run.id.clone()) { ids.push(run.id.clone()) } }
+    ids
+}
+
+priv fn made_at(run: Run) -> i64 { try { std.time.parse_rfc3339(run.created_at)?.ns } catch { std.Malformed { .. } => 0 } }

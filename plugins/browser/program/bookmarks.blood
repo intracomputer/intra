@@ -1,0 +1,345 @@
+/// The person's bookmarks for a script: `browser.bookmarks` in scriptapi.blood. A bookmark on a locked site is in no
+/// list, and what an id is, only the list says.
+namespace program
+
+/// One step's most: a person reads what goes.
+const MARKS_AT_ONCE: u64 = 500
+/// How the making of a folder is told, before its name.
+const MADE_FOLDER: str = "Made the bookmarks folder "
+const NAMED_IN_ASK: u64 = 3
+const MARK_WORDS: u64 = 1_000
+
+/// What a deletion takes, as it was when the person was asked.
+struct Doomed { asks: str, going: Vec<Bookmark>, all: str }
+
+fn is_mark_step(verb: str) -> bool {
+    " bookmarks bookmark-add bookmark-move bookmark-remove bookmark-rename folder-add folder-remove folder-rename ".contains(" $verb ")
+}
+
+fn seen_folders(kept: Kept) -> Vec<Folder> needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let hosts = all_locked(kept, "browser.run")?
+    let all = merge_folders(folders_of(shell("bookmarks", nothing())?), pending_folders())
+    all.map { folder =>
+        let items = folder.items.filter { item => !item.url.is_empty() && locked_by(hosts, item.url).is_none() }
+        Folder { id: folder_id(folder), title: folder.title.clone(), items, parent: folder.parent.clone(), index: folder.index }
+    }
+}
+
+/// A folder by its id, else by its title when only one has it.
+fn folder_named(folders: Vec<Folder>, name: str) -> Folder fails { intra.Refusal } {
+    if folders.find_index({ one => one.id == name }) is .Some(i) { return folders[i].clone() }
+    let same = folders.filter { one => one.title == name }
+    if same.is_empty() { fail intra.bad_input("no bookmarks folder ${std.json.encode(name)}: browser.bookmarks.folders() lists them, addFolder(title) makes one") }
+    if same.len() > 1 { fail intra.bad_input("${same.len()} folders are called ${std.json.encode(name)}: give the id") }
+    same[0].clone()
+}
+
+/// The bookmarks bar itself is there before anything is in it.
+fn folder_for(folders: Vec<Folder>, name: str) -> Folder fails { intra.Refusal } {
+    let bar = name.is_empty() || name == "bookmarks"
+    if bar && folders.find_index({ one => one.id == "bookmarks" }).is_none() { return Folder { id: "bookmarks", title: "Bookmarks", items: [] } }
+    folder_named(folders, if bar { "bookmarks" } else { name })?
+}
+
+/// The bookmarks of these ids, each once, in the order given.
+fn marks_named(folders: Vec<Folder>, input: std.json.Value) -> Vec<Bookmark> needs { Place } fails { intra.Refusal } {
+    let known = keyed<Bookmark>()
+    for one in folders { for item in one.items { if !item.id.is_empty() { known.insert(item.id.clone(), item.clone()) } } }
+    let out: Vec<Bookmark> = []
+    let had = keyed<bool>()
+    for given in items_at(input, "ids") {
+        let id = given.as_str() ?? ""
+        if had.contains(id) { continue }
+        had.insert(id.clone(), true)
+        let .Some(item) = known.get_cloned(id) else { fail intra.bad_input("no bookmark ${std.json.encode(id)}: browser.bookmarks.list() lists them") }
+        out.push(item)
+    }
+    if out.is_empty() { fail intra.bad_input("which bookmarks? Give their ids") }
+    at_once(out.len())?
+    out
+}
+
+fn at_once(count: u64) fails { intra.Refusal } { if count > MARKS_AT_ONCE { fail intra.bad_input("$count bookmarks is over the $MARKS_AT_ONCE one step takes") } }
+
+fn mark_doc(item: Bookmark, folder: Folder) -> std.json.Value {
+    object([("id", js(item.id)), ("title", js(or_else(item.title, item.url))), ("url", js(item.url)), ("folder", js(folder.title)), ("folderId", js(folder.id))])
+}
+
+fn title_given(input: std.json.Value, what: str) -> str fails { intra.Refusal } {
+    let title = cap_text(flat_line(text_at(input, "title")), MARK_WORDS)
+    if title.is_empty() { fail intra.bad_input("$what needs a title") }
+    title
+}
+
+fn bookmark_step(kept: Kept, mut steps: Steps, verb: str, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    drain(kept)
+    match verb {
+        "bookmarks" => {
+            let folders = seen_folders(kept)?
+            object([("folders", list_of(folders.map { one => object([("id", js(one.id)), ("title", js(one.title)), ("parentId", js(one.parent)), ("count", jn(one.items.len().to_i64())), ("items", list_of(one.items.map { item => mark_doc(item, one) }))]) }))])
+        },
+        "bookmark-add" => add_marks(kept, mut steps, input, out)?,
+        "bookmark-move" => move_marks(kept, mut steps, input, out)?,
+        "bookmark-rename" => {
+            let item = marks_named(seen_folders(kept)?, input)?[0].clone()
+            let title = title_given(input, "a bookmark")?
+            if !bool_at(shell("bookmark-rename", object([("bookmarkId", js(item.id)), ("title", js(title))]))?, "renamed") { fail refuse(STEP_FAILED, "the browser did not rename it") }
+            note_back(mut steps, "bookmark-rename", object([("bookmarkId", js(item.id)), ("title", js(item.title))]))
+            object([("id", js(item.id)), ("title", js(title)), ("was", js(or_else(item.title, item.url)))])
+        },
+        "folder-remove" => remove_folder(kept, mut steps, input, mut out)?,
+        "folder-add" => {
+            let title = title_given(input, "a folder")?
+            if seen_folders(kept)?.find_index({ one => one.title == title }).is_some() { fail intra.bad_input("there is a folder ${std.json.encode(title)} already") }
+            let made = under(shell("folder-add", object([("title", js(title))]))?, "folder")
+            note_back(mut steps, "folder-remove", object([("folderId", js(text_at(made, "id")))]))
+            object([("id", js(text_at(made, "id"))), ("title", js(text_at(made, "title"))), ("count", jn(0))])
+        },
+        "folder-rename" => {
+            let folder = folder_named(seen_folders(kept)?, text_at(input, "folder"))?
+            let title = title_given(input, "a folder")?
+            if folder.id == "bookmarks" || !bool_at(shell("folder-rename", object([("folderId", js(folder.id)), ("title", js(title))]))?, "renamed") { fail intra.bad_input("this folder's name cannot be changed") }
+            note_back(mut steps, "folder-rename", object([("folderId", js(folder.id)), ("title", js(folder.title))]))
+            object([("id", js(folder.id)), ("title", js(title)), ("was", js(folder.title))])
+        },
+        _ => remove_marks(kept, mut steps, input, mut out)?,
+    }
+}
+
+/// Only a web page: a script in an address would run in the page the person presses it on.
+fn add_marks(kept: Kept, mut steps: Steps, input: std.json.Value, out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let folder = folder_for(seen_folders(kept)?, text_at(input, "folder"))?
+    let given = items_at(input, "bookmarks")
+    if given.is_empty() { fail intra.bad_input("which page? Give a url and a title") }
+    at_once(given.len())?
+    let hosts = all_locked(kept, "browser.run")?
+    for one in given {
+        let url = text_at(one, "url").trim()
+        if site_host(url).is_empty() { fail intra.bad_input("${std.json.encode(url)} is no web address (http or https)") }
+        if locked_by(hosts, url) is .Some(host) { fail refuse(-32003, "$host is locked — no agents (the person marked this site no-agents)") }
+    }
+    let added: Vec<std.json.Value> = []
+    for one in given {
+        on_time(steps, out)?
+        let url = text_at(one, "url").trim()
+        let title = or_else(cap_text(flat_line(text_at(one, "title")), MARK_WORDS), url)
+        let answer = shell("bookmark-add", object([("folderId", js(folder.id)), ("title", js(title)), ("url", js(url))])) catch { why => fail part_done(why, "added", added.len(), given.len()) }
+        let saved = under(answer, "bookmark")
+        // A page the folder already held is answered as the person's own bookmark: an undo leaves it.
+        let mine = folder.items.find_index({ item => item.id == text_at(saved, "id") }).is_none()
+        if mine { note_back(mut steps, "bookmark-remove", object([("bookmarkId", js(text_at(saved, "id")))])) }
+        added.push(mark_doc(Bookmark { id: text_at(saved, "id"), title: text_at(saved, "title"), url: text_at(saved, "url") }, folder))
+    }
+    object([("bookmarks", list_of(added)), ("folder", js(folder.title))])
+}
+
+/// `index` is a place among what the caller sees; the browser counts the locked ones too.
+fn move_marks(kept: Kept, mut steps: Steps, input: std.json.Value, out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let folders = seen_folders(kept)?
+    let moving = marks_named(folders, input)?
+    let folder = folder_for(folders, text_at(input, "folder"))?
+    let ids = moving.map { item => item.id.clone() }
+    let all = folders_of(shell("bookmarks", nothing())?)
+    let place = given_int(input, "index")?
+    let last = 1_000_000
+    let first = last
+    if place is .Some(index) {
+        if index < 0 { fail intra.bad_input("index counts from 0") }
+        let staying = folder.items.filter { item => !ids.contains(item.id) }
+        if index.to_u64() < staying.len() {
+            let before = staying[index.to_u64()].id.clone()
+            for one in all {
+                if folder_id(one) != folder.id { continue }
+                let rest = one.items.filter { item => !ids.contains(item.id) }
+                if rest.find_index({ item => item.id == before }) is .Some(i) { first = i.to_i64() }
+            }
+        }
+    }
+    let moved: u64 = 0
+    for item in moving {
+        let id = item.id
+        on_time(steps, out)?
+        let at = if first == last { last } else { first + moved.to_i64() }
+        let answer = shell("bookmark-move", object([("bookmarkId", js(id)), ("folderId", js(folder.id)), ("index", jn(at))])) catch { why => fail part_done(why, "moved", moved, ids.len()) }
+        if !bool_at(answer, "moved") { fail part_done(refuse(STEP_FAILED, "the browser did not move ${std.json.encode(id)}"), "moved", moved, ids.len()) }
+        if leave_place(mut all, item, folder.id, at) is .Some(back) { steps.backs.push(back.clone()) }
+        moved += 1
+    }
+    object([("moved", jn(moved.to_i64())), ("folder", js(folder.title))])
+}
+
+fn part_done(why: intra.Refusal, did: str, done: u64, all: u64) -> intra.Refusal { refuse(why.code, "${why.message} ($did $done of $all)") }
+
+/// Everything of the ask is judged anew once the person said yes: what they read is what goes, or nothing does.
+fn remove_marks(kept: Kept, mut steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    let asked = doomed(kept, input)?
+    ask_person(kept, mut steps, asked.asks, mut out)?
+    let now = doomed(kept, input)?
+    if now.all != asked.all { fail refuse(STEP_FAILED, "the bookmarks changed while the person was asked, so nothing was deleted: look again") }
+    let all = folders_of(shell("bookmarks", nothing())?)
+    let removed: u64 = 0
+    for item in now.going {
+        let id = item.id
+        if !out.alive() { fail stopped() }
+        let answer = shell("bookmark-remove", object([("bookmarkId", js(id))])) catch { why => fail part_done(why, "deleted", removed, now.going.len()) }
+        if !bool_at(answer, "removed") { continue }
+        removed += 1
+        note_again(mut steps.backs, mark_back(mut all, item))
+    }
+    object([("removed", jn(removed.to_i64()))])
+}
+
+fn doomed(kept: Kept, input: std.json.Value) -> Doomed needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let going = marks_named(seen_folders(kept)?, input)?
+    Doomed { asks: "delete ${these("bookmark", going.map { item => or_else(flat_line(intra.readable(item.title)), item.url) })}", going: going.clone(), all: list_of(going.map { item => bookmark_doc(item) }).encode() }
+}
+
+/// A folder with all that is in it, itself first, as the browser has it, and the question for it.
+struct Emptied { asks: str, all: Vec<Folder>, marks: u64 }
+
+/// What an agent does not see in it is not its to delete, nor to be told of by name or number.
+fn doomed_folder(kept: Kept, input: std.json.Value) -> Emptied needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let named = folder_named(seen_folders(kept)?, text_at(input, "folder"))?
+    if named.id == "bookmarks" { fail intra.bad_input("the bookmarks bar cannot be deleted") }
+    let every = folders_of(shell("bookmarks", nothing())?)
+    let .Some(top) = every.find_index({ one => one.id == named.id }) else { fail refuse(STEP_FAILED, "the browser does not have this folder yet: ask again later") }
+    // Without its place the browser does not say what is inside it either.
+    if every[top].index.is_none() { fail refuse(STEP_FAILED, "this browser does not say what is in a folder, so only the person deletes one") }
+    let all = whole_folder(every, top)
+    let hosts = all_locked(kept, "browser.run")?
+    let names: Vec<str> = []
+    for one in all {
+        for item in one.items {
+            if item.url.is_empty() || locked_by(hosts, item.url).is_some() { fail refuse(-32003, "only the person can delete this folder") }
+            names.push(or_else(flat_line(intra.readable(item.title)), item.url))
+        }
+    }
+    at_once(names.len() + all.len())?
+    let holds: Vec<str> = []
+    if all.len() > 1 { holds.push(how_many(all.len() - 1, "folder")) }
+    if !names.is_empty() { holds.push(how_many(names.len(), "bookmark")) }
+    let title = quoted(or_else(flat_line(intra.readable(all[0].title)), "no name"))
+    let asks = if holds.is_empty() { "delete the empty bookmarks folder $title" } else { "delete the bookmarks folder $title with ${std.text.join(holds, " and ")}${if names.is_empty() { "" } else { ": ${some_of(names)}" }}" }
+    Emptied { asks, all, marks: names.len() }
+}
+
+/// The folder at `top` with every one that is inside it, itself first.
+fn whole_folder(every: Vec<Folder>, top: u64) -> Vec<Folder> {
+    let all: Vec<Folder> = [every[top].clone()]
+    let next: u64 = 0
+    while next < all.len() {
+        for one in every { if one.parent == all[next].id && all.find_index({ had => had.id == one.id }).is_none() { all.push(one.clone()) } }
+        next += 1
+    }
+    all
+}
+
+fn folders_said(all: Vec<Folder>) -> str {
+    list_of(all.map { one => object([("id", js(one.id)), ("title", js(one.title)), ("in", js(one.parent)), ("at", jn(one.index ?? -1)), ("items", list_of(one.items.map { item => bookmark_doc(item) }))]) }).encode()
+}
+
+/// As for bookmarks: what the person said yes to is what goes, or nothing does. The browser takes it all in one call.
+fn remove_folder(kept: Kept, mut steps: Steps, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { intra.Refusal } {
+    let asked = doomed_folder(kept, input)?
+    ask_person(kept, mut steps, asked.asks, mut out)?
+    let now = doomed_folder(kept, input)?
+    if folders_said(now.all) != folders_said(asked.all) { fail refuse(STEP_FAILED, "the folder changed while the person was asked, so nothing was deleted: look again") }
+    if !out.alive() { fail stopped() }
+    if !bool_at(shell("folder-remove", object([("folderId", js(now.all[0].id))]))?, "removed") { fail refuse(STEP_FAILED, "the browser did not delete this folder") }
+    let again: Vec<Back> = []
+    make_again(now.all, 0, mut again)
+    note_again(mut steps.backs, again)
+    object([("title", js(now.all[0].title)), ("folders", jn(now.all.len().to_i64() - 1)), ("removed", jn(now.marks.to_i64()))])
+}
+
+/// An undo starts with the last.
+fn note_again(mut backs: Vec<Back>, again: Vec<Back>) {
+    let left = again.len()
+    while left > 0 {
+        left -= 1
+        backs.push(again[left].clone())
+    }
+}
+
+/// What brings back a bookmark that is deleted, in order: made again first, at the end of its folder, then put where it was.
+fn mark_back(mut all: Vec<Folder>, item: Bookmark) -> Vec<Back> {
+    let .Some(put) = leave_place(mut all, item, "", 0) else { return [] }
+    let home = text_at(put.input, "folderId")
+    let twin = all.any { one => folder_id(one) == home && one.items.any { other => other.url == item.url } }
+    mark_again(item, home, twin, put)
+}
+
+/// What makes a bookmark again in `home` and puts it there by `put`, in order. The browser saves an address once in a
+/// folder: one whose `twin` is there is made in a folder of its own first, which goes again.
+fn mark_again(item: Bookmark, home: str, twin: bool, put: Back) -> Vec<Back> {
+    let out: Vec<Back> = []
+    let own = if twin { "own-${item.id}" } else { home.clone() }
+    if twin { out.push(Back { verb: "folder-add", input: object([("title", js("Undo"))]), made: own.clone() }) }
+    out.push(Back { verb: "bookmark-add", input: object([("folderId", js(own)), ("title", js(item.title)), ("url", js(item.url))]), made: item.id.clone() })
+    out.push(put.clone())
+    if twin { out.push(Back { verb: "folder-remove", input: object([("folderId", js(own))]), made: "" }) }
+    out
+}
+
+/// What makes a folder and all in it again, in order: each goes at the end of what is there by then, the first where it was.
+fn make_again(all: Vec<Folder>, i: u64, mut out: Vec<Back>) {
+    let folder = all[i].clone()
+    let make = object([("title", js(folder.title))])
+    if !folder.parent.is_empty() { make = with(make, "parentId", js(folder.parent)) }
+    if i == 0 { make = with(make, "index", jn(folder.index ?? 0)) }
+    out.push(Back { verb: "folder-add", input: make, made: folder.id.clone() })
+    let inside: Vec<(i64, u64)> = []
+    for k in 1..all.len() { if all[k].parent == folder.id { inside.push((all[k].index ?? 0, k)) } }
+    inside.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let place: i64 = 0
+    let next: u64 = 0
+    while next < inside.len() || place < (folder.items.len() + inside.len()).to_i64() {
+        let marks = place.to_u64() - next
+        if next < inside.len() && (inside[next].0 <= place || marks >= folder.items.len()) {
+            make_again(all, inside[next].1, mut out)
+            next += 1
+        } else {
+            let item = folder.items[marks].clone()
+            let twin = folder.items.slice(0, marks).any { other => other.url == item.url }
+            let put = Back { verb: "bookmark-move", input: object([("bookmarkId", js(item.id)), ("folderId", js(folder.id)), ("index", jn(1_000_000))]), made: "" }
+            for one in mark_again(item, folder.id, twin, put) { if twin || one.verb == "bookmark-add" { out.push(one.clone()) } }
+        }
+        place += 1
+    }
+}
+
+// --- in words ------------------------------------------------------------------------------------------
+
+fn how_many(count: u64, what: str) -> str { if count == 1 { "1 $what" } else { "$count ${what}s" } }
+
+/// One by its name, more by how many they are and the first few names.
+fn these(what: str, names: Vec<str>) -> str { if names.len() == 1 { "the $what ${some_of(names)}" } else { "${how_many(names.len(), what)}: ${some_of(names)}" } }
+
+/// The first few by name, and how many more.
+fn some_of(names: Vec<str>) -> str {
+    let shown = names.map { name => quoted(name) }
+    shown.truncate(NAMED_IN_ASK)
+    let more = names.len() - shown.len()
+    let out = std.text.join(shown, ", ")
+    if more > 0 { "$out and $more more" } else { out }
+}
+
+fn did_marks(verb: str, answer: std.json.Value) -> str {
+    let folder = quoted(text_at(answer, "folder"))
+    match verb {
+        "bookmark-add" => {
+            let added = items_at(answer, "bookmarks")
+            if added.len() == 1 { "Bookmarked ${quoted(text_at(added[0], "title"))} in $folder" } else { "Added ${how_many(added.len(), "bookmark")} to $folder" }
+        },
+        "bookmark-move" => "Moved ${how_many(int_at(answer, "moved").to_u64(), "bookmark")} to $folder",
+        "bookmark-remove" => "Deleted ${how_many(int_at(answer, "removed").to_u64(), "bookmark")}",
+        "bookmark-rename" => "Renamed the bookmark ${quoted(text_at(answer, "was"))} to ${quoted(text_at(answer, "title"))}",
+        "folder-remove" => {
+            let went = int_at(answer, "removed").to_u64()
+            "Deleted the bookmarks folder ${quoted(text_at(answer, "title"))}${if went == 0 { "" } else { " with ${how_many(went, "bookmark")}" }}"
+        },
+        "folder-add" => "$MADE_FOLDER${quoted(text_at(answer, "title"))}",
+        "folder-rename" => "Renamed the bookmarks folder ${quoted(text_at(answer, "was"))} to ${quoted(text_at(answer, "title"))}",
+        _ => "Looked at the bookmarks",
+    }
+}

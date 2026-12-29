@@ -1,0 +1,48 @@
+/// The stream of everything that happens on the server. It keeps nothing for later: what is told
+/// while nobody listens is gone, so a listener comes before the work it wants to hear of.
+namespace opencode
+
+linear struct Feed { stream: http.HttpStream, parser: http.SseParser }
+
+const CONNECT_MS: u64 = 10_000
+/// The server speaks every 10 to 15 seconds, if only to say that it lives.
+const SILENCE_MS: u64 = 45_000
+
+/// Listens until `cancel`, which ends the wait at once, or for `total_ms` when that isn't 0.
+fn Feed.open(at: Connection, cancel: std.tasks.CancelToken, total_ms: u64) -> Feed needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Refused } {
+    try {
+        let asked = request(at, .Get, "/api/event")?
+            .with_header("accept", "text/event-stream")?
+            .with_timeout(http.ClientTimeout { connect_ms: CONNECT_MS, headers_ms: CONNECT_MS, total_ms, idle_ms: SILENCE_MS })
+        let stream = provide { http.TlsNone, http.LiteralLookup } {
+            http.HttpStream.open_with_cancel(asked, http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+        }
+        if !stream.is_ok() {
+            let status = stream.status().to_u64()
+            provide { http.TlsNone } { http.HttpStream.close(move stream) }
+            fail Refused { detail: "/api/event answered HTTP $status", status }
+        }
+        Feed { stream: move stream, parser: http.SseParser.new() }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Refused { detail: "/api/event: the request could not be written" },
+        http.ClientError.Request { kind, .. } => fail Refused { detail: "/api/event: the server did not answer", timed_out: kind is .Timeout { .. } },
+        http.ClientError.Response { status, .. } => fail Refused { detail: "/api/event: the answer could not be read", status: status.to_u64() },
+        _ => ?,
+    }
+}
+
+/// The next thing that happened. None: the stream is over, broke, went silent or was cancelled.
+fn Feed.next(mut feed: Feed, cancel: std.tasks.CancelToken) -> Option<Happened> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let event = try {
+            provide { http.TlsNone } { feed.stream.next_sse_with_cancel(mut feed.parser, cancel)? }
+        } catch { _ => .None }
+        let .Some(said) = event else { return .None }
+        if happened(said.data) is .Some(one) { return .Some(one) }
+    }
+}
+
+fn Feed.close(move feed: Feed) needs { std.sys.Net, std.sys.Poll } {
+    let Feed { stream, .. } = move feed
+    provide { http.TlsNone } { http.HttpStream.close(move stream) }
+}

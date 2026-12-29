@@ -1,0 +1,287 @@
+/// The rows of a turn: each its node, and its entry in the thread.
+namespace pi
+
+/// Where a row stands in its turn, and since when.
+fn Session.place(mut s: Session, item: str) -> Place {
+    let .Some(turn) = s.turn.clone() else { return Place { item: item.clone(), ordinal: 0, started_at: s.now.clone() } }
+    for one in turn.places { if one.item == item { return one.clone() } }
+    let place = Place { item: item.clone(), ordinal: turn.next_ordinal, started_at: s.now.clone() }
+    turn.next_ordinal += 1
+    turn.places.push(place.clone())
+    s.turn = .Some(turn)
+    place
+}
+
+fn item_id(prefix: str, native: str) -> str { contracts.provider_item_id(prefix, DRIVER, native) }
+
+fn over(status: contracts.TurnItemStatus) -> bool {
+    match status { .Completed | .Failed | .Cancelled | .Interrupted => true, _ => false }
+}
+
+fn Session.node(mut s: Session, item: str, kind: contracts.ExecutionNodeKind, status: contracts.TurnItemStatus) -> Option<contracts.ExecutionNode> {
+    let place = s.place(item)
+    let .Some(turn) = s.turn.clone() else { return .None }
+    .Some(contracts.ExecutionNode {
+        id: item_id("node", item), thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()),
+        parent_node_id: .Some(turn.input.root_node_id.clone()), root_node_id: turn.input.root_node_id.clone(), kind,
+        status: match status {
+            .Idle => .Idle, .Pending => .Pending, .Running => .Running, .Waiting => .Waiting, .Completed => .Completed,
+            .Failed => .Failed, .Cancelled => .Cancelled, .Interrupted => .Interrupted,
+        },
+        counts_for_run: false, provider_thread_id: .Some(turn.input.provider_thread.id.clone()), provider_turn_id: .Some(turn.id.clone()),
+        native_item_ref: .Some(provider_ref(item, .Strong)), runtime_request_id: .None, checkpoint_scope_id: .None,
+        started_at: .Some(place.started_at), completed_at: if over(status) { .Some(s.now.clone()) } else { .None },
+    })
+}
+
+fn Session.base(mut s: Session, turn: Turn, item: str, status: contracts.TurnItemStatus, place: Place) -> contracts.TurnItemBase {
+    contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: item_id("turn-item", item), thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()),
+        node_id: .Some(item_id("node", item)), provider_thread_id: .Some(turn.input.provider_thread.id.clone()), provider_turn_id: .Some(turn.id.clone()),
+        native_item_ref: .Some(provider_ref(item, .Strong)), parent_item_id: .None, ordinal: place.ordinal, status, title: .None,
+        started_at: .Some(place.started_at.clone()), completed_at: if over(status) { .Some(s.now.clone()) } else { .None }, updated_at: s.now.clone(),
+    }
+}
+
+/// Tells a row's node and its entry.
+fn Session.row(mut s: Session, item: str, node: contracts.ExecutionNodeKind, status: contracts.TurnItemStatus, title: Option<str>, move kind: contracts.TurnItemKind) {
+    let place = s.place(item)
+    let .Some(shown) = s.node(item, node, status) else { return }
+    s.tell(.NodeUpdated { driver: DRIVER, node: shown })
+    let .Some(turn) = s.turn.clone() else { return }
+    let base = s.base(turn, item, status, place)
+    base.title = title.clone()
+    s.tell_item(base, kind, false)
+}
+
+fn Session.tell_item(mut s: Session, move base: contracts.TurnItemBase, move kind: contracts.TurnItemKind, session_scoped: bool) {
+    s.tell(.TurnItemUpdated {
+        driver: DRIVER, turn_item: contracts.TurnItem { base, kind }, rate_limited: .None, retry_model: .None,
+        session_scoped: if session_scoped { .Some(true) } else { .None },
+    })
+}
+
+/// A part of the answer or of the thinking, as its update says it.
+fn Session.delta(mut s: Session, update: std.json.Value) {
+    let kind = text_in(update, "type") ?? ""
+    let starts = kind == "text_start" || kind == "thinking_start"
+    let grows = kind == "text_delta" || kind == "thinking_delta"
+    let ends = kind == "text_end" || kind == "thinking_end"
+    if !starts && !grows && !ends { return }
+    let .Some(turn) = s.turn.clone() else { return }
+    let item = "${turn.id}:m${turn.message_ordinal}:c${count_in(update, "contentIndex") ?? 0}"
+    let at: Option<u64> = turn.texts.find_index({ one => one.item == item })
+    // A provider that reconnects mid-block starts it again; its earlier text is abandoned.
+    if starts {
+        if at is .Some(i) && !turn.texts[i].done { turn.texts[i].text = ""; s.turn = .Some(turn) }
+        return
+    }
+    if at is .None { turn.texts.push(Text { item: item.clone(), thought: kind.starts_with("thinking"), text: "", done: false, due: .None }) }
+    let i = at ?? turn.texts.len() - 1
+    s.turn = .Some(turn)
+    let _ = s.place(item)
+    let .Some(turn) = s.turn.clone() else { return }
+    if turn.texts[i].done { return }
+    if grows {
+        turn.texts[i].text.push(text_in(update, "delta") ?? "")
+        if turn.texts[i].due is .None { turn.texts[i].due = .Some(s.now_ms + FLUSH_MS) }
+        s.turn = .Some(turn)
+        return
+    }
+    let whole = text_in(update, "content") ?? text_in(update, "thinking") ?? ""
+    if !whole.is_empty() { turn.texts[i].text = whole }
+    s.turn = .Some(turn)
+    s.complete_text(i)
+}
+
+fn Session.tell_text(mut s: Session, at: u64, streaming: bool) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let text = turn.texts[at].clone()
+    let status: contracts.TurnItemStatus = if streaming { .Running } else { .Completed }
+    if text.thought {
+        s.row(text.item, .Reasoning, status, .None, .Reasoning(contracts.ReasoningItem { text: text.text.clone(), text_omitted: .None, streaming }))
+        return
+    }
+    let message_id = item_id("message", text.item)
+    let started = s.place(text.item).started_at
+    s.row(text.item, .AssistantMessage, status, .None, .AssistantMessage(contracts.AssistantMessageItem {
+        phase: .None, delivery: .None, message_id: message_id.clone(), text: text.text.clone(), text_omitted: .None,
+        attachments: .None, media_sizes: .None, streaming,
+    }))
+    s.tell(.MessageUpdated { driver: DRIVER, message: contracts.ConversationMessage {
+        notification: .None, created_by: .Agent, creation_source: .Provider, scheduled_task_id: .None, follows_thread_selection: .None,
+        sender_thread_id: .None, linked_sender: .None, idle_compaction: .None, workflow_script: .None, id: message_id,
+        thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()), node_id: .Some(item_id("node", text.item)),
+        role: .Assistant, text: text.text.clone(), context: .None, attachments: [], media_sizes: .None, streaming,
+        created_at: started, updated_at: s.now.clone(), delegated_completion: .None,
+    } })
+}
+
+fn Session.complete_text(mut s: Session, at: u64) {
+    let .Some(turn) = s.turn.clone() else { return }
+    if turn.texts[at].done { return }
+    turn.texts[at].done = true
+    turn.texts[at].due = .None
+    // Some models send an empty or blank part on a step that only uses tools.
+    let blank = turn.texts[at].text.trim().is_empty()
+    s.turn = .Some(turn)
+    if !blank { s.tell_text(at, false) }
+}
+
+fn Session.complete_texts(mut s: Session) {
+    let count = match s.turn { .Some(turn) => turn.texts.len(), .None => 0 }
+    for i in 0..count { s.complete_text(i) }
+}
+
+fn Session.flush_due(mut s: Session) {
+    let .Some(turn) = s.turn.clone() else { return }
+    for i in 0..turn.texts.len() {
+        if turn.texts[i].due is .Some(at) && at <= s.now_ms {
+            let .Some(current) = s.turn.clone() else { return }
+            current.texts[i].due = .None
+            let blank = current.texts[i].text.trim().is_empty()
+            s.turn = .Some(current)
+            if !blank { s.tell_text(i, true) }
+        }
+    }
+}
+
+/// A tool that starts, says more, or ends.
+fn Session.tool(mut s: Session, kind: str, said: std.json.Value) {
+    if !s.hearing() { return }
+    let .Some(turn) = s.turn.clone() else { return }
+    let .Some(call) = text_in(said, "toolCallId") else { return }
+    let name = text_in(said, "toolName") ?? "tool"
+    let shell = name == "bash" || name == "powershell"
+    let ended = kind == "tool_execution_end"
+    if kind == "tool_execution_start" { turn.saw_activity = true }
+    let at = match turn.tools.find_index({ one => one.call == call }) {
+        .Some(found) => found,
+        .None => { turn.tools.push(Tool { call: call.clone(), args: in_it(said, "args") }); turn.tools.len() - 1 },
+    }
+    if kind == "tool_execution_update" && shell {
+        let partial = in_it(said, "partialResult")
+        let tail = content_text(in_it(partial, "content"))
+        let total = count_in(in_it(in_it(partial, "details"), "truncation"), "totalBytes") ?? tail.len()
+        let before = turn.tools[at].bytes
+        turn.tools[at].bytes = total
+        let thread_id = turn.input.thread_id.clone()
+        s.turn = .Some(turn)
+        if total <= before || tail.is_empty() { return }
+        let from = tail.floor_char_boundary(tail.len() - std.num.min(total - before, tail.len()))
+        s.tell(.CommandOutputDelta { driver: DRIVER, thread_id, item_id: item_id("turn-item", call), chunk: tail[from..tail.len()].clone(), replace: .None })
+        return
+    }
+    let args = turn.tools[at].args.clone()
+    let interrupted = turn.interrupted
+    s.turn = .Some(turn)
+    let result = in_it(said, if ended { "result" } else { "partialResult" })
+    let output = content_text(in_it(result, "content"))
+    let failed = is_true(said, "isError")
+    let status: contracts.TurnItemStatus = if !ended { .Running } else if !failed { .Completed } else if interrupted { .Interrupted } else { .Failed }
+    if shell {
+        let exit = match count_in(in_it(result, "structuredContent"), "exit_code") { .Some(code) => Option<u64>.Some(code), .None => count_in(in_it(result, "details"), "exitCode") }
+        s.row(call, .ToolCall, status, .Some(name.clone()), .CommandExecution(contracts.CommandExecutionItem {
+            input: text_in(args, "command") ?? "", description: said_in(args, "description"),
+            output: if output.is_empty() { .None } else { .Some(output) }, output_omitted: .None, output_indicates_failure: .None,
+            exit_code: match exit { .Some(code) => .Some(code.to_i64()), .None => .None }, monitor: .None, completion_wake: .None,
+        }))
+        return
+    }
+    let raw = text_in(args, "path") ?? text_in(args, "file_path") ?? ""
+    // Pi strips one leading @ before it opens a file.
+    let file = if raw.starts_with("@") { raw[1..raw.len()].clone() } else { raw.clone() }
+    if (name == "edit" || name == "write") && !file.trim().is_empty() {
+        let patch = text_in(in_it(result, "details"), "patch")
+        s.row(call, .ToolCall, status, .Some(name.clone()), .FileChange(contracts.FileChangeItem {
+            file_name: file, additions: .None, deletions: .None,
+            diff_str: match patch { .Some(diff) => .Some(diff.clone()), .None => if failed && !output.trim().is_empty() { .Some(output.clone()) } else { .None } },
+            old_str: .None, new_str: if name == "write" { text_in(args, "content") } else { .None },
+            operation: .None, changes: .None,
+        }))
+        return
+    }
+    let shown: Option<contracts.Any> = if result.is_null() { .None } else if is_all_text(in_it(result, "content")) && in_it(result, "structuredContent").is_null() {
+        if output.is_empty() { .None } else { .Some(contracts.Any { text: std.json.encode(output) }) }
+    } else {
+        .Some(contracts.Any { text: result.encode() })
+    }
+    if name == "todo" && ended && !failed && s.tell_todos(call, result) { return }
+    let image = name == "read" && is_image_path(file)
+    s.row(call, .ToolCall, status, .Some(name.clone()), .DynamicTool(contracts.DynamicToolItem {
+        tool_name: .Some(name.clone()), viewed_image_path: if image { .Some(file.trim()) } else { .None },
+        input: contracts.Any { text: if args.is_null() { "{}" } else { args.encode() } }, output: shown, output_omitted: .None,
+    }))
+    s.helpers_told(call, name, args, result, ended, failed, output)
+}
+
+fn is_all_text(content: std.json.Value) -> bool {
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        if !(block.get_view("type") is .Some(kind) && kind.as_str() == .Some("text")) { return false }
+    }
+    true
+}
+
+fn is_image_path(path: str) -> bool {
+    let name = std.text.lower(path.trim())
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp"] { if name.ends_with(end) { return true } }
+    false
+}
+
+fn Session.tell_compaction(mut s: Session, item: str, status: contracts.TurnItemStatus, summary: Option<str>, before: Option<u64>, after: Option<u64>) {
+    let title = match status { .Running => "Compacting context", .Completed => "Context compacted", .Failed => "Context compaction failed", _ => "Context compaction stopped" }
+    s.row(item, .System, status, .Some(title), .Compaction(contracts.CompactionItem { driver: .Some(DRIVER), summary: summary.clone(), before_token_count: before, after_token_count: after }))
+}
+
+fn Session.tell_error(mut s: Session, item: str, title: Option<str>, move failure: contracts.ProviderFailure) {
+    s.row(item, .System, .Failed, title.clone(), .Error(contracts.ErrorItem { failure, retry: .None }))
+}
+
+fn Session.tell_retry(mut s: Session, retry: Retry, status: contracts.TurnItemStatus) {
+    let .Some(turn) = s.turn.clone() else { return }
+    s.row("terminal-failure:${turn.id}", .System, status, .Some(contracts.retry_title(status, retry.failure.class)), .Error(contracts.ErrorItem { failure: retry.failure.clone(), retry: .Some(retry.retry.clone()) }))
+}
+
+fn Session.tell_steer(mut s: Session, message_id: str, status: contracts.AdapterSteerStatus, at_prompt_start: bool) {
+    let .Some(turn) = s.turn.clone() else { return }
+    s.tell(.SteerUpdated { driver: DRIVER, thread_id: turn.input.thread_id.clone(), run_id: turn.input.run_id.clone(), message_id: message_id.clone(), status, at_prompt_start: if at_prompt_start { .Some(true) } else { .None } })
+}
+
+/// A note in the turn under way, or in the one just over, whose run no longer takes events.
+fn Session.notice(mut s: Session, key: str, message: str, level: contracts.SystemNoticeLevel) {
+    let kind = contracts.TurnItemKind.SystemNotice(contracts.SystemNoticeItem { message: message.clone(), level: .Some(level), mcp_sign_in: .None })
+    if s.turn is .Some(turn) {
+        s.row("$key:${turn.id}:${turn.next_ordinal}", .System, .Completed, .Some(message.clone()), kind)
+        return
+    }
+    let .Some(turn) = s.settled.clone() else { return }
+    let item = "$key:${turn.id}:${turn.next_ordinal}"
+    let place = Place { item: item.clone(), ordinal: turn.next_ordinal, started_at: s.now.clone() }
+    turn.next_ordinal += 1
+    s.settled = .Some(turn.clone())
+    let base = s.base(turn, item, .Completed, place)
+    base.node_id = .None
+    base.title = .Some(message.clone())
+    s.tell_item(base, kind, true)
+}
+
+/// `pi.sendMessage({ display: true })`, shown in Pi's own screen whenever it comes.
+fn Session.custom_message(mut s: Session, said: std.json.Value) {
+    let message = in_it(said, "message")
+    if !is_custom(said) || !is_true(message, "display") { return }
+    let text = content_text(in_it(message, "content"))
+    if !text.is_empty() { s.notice("custom", text, .Info) }
+}
+
+fn Session.extension_error(mut s: Session, said: std.json.Value) {
+    let .Some(turn) = s.turn.clone() else { s.errors.push(said.clone()); return }
+    let path = text_in(said, "extensionPath") ?? ""
+    let parts = path.split("/")
+    let name = if path.is_empty() { "A Pi extension" } else { parts[parts.len() - 1].clone() }
+    let during = match text_in(said, "event") { .Some(event) => " during $event", .None => "" }
+    let message = "$name failed$during."
+    if said_in(said, "error") is .Some(detail) { message.push("\n\n${detail[0..detail.floor_char_boundary(std.num.min(detail.len(), 2_000))]}") }
+    s.tell_error("extension-error:${turn.id}:${turn.next_ordinal}", .Some(name), contracts.provider_failure(.Some(message), .None, .ProviderError, .Some(false), .None))
+}

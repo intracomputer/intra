@@ -1,0 +1,114 @@
+namespace stories
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// What the screen heard since the last time, as one line.
+priv fn heard(mut h: Hub) -> str {
+    let out = ""
+    for r in h.take_replies() {
+        if out.len() > 0 { out.push(" | ") }
+        match r.answer {
+            .Ok { json } => out.push("${r.id} ok $json"),
+            .Event { name, json } => out.push("${r.id} $name $json"),
+            .Failed { code, message, .. } => out.push("${r.id} failed $code $message"),
+        }
+    }
+    out
+}
+
+test "a call is answered, an unknown route is refused, and both are kept" {
+    let h = Hub.new(json(r#"{"theme.get": {"mode": "dark"}, "files.list": {"cases": [{"args": {"path": "/a"}, "answer": {"n": 1}}], "default": {"n": 0}}}"#)?)
+    h.call(1, "theme.get", json("{}")?)
+    h.call(2, "files.list", json(r#"{"path": "/a", "x": 1}"#)?)
+    h.call(3, "files.list", json(r#"{"path": "/b"}"#)?)
+    h.call(4, "nope", json("{}")?)
+    assert heard(mut h) == r#"1 ok {"mode":"dark"} | 2 ok {"n":1} | 3 ok {"n":0} | 4 failed unknown_route mock hub has no nope"#
+    assert h.sent.len() == 4
+}
+
+test "a held call says nothing until the story answers it" {
+    let h = Hub.new(json(r#"{"threads.send": {"pending": true}}"#)?)
+    h.call(1, "threads.send", json(r#"{"text": "a"}"#)?)
+    h.call(2, "threads.send", json(r#"{"text": "b"}"#)?)
+    assert heard(mut h) == ""
+    h.answer_one("threads.send", json(r#"{"text": "b"}"#)?, json(r#"{"ok": 2}"#)?)?
+    assert heard(mut h) == r#"2 ok {"ok":2}"#
+    h.answer("threads.send", json(r#"{"ok": 1}"#)?)
+    assert heard(mut h) == r#"1 ok {"ok":1}"#
+}
+
+test "a refused route tells who waits and who follows, and can come back" {
+    let h = Hub.new(json(r#"{"threads.list": {"events": [{"event": "snapshot", "data": {"n": 1}}]}}"#)?)
+    h.follow(1, "threads.list", json("{}")?)
+    assert heard(mut h) == r#"1 snapshot {"n":1}"#
+    let waited = h.fail_route("threads.list", json(r#"{"code": "unavailable", "message": "gone"}"#)?)
+    assert !waited
+    h.call(2, "threads.list", json("{}")?)
+    assert heard(mut h) == "1 failed unavailable gone | 2 failed unavailable gone"
+    h.emit("threads.list", "snapshot", json(r#"{"n": 2}"#)?)?
+    assert heard(mut h) == r#"1 snapshot {"n":2}"#
+    h.stop(1)
+    let nobody = try { h.emit("threads.list", "snapshot", json("{}")?)?; false } catch { Wrong { .. } => true, std.json.Bad { .. } => false }
+    assert nobody
+}
+
+test "a held route holds a call again after it was refused" {
+    let h = Hub.new(json(r#"{"threads.archive": {"pending": true}}"#)?)
+    h.call(1, "threads.archive", json("{}")?)
+    let waited = h.fail_route("threads.archive", json(r#"{"code": "forbidden", "message": "busy"}"#)?)
+    assert waited && heard(mut h) == "1 failed forbidden busy"
+    h.call(2, "threads.archive", json("{}")?)
+    assert heard(mut h) == ""
+    h.answer("threads.archive", json(r#"{"ok": 1}"#)?)
+    assert heard(mut h) == r#"2 ok {"ok":1}"#
+}
+
+test "what is written to data is there to read, and only its followers hear it" {
+    let h = Hub.new(json(r#"{"data.list": {"plugin": "p", "events": [{"event": "snapshot", "data": {"sequence": 1, "entries": [{"key": "items/a", "value": 1}]}}]}, "data.set": {}, "data.get": {}, "data.delete": {}}"#)?)
+    h.follow(1, "data.list", json(r#"{"plugin": "p", "prefix": "items/"}"#)?)
+    assert heard(mut h) == r#"1 snapshot {"sequence":1,"entries":[{"key":"items/a","value":1}]}"#
+    h.call(2, "data.set", json(r#"{"plugin": "p", "key": "items/b", "value": 2}"#)?)
+    assert heard(mut h) == r#"1 entry.set {"sequence":2,"entry":{"key":"items/b","value":2}} | 2 ok {"sequence":2}"#
+    h.call(3, "data.set", json(r#"{"plugin": "p", "key": "other/c", "value": 3}"#)?)
+    assert heard(mut h) == r#"3 ok {"sequence":3}"#
+    h.emit("data.list", "entry.deleted", json(r#"{"sequence": 9, "key": "items/a"}"#)?)?
+    h.call(4, "data.list", json(r#"{"plugin": "p"}"#)?)
+    assert heard(mut h) == r#"1 entry.deleted {"sequence":9,"key":"items/a"} | 4 ok {"sequence":9,"entries":[{"key":"items/b","value":2},{"key":"other/c","value":3}]}"#
+    h.call(5, "data.get", json(r#"{"key": "items/b"}"#)?)
+    assert heard(mut h) == "5 failed invalid_params the person names a plug-in"
+}
+
+test "a long list comes a page at a time" {
+    let h = Hub.new(json(r#"{"threads.follow": {"rows": [{"ordinal": 1}, {"ordinal": 2}, {"ordinal": 3}]}}"#)?)
+    h.follow(1, "threads.follow", json(r#"{"limit": 2}"#)?)
+    assert heard(mut h) == r#"1 snapshot {"rows":[{"ordinal":2},{"ordinal":3}],"beforeOrdinal":2}"#
+    h.call(2, "threads.follow", json(r#"{"before": 2}"#)?)
+    assert heard(mut h) == r#"2 ok {"rows":[{"ordinal":1}]}"#
+}
+
+test "a route a story leaves out answers its contract's example, and one it gives does not" {
+    let contract = json(r#"{"queries": ["a.get"], "streams": ["b.list"], "commands": ["c.set"]}"#)?
+    assert std.text.join(contract_routes(contract), " ") == "a.get b.list c.set"
+    let line = route_line(json(r#"{"routes": [{"name": "x"}, {"name": "c.set", "example": {"output": {"n": 7}}}]}"#)?, "c.set")
+    assert example_answer(line).encode() == r#"{"n":7}"#
+    assert example_answer(route_line(json("{}")?, "c.set")).is_null()
+    let h = Hub.new(filled(json(r#"{"a.get": {"error": {"code": "no", "message": "gone"}}}"#)?, json(r#"{"a.get": {"n": 1}, "c.set": {"n": 7}}"#)?))
+    h.call(1, "a.get", json("{}")?)
+    h.call(2, "c.set", json("{}")?)
+    h.call(3, "d.not", json("{}")?)
+    assert heard(mut h) == r#"1 failed no gone | 2 ok {"n":7} | 3 failed unknown_route mock hub has no d.not"#
+}
+
+test "a project that was opened is in the list from then on, once, and as it was changed last" {
+    let h = Hub.new(json(r#"{"projects.list": {"projects": []}, "projects.open": {"project": {"id": "p1"}}, "projects.update": {"project": {"id": "p1", "title": "Atlas"}}}"#)?)
+    h.call(1, "projects.update", json("{}")?)
+    h.call(2, "projects.list", json("{}")?)
+    h.call(3, "projects.open", json("{}")?)
+    h.call(4, "projects.open", json("{}")?)
+    h.call(5, "projects.list", json("{}")?)
+    h.call(6, "projects.update", json("{}")?)
+    h.call(7, "projects.list", json("{}")?)
+    let said = heard(mut h)
+    assert said.contains(r#"2 ok {"projects":[]} | "#) && said.contains(r#"5 ok {"projects":[{"id":"p1"}]} | "#)
+    assert said.ends_with(r#"7 ok {"projects":[{"id":"p1","title":"Atlas"}]}"#)
+}

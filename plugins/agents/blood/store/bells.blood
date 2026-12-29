@@ -1,0 +1,70 @@
+/// Who waits for what. A waiter takes the topic's bell, looks at the database, and then waits on the
+/// bell; a write rings after its commit. So nothing that commits in between is missed.
+namespace store
+
+pub shareable service Bells {
+    /// The bell the topic rings next. Already rung once the store is closed.
+    fn listen(topic: str) -> std.sync.Shared<std.sync.WaitFlag>;
+    fn ring(topics: Vec<str>);
+    /// Turns that began or ended, for the one who takes them in their order.
+    fn keep_turns(changes: Vec<contracts.TurnChange>);
+    fn take_turn() -> Option<contracts.TurnChange>;
+    fn close();
+    fn is_closed() -> bool;
+}
+
+/// One topic's bell. Ringing it takes it away: whoever listens later gets a new one.
+priv linear struct Bell { topic: str, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+priv linear struct Belfry { bells: Vec<Bell>, turns: Vec<contracts.TurnChange>, closed: bool }
+
+pub layer Bells.Kept: Bells {
+    let state: std.sync.Shared<std.sync.Mutex<Belfry>> = std.sync.Shared.new_mutex(Belfry { bells: Vec.new_linear(), turns: [], closed: false })
+    defer drop_belfry(move state)
+    fn listen(topic: str) -> std.sync.Shared<std.sync.WaitFlag> { state.with_mutex { mut all => bell_of(mut all, topic) } }
+    fn ring(topics: Vec<str>) { state.with_mutex { mut all => ring_all(mut all, topics) } }
+    fn keep_turns(changes: Vec<contracts.TurnChange>) { state.with_mutex { mut all => { for change in changes { all.turns.push(change.clone()) } } } }
+    fn take_turn() -> Option<contracts.TurnChange> { state.with_mutex { mut all => (try all.turns.remove(0)).ok() } }
+    fn close() {
+        state.with_mutex { mut all =>
+            all.closed = true
+            while (try all.bells.pop_linear()) is .Ok(bell) { ring_one(move bell) }
+        }
+    }
+    fn is_closed() -> bool { state.with_mutex { mut all => all.closed } }
+}
+
+priv fn drop_belfry(move state: std.sync.Shared<std.sync.Mutex<Belfry>>) {
+    state.release_mutex_with { move all =>
+        let Belfry { bells, turns: _, closed: _ } = move all
+        bells.drain_with { move bell => ring_one(move bell) }
+    }
+}
+
+priv fn bell_of(mut all: Belfry, topic: str) -> std.sync.Shared<std.sync.WaitFlag> {
+    for bell in all.bells.view_linear() { if bell.topic == topic { return bell.flag.share() } }
+    let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    if all.closed { flag.with { f => f.notify_all() } } else { all.bells.push_linear(Bell { topic: topic.clone(), flag: flag.share() }) }
+    flag
+}
+
+priv fn ring_all(mut all: Belfry, topics: Vec<str>) {
+    loop (i: u64 = 0) {
+        if i >= all.bells.len_linear() { break }
+        if !topics.contains(all.bells.view_linear()[i].topic) { continue(i + 1) }
+        if (try all.bells.swap_remove(i)) is .Ok(bell) { ring_one(move bell) }
+        continue(i)
+    }
+}
+
+priv fn ring_one(move bell: Bell) {
+    let Bell { topic: _, flag } = move bell
+    flag.with { f => f.notify_all() }
+    std.sync.Shared.release(move flag)
+}
+
+/// Waits on a bell for some milliseconds. False: the time ran out, or the task was cancelled.
+priv fn heard(flag: std.sync.Shared<std.sync.WaitFlag>, timeout_ms: Option<u64>) -> bool {
+    let limit: Option<u64> = match timeout_ms { .Some(ms) => .Some(std.num.min(ms, 86400000) * 1000000), .None => .None }
+    flag.with { f => f.wait_cancel(limit) }
+}

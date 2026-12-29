@@ -1,0 +1,139 @@
+/// The git repositories inside a project folder, found a slice at a time. One call walks for at most
+/// `SLICE_MS` and answers all that is found so far; the caller asks again with the same `scanId` until
+/// `done`, and stops asking to cancel. A repository is never walked into, and a linked folder is looked
+/// at but never walked, so a link cannot loop.
+namespace program
+
+const SLICE_MS: u64 = 120
+const DEPTH: u64 = 6
+const FOLDERS: u64 = 20_000
+const FOUND: u64 = 128
+const KEPT_SCANS: u64 = 4
+const BUILD_OUTPUT: [str; 8] = ["target", "dist", "build", "out", "DerivedData", "Pods", "vendor", "__pycache__"]
+
+fn is_build_output(name: str) -> bool {
+    for one in BUILD_OUTPUT { if one == name { return true } }
+    false
+}
+
+@derive(std.Json)
+struct RepoItem { path: str, name: str, worktree: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RepoList { path: str, is_repo: bool, repos: Vec<RepoItem>, done: bool, truncated: bool }
+
+struct Ahead { path: str, depth: u64 }
+
+struct Scan {
+    id: str,
+    root: str,
+    /// Walked breadth first; those before `at` are done.
+    queue: Vec<Ahead>,
+    at: u64 = 0,
+    /// Where each found repository really is: a link to one is the same one.
+    seen: Vec<str>,
+    looked: u64 = 0,
+    found: Vec<RepoItem> = [],
+    truncated: bool = false,
+}
+
+/// What the program remembers between calls.
+shareable service Memory {
+    /// The scan, taken out; a new one when there is none.
+    fn take_scan(id: str, root: str) -> Scan;
+    fn keep_scan(scan: Scan);
+    /// 1, 2, 3: apart, however close the calls.
+    fn next() -> u64;
+}
+
+struct Remembered { scans: Vec<Scan>, count: u64 }
+
+fn forget(move all: std.sync.Shared<std.sync.Mutex<Remembered>>) { std.sync.Shared.release_mutex(move all) }
+
+layer Memory.Kept: Memory {
+    let held: std.sync.Shared<std.sync.Mutex<Remembered>> = std.sync.Shared.new_mutex(Remembered { scans: [], count: 0 })
+    defer forget(move held)
+    fn take_scan(id: str, root: str) -> Scan {
+        let kept: Option<Scan> = held.with_mutex { mut all =>
+            let found: Option<Scan> = .None
+            if all.scans.find_index({ one => one.id == id && one.root == root }) is .Some(at) { found = (try all.scans.remove(at)).ok() }
+            found
+        }
+        kept ?? Scan { id: id.clone(), root: root.clone(), queue: [Ahead { path: root.clone(), depth: 0 }], seen: [root.clone()] }
+    }
+    fn keep_scan(scan: Scan) {
+        held.with_mutex { mut all =>
+            all.scans.push(scan.clone())
+            if all.scans.len() > KEPT_SCANS { let _ = try all.scans.remove(0) }
+        }
+    }
+    fn next() -> u64 { held.with_mutex { mut all => { all.count += 1; all.count } } }
+}
+
+/// A linked worktree's `.git` is a file that says whose it is.
+fn is_linked_worktree(folder: str) -> bool needs { std.sys.Fs } {
+    let pointer = std.sys.Fs.read_text(std.path.join(folder, ".git")) ?? ""
+    pointer.replace("\\", "/").contains("/worktrees/")
+}
+
+fn offer(mut scan: Scan, path: str) needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if scan.seen.contains(real) { return }
+    scan.seen.push(real)
+    scan.found.push(RepoItem { path: path.clone(), name: std.path.relative(scan.root, path), worktree: is_linked_worktree(path) })
+}
+
+fn look(mut scan: Scan, folder: str, depth: u64) needs { std.sys.Fs } {
+    // A folder the person can't read holds nothing to offer.
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let link = entry.kind is .Symlink
+        if !(entry.kind is .Dir) && !link { continue }
+        if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
+        let path = std.path.join(folder, entry.name)
+        if link && !is_folder(path) { continue }
+        scan.looked += 1
+        if is_repository(path) {
+            offer(mut scan, path)
+            continue
+        }
+        if link || is_build_output(entry.name) { continue }
+        if depth + 1 < DEPTH { scan.queue.push(Ahead { path, depth: depth + 1 }) } else { scan.truncated = true }
+    }
+}
+
+fn Scan.done(scan: Scan) -> bool { scan.at >= scan.queue.len() }
+
+fn by_repo_name(a: RepoItem, b: RepoItem) -> Ordering { std.text.cmp(a.name, b.name) }
+
+fn walk(mut scan: Scan) needs { std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + SLICE_MS * 1_000_000
+    while !scan.done() {
+        let folder = scan.queue[scan.at].path.clone()
+        let depth = scan.queue[scan.at].depth
+        scan.at += 1
+        look(mut scan, folder, depth)
+        if scan.found.len() >= FOUND || scan.looked >= FOLDERS {
+            scan.truncated = !scan.done() || scan.found.len() > FOUND
+            scan.found.truncate(FOUND)
+            scan.at = scan.queue.len()
+        }
+        if std.sys.Clock.now() >= until { break }
+    }
+    scan.found.sort_by(by_repo_name)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ReposInput { path: Option<str>, scan_id: Option<str> }
+
+fn repos(call: intra.Call, home: str) -> str needs { Memory, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let input = intra.input<ReposInput>(call)?
+    let root = real_folder(given(input.path), "path", home)?
+    if is_repository(root) { return std.json.encode(RepoList { path: root, is_repo: true, repos: [], done: true, truncated: false }) }
+    let scan = Memory.take_scan(given(input.scan_id), root)
+    walk(mut scan)
+    Memory.keep_scan(scan)
+    std.json.encode(RepoList { path: root, is_repo: false, repos: scan.found.clone(), done: scan.done(), truncated: scan.truncated })
+}

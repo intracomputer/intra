@@ -1,0 +1,47 @@
+/// A conversation its provider no longer has: the chat goes on in a new one, which is told what was
+/// said. T3's recovery of a failed resume, but the old one is let go of only once there is a new one.
+namespace core
+
+struct StartedOver { at: Starting, thread: contracts.ProviderThread }
+
+/// Whether the provider said it can't take its thread up again. One that was brought in has nothing to
+/// tell a new one, and one another program holds is still there.
+fn is_lost(at: Starting, error: contracts.AdapterError) -> bool {
+    at.provider_thread.native_thread_ref is .Some(_) && at.has_turns && error.fault is .ResumeThread { .. }
+}
+
+/// Goes on in a new conversation. None: the provider made none, or the run is no longer starting.
+fn start_over(at: Starting, session_id: str, policy: contracts.AdapterRuntimePolicy) -> Option<StartedOver> needs { contracts.Threads, contracts.Events, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let old = at.provider_thread
+    let blank = contracts.ProviderThread {
+        native_thread_ref: .None, native_conversation_head_ref: .None, native_metadata: .None, context_usage: .None, pending_background_tasks: [], ..old.clone()
+    }
+    let made = try {
+        contracts.call_for_thread(session_id, .EnsureThread { input: contracts.AdapterEnsureThreadInput {
+            thread_id: at.thread.id.clone(), title: .Some(at.thread.title.clone()), model_selection: at.run.model_selection.clone(), runtime_policy: policy.clone(),
+            provider_session_id: .Some(session_id.clone()), existing_provider_thread: .Some(blank.clone()), force_new_native_thread: .Some(true),
+        } })?
+    } catch { contracts.AdapterError { .. } => return .None }
+    if native_id_of(made).is_empty() || native_id_of(made) == native_id_of(old) { return .None }
+    let now = contracts.now()
+    let seen = contracts.Threads.records(at.thread.id, [.Runs, .ProviderThreads, .ContextHandoffs], contracts.RecordFilter {})?
+    let fresh = contracts.ProviderThread { native_thread_ref: made.native_thread_ref.clone(), updated_at: now.clone(), ..blank.clone() }
+    let next = at.clone()
+    let plan = Plan.new()
+    if missed_context(seen, old, blank, at.run.id, now)? is .Some(told) {
+        // What was handed over before is older than this, and what this turn brings is newer.
+        let own = [h.id.clone() for h in seen.context_handoffs if h.target_run_id == at.run.id]
+        let ids = [id.clone() for id in old.handoff_ids if !own.contains(id)]
+        ids.push(told.id.clone())
+        for id in old.handoff_ids { if own.contains(id) { ids.push(id.clone()) } }
+        fresh.handoff_ids = ids
+        next.last_item = at.last_item + 1
+        plan_handoff(seen, old, at.run, told, "Recovered context", next.last_item, now, mut plan)?
+    }
+    plan.add(at.thread.id, about_run(at.run), now, .ProviderThreadUpdated(fresh.clone()))?
+    if !contracts.Events.write(contracts.Write { events: plan.events, guards: [starting_guard(at)] })?.committed { return .None }
+    next.provider_thread = fresh
+    next.has_turns = false
+    LiveRuns.loaded(session_id, at.thread.id, load_of(next, made, policy))
+    .Some(StartedOver { at: next, thread: made })
+}

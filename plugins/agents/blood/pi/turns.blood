@@ -1,0 +1,246 @@
+/// How a turn begins, takes more, and ends.
+namespace pi
+
+fn native_thread(thread: contracts.ProviderThread) -> Option<str> {
+    match thread.native_thread_ref { .Some(known) => known.native_id.clone(), .None => .None }
+}
+
+fn provider_ref(native: str, strength: contracts.NativeRefStrength) -> contracts.ProviderRef {
+    contracts.ProviderRef { driver: DRIVER, native_id: .Some(native.clone()), strength, fingerprint: .None, ordinal: .None }
+}
+
+/// The instructions of `/compact`, or none when the message is not that command.
+fn compact_of(text: str) -> Option<str> {
+    let text = text.trim()
+    if text == "/compact" { return .Some("") }
+    for gap in ["/compact ", "/compact\n", "/compact\t"] {
+        if text.starts_with(gap) { return .Some(text[8..text.len()].clone().trim()) }
+    }
+    .None
+}
+
+/// What a message is written as: a compaction, or a prompt with its files and pictures.
+struct Payload { record: str, compact: bool, command: bool }
+
+fn payload_of(message: contracts.AdapterTurnMessage, compact: bool) -> Payload needs { contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    if compact || compact_of(message.text) is .Some(_) {
+        let more = if compact { "" } else { compact_of(message.text) ?? "" }
+        let o = record("compact")
+        if !more.is_empty() { o.put("customInstructions", more) }
+        return Payload { record: o.text, compact: true, command: true }
+    }
+    let text = contracts.message_with_attachments(message.text, message.attachments)
+    let images: Vec<str> = []
+    for one in message.attachments {
+        if !std.text.lower(one.mime_type).starts_with("image/") { continue }
+        let .Some(path) = contracts.Attachments.path(one) else { fail Trouble { words: "Invalid attachment id '${one.id}'" } }
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Trouble { words: "Failed to read attachment '${one.id}'.", reason: .Some(.AttachmentUnreadable) } }
+        let kind = contracts.image_type(bytes.view_of()) ?? one.mime_type
+        images.push("{\"type\":\"image\",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\",\"mimeType\":${std.json.encode(kind)}}")
+    }
+    let o = record("prompt")
+    o.put("message", text)
+    o.put("streamingBehavior", "steer")
+    if !images.is_empty() { o.raw("images", "[${std.text.join(images, ",")}]") }
+    Payload { record: o.text, compact: false, command: text.trim().starts_with("/") }
+}
+
+fn Session.send(mut s: Session, payload: Payload, kind: Sent, move message_id: Option<str>) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let kind = if payload.compact { Sent.Compact } else { kind }
+    turn.unanswered += 1
+    turn.generation += 1
+    let id = turn.id.clone()
+    s.turn = .Some(turn)
+    s.ask_then(Obj { text: payload.record.clone() }, .Sent { turn: id, kind, message_id })
+}
+
+fn Session.start_turn(mut s: Session, input: contracts.AdapterTurnInput, payload: Payload) -> bool {
+    if s.turn is .Some(_) || s.closing { return false }
+    let .Some(thread) = s.thread.clone() else { return false }
+    let native = "${input.provider_thread.id}:attempt:${input.attempt_id}"
+    let turn = Turn {
+        input: input.clone(), id: contracts.provider_turn_id(DRIVER, native), native, started_at: s.now.clone(),
+        next_ordinal: input.provider_turn_ordinal * 100 + 1, command_only: payload.command,
+    }
+    s.turn = .Some(turn)
+    s.settled = .None
+    s.send(payload, .Start, .None)
+    s.tell_turn(.Running, .None, .None, .None, .None)
+    let ran = thread.first_run_ordinal ?? input.run_ordinal
+    thread = input.provider_thread.clone()
+    thread.native_thread_ref = match s.thread { .Some(known) => known.native_thread_ref.clone(), .None => .None }
+    thread.status = .Active
+    thread.first_run_ordinal = .Some(thread.first_run_ordinal ?? ran)
+    thread.last_run_ordinal = .Some(input.run_ordinal)
+    s.tell_thread(thread)
+    let errors = s.errors.clone()
+    s.errors = []
+    for one in errors { s.extension_error(one) }
+    true
+}
+
+fn Session.tell_thread(mut s: Session, move thread: contracts.ProviderThread) {
+    thread.updated_at = s.now.clone()
+    s.thread = .Some(thread.clone())
+    s.tell(.ProviderThreadUpdated { driver: DRIVER, provider_thread: thread, pending_background_work: .None, session_scoped: .None, retained_native_turn_ids: .None })
+}
+
+/// The turn as it is stored.
+fn Session.tell_turn(mut s: Session, status: contracts.ProviderTurnStatus, ended: Option<str>, ref: Option<str>, move tokens: Option<contracts.ProviderTurnTokenUsage>, move spent: Option<contracts.TurnTokenUsage>) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let row = contracts.ProviderTurn {
+        id: turn.id.clone(),
+        provider_thread_id: turn.input.provider_thread.id.clone(),
+        node_id: turn.input.root_node_id.clone(),
+        run_attempt_id: .Some(turn.input.attempt_id.clone()),
+        native_turn_ref: .Some(match ref { .Some(entry) => provider_ref(entry, .Strong), .None => provider_ref(turn.native, .Weak) }),
+        native_thread_ref: match s.thread { .Some(thread) => thread.native_thread_ref.clone(), .None => .None },
+        ordinal: turn.input.provider_turn_ordinal,
+        status,
+        started_at: .Some(turn.started_at.clone()),
+        completed_at: ended.clone(),
+        token_usage: tokens, turn_token_usage: spent, model: .None, prompt_dropped: .None,
+    }
+    s.tell(.ProviderTurnUpdated { driver: DRIVER, thread_id: .Some(turn.input.thread_id.clone()), provider_turn: row, retained_runtime_request_ids: .None })
+}
+
+/// Pi is idle: ask what the session holds now, and its figures, then say the turn is over.
+fn Session.begin_end(mut s: Session) {
+    let .Some(turn) = s.turn.clone() else { return }
+    if turn.ending { return }
+    turn.ending = true
+    let id = turn.id.clone()
+    s.turn = .Some(turn)
+    s.ask_then(s.entries_since(), .Tail { turn: id })
+}
+
+fn Session.entries_since(s: Session) -> Obj {
+    let o = record("get_entries")
+    if !s.leaf_stale && s.last_leaf is .Some(leaf) { o.put("since", leaf) }
+    o
+}
+
+/// Follows the leaf's ancestry back to the last one known. Answers the user message that began the
+/// turn, if it can be named, and the new leaf; none when the listing can't be read.
+fn Session.walk(mut s: Session, reply: Reply) -> Option<(Option<str>, Option<str>)> {
+    let .Result { data } = reply else { s.leaf_stale = true; return .None }
+    if !in_it(data, "entries").is_array() { s.leaf_stale = true; return .None }
+    let entries = items_in(data, "entries")
+    let leaf = text_in(data, "leafId")
+    let previous = s.last_leaf.clone()
+    let stale = s.leaf_stale
+    let current = leaf.clone()
+    let user: Option<str> = .None
+    let seen: u64 = 0
+    while current is .Some(id) && previous != .Some(id.clone()) && seen <= entries.len() {
+        let next: Option<std.json.Value> = .None
+        for entry in entries { if text_in(entry, "id") == .Some(id.clone()) { next = .Some(entry.clone()); break } }
+        let .Some(entry) = next else { break }
+        seen += 1
+        if text_in(entry, "type") == .Some("message") && text_in(in_it(entry, "message"), "role") == .Some("user") { user = .Some(id.clone()) }
+        current = text_in(entry, "parentId")
+    }
+    s.last_leaf = leaf.clone()
+    s.leaf_stale = false
+    // After a stale cursor the walk spans earlier turns, so it names none.
+    .Some((if stale { .None } else { user }, leaf))
+}
+
+fn Session.finish_turn(mut s: Session, stats: std.json.Value, leaf: Option<(Option<str>, Option<str>)>) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let interrupted = turn.interrupted || turn.native_aborted
+    let failure: Option<contracts.ProviderFailure> = if interrupted { .None } else { turn.failure.clone() }
+    let status: contracts.ProviderTurnStatus = if interrupted { .Interrupted } else if failure is .Some(_) { .Failed } else { .Completed }
+    let usage = in_it(stats, "contextUsage")
+    let max = count_in(usage, "contextWindow") ?? 0
+    let tokens: Option<contracts.ProviderTurnTokenUsage> = match count_in(usage, "tokens") ?? turn.after_tokens ?? 0 {
+        used if used > 0 && max > 0 => .Some(context_usage(used, max, turn.last_usage, s.now)),
+        _ => .None,
+    }
+    s.end_turn(status, failure, tokens, leaf)
+}
+
+fn context_usage(used: u64, max: u64, last: Option<(u64, u64, u64)>, now: str) -> contracts.ProviderTurnTokenUsage {
+    contracts.ProviderTurnTokenUsage {
+        used_tokens: used, max_tokens: .Some(.Some(max)),
+        input_tokens: match last { .Some(one) => .Some(one.0), .None => .None },
+        cached_input_tokens: match last { .Some(one) => .Some(one.1), .None => .None },
+        output_tokens: match last { .Some(one) => .Some(one.2), .None => .None },
+        reasoning_output_tokens: .None, prompt_cache_ttl_ms: .None, auto_compact_threshold: .None, prompt_cache_expires_at: .None,
+        updated_at: now.clone(),
+    }
+}
+
+/// Ends what is open in the turn, and says it is over.
+fn Session.end_turn(mut s: Session, status: contracts.ProviderTurnStatus, failure: Option<contracts.ProviderFailure>, tokens: Option<contracts.ProviderTurnTokenUsage>, leaf: Option<(Option<str>, Option<str>)>) {
+    let .Some(turn) = s.turn.clone() else { return }
+    s.complete_texts()
+    let interrupted = status == .Interrupted
+    if turn.compaction is .Some(open) { s.tell_compaction(open.item.clone(), if interrupted { .Cancelled } else if failure is .None { .Completed } else { .Failed }, .None, .None, .None) }
+    if turn.retry is .Some(retry) && failure is .None { s.tell_retry(retry, if interrupted { .Interrupted } else { .Completed }) }
+    s.cancel_questions()
+    s.follow_ups = []
+    s.helpers_over(status != .Completed)
+    // A Stop or a dead process drops Pi's queue, so an unread steer was lost.
+    for message in turn.unread_steers { s.tell_steer(message.clone(), if interrupted || s.closing { .Cancelled } else { .Completed }, false) }
+    let ref: Option<str> = match leaf { .Some(found) => found.0.clone(), .None => .None }
+    s.tell_turn(status, .Some(s.now.clone()), ref, tokens.clone(), move Option<contracts.TurnTokenUsage>.Some(spent(turn.usage, status, !turn.helpers.is_empty())))
+    if s.thread is .Some(known) {
+        let thread = known.clone()
+        thread.status = .Idle
+        if leaf is .Some(found) { thread.native_conversation_head_ref = match found.1 { .Some(id) => .Some(provider_ref(id, .Strong)), .None => .None } }
+        s.tell_thread(thread)
+    }
+    let provider_thread_id = turn.input.provider_thread.id.clone()
+    let provider_turn_id = turn.id.clone()
+    let run_ordinal = turn.input.run_ordinal
+    if failure is .Some(why) {
+        let retry = turn.retry.clone()
+        let item = "terminal-failure:${turn.id}"
+        let ordinal = s.place(item).ordinal
+        if retry is .Some(open) { s.tell_retry(Retry { retry: open.retry.clone(), failure: why.clone() }, .Failed) } else { s.tell_error(item, .None, why.clone()) }
+        s.tell(.TurnTerminalFailed {
+            driver: DRIVER, provider_thread_id, provider_turn_id, run_ordinal, failure_item_ordinal: ordinal, failure_item_id: .None,
+            failure: why.clone(), rate_limited: .None, model_cooldown: .None,
+            retry: match retry { .Some(open) => .Some(open.retry.clone()), .None => .None }, retry_started_at: .None,
+            thread_disposition: .Reusable, prompt_dropped: .None, child_turns_continue: .None, retained_runtime_request_ids: .None,
+        })
+    } else {
+        s.tell(.TurnTerminalCompleted {
+            driver: DRIVER, provider_thread_id, provider_turn_id, run_ordinal,
+            status: if interrupted { .Interrupted } else { .Completed },
+            failure: .None, reason: .None, thread_disposition: .Reusable, permission_denied: .None, prompt_dropped: .None, retained_runtime_request_ids: .None,
+        })
+    }
+    let .Some(done) = s.turn.clone() else { return }
+    s.over.push("turn:${done.id}")
+    s.settled = .Some(done)
+    s.turn = .None
+}
+
+fn spent(usage: Usage, status: contracts.ProviderTurnStatus, helped: bool) -> contracts.TurnTokenUsage {
+    let common = contracts.TurnTokenUsageCommon { usage_scope: .MainAgent, has_subagents: helped, cache_creation_tokens: .None, cached_input_tokens: .None, reasoning_tokens: .None, models: .None, local_command: .None, other_usage: .None }
+    if usage.counted == 0 { return contracts.TurnTokenUsage { usage_status: .Unavailable, common, input_tokens: .None, output_tokens: .None } }
+    common.cached_input_tokens = .Some(usage.cache_read)
+    common.cache_creation_tokens = .Some(usage.cache_write)
+    contracts.TurnTokenUsage {
+        usage_status: if status == .Completed && usage.counted == usage.messages { .Complete } else { .Partial }, common,
+        input_tokens: .Some(usage.input + usage.cache_read + usage.cache_write), output_tokens: .Some(usage.output),
+    }
+}
+
+/// Pi attaches the current message's figures to every streaming update.
+fn Session.live_usage(mut s: Session, usage: std.json.Value) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let used = count_in(usage, "totalTokens") ?? 0
+    if used == 0 { return }
+    let cached = count_in(usage, "cacheRead") ?? 0
+    turn.last_usage = .Some(((count_in(usage, "input") ?? 0) + cached + (count_in(usage, "cacheWrite") ?? 0), cached, count_in(usage, "output") ?? 0))
+    let window = s.context_window ?? 0
+    if used == turn.live_used || window == 0 { s.turn = .Some(turn); return }
+    turn.live_used = used
+    let last = turn.last_usage.clone()
+    s.turn = .Some(turn)
+    s.tell_turn(.Running, .None, .None, .Some(context_usage(used, window, last, s.now)), .None)
+}

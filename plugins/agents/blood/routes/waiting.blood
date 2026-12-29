@@ -1,0 +1,157 @@
+/// threads.wait: how a chat's reply stands once it ended or asks something, T3's `waitForThread`
+/// (ThreadManagementService.ts). A question ends every wait and is named.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct WaitInput { thread_id: Option<str>, run_id: Option<str>, timeout_ms: Option<f64> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct WaitAnswer {
+    thread_id: str,
+    /// The message the reply answers, by which the app calls it.
+    run_id: Option<str>,
+    status: contracts.Any,
+    timed_out: bool,
+    pending_question_request_ids: Vec<str>,
+}
+
+fn is_working(run: contracts.Run) -> bool { run.status is .Preparing | .Starting | .Running | .Waiting }
+
+/// A queued message moved into an earlier run, which then presents as the latest.
+fn outlived_before_start(run: contracts.Run, runs: Vec<contracts.Run>) -> bool {
+    let .Some(cancelled_at) = run.completed_at else { return false }
+    if !(run.status is .Cancelled) || run.started_at.is_some() { return false }
+    for earlier in runs {
+        if earlier.ordinal >= run.ordinal || earlier.status is .Queued { continue }
+        // Times are all written alike, so their order is their text's.
+        let .Some(at) = earlier.completed_at else { return true }
+        if !(std.text.cmp(at, cancelled_at) is .Less) { return true }
+    }
+    false
+}
+
+/// The latest reply, but one that waits for the person to send it.
+fn latest_unheld(runs: Vec<contracts.Run>) -> Option<contracts.Run> {
+    let latest: Option<contracts.Run> = .None
+    for run in runs {
+        if (run.status is .Queued && (run.queue_held ?? false)) || outlived_before_start(run, runs) { continue }
+        if latest is .Some(so_far) { if so_far.ordinal >= run.ordinal { continue } }
+        latest = .Some(run.clone())
+    }
+    latest
+}
+
+fn run_by(runs: Vec<contracts.Run>, id: str) -> Option<contracts.Run> { runs.find({ run => run.id == id }) }
+
+/// The run that went on with this one after a restart.
+fn gone_on(runs: Vec<contracts.Run>, found: contracts.Run) -> contracts.Run {
+    let current = found.clone()
+    for _ in runs {
+        let .Some(next) = runs.find({ run => run.restart_continuation_of_run_id == Option<str>.Some(current.id.clone()) }) else { return current }
+        current = next.clone()
+    }
+    current
+}
+
+/// The run named by its id or its message's. A message steered into a run, or moved there from the
+/// queue, is answered by that run.
+fn run_named(kept: contracts.ThreadProjection, name: str) -> Option<contracts.Run> {
+    let message = if run_by(kept.runs, name) is .Some(run) { run.user_message_id.clone() } else { name.clone() }
+    if kept.messages.find({ said => said.id == message }) is .Some(said) {
+        if said.run_id is .Some(id) { if run_by(kept.runs, id) is .Some(run) { return .Some(run.clone()) } }
+    }
+    run_by(kept.runs, name)
+}
+
+/// The live questions that hold a run.
+fn questions_of(kept: contracts.ThreadProjection, run: contracts.Run) -> Vec<str> {
+    let questions: Vec<str> = []
+    for request in kept.runtime_requests {
+        if !(request.kind is .UserInput && request.status is .Pending && request.response_capability is .Live { .. }) { continue }
+        // A question is stored before its node, and nothing after the node wakes a wait: until then it
+        // is the working run's.
+        let holds = if kept.nodes.find({ node => node.id == request.node_id }) is .Some(node) { node.run_id == Option<str>.Some(run.id.clone()) } else { is_working(run) }
+        if holds { questions.push(request.id.clone()) }
+    }
+    questions.sort()
+    questions
+}
+
+/// How it ended: one that lost work it still waited for did not complete.
+fn outcome(run: contracts.Run) -> contracts.RunStatus {
+    if !(run.status is .Completed | .Cancelled) { return run.status }
+    if run.restart_cancelled_background_work is .Some(lost) {
+        for work in lost { if (work.awaited ?? false) || !(work.kind is .Shell | .Monitor) { return .Interrupted } }
+    }
+    run.status
+}
+
+struct Stands { run: Option<contracts.Run>, questions: Vec<str>, settled: bool }
+
+/// How the reply waited for stands. `target` keeps the latest one of a wait that named none.
+fn stands(thread_id: str, named: Option<str>, mut target: str) -> Stands needs { contracts.Threads } fails { intra.Refusal } {
+    let _ = shell_of(thread_id)?
+    let filter = contracts.RecordFilter { message_roles: .Some([.User]), omit_settled_leaf_nodes: true }
+    let kept = try { contracts.Threads.records(thread_id, [.Runs, .Messages, .RuntimeRequests, .Nodes], filter)? } catch { error => fail no_store(error) }
+    let found: Option<contracts.Run> = .None
+    if named is .Some(name) {
+        found = run_named(kept, name)
+        if found.is_none() { fail invalid("no reply $name in this thread") }
+    } else {
+        if run_by(kept.runs, target) is .Some(before) { if !outlived_before_start(before, kept.runs) { found = .Some(before.clone()) } }
+        if found.is_none() { found = latest_unheld(kept.runs) }
+    }
+    let .Some(first) = found else { return Stands { run: .None, questions: [], settled: true } }
+    target = first.id.clone()
+    let run = gone_on(kept.runs, first)
+    let questions = questions_of(kept, run)
+    let ended = !is_working(run) && !(run.status is .Queued)
+    Stands { settled: ended || !questions.is_empty(), run: .Some(run), questions }
+}
+
+fn wakes_a_wait(event: contracts.DomainEventKind) -> bool { event is .RunUpdated(_) | .ThreadDeleted(_) | .RuntimeRequestUpdated(_) }
+
+/// Waits until something that may end the wait came after `sequence`, `most_ms` of `timer` are over or
+/// the caller hung up. Answers how far it read.
+fn until_news(thread_id: str, sequence: u64, timer: std.time.Timer, most_ms: u64, out: intra.Stream) -> u64 needs { contracts.Events, intra.Own, std.sys.Clock } fails { intra.Refusal } {
+    let read_to = sequence
+    loop {
+        let spent = timer.elapsed_ms()
+        if spent >= most_ms || !out.alive() { return read_to }
+        let turn = std.num.min(most_ms - spent, LOOK_MS)
+        if !contracts.Events.wait(.Some(thread_id.clone()), read_to, turn) {
+            // One that ends early with nothing is the store's, closing.
+            if timer.elapsed_ms() - spent < turn / 2 { fail closing() }
+            continue
+        }
+        let came = try { contracts.Events.after(.Some(thread_id.clone()), read_to, TAKEN)? } catch { error => fail no_store(error) }
+        read_to = end_of(came, read_to)
+        for stored in came { if wakes_a_wait(stored.event.event) { return read_to } }
+    }
+}
+
+fn wait_thread(call: intra.Call, out: intra.Stream) -> str needs { Reading } fails { intra.Refusal } {
+    let input = read<WaitInput>(call)?
+    let thread_id = need(input.thread_id, "threadId")?
+    let most = patience(input.timeout_ms)
+    let timer = std.time.Timer.start()
+    let target = ""
+    // Taken before the first read, so what happens between the two is still heard.
+    let sequence = latest(.Some(thread_id.clone()))?
+    loop {
+        // Looked at before the read: a reply that ended while the time ran out has ended.
+        let over = timer.elapsed_ms() >= most || !out.alive()
+        let now = stands(thread_id, input.run_id, mut target)?
+        if now.settled || over {
+            let answer = WaitAnswer { thread_id: thread_id.clone(), run_id: .None, status: contracts.Any { text: "\"idle\"" }, timed_out: !now.settled, pending_question_request_ids: now.questions.clone() }
+            if now.run is .Some(run) {
+                answer.run_id = .Some(run.user_message_id.clone())
+                answer.status = contracts.Any { text: std.json.encode(outcome(run)) }
+            }
+            return std.json.encode(answer)
+        }
+        sequence = until_news(thread_id, sequence, timer, most, out)?
+    }
+}

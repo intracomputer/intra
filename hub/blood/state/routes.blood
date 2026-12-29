@@ -1,0 +1,154 @@
+/// The routes `state` answers, each by its name.
+namespace state
+
+@derive(std.Json)
+priv struct KeyInput { plugin: Option<str> = .None, key: str = "" }
+
+@derive(std.Json)
+priv struct ListInput { plugin: Option<str> = .None, prefix: Option<str> = .None, watch: Option<bool> = .None }
+
+@derive(std.Json)
+priv struct Sequenced { sequence: u64 }
+
+@derive(std.Json)
+priv struct Deleted { deleted: bool }
+
+@derive(std.Json)
+priv struct AreaInput { area: str = "", key: str = "", value: str = "" }
+
+@derive(std.Json)
+priv struct Located { path: str }
+
+@derive(std.Json)
+priv struct ReadBack { value: Option<str> }
+
+@derive(std.Json)
+priv struct WatchInput { watch: Option<bool> = .None }
+
+@derive(std.Json)
+priv struct PinInput { @std.Json(rename: "threadId") thread: str = "", pinned: bool = false }
+
+@derive(std.Json)
+priv struct PinOut {
+    @std.Json(rename: "threadId") thread: str,
+    pinned: bool,
+    @std.Json(rename: "threadIds") thread_ids: Vec<str>,
+}
+
+pub bundle Stores = { Values.Kept, Houses.Kept, Followers.Kept }
+
+fn stored_routes() -> Vec<str> {
+    [
+        "data.get", "data.set", "data.delete", "data.list",
+        "storage.locate", "storage.read", "storage.write", "storage.delete",
+        "threads.pinned", "threads.pin", "shell.get", "shell.set", "rightpanel.get", "rightpanel.set",
+    ]
+}
+
+fn result<T: std.Json>(value: T) -> contracts.Answer { .Result { json: written(value) } }
+
+/// The store broke, not the caller.
+fn broke(error: Trouble) -> contracts.Refusal { contracts.refusal(contracts.INTERNAL, error.what) }
+
+/// `what` came from the caller.
+fn wrong(error: Trouble) -> contracts.Refusal { contracts.bad_input(error.what) }
+
+fn unavailable(route: str, error: Trouble) -> contracts.Refusal { contracts.unavailable("$route: ${error.what}") }
+
+/// data.* and storage.*.
+fn stored(call: contracts.Call, mut t: Tally, mut whose: str) -> contracts.Answer
+    needs { Values, contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let by = call.by.caller
+    match call.route {
+        "data.get" => {
+            let it = strict_input<KeyInput>(call, ["plugin", "key"], ["key"])?
+            whose = owner(by, it.plugin)?
+            let value = Values.get(mut t, whose, it.key) catch { error => fail broke(error) }
+            contracts.Answer.Result { json: "{\"value\":$value}" }
+        },
+        "data.set" => {
+            let .Some(value) = raw_input(call, "value") else { fail contracts.bad_input("value is required") }
+            let it = strict_input<KeyInput>(without_member(call, "value"), ["plugin", "key"], ["key"])?
+            whose = owner(by, it.plugin)?
+            let sequence = Values.set(mut t, whose, it.key, value) catch { error => fail broke(error) }
+            result(Sequenced { sequence })
+        },
+        "data.delete" => {
+            let it = strict_input<KeyInput>(call, ["plugin", "key"], ["key"])?
+            whose = owner(by, it.plugin)?
+            let deleted = Values.delete(mut t, whose, it.key) catch { error => fail broke(error) }
+            result(Deleted { deleted })
+        },
+        "data.list" => {
+            let it = strict_input<ListInput>(call, ["plugin", "prefix", "watch"], [])?
+            whose = owner(by, it.plugin)?
+            let prefix = (it.prefix ?? "").clone()
+            if it.watch ?? false {
+                let list = Values.follow(mut t, whose, prefix, call.number) catch { error => fail broke(error) }
+                return .Follow { first: contracts.Event { name: "snapshot", data: snapshot_text(list) } }
+            }
+            let list = Values.list(mut t, whose, prefix) catch { error => fail broke(error) }
+            contracts.Answer.Result { json: snapshot_text(list) }
+        },
+        _ => {
+            whose = own_plugin(by)
+            if whose == "" { fail contracts.forbidden("only a plug-in's program has storage areas") }
+            in_area(call, mut t, whose)?
+        },
+    }
+}
+
+priv fn in_area(call: contracts.Call, mut t: Tally, plugin: str) -> contracts.Answer
+    needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    try {
+        match call.route {
+            "storage.locate" => {
+                let it = strict_input<AreaInput>(call, ["area"], ["area"])?
+                result(Located { path: area_folder(plugin, it.area)? })
+            },
+            "storage.read" => {
+                let it = strict_input<AreaInput>(call, ["area", "key"], ["area", "key"])?
+                result(ReadBack { value: read_area(mut t, plugin, it.area, it.key)? })
+            },
+            "storage.write" => {
+                let it = strict_input<AreaInput>(call, ["area", "key", "value"], ["area", "key", "value"])?
+                write_area(mut t, plugin, it.area, it.key, it.value)?
+                contracts.Answer.Result { json: "{}" }
+            },
+            _ => {
+                let it = strict_input<AreaInput>(call, ["area", "key"], ["area", "key"])?
+                result(Deleted { deleted: remove_file(mut t, area_file(plugin, it.area, it.key)?)? })
+            },
+        }
+    } catch {
+        contracts.Refusal { code, message, field } => fail contracts.Refusal { code, message: message.clone(), field: field.clone() },
+        Trouble { what } => fail contracts.bad_input(what),
+    }
+}
+
+/// The shell's and Code's saved state.
+fn housed(call: contracts.Call) -> contracts.Answer needs { Houses } fails { contracts.Refusal } {
+    let failed = try {
+        return match call.route {
+            "threads.pinned" => {
+                if input<WatchInput>(call)?.watch ?? false {
+                    contracts.Answer.Follow { first: contracts.Event { name: "snapshot", data: written(Houses.follow_pins(call.number)?) } }
+                } else { result(Houses.pins()?) }
+            },
+            "threads.pin" => {
+                let it = input<PinInput>(call)?
+                if it.thread.trim() == "" { fail contracts.bad_input("threadId is empty") }
+                let pins = Houses.pin(it.thread, it.pinned)?
+                result(PinOut { thread: it.thread.clone(), pinned: it.pinned, thread_ids: pins.thread_ids.clone() })
+            },
+            "shell.get" => contracts.Answer.Result { json: shell_written(Houses.shell()?) },
+            "shell.set" => contracts.Answer.Result { json: shell_written(Houses.set_shell(input<Shell>(call)?)?) },
+            "rightpanel.get" => result(Houses.right_panel()?),
+            _ => result(Houses.set_right_panel(input<RightPanel>(call)?)?),
+        }
+    } catch {
+        contracts.Refusal { code, message, field } => fail contracts.Refusal { code, message: message.clone(), field: field.clone() },
+        Trouble { what } => trouble(what),
+    }
+    fail unavailable(call.route, failed)
+}

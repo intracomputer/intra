@@ -1,0 +1,163 @@
+/// Every token of this run, whose it is, and the handles of the calls still open. In memory alone: a
+/// token dies with the hub, but for the person's, which the next hub is handed.
+namespace trust
+
+/// A caller this hub knows. `subject` names them without a token, and dies with it.
+pub struct Known { pub who: Who, pub subject: u64 }
+
+/// Lets the program a call was sent to call back as that call's caller.
+priv struct Handle { program: str, subject: u64, uses: Vec<str> }
+
+pub struct Book {
+    priv tokens: std.SecureMap<str, Known>,
+    priv subjects: Map<u64, Who>,
+    priv handles: std.SecureMap<str, Handle>,
+    priv reach: std.SecureMap<str, Reach>,
+    priv person: str,
+    /// Refusals already in the log.
+    priv logged: std.SecureMap<str, bool>,
+    priv last: u64,
+}
+
+pub shareable service Tokens {
+    fn person() -> str;
+    /// None: a token this hub doesn't know. It counts in the Authorization header alone: a cookie would go to every server on
+    /// this Mac, as a browser tells no port from another.
+    fn known(it: contracts.Presented) -> Option<Known>;
+    /// A handle's caller. Fails unless `program` is the one it was made for, on a set it uses, while the
+    /// call is open and its caller's token still good.
+    fn claim(handle: str, program: str, set: str) -> Known fails { contracts.Refusal };
+    fn reach(plugin: str) -> Reach;
+    /// Whether that plug-in is served now.
+    fn settled(plugin: str) -> bool;
+
+    /// A new token of `who`.
+    fn add(who: Who) -> str fails { MacError };
+    /// Ends a token, and every handle of its calls.
+    fn end(token: str);
+    /// Ends every token of a phone.
+    fn end_device(id: str);
+    fn open(subject: u64, program: str, uses: Vec<str>) -> str fails { contracts.Refusal, MacError };
+    fn close(handle: str);
+    fn settle(plugin: str, sets: Vec<str>, permissions: Vec<str>) fails { contracts.Refusal };
+    fn drop(plugin: str) fails { contracts.Refusal };
+    /// Whether this is the first time `line` is refused.
+    fn first(line: str) -> bool;
+}
+
+priv fn new_book() -> std.sync.Shared<std.sync.Mutex<Book>> needs { Mac, contracts.Here, std.sys.Random } fails { MacError, std.sys.IoError } {
+    let handed = contracts.Here.setup().handed_person
+    let person = if handed.is_empty() { new_token()? } else { handed.clone() }
+    let book = Book {
+        tokens: std.SecureMap.new()?, subjects: Map.new(), handles: std.SecureMap.new()?, reach: std.SecureMap.new()?,
+        person: person.clone(), logged: std.SecureMap.new()?, last: 0,
+    }
+    let subject = book.subject(.Person)
+    book.tokens.insert(person, Known { who: .Person, subject })
+    std.sync.Shared.new_mutex(move book)
+}
+
+/// 32 random bytes in hex.
+fn new_token() -> str needs { Mac } fails { MacError } { hex(Mac.random(32)?) }
+
+priv fn Book.subject(mut book: Book, move who: Who) -> u64 {
+    book.last += 1
+    book.subjects.insert(book.last, who)
+    book.last
+}
+
+/// The token of "Bearer <token>"; empty with another header or none.
+priv fn bearer(authorization: str) -> str { if authorization.starts_with("Bearer ") { authorization[7..authorization.len()] } else { "" } }
+
+priv fn Book.known(book: Book, it: contracts.Presented) -> Option<Known> { book.tokens.get_cloned(bearer(it.authorization)) }
+
+priv fn Book.claim(book: Book, handle: str, program: str, set: str) -> Known fails { contracts.Refusal } {
+    let .Some(open) = book.handles.get_view(handle) else {
+        fail contracts.forbidden("this delegation is not open — the call it was issued for has already answered, or the hub never issued it")
+    }
+    if open.program != program { fail contracts.forbidden("a delegation is only the issuing program's to use") }
+    if !open.uses.contains(set) { fail contracts.forbidden("$program does not declare that it uses the $set routes, so it may not call it as the caller") }
+    let .Some(who) = book.subjects.lookup(open.subject) else { fail contracts.forbidden("unknown token") }
+    Known { who, subject: open.subject }
+}
+
+priv fn Book.end(mut book: Book, token: str) {
+    // The person's lives as long as the hub.
+    if token == book.person { return }
+    let .Some(gone) = book.tokens.remove(token) else { return }
+    let _ = book.subjects.remove(gone.subject)
+    let subject = gone.subject
+    book.handles.retain { _, it => it.subject != subject }
+}
+
+priv fn Book.end_device(mut book: Book, id: str) {
+    let gone: Vec<str> = []
+    for token in book.tokens.keys() {
+        if book.tokens.get_cloned(token) is .Some(it) && it.who == device(id) { gone.push(token.clone()) }
+    }
+    for token in gone { book.end(token) }
+}
+
+priv fn device(id: str) -> Who { .Device { id: id.clone() } }
+
+/// A plug-in that is gone can do nothing: its tokens end with it.
+priv fn Book.drop(mut book: Book, plugin: str) {
+    let _ = book.reach.remove(plugin)
+    let gone: Vec<str> = []
+    for token in book.tokens.keys() {
+        if book.tokens.get_cloned(token) is .Some(it) && it.who is .Plugin { id } && id == plugin { gone.push(token.clone()) }
+    }
+    for token in gone { book.end(token) }
+}
+
+priv fn not_kept(error: contracts.KeptError) -> contracts.Refusal { contracts.unavailable("grants.json can't be saved: ${error.cause}") }
+
+pub layer Tokens.Live: Tokens needs { Mac, contracts.Kept, contracts.Log, contracts.Here, std.sys.Random } fails { MacError, std.sys.IoError } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = new_book()?
+    // Apart from the book, so a save never holds up a call that is being judged.
+    let grants: std.sync.Shared<std.sync.Mutex<Grants>> = open_grants()?
+    fn person() -> str { book.with_mutex { mut it => it.person.clone() } }
+    fn known(it: contracts.Presented) -> Option<Known> { book.with_mutex { mut b => b.known(it) } }
+    fn claim(handle: str, program: str, set: str) -> Known fails { contracts.Refusal } { book.with_mutex { mut b => b.claim(handle, program, set)? } }
+    fn reach(plugin: str) -> Reach { book.with_mutex { mut b => b.reach.get_cloned(plugin) ?? Reach {} } }
+    fn settled(plugin: str) -> bool { book.with_mutex { mut b => b.reach.contains(plugin) } }
+    fn add(who: Who) -> str fails { MacError } {
+        let token = new_token()?
+        book.with_mutex { mut b =>
+            let subject = b.subject(who.clone())
+            b.tokens.insert(token.clone(), Known { who: who.clone(), subject })
+        }
+        token
+    }
+    fn end(token: str) { book.with_mutex { mut b => b.end(token) } }
+    fn end_device(id: str) { book.with_mutex { mut b => b.end_device(id) } }
+    fn open(subject: u64, program: str, uses: Vec<str>) -> str fails { contracts.Refusal, MacError } {
+        let handle = new_token()?
+        let open = book.with_mutex { mut b =>
+            if !b.subjects.contains(subject) { return false }
+            b.handles.insert(handle.clone(), Handle { program: program.clone(), subject, uses: uses.clone() })
+            true
+        }
+        if !open { fail contracts.forbidden("unknown token") }
+        handle
+    }
+    fn close(handle: str) { book.with_mutex { mut b => { let _ = b.handles.remove(handle) } } }
+    fn settle(plugin: str, sets: Vec<str>, permissions: Vec<str>) fails { contracts.Refusal } {
+        if !plugin_id(plugin) { fail contracts.bad_input("$plugin is not a plug-in id") }
+        try { grants.with_mutex { mut it => it.settle(plugin, permissions)? } } catch { error => fail not_kept(error) }
+        book.with_mutex { mut b => b.reach.insert(plugin.clone(), Reach { sets: sets.clone(), permissions: permissions.clone() }) }
+    }
+    fn drop(plugin: str) fails { contracts.Refusal } {
+        // The file first, so whoever is refused finds it gone there too; the plug-in ends whether or not that is saved.
+        let kept = try { grants.with_mutex { mut it => it.settle(plugin, [])? } }
+        book.with_mutex { mut b => b.drop(plugin) }
+        if kept is .Err(error) { fail not_kept(error) }
+    }
+    fn first(line: str) -> bool {
+        book.with_mutex { mut b =>
+            if b.logged.contains(line) { return false }
+            b.logged.insert(line.clone(), true)
+            true
+        }
+    }
+}

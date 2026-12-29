@@ -1,0 +1,148 @@
+/// How the hub writes a file so that a crash leaves the old one or the new one, never half of one.
+namespace state
+
+/// What one call did on disk, for `perf.io` and the call's trace.
+pub struct Tally { pub reads: u64 = 0, pub writes: u64 = 0, pub bytes_read: u64 = 0, pub bytes_written: u64 = 0, pub ns: u64 = 0 }
+
+/// Why something kept could not be read or saved, in words a person can act on.
+pub struct Trouble { pub what: str }
+
+pub fn trouble(what: str) -> Trouble { Trouble { what: what.clone() } }
+
+priv fn trouble_of(error: std.sys.IoError) -> Trouble {
+    let why = match error.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "file exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "directory not empty",
+        .Invalid => "invalid argument",
+        .Other { code } => "error $code",
+        _ => "input/output error",
+    }
+    Trouble { what: "${error.path}: $why" }
+}
+
+/// A file's bytes. None: there is no such file.
+pub fn read_file(mut t: Tally, path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let began = std.sys.Clock.now()
+    t.reads += 1
+    let got = try std.sys.Fs.read(path)
+    t.ns += std.sys.Clock.now() - began
+    match move got {
+        .Ok(bytes) => {
+            t.bytes_read += bytes.len()
+            .Some(bytes)
+        },
+        .Err(error) => if error.kind == .NotFound { .None } else { fail trouble_of(error) },
+    }
+}
+
+/// A file's text. None: there is no such file.
+pub fn read_words(mut t: Tally, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let .Some(bytes) = read_file(mut t, path)? else { return .None }
+    try { .Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => fail trouble("$path: not text") }
+}
+
+/// The folder at `path` and those above it, each only for its owner.
+pub fn make_folder(path: str) needs { std.sys.Fs } fails { Trouble } {
+    if (std.sys.Fs.exists(path) ?? false) || path == "" || path == "/" { return }
+    make_folder(std.path.parent(path) ?? "")?
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        error => if error.kind != .Exists { fail trouble_of(error) },
+    }
+}
+
+/// Replaces the file whole, for its owner only, and has it on disk before it answers. The temporary name is
+/// new each time: one left by a killed hub refuses no later save, and two writers never share one.
+pub fn write_file(mut t: Tally, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let began = std.sys.Clock.now()
+    defer add_time(mut t, began)
+    t.writes += 1
+    t.bytes_written += bytes.len
+    let temp = "$path.tmp-${random_hex(8)?}"
+    try {
+        put_new(temp, bytes)?
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        error => {
+            let _ = try std.sys.Fs.remove(temp)
+            fail trouble_of(error)
+        },
+    }
+}
+
+priv fn add_time(mut t: Tally, began: u64) needs { std.sys.Clock } { t.ns += std.sys.Clock.now() - began }
+
+priv fn put_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        // The data before the rename, without emptying the whole drive's cache as F_FULLFSYNC does.
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+/// Whether there was a file to remove.
+pub fn remove_file(mut t: Tally, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let began = std.sys.Clock.now()
+    defer add_time(mut t, began)
+    t.writes += 1
+    try { std.sys.Fs.remove(path)? } catch { error => { if error.kind == .NotFound { return false }; fail trouble_of(error) } }
+    true
+}
+
+/// The paths of the `*.json` files of a folder, by name; a folder that isn't there has none.
+pub fn json_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Trouble } {
+    let entries = std.sys.Fs.list(folder) catch { error => { if error.kind == .NotFound { return [] }; fail trouble_of(error) } }
+    let paths: Vec<str> = []
+    for entry in entries { if entry.name.ends_with(".json") && !entry.name.starts_with(".") { paths.push(std.path.join(folder, entry.name)) } }
+    paths
+}
+
+/// `n` random bytes in hex.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Trouble } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => fail trouble("no random bytes") }
+    hex_of(bytes)
+}
+
+pub fn hex_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Renames a file that doesn't read to `<path>.corrupt-<local time>`, numbered when that name is taken.
+pub fn set_aside(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let base = "$path.corrupt-${local_stamp()}"
+    let aside = base.clone()
+    let n: u64 = 0
+    while std.sys.Fs.exists(aside) ?? false {
+        n += 1
+        aside = "$base-$n"
+    }
+    try { std.sys.Fs.rename(path, aside)? } catch { error => fail trouble_of(error) }
+    aside
+}
+
+/// Local time as `20261222-235901`.
+pub fn local_stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + offset * 1_000_000_000 })
+    "${text[0..4]}${text[5..7]}${text[8..10]}-${text[11..13]}${text[14..16]}${text[17..19]}"
+}
+
+/// Sets who may read, write and run it.
+fn allow(path: str, mode: u16) needs { Mac } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let done = try { Mac.chmod(std.ffi.CStr.from_str(path)?, mode)? >= 0 } catch { _ => false }
+        if !done { fail std.sys.io_of(std.os.EPERM, path) }
+    }
+}

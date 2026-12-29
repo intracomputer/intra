@@ -1,0 +1,138 @@
+/// Text as it streams: answers and thoughts. The first words are told at once, later ones at most
+/// every 50 ms, each time whole.
+namespace acp
+
+const FLUSH_MS: i64 = 50
+
+@derive(Copy, std.Eq)
+enum Stream { Answer, Thought }
+
+/// One text. `message` is the agent's name for it, when it names its messages.
+struct Text {
+    item: str, message: Option<str>, stream: Stream, text: str = "",
+    told: bool = false, dirty: bool = false, due: i64 = 0,
+    /// How many tools ran before it.
+    after: u64,
+}
+
+fn Session.append(mut s: Session, t: u64, stream: Stream, text: str, message: Option<str>) {
+    if text.is_empty() { return }
+    if s.turns[t].speaking is .Some(at) {
+        let mine = s.turns[t].texts[at].message.clone()
+        let same = s.turns[t].texts[at].stream == stream && (mine is .None || message is .None || mine == message)
+        // The first words may come before the message has its name.
+        if same && mine is .None { s.turns[t].texts[at].message = message.clone() }
+        if !same { s.close_text(t, .Completed) }
+    }
+    let at = s.turns[t].speaking ?? s.open_text(t, stream, message)
+    s.turns[t].speaking = .Some(at)
+    s.turns[t].texts[at].text.push(text)
+    if !s.turns[t].texts[at].told { s.tell_text(t, at, .Running, false); return }
+    if !s.turns[t].texts[at].dirty {
+        s.turns[t].texts[at].dirty = true
+        s.turns[t].texts[at].due = s.now_ms + FLUSH_MS
+    }
+}
+
+/// The place of a message that goes on after something else, or of a new text.
+fn Session.open_text(mut s: Session, t: u64, stream: Stream, message: Option<str>) -> u64 {
+    if message is .Some(_) {
+        for i in 0..s.turns[t].texts.len() { if s.turns[t].texts[i].message == message && s.turns[t].texts[i].stream == stream { return i } }
+    }
+    let n = s.turns[t].texts.len()
+    let kind = if stream == Stream.Answer { "assistant" } else { "reasoning" }
+    let item = "${s.turns[t].native}:$kind:$n"
+    let after = s.turns[t].tools.len()
+    s.turns[t].texts.push(Text { item, message: message.clone(), stream, after })
+    n
+}
+
+/// Tells the texts whose moment came.
+fn Session.flush_due(mut s: Session) {
+    for t in 0..s.turns.len() {
+        for i in 0..s.turns[t].texts.len() {
+            if s.turns[t].texts[i].dirty && s.turns[t].texts[i].due <= s.now_ms { s.tell_text(t, i, .Running, false) }
+        }
+    }
+}
+
+fn Session.close_text(mut s: Session, t: u64, status: contracts.TurnItemStatus) {
+    let .Some(at) = s.turns[t].speaking else { return }
+    s.turns[t].speaking = .None
+    s.tell_text(t, at, status, false)
+}
+
+/// A tool begins: what is said after it is another text, unless this one is in the middle of code.
+fn Session.pause_text(mut s: Session, t: u64) {
+    let .Some(at) = s.turns[t].speaking else { return }
+    if s.turns[t].texts[at].message is .None && ends_in_code(s.turns[t].texts[at].text) { return }
+    s.close_text(t, .Completed)
+}
+
+/// Whether a Markdown text ends inside a block or a span of code.
+fn ends_in_code(text: str) -> bool {
+    let fence = ""
+    let ticks: u64 = 0
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if !fence.is_empty() {
+            if bare.starts_with(fence) && bare.replace(fence[0..1], "").trim().is_empty() { fence = "" }
+            continue
+        }
+        if bare.is_empty() { ticks = 0; continue }
+        if bare.starts_with("```") || bare.starts_with("~~~") { fence = bare[0..3].clone(); ticks = 0; continue }
+        for i in 0..line.len() { if line.byte(i) == '`' { ticks += 1 } }
+    }
+    !fence.is_empty() || ticks % 2 == 1
+}
+
+/// The last answer after every tool is the turn's own.
+fn Session.tell_final(mut s: Session, t: u64) {
+    let i = s.turns[t].texts.len()
+    while i > 0 {
+        i -= 1
+        if s.turns[t].texts[i].stream != Stream.Answer || contracts.is_blank(s.turns[t].texts[i].text) { continue }
+        if s.turns[t].texts[i].after == s.turns[t].tools.len() { s.tell_text(t, i, .Completed, true) }
+        return
+    }
+}
+
+fn Session.tell_text(mut s: Session, t: u64, at: u64, status: contracts.TurnItemStatus, last: bool) {
+    s.turns[t].texts[at].told = true
+    s.turns[t].texts[at].dirty = false
+    let item = s.turns[t].texts[at].item.clone()
+    let text = s.turns[t].texts[at].text.clone()
+    let stream = s.turns[t].texts[at].stream
+    let place = s.place(t, item)
+    let turn = s.in_turn(t)
+    s.tell_text_at(turn, place, item, stream, text, status, last)
+}
+
+fn Session.tell_text_at(mut s: Session, at: Where, place: Position, item: str, stream: Stream, text: str, status: contracts.TurnItemStatus, last: bool) {
+    let over = is_over(status)
+    if stream == Stream.Thought {
+        s.tell_row_at(at, place, item, .Reasoning, status, .None, .Reasoning(contracts.ReasoningItem { text: text.clone(), text_omitted: .None, streaming: !over }))
+        return
+    }
+    let message_id = contracts.provider_item_id("message", s.driver, item)
+    if over {
+        let node_id = contracts.provider_item_id("node", s.driver, item)
+        s.tell_message(at, message_id, node_id, .Assistant, .None, text, place.started_at)
+    }
+    s.tell_row_at(at, place, item, .AssistantMessage, status, .None, .AssistantMessage(contracts.AssistantMessageItem {
+        phase: if last { .Some(.FinalAnswer) } else { .None }, delivery: .None, message_id, text: text.clone(), text_omitted: .None, attachments: .None, media_sizes: .None, streaming: !over,
+    }))
+}
+
+/// `sender`: the chat it comes from, when that is another one.
+fn Session.tell_message(mut s: Session, at: Where, id: str, node_id: str, role: contracts.ConversationMessageRole, sender: Option<str>, text: str, created_at: str) {
+    let driver = s.driver.clone()
+    s.tell(.MessageUpdated { driver, message: contracts.ConversationMessage {
+        notification: .None, created_by: .Agent, creation_source: .Provider, scheduled_task_id: .None,
+        follows_thread_selection: .None, sender_thread_id: sender.clone(), linked_sender: .None, idle_compaction: .None,
+        workflow_script: .None, id: id.clone(), thread_id: at.thread_id.clone(),
+        run_id: at.run_id.clone(), node_id: .Some(node_id.clone()),
+        role, text: text.clone(), context: .None, attachments: [], media_sizes: .None,
+        streaming: false, created_at: created_at.clone(), updated_at: s.now.clone(), delegated_completion: .None,
+    } })
+}

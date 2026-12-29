@@ -1,0 +1,109 @@
+/// The runner, over the real git: an alias stands in for a hook or a slow command.
+namespace git
+
+fn shell(script: str) -> Vec<str> { ["-c", "alias.it=!$script", "it"] }
+
+layer Caller.Gone: Caller {
+    fn patience_ns() -> u64 { 30_000_000_000 }
+    fn waits() -> bool { false }
+}
+
+layer Caller.Hurried: Caller {
+    fn patience_ns() -> u64 { 200_000_000 }
+    fn waits() -> bool { true }
+}
+
+fn long_text() -> str {
+    let text = ""
+    for i in 0..100_000 { text.push("line $i\n") }
+    text
+}
+
+test "a megabyte goes in while as much comes out of both ends" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Patient, Command.Mac(environment()) } {
+        let input = long_text()
+        let ran = Command.run(Ask { cwd: "/tmp", args: shell("tee /dev/fd/2"), input: input.clone(), limit: 10_000_000 })
+        assert ran.ok()
+        assert ran.text() == input
+        assert std.text.from_utf8_lossy(ran.err) == input
+    } }
+}
+
+test "what both ends said comes back in order, with the exit code" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Patient, Command.Mac(environment()) } {
+        let ran = Command.run(Ask { cwd: "/tmp", args: shell("echo one; sleep 0.1; echo two >&2; sleep 0.1; echo three; exit 3") })
+        assert ran.code == Option<i64>.Some(3)
+        assert ran.all_words() == "one\ntwo\nthree"
+        assert ran.line() == "one\nthree"
+    } }
+}
+
+test "what a hook leaves running neither holds the answer nor is ended" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Patient, Command.Mac(environment()) } {
+        let temp = std.test.TempDir.with_prefix("git")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (go, left): (str, str) = (temp.join("go")?, temp.join("left")?)
+        // It waits for a word of ours, or for the folder to go, so a slow Mac changes nothing.
+        let hook = "(while [ -d '${temp.path()}' ] && ! [ -e '$go' ]; do sleep 0.05; done; touch '$left') & exit 0"
+        assert Command.run(Ask { cwd: "/tmp", args: shell(hook) }).ok()
+        assert !std.sys.Fs.exists(left)?
+        std.sys.write_text(go, "")?
+        for _ in 0..600 { if std.sys.Fs.exists(left)? { return }; std.sys.Clock.sleep(std.time.millis(50)) }
+        assert false
+    } }
+}
+
+test "a caller that is gone stops git, which may tidy up first" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Gone, Command.Mac(environment()) } {
+        let temp = std.test.TempDir.with_prefix("git")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let tidied = temp.join("tidied")?
+        let before = std.sys.Clock.now()
+        let ran = Command.run(Ask { cwd: "/tmp", args: shell("sleep 30") })
+        assert ran.stopped == Option<Stopped>.Some(Stopped.Cancelled) && ran.code.is_none()
+        assert std.sys.Clock.now() - before < 1_000_000_000
+        // Steady work goes on.
+        assert Command.run(Ask { cwd: "/tmp", args: shell("sleep 0.2; touch '$tidied'"), steady: true }).ok()
+        assert std.sys.Fs.exists(tidied)?
+    } }
+}
+
+test "time runs out, and a trap still tidies" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Hurried, Command.Mac(environment()) } {
+        let temp = std.test.TempDir.with_prefix("git")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let tidied = temp.join("tidied")?
+        let set = temp.join("set")?
+        // On a slow Mac the time can run out before the trap is set, which proves nothing.
+        while !std.sys.Fs.exists(set)? {
+            let ran = Command.run(Ask { cwd: "/tmp", args: shell("trap \"touch '$tidied'; exit 1\" TERM; touch '$set'; sleep 30 & wait") })
+            assert ran.stopped == Option<Stopped>.Some(Stopped.TimedOut)
+        }
+        assert std.sys.Fs.exists(tidied)?
+    } }
+}
+
+test "more than the limit stops git, and a NUL never reaches it" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Patient, Command.Mac(environment()) } {
+        let ran = Command.run(Ask { cwd: "/tmp", args: shell("yes"), limit: 1_000 })
+        assert ran.cut && ran.out.len() == 1_000 && ran.code.is_none()
+        assert Command.run(Ask { cwd: "/tmp", args: ["log", "a\0b"] }).stopped is .Some(.NotStarted { .. })
+    } }
+}
+
+test "a git that ends at once is answered every time" {
+    provide { std.sys.Host } { provide { intra.Children, Caller.Patient, Command.Mac(environment()) } {
+        for _ in 0..150 { assert Command.run(Ask { cwd: "/tmp", args: ["--version"] }).text().starts_with("git version") }
+    } }
+}
+
+test "Apple's stand-in for git is never started, and a git of the person's own is" {
+    provide { std.sys.Host } {
+        assert git_in_folders("/usr/bin:/bin", ["/no/git"]).is_none() && git_in_folders("", []).is_none() && git_in_folders("/no/such", ["/usr/lib"]).is_none()
+        assert git_in_folders("/no/such:/usr/bin", ["/no/git", "/usr/lib"]) == Option<str>.Some("/usr/lib")
+        let folder = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        std.sys.Fs.write("${folder.path()}/git", [])?
+        assert git_in_folders("/usr/bin:${folder.path()}", ["/no/git"]) == Option<str>.Some("${folder.path()}/git")
+    }
+}

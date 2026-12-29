@@ -1,0 +1,267 @@
+/// Between the loop, which owns every connection, and the tasks that do work: jobs one way, what came
+/// of them the other, and rings.
+namespace door
+
+/// One call to decide about.
+pub struct Job {
+    number: u64,
+    by: contracts.Presented,
+    /// None for a plain HTTP request, which is `page`.
+    route: Option<contracts.Route> = .None,
+    /// The caller's id for it, as JSON text.
+    id: str = "",
+    params: str = "",
+    traceparent: str = "",
+    page: Option<contracts.Get> = .None,
+    /// It takes a press, and was one.
+    pressed: bool = false,
+    /// Who `trust` let in.
+    admitted: Option<contracts.Admitted> = .None,
+    /// A tool call whose route has answered `said`, a JSON-RPC message.
+    tool: Option<Tool> = .None,
+    said: str = "",
+}
+
+/// An agent's tool call, which is a call of its route: what its answer is written with.
+pub struct Tool {
+    /// The caller's id for it, as JSON text.
+    id: str,
+    /// It may carry text from web pages.
+    web: bool,
+}
+
+/// A call on its way to a program.
+pub struct Sending {
+    /// The program, by its key.
+    key: u64,
+    plugin: str,
+    /// The route's set, named in a failure, and whether it answers in events.
+    set: str,
+    streams: bool = false,
+    /// The route's budget: a program has at least this long to answer.
+    budget_ms: u64 = 0,
+    /// The message to it, whole.
+    message: str,
+    traceparent: str = "",
+    /// What the program calls back with; it ends with the call.
+    handle: str = "",
+    /// The run it waits for, or was sent to.
+    after: Option<u64> = .None,
+    /// It is with a second run already, after the first broke off.
+    again: bool = false,
+}
+
+/// What a call came to.
+pub enum Taken {
+    Result { json: str },
+    Refused { refusal: contracts.Refusal },
+    Follow { first: contracts.Event },
+    Program { sending: Sending },
+    /// Decided on again, at once or, held, when its bell rings: the shell is there then.
+    Again { job: Job },
+    Held { job: Job },
+    Page { page: contracts.Page },
+    /// A page a worker has laid out: its head, and the bytes of its body or the part of a file.
+    Sheet { sheet: Sheet },
+    /// The route `tool` calls, still to be judged.
+    Tool { tool: Tool, job: Job },
+}
+
+/// `file`: an open descriptor, whoever gets this closes it; -1 with none. `left` bytes go out from `at`.
+pub struct Sheet { status: u16 = 200, head: str, bytes: Vec<u8> = [], file: i32 = -1, at: u64 = 0, left: u64 = 0 }
+
+/// `Later`: it may wait, so a worker takes it.
+pub enum Decided { Now { taken: Taken }, Later { job: Job } }
+
+pub struct Done { number: u64, taken: Taken }
+
+/// What the hub itself asks a program, and for how long it waits.
+pub enum Question {
+    Route { route: str, params: str, by: contracts.Admitted, limit_ns: u64 },
+    /// A program that isn't serving yet.
+    Program { at: programs.Address, message: str, limit_ns: u64 },
+}
+
+/// `text` is the whole answer, a JSON-RPC message.
+pub enum Said { Answer { text: str }, Gone { cause: str }, Dropped { cause: str }, Refused { refusal: contracts.Refusal }, Late }
+
+pub struct Asked { asker: u64, question: Question }
+
+pub struct Adopted { fd: i32, by: contracts.Presented }
+
+pub shareable service Desk {
+    fn give(move job: Job);
+    /// The next job; none when none came in `wait_ms`. 0: as long as it takes, none only at the end.
+    fn next(wait_ms: u64) -> Option<Job>;
+    /// Jobs no waiting worker is there for.
+    fn short_of_workers() -> bool;
+    fn tell(move done: Done);
+    fn told() -> Vec<Done>;
+    fn ring(number: u64);
+    fn rung() -> Vec<u64>;
+    /// Asks all of them at once and waits for every answer, in the questions' order. Never from the loop.
+    fn ask(questions: Vec<Question>) -> Vec<Said>;
+    /// For the loop: the questions, and each one's answer.
+    fn asked() -> Vec<Asked>;
+    fn answer(asker: u64, said: Said);
+    fn adopt(move io: std.os.Fd, by: contracts.Presented);
+    fn adopted() -> Vec<Adopted>;
+    /// The loop's own, by which all of these wake it.
+    fn wake_with(move waker: std.sys.Waker);
+    fn wake();
+    /// The end: the loop closes every connection and the workers finish.
+    fn close();
+    fn closed() -> bool;
+}
+
+pub layer Desk.Kept: Desk {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_line(move jobs)
+    let made: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    defer drop_made(move made)
+    let rings: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer drop_rings(move rings)
+    let idle: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    defer drop_count(move idle)
+    let wakers: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>> = std.sync.Shared.new_mutex(Vec.new_linear())
+    defer drop_wakers(move wakers)
+
+    let questions: std.sync.Channel<Asked> = std.sync.Channel.unbounded()
+    defer drop_questions(move questions)
+    let adoptions: std.sync.Channel<Adopted> = std.sync.Channel.unbounded()
+    defer drop_adoptions(move adoptions)
+    let askers: std.sync.Shared<std.sync.Mutex<Askers>> = std.sync.Shared.new_mutex(no_askers())
+    defer drop_askers(move askers)
+
+    fn give(move job: Job) { let _ = jobs.send(move job) }
+    fn next(wait_ms: u64) -> Option<Job> {
+        let _ = idle.with { n => n.fetch_add(1, .AcqRel) }
+        let job = if wait_ms == 0 { (try jobs.recv()).ok() } else { jobs.recv_timeout(wait_ms * 1_000_000).ok() }
+        let _ = idle.with { n => n.fetch_sub(1, .AcqRel) }
+        // Counted as waiting when the job came, and just gone: it is this one's.
+        if job.is_some() { job } else { jobs.try_recv().ok() }
+    }
+    fn short_of_workers() -> bool { jobs.len() > idle.with { n => n.load(.Acquire) } }
+    fn tell(move done: Done) {
+        let _ = made.send(move done)
+        wake_all(wakers)
+    }
+    fn told() -> Vec<Done> { taken_from(made) }
+    fn ring(number: u64) {
+        let _ = rings.send(number)
+        wake_all(wakers)
+    }
+    fn rung() -> Vec<u64> { taken_from(rings) }
+    fn ask(all: Vec<Question>) -> Vec<Said> {
+        let answers: std.sync.Channel<(u64, Said)> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move answers)
+        let first = std.sync.Shared.with_mutex(askers, { mut it => it.open(answers, all.len()) })
+        let said: Vec<Said> = []
+        let longest: u64 = 0
+        for i in 0..all.len() {
+            said.push(.Late)
+            longest = std.num.max(longest, limit_of(all[i]))
+            let _ = questions.send(Asked { asker: first + i, question: all[i].clone() })
+        }
+        wake_all(wakers)
+        // The loop answers each within its limit; past that it has ended.
+        let left = all.len()
+        while left > 0 {
+            let .Ok((asker, one)) = answers.recv_timeout(longest + SPARE_NS) else { break }
+            said[asker - first] = one
+            left -= 1
+        }
+        std.sync.Shared.with_mutex(askers, { mut it => it.end(first, all.len()) })
+        said
+    }
+    fn asked() -> Vec<Asked> { taken_from(questions) }
+    fn answer(asker: u64, said: Said) { std.sync.Shared.with_mutex(askers, { mut it => it.tell(asker, said) }) }
+    fn adopt(move io: std.os.Fd, by: contracts.Presented) {
+        let _ = adoptions.send(Adopted { fd: std.os.into_raw(move io), by: by.clone() })
+        wake_all(wakers)
+    }
+    fn adopted() -> Vec<Adopted> { taken_from(adoptions) }
+    fn wake_with(move waker: std.sys.Waker) { std.sync.Shared.with_mutex(wakers, { mut all => all.push_linear(move waker) }) }
+    fn wake() { wake_all(wakers) }
+    fn close() {
+        jobs.close()
+        wake_all(wakers)
+    }
+    fn closed() -> bool { jobs.is_closed() }
+}
+
+fn drop_line(move line: std.sync.Channel<Job>) { std.sync.Channel.release(move line) }
+fn drop_made(move line: std.sync.Channel<Done>) { std.sync.Channel.release(move line) }
+fn drop_rings(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
+fn drop_questions(move line: std.sync.Channel<Asked>) { std.sync.Channel.release(move line) }
+fn drop_adoptions(move line: std.sync.Channel<Adopted>) { std.sync.Channel.release(move line) }
+fn drop_count(move count: std.sync.Shared<std.sync.Atomic<u64>>) { std.sync.Shared.release_atomic(move count) }
+
+fn taken_from<T: std.Portable>(line: std.sync.Channel<T>) -> Vec<T> {
+    let all: Vec<T> = []
+    while line.try_recv().ok() is .Some(one) { all.push(move one) }
+    all
+}
+
+fn wake_all(wakers: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>>) {
+    std.sync.Shared.with_mutex(wakers, { mut all => { for waker in all { waker.wake() } } })
+}
+
+fn drop_wakers(move wakers: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>>) {
+    std.sync.Shared.release_mutex_with(move wakers, { move all => all.drain_with { move waker => waker.release() } })
+}
+
+/// Those who wait for the loop's answers.
+linear struct Asker { id: u64, line: std.sync.Sink<(u64, Said)> }
+linear struct Askers { all: Vec<Asker>, last: u64 }
+
+const SPARE_NS: u64 = 5_000_000_000
+
+fn limit_of(question: Question) -> u64 { match question { .Route { limit_ns, .. } => limit_ns, .Program { limit_ns, .. } => limit_ns } }
+
+fn no_askers() -> Askers { Askers { all: Vec.new_linear(), last: 0 } }
+
+fn Askers.open(mut it: Askers, line: std.sync.Channel<(u64, Said)>, n: u64) -> u64 {
+    let first = it.last + 1
+    for i in 0..n { it.all.push_linear(Asker { id: first + i, line: line.sink() }) }
+    it.last += n
+    first
+}
+
+fn Askers.tell(it: Askers, id: u64, said: Said) {
+    for one in it.all { if one.id == id { let _ = one.line.send((id, said.clone())) } }
+}
+
+fn Askers.end(mut it: Askers, first: u64, n: u64) {
+    let kept: Vec<Asker> = Vec.new_linear()
+    while !it.all.is_empty_linear() {
+        let one = it.all.pop_linear() catch { _ => break }
+        if one.id < first || one.id >= first + n { kept.push_linear(move one) } else { end_asker(move one) }
+    }
+    let none = std.mem.replace(mut it.all, move kept)
+    none.drain_with { move one => end_asker(move one) }
+}
+
+fn end_asker(move one: Asker) {
+    let Asker { line, .. } = move one
+    std.sync.Sink.release(move line)
+}
+
+fn drop_askers(move askers: std.sync.Shared<std.sync.Mutex<Askers>>) {
+    std.sync.Shared.release_mutex_with(move askers, { move it => {
+        let Askers { all, .. } = move it
+        all.drain_with { move one => end_asker(move one) }
+    } })
+}
+
+pub layer Bell.Desk: contracts.Bell needs { Desk } { fn ring(number: u64) { Desk.ring(number) } }
+
+/// One worker, until the desk closes; one that isn't the first ends after a while without work.
+priv fn work(ended: std.sync.Channel<u64>, key: u64) needs { Desk, Router } {
+    while Desk.next(if key == 0 { 0 } else { 10_000 }) is .Some(job) {
+        let number = job.number
+        let taken = Router.take(job)
+        Desk.tell(Done { number, taken })
+    }
+    let _ = ended.send(key)
+}

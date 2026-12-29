@@ -1,0 +1,289 @@
+/// The driver the core speaks to.
+namespace pi
+
+/// How long a session nobody looks at stays open.
+const IDLE_MS: u64 = 1_800_000
+const START_MS: u64 = 30_000
+const ASK_MS: u64 = 30_000
+const STOP_MS: u64 = 2_000
+
+/// Pi asks nothing before it acts, and nothing here can make it: a chat that must ask, or must not
+/// change anything, is not run.
+const NO_GATE: str = "Pi can't ask before it acts or stay read-only, so this chat can't run as set. Set its permission to Full access."
+
+pub layer PiDriver: contracts.PiDriver needs { Pis, contracts.Environment, contracts.Attachments, std.sys.Clock, std.sys.Fs } {
+    fn capabilities(instance_id: str) -> contracts.ProviderCapabilities fails { contracts.AdapterError } { capabilities_of_pi() }
+
+    /// A turn says its own model and options.
+    fn transition(instance_id: str, current: contracts.ModelSelection, target: contracts.ModelSelection) -> contracts.SelectionTransition fails { contracts.AdapterError } { .ApplyOnNextTurn }
+
+    fn needs_own_turn(instance_id: str, text: str, provider_thread_id: str) -> bool { false }
+
+    fn open(instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        let id = input.provider_session_id.clone()
+        let cwd = (input.runtime_policy.cwd ?? home_folder()).clone()
+        let _ = try { allowed(input.runtime_policy)? } catch { trouble => fail failed(.OpenSession { provider_session_id: id.clone(), requires_sign_in: false }, trouble) }
+        Pis.add(id, instance_id, cwd, false)
+        let now = contracts.now()
+        let row = contracts.ProviderSession {
+            id: id.clone(), driver: DRIVER, provider_instance_id: instance_id.clone(), status: .Ready, cwd, model: .Some(input.model_selection.model.clone()),
+            capabilities: capabilities_of_pi(), extension_statuses: [], startup_phase: .None, startup_phase_thread_id: .None,
+            created_at: now.clone(), updated_at: now, last_error: .None,
+        }
+        note(id, .Opened { row: row.clone() })
+        contracts.AdapterSession { provider_session: row, idle_timeout_ms: .Some(IDLE_MS), background_tasks_end_with_process: true, supports_restart_steer_receipts: false }
+    }
+
+    fn call(provider_session_id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } { answer_call(provider_session_id, call)? }
+
+    fn close(provider_session_id: str) { Pis.end(provider_session_id) }
+}
+
+fn allowed(policy: contracts.AdapterRuntimePolicy) fails { Trouble } {
+    if policy.runtime_mode != .FullAccess || policy.interaction_mode == .Plan { fail Trouble { words: NO_GATE } }
+}
+
+fn failed(fault: contracts.AdapterFault, trouble: Trouble) -> contracts.AdapterError { contracts.AdapterError { driver: DRIVER, fault: fault.clone(), cause: .Some(contracts.without_secrets(trouble.words)) } }
+
+fn view(session: str) -> View needs { Pis } fails { Trouble } {
+    match Pis.step(session, .View) { .Some(.View { view }) => view.clone(), _ => fail Trouble { words: "The Pi session is over." } }
+}
+
+fn note(session: str, step: Step) needs { Pis } { let _ = Pis.step(session, step) }
+
+fn flag(session: str, step: Step) -> bool needs { Pis } { match Pis.step(session, step) { .Some(.Flag { on }) => on, _ => false } }
+
+/// A request and its answer's data.
+fn ask(session: str, record: Obj, timeout_ms: u64) -> std.json.Value needs { Pis } fails { Trouble } {
+    match Pis.ask(session, record, timeout_ms) {
+        .Result { data } => data.clone(),
+        .Refused { message } => fail Trouble { words: message.clone() },
+        .Gone => fail Trouble { words: "Pi process exited." },
+        .Silent => fail Trouble { words: "Pi did not answer in time." },
+    }
+}
+
+fn answer_call(session: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer needs { Pis, contracts.Environment, contracts.Attachments, std.sys.Clock, std.sys.Fs } fails { contracts.AdapterError } {
+    match call {
+        .EnsureThread { input } => {
+            let provider_thread = try { ensure_thread(session, input)? } catch { trouble => fail failed(.EnsureThread { thread_id: input.thread_id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .ResumeThread { input } => {
+            let id = input.provider_thread.id.clone()
+            let provider_thread = try { resume_thread(session, input)? } catch { trouble => fail failed(.ResumeThread { provider_thread_id: id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .StartTurn { input } | .ResumeTurn { input } => {
+            try { start_turn(session, input, false)? } catch { trouble => fail turn_failed(input, trouble) }
+            .Done
+        },
+        .CompactThread { input } => {
+            try { start_turn(session, input, true)? } catch { trouble => fail turn_failed(input, trouble) }
+            .Done
+        },
+        .SteerTurn { input } => {
+            try { steer(session, input)? } catch { trouble => fail failed(.Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: input.provider_turn_id.clone() }, trouble) }
+            .Done
+        },
+        .InterruptTurn { input } => {
+            try { interrupt(session, input)? } catch { trouble => fail failed(.Interrupt { provider_turn_id: input.provider_turn_id.clone() }, trouble) }
+            .Done
+        },
+        .Respond { input } => {
+            if !flag(session, .Respond { input: input.clone() }) { fail failed(.RuntimeRequestResponse { request_id: input.request_id.clone() }, Trouble { words: "Unknown pending request." }) }
+            .Done
+        },
+        // Its process holds no thread to unload, and it has no archive.
+        .UnloadThread { .. } => .Done,
+        .RollbackThread { input } => fail failed(.RollbackThread { provider_thread_id: input.provider_thread.id.clone() }, Trouble { words: "Pi chats can't be rewound here." }),
+        .ForkThread { input } => fail failed(.ForkThread { provider_thread_id: input.source_provider_thread.id.clone() }, Trouble { words: "Pi chats can't be forked here." }),
+        .InjectHistory { .. } => .Flag { on: false },
+        // The next turn says both.
+        .ApplyModelSelection { .. } => .Done,
+        .ApplyThreadTitle { .. } => .Done,
+        .HasBackgroundWork { .. } => .Flag { on: false },
+        .StopSubagent { .. } => .Subagent { outcome: .None },
+        .App { .. } => fail failed(.Protocol { detail: "Pi has no apps.", reason: .None }, Trouble { words: "Pi has no apps." }),
+        .AwaitWork { .. } => fail contracts.AdapterError.not_yet(DRIVER),
+        .EndRestartLoad { .. } => .Done,
+        .RetryRestartLoad { .. } => .Done,
+        .ModelContextWindow { model_selection, .. } => {
+            let count: Option<u64> = try {
+                let seen = view(session)?
+                let found: Option<u64> = if model_selection.model == "default" { seen.context_window } else { .None }
+                for one in seen.models { if "${one.provider}/${one.id}" == model_selection.model { found = one.window } }
+                found
+            } catch { _ => .None }
+            .Count { count }
+        },
+        .DropWake { .. } => .Done,
+    }
+}
+
+fn turn_failed(input: contracts.AdapterTurnInput, trouble: Trouble) -> contracts.AdapterError {
+    // A file that can't be read is for the person to know, in those words.
+    if trouble.reason is .Some(_) { return failed(.Protocol { detail: trouble.words.clone(), reason: trouble.reason }, trouble) }
+    failed(.TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: false }, trouble)
+}
+
+/// Starts Pi on a session file, or on a new one.
+fn launch(session: str, cwd: str, file: Option<str>) needs { Pis, contracts.Environment, std.sys.Fs } fails { Trouble } {
+    let .Some(program) = find_pi() else { fail Trouble { words: MISSING } }
+    let more: Vec<str> = []
+    if file is .Some(path) { more.push("--session"); more.push(path.clone()) }
+    try { Pis.start(session, start_of(program, cwd, more))? } catch {
+        _ => fail Trouble { words: "Pi could not be run." },
+    }
+}
+
+/// Asks a new or switched session what it is, and answers the file it is kept in.
+fn register(session: str, cwd: str) -> str needs { Pis } fails { Trouble } {
+    let state = ask(session, record("get_state"), START_MS)?
+    let models = ask(session, record("get_available_models"), ASK_MS)?
+    let entries = ask(session, record("get_entries"), ASK_MS)?
+    note(session, .Registered { state: state.clone(), models, entries })
+    let .Some(file) = session_file(state, cwd) else { fail Trouble { words: "Pi did not say where it keeps this session." } }
+    file
+}
+
+fn ensure_thread(session: str, input: contracts.AdapterEnsureThreadInput) -> contracts.ProviderThread needs { Pis, contracts.Environment, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    allowed(input.runtime_policy)?
+    let fresh = input.force_new_native_thread == .Some(true)
+    let existing: Option<str> = match input.existing_provider_thread { .Some(thread) => native_thread(thread), .None => .None }
+    let seen = view(session)?
+    if seen.running && !fresh && seen.thread is .Some(open) { return open.clone() }
+    if seen.running {
+        let _ = ask(session, record("new_session"), ASK_MS)?
+    } else {
+        launch(session, seen.cwd, if fresh { .None } else { existing })?
+    }
+    let file = register(session, seen.cwd)?
+    let now = contracts.now()
+    let thread = contracts.ProviderThread {
+        id: contracts.provider_thread_id(DRIVER, file, .None), driver: DRIVER, provider_instance_id: seen.instance_id.clone(),
+        provider_session_id: .Some(session.clone()), app_thread_id: .Some(input.thread_id.clone()), owner_node_id: .None,
+        native_thread_ref: .Some(provider_ref(file, .Strong)), native_conversation_head_ref: .None, status: .Idle,
+        first_run_ordinal: .None, last_run_ordinal: .None, handoff_ids: [], forked_from: .None, pending_background_tasks: [],
+        context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now,
+    }
+    note(session, .Thread { thread: thread.clone() })
+    thread
+}
+
+fn resume_thread(session: str, input: contracts.AdapterResumeThreadInput) -> contracts.ProviderThread needs { Pis, contracts.Environment, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    if input.runtime_policy is .Some(policy) { allowed(policy)? }
+    let .Some(file) = native_thread(input.provider_thread) else { fail Trouble { words: "This chat has no Pi session to resume." } }
+    let seen = view(session)?
+    // Pi would run its tools in the folder the session was made in, not in this chat's.
+    if folder_of_session(file) is .Some(made) && made != seen.cwd { fail Trouble { words: "This Pi session was made in another folder, $made, so it can't be resumed in ${seen.cwd}." } }
+    let open = match seen.thread { .Some(thread) => native_thread(thread) == .Some(file.clone()), .None => false }
+    if !seen.running {
+        launch(session, seen.cwd, .Some(file.clone()))?
+    } else if !open {
+        let o = record("switch_session")
+        o.put("sessionPath", file)
+        if is_true(ask(session, o, ASK_MS)?, "cancelled") { fail Trouble { words: "A Pi extension refused to switch sessions." } }
+    }
+    let now_in: str = if !seen.running || !open { register(session, seen.cwd)? } else { file.clone() }
+    let thread = input.provider_thread.clone()
+    thread.provider_session_id = .Some(session.clone())
+    thread.provider_instance_id = seen.instance_id.clone()
+    thread.status = .Idle
+    thread.native_thread_ref = .Some(provider_ref(now_in, .Strong))
+    thread.updated_at = contracts.now()
+    note(session, .Thread { thread: thread.clone() })
+    thread
+}
+
+/// The turn's own model, thinking level and name, as far as Pi does not run on them already.
+fn apply(session: str, selection: contracts.ModelSelection, title: str) needs { Pis } fails { Trouble } {
+    let wanted = selection.model.clone()
+    let level: Option<str> = thinking_of(selection)
+    let seen = view(session)?
+    if seen.applied_model == .Some(wanted.clone()) || (level is .Some(one) && seen.applied_thinking == .Some(one.clone())) {
+        note(session, .Confirm { state: ask(session, record("get_state"), ASK_MS)? })
+        seen = view(session)?
+    }
+    let chosen = seen.applied_thinking.clone()
+    let window = seen.context_window
+    if seen.applied_model != .Some(wanted.clone()) {
+        let target: Option<(str, str)> = if wanted == "default" {
+            // Only a choice of ours is undone.
+            if seen.applied_model is .Some(_) { seen.baseline_model.clone() } else { .None }
+        } else {
+            .Some(listed(seen.models, wanted)?)
+        }
+        if target is .Some(to) {
+            let o = record("set_model")
+            o.put("provider", to.0)
+            o.put("modelId", to.1)
+            let model = ask(session, o, ASK_MS)?
+            window = count_in(model, "contextWindow")
+            chosen = .None
+        }
+    }
+    if level is .Some(one) && chosen != .Some(one.clone()) {
+        let o = record("set_thinking_level")
+        o.put("level", one)
+        let _ = ask(session, o, ASK_MS)?
+        chosen = .Some(one.clone())
+    }
+    note(session, .Chose { model: .Some(wanted), thinking: chosen, window })
+    if !title.trim().is_empty() && seen.applied_name != .Some(title.clone()) {
+        let o = record("set_session_name")
+        o.put("name", title)
+        // A name that can't be set stops no turn.
+        if try { let _ = ask(session, o, ASK_MS)? } is .Ok(_) { note(session, .Named { name: title.clone() }) }
+    }
+}
+
+fn thinking_of(selection: contracts.ModelSelection) -> Option<str> {
+    let .Some(options) = selection.options else { return .None }
+    for one in options { if one.id == EFFORT { if one.value is .Text(text) { return .Some(text.clone()) } } }
+    .None
+}
+
+fn listed(models: Vec<Listed>, slug: str) -> (str, str) fails { Trouble } {
+    for one in models { if "${one.provider}/${one.id}" == slug { return (one.provider.clone(), one.id.clone()) } }
+    fail Trouble { words: "Pi doesn't list the model $slug." }
+}
+
+fn start_turn(session: str, input: contracts.AdapterTurnInput, compact: bool) needs { Pis, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    allowed(input.runtime_policy)?
+    let payload = payload_of(input.message, compact)?
+    let seen = view(session)?
+    if seen.turn is .Some(_) { fail Trouble { words: "Pi is still on the turn before." } }
+    apply(session, input.model_selection, input.app_thread.title)?
+    if !flag(session, .StartTurn { input: input.clone(), payload }) { fail Trouble { words: "The Pi session is over." } }
+}
+
+fn steer(session: str, input: contracts.AdapterSteerInput) needs { Pis, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let payload = payload_of(input.message, false)?
+    if payload.compact { fail Trouble { words: "/compact can't join a running turn." } }
+    let step = Step.Steer { turn: input.provider_turn_id.clone(), message_id: input.message.message_id.clone(), payload }
+    if !flag(session, step) { fail Trouble { words: "That turn is over." } }
+}
+
+fn interrupt(session: str, input: contracts.AdapterInterruptInput) needs { Pis } fails { Trouble } {
+    let seen = view(session)?
+    if seen.turn != .Some(input.provider_turn_id.clone()) { return }
+    // Only a process that goes can't take up again what it was stopped in.
+    let ends = input.request_runtime_restart == .Some(true)
+    if !flag(session, .Stopping { turn: input.provider_turn_id.clone(), ends }) { return }
+    if !ends {
+        let _ = ask(session, record("clear_queue"), STOP_MS)?
+        let _ = ask(session, record("abort"), ASK_MS)?
+        return
+    }
+    // Pi is ending either way, so what it does not answer is done without.
+    if !seen.settle_when_idle {
+        let _ = Pis.ask(session, record("clear_queue"), STOP_MS)
+        let _ = Pis.ask(session, record("abort"), STOP_MS)
+    }
+    let state = Pis.ask(session, record("get_state"), STOP_MS)
+    let entries = record("get_entries")
+    if seen.since is .Some(leaf) { entries.put("since", leaf) }
+    note(session, .Stopped { state, entries: Pis.ask(session, entries, STOP_MS) })
+    Pis.end(session)
+}

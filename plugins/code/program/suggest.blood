@@ -1,0 +1,134 @@
+/// The new-thread page's prompts, from the project's own work and no model: a thread that failed, the
+/// uncommitted diff, an open TODO, a thread to pick up.
+namespace program
+
+const PROMPTS: u64 = 3
+const RECENT_MS: u64 = 604_800_000
+const LABEL: u64 = 32
+/// A huge project answers with no TODO rather than late.
+const TODO_MS: u64 = 300
+
+@derive(std.Json)
+struct Prompt { id: str, label: str, text: str, icon: str }
+
+@derive(std.Json)
+struct Prompts { prompts: Vec<Prompt> }
+
+fn title_of(thread: Thread) -> str { said(thread.title) ?? "the last thread" }
+
+/// At most `most` characters, the last an ellipsis when some are left out.
+fn clip(text: str, most: u64) -> str {
+    if std.text.char_count(text) <= most { return text.clone() }
+    let out = ""
+    let taken: u64 = 0
+    for c in text.chars() {
+        if taken + 1 >= most { break }
+        out.push_scalar(c)
+        taken += 1
+    }
+    "${std.text.trim_end(out)}…"
+}
+
+/// Starts with a capital and ends without a full stop.
+fn sentence(text: str) -> str {
+    let words = text.trim()
+    while words.ends_with(".") { words = words[..words.len() - 1].clone() }
+    let out = ""
+    for c in words.chars() {
+        if out.is_empty() { out.push(std.text.upper(std.text.from_scalar(c))) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn after(text: str, prefix: str) -> str {
+    let rest = text.clone()
+    while rest.starts_with(prefix) { rest = rest[prefix.len()..].clone() }
+    rest
+}
+
+/// What a TODO asks for, without its mark, its owner and the end of its comment.
+fn todo_words(line: str) -> Option<str> {
+    let at = line.find("TODO") catch { NotFound {} => line.find("FIXME") catch { NotFound {} => return .None } }
+    let rest = after(after(line[at..].clone(), "TODO"), "FIXME")
+    if rest.starts_with("(") {
+        let close = rest.find(")") catch { NotFound {} => 0 }
+        rest = rest[close + 1..].clone()
+    }
+    rest = rest.trim()
+    while rest.starts_with(":") { rest = rest[1..].trim() }
+    while rest.ends_with("*") || rest.ends_with("/") || rest.ends_with("-") || rest.ends_with(">") { rest = rest[..rest.len() - 1].trim() }
+    let letters: u64 = 0
+    for c in rest.chars() { if std.text.is_alphabetic(std.text.Char(c)) { letters += 1 } }
+    if letters < 4 { .None } else { .Some(rest) }
+}
+
+@derive(std.Json)
+struct Grep { cwd: str, pattern: str = "(TODO|FIXME)[:(]", paths: Vec<str> }
+
+@derive(std.Json)
+struct Match { path: str, line: u64, text: str }
+
+@derive(std.Json)
+struct Matches { matches: Vec<Match> = [] }
+
+struct Todo { path: str, line: u64, words: str }
+
+fn todo_in(cwd: str, paths: Vec<str>) -> Option<Todo> needs { intra.Hub } {
+    // None in time, or no repository: the page has its other prompts.
+    let found = try {
+        read_answer<Matches>(intra.Hub.call_within("git.grep", std.json.encode(Grep { cwd: cwd.clone(), paths: paths.clone() }), TODO_MS)?)?
+    } catch { intra.Refusal { .. } => return .None }
+    for one in found.matches {
+        if todo_words(one.text) is .Some(words) { return .Some(Todo { path: one.path.clone(), line: one.line, words: words.clone() }) }
+    }
+    .None
+}
+
+/// In the changed files first, else anywhere.
+fn first_todo(cwd: str, changed: Vec<str>) -> Option<Todo> needs { intra.Hub } {
+    if !changed.is_empty() { if todo_in(cwd, changed) is .Some(todo) { return .Some(todo) } }
+    todo_in(cwd, [])
+}
+
+fn newest_then_id(a: Thread, b: Thread) -> Ordering {
+    let order = newest_first(a, b)
+    if order is .Equal { std.text.cmp(given(a.id), given(b.id)) } else { order }
+}
+
+fn first_with(threads: Vec<Thread>, status: str) -> Option<Thread> {
+    for one in threads { if (given(one.status)) == status { return .Some(one.clone()) } }
+    .None
+}
+
+fn suggest(call: intra.Call) -> str needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let cwd = cwd_of(intra.input<Repository>(call)?.cwd)?
+    let since = stamp(now_ms() - RECENT_MS)
+    let recent: Vec<Thread> = []
+    for one in threads()? {
+        if (given(one.cwd)) == cwd && !one.archived && (given(one.updated_at)) >= since { recent.push(one.clone()) }
+    }
+    recent.sort_by(newest_then_id)
+    let prompts: Vec<Prompt> = []
+    if first_with(recent, "failed") is .Some(thread) {
+        let title = title_of(thread)
+        prompts.push(Prompt { id: "failed:${given(thread.id)}", label: "Fix ${clip(title, LABEL - 4)}", text: "The thread “$title” failed. Find out why and fix it.", icon: "warningCircle" })
+    }
+    let changed: Vec<str> = []
+    // A folder outside git has no diff to review.
+    let status = ask<Folder, GitStatus>("git.status", Folder { cwd: cwd.clone() }) catch { intra.Refusal { .. } => GitStatus { branch: .None, ahead: .None, changes: .None } }
+    for file in status.files { changed.push(file.path.clone()) }
+    if !changed.is_empty() {
+        let files = if changed.len() == 1 { "1 file" } else { "${changed.len()} files" }
+        prompts.push(Prompt { id: "diff", label: "Review the diff", text: "Review the uncommitted changes ($files) and point out anything that looks wrong.", icon: "gitDiff" })
+    }
+    if first_todo(cwd, changed) is .Some(todo) {
+        let place = "${todo.path}:${todo.line}"
+        prompts.push(Prompt { id: "todo:$place", label: clip(sentence(todo.words), LABEL), text: "Resolve the TODO at $place: ${todo.words}", icon: "listChecks" })
+    }
+    if first_with(recent, "idle") is .Some(thread) {
+        let title = title_of(thread)
+        prompts.push(Prompt { id: "continue:${given(thread.id)}", label: clip(title, LABEL), text: "Pick up where “$title” left off.", icon: "play" })
+    }
+    prompts.truncate(PROMPTS)
+    std.json.encode(Prompts { prompts })
+}

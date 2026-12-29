@@ -1,0 +1,191 @@
+/// What a tool answered, as the text each kind of item shows.
+namespace claude
+
+/// The CLI's own record of a result, and the text the model was given.
+struct Output { record: Option<std.json.Value> = .None, content: Option<std.json.Value> = .None }
+
+/// The most of a fetched page that is kept.
+priv const SNIPPET: u64 = 8000
+
+fn Output.value(o: Output) -> Option<std.json.Value> {
+    if o.record is .Some(record) && !record.is_null() && !((record.is_object() || record.is_array()) && record.len() == 0) { return .Some(record.clone()) }
+    o.content.clone()
+}
+
+/// What it answered when only the model's own part has the pictures: both parts.
+fn Output.with_pictures(o: Output) -> Option<str> {
+    let .Some(content) = o.content else { return .None }
+    let .Some(value) = o.value() else { return .None }
+    if contracts.has_picture(value) || !contracts.has_picture(content) { return .None }
+    .Some("{\"content\":${content.encode()},\"structuredContent\":${value.encode()}}")
+}
+
+fn Output.text(o: Output) -> str { if o.value() is .Some(value) { value.as_str() ?? value.encode() } else { "" } }
+
+/// The text parts of what the model was given.
+fn content_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    let list = if value.get_view("content") is .Some(content) { content.to_owned() } else { value.clone() }
+    if list.as_str() is .Some(text) { return text }
+    if list.is_array() {
+        for i in 0..list.len() { if list.at_view(i) is .Some(part) && text_or(part, "type") == "text" { parts.push(text_or(part, "text")) } }
+    }
+    let text = std.text.join(parts, "\n")
+    if text.is_empty() { value.encode() } else { text }
+}
+
+fn command_output(o: Output) -> str {
+    let .Some(value) = o.value() else { return "" }
+    if !value.is_object() || (text_at(value, "stdout").is_none() && text_at(value, "stderr").is_none()) { return if value.is_array() { content_text(value) } else { o.text() } }
+    let out = text_or(value, "stdout")
+    let err = text_or(value, "stderr")
+    if out.trim().is_empty() { out = "" }
+    if err.trim().is_empty() { err = "" }
+    if out.is_empty() && err.is_empty() { return if o.content is .Some(content) && o.record.is_some() { content_text(content) } else { "" } }
+    if !out.is_empty() && !err.is_empty() && !out.ends_with("\n") { "$out\n$err" } else { "$out$err" }
+}
+
+fn page_text(o: Output) -> str {
+    if o.record is .Some(record) && record.is_object() {
+        if text_at(record, "result") is .Some(result) { return result }
+        if o.content is .Some(content) { return content_text(content) }
+    }
+    o.text()
+}
+
+fn file_operation(name: str, o: Output) -> Option<contracts.FileOperation> {
+    match plain_name(name) {
+        "edit" | "multiedit" | "notebookedit" => .Some(.Edit),
+        "write" => if o.record is .Some(record) {
+            match text_or(record, "type") { "create" => .Some(.Create), "update" => .Some(.Edit), _ => .None }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+/// The change as a patch git reads.
+fn file_diff(o: Output) -> str {
+    let .Some(record) = o.record else { return o.text() }
+    let .Some(path) = text_at(record, "filePath") else { return o.text() }
+    let .Some(hunks) = record.get_view("structuredPatch") else { return o.text() }
+    let created = hunks.len() == 0 && text_or(record, "type") == "create" && text_at(record, "content").is_some()
+    let out: Vec<str> = []
+    if created {
+        let content = text_or(record, "content")
+        if content.is_empty() { return "" }
+        out.push("diff --git ${git_path("a/$path")} ${git_path("b/$path")}\nnew file mode 100644")
+        out.push("--- /dev/null")
+        out.push("+++ ${git_path(path)}")
+        let lines = content.split("\n")
+        let ended = content.ends_with("\n")
+        let count = if ended { lines.len() - 1 } else { lines.len() }
+        out.push("@@ -0,0 +1,$count @@")
+        for i in 0..count { out.push("+${lines[i]}") }
+        if !ended { out.push("\\ No newline at end of file") }
+    } else {
+        if hunks.len() == 0 { return "" }
+        out.push("--- ${git_path(path)}")
+        out.push("+++ ${git_path(path)}")
+        for i in 0..hunks.len() {
+            let .Some(hunk) = hunks.at_view(i) else { continue }
+            let old = number_at(hunk, "oldLines") ?? 0
+            let new = number_at(hunk, "newLines") ?? 0
+            out.push("@@ -${start_of(hunk, "oldStart", old)},$old +${start_of(hunk, "newStart", new)},$new @@")
+            if hunk.get_view("lines") is .Some(lines) { for n in 0..lines.len() { if lines.at_view(n) is .Some(line) { out.push(line.as_str() ?? "") } } }
+        }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// A side with no lines starts at the line before.
+fn start_of(hunk: std.json.Value, key: str, lines: u64) -> u64 {
+    let at = number_at(hunk, key) ?? 0
+    if lines == 0 && at > 0 { at - 1 } else { at }
+}
+
+fn git_path(path: str) -> str {
+    let plain = true
+    for at in 0..path.len() { let b = path.byte(at); if b == '"' || b == '\\' || b < 32 || b == 127 { plain = false } }
+    if plain { return path.clone() }
+    let out = std.bytes.Bytes.new()
+    for at in 0..path.len() {
+        let b = path.byte(at)
+        if b == '"' || b == '\\' { out.push_byte('\\'); out.push_byte(b) }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b < 32 || b == 127 { out.push_byte('\\'); out.push_byte('0' + (b >> 6)); out.push_byte('0' + ((b >> 3) & 7)); out.push_byte('0' + (b & 7)) }
+        else { out.push_byte(b) }
+    }
+    "\"${out.to_str() ?? ""}\""
+}
+
+fn tool_item(tool: Tool, o: Output, status: contracts.TurnItemStatus) -> contracts.TurnItemKind {
+    match tool_kind(tool.name) {
+        .Command => {
+            let output = command_output(o)
+            let words = text_or(tool.input, "description")
+            .CommandExecution(contracts.CommandExecutionItem {
+                input: command_of(tool.name, tool.input),
+                description: contracts.unless_blank(.Some(words)),
+                output: if output.is_empty() { .None } else { .Some(output) },
+                output_omitted: .None,
+                output_indicates_failure: .None,
+                exit_code: .None,
+                monitor: .None,
+                completion_wake: .None,
+            })
+        },
+        .FileChange => {
+            let diff = file_diff(o)
+            .FileChange(contracts.FileChangeItem {
+                file_name: trimmed_first(tool.input, ["file_path", "notebook_path", "path", "filename", "fileName"]) ?? "${tool.name} result",
+                additions: .None,
+                deletions: .None,
+                diff_str: if diff.is_empty() { .None } else { .Some(diff) },
+                old_str: .None,
+                new_str: .None,
+                operation: file_operation(tool.name, o),
+                changes: .None,
+            })
+        },
+        .Web => .WebSearch(web_item(tool, o, status)),
+        .Other => .DynamicTool(contracts.DynamicToolItem {
+            tool_name: contracts.unless_blank(.Some(tool.name.clone())),
+            viewed_image_path: viewed_image(tool),
+            input: contracts.Any { text: tool.input.encode() },
+            app: tool.app.clone(),
+            output: if tool.app.is_some() && app_output(o) is .Some(all) { .Some(contracts.Any { text: all }) } else if o.with_pictures() is .Some(both) { .Some(contracts.Any { text: both }) } else if o.value() is .Some(value) { .Some(contracts.Any { text: value.encode() }) } else { .None },
+            output_omitted: .None,
+        }),
+    }
+}
+
+fn web_item(tool: Tool, o: Output, status: contracts.TurnItemStatus) -> contracts.WebSearchItem {
+    let results: Vec<contracts.WebSearchResult> = []
+    let searched: Option<str> = .None
+    if o.value() is .Some(value) && value.get_view("results") is .Some(found) && found.is_array() && value.get_view("durationSeconds").is_some() {
+        searched = text_at(value, "query")
+        for i in 0..found.len() {
+            if found.at_view(i) is .Some(one) && one.get_view("content") is .Some(content) && content.is_array() {
+                for n in 0..content.len() {
+                    if content.at_view(n) is .Some(entry) {
+                        let result = contracts.WebSearchResult { title: trimmed_first(entry, ["title"]), url: trimmed_first(entry, ["url"]), snippet: .None }
+                        if result.title.is_some() || result.url.is_some() { results.push(result) }
+                    }
+                }
+            }
+        }
+    }
+    let fetched = plain_name(tool.name) == "webfetch"
+    if results.is_empty() && (fetched || status is .Failed) {
+        let text = if fetched { page_text(o) } else { o.text() }
+        if !text.trim().is_empty() { results.push(contracts.WebSearchResult { title: .None, url: trimmed_first(tool.input, ["url"]), snippet: .Some(cut(text, SNIPPET)) }) }
+    }
+    let pattern = trimmed_first(tool.input, ["query", "url", "pattern"]) ?? (searched ?? "")
+    contracts.WebSearchItem {
+        patterns: if pattern.trim().is_empty() { .None } else { .Some([pattern]) },
+        results: if results.is_empty() { .None } else { .Some(results) },
+    }
+}

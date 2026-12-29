@@ -1,0 +1,291 @@
+/// A provider that plays the part its prompt names, instead of a real one.
+namespace core
+
+struct Played { calls: Vec<str>, turns: Map<str, contracts.AdapterTurnInput>, opens: u64 }
+
+pub shareable service Script {
+    fn note(call: str);
+    fn calls() -> Vec<str>;
+    /// How many sessions were asked for so far, this one too.
+    fn open() -> u64;
+    fn began(session_id: str, input: contracts.AdapterTurnInput);
+    fn turn(session_id: str) -> Option<contracts.AdapterTurnInput>;
+    /// A slow session: it is asked for, and it opens once it is let.
+    fn hold_open();
+    fn wait_held();
+    fn let_open();
+}
+
+pub layer Script.Memory: Script {
+    let played: std.sync.Shared<std.sync.Mutex<Played>> = std.sync.Shared.new_mutex(nothing_played())
+    let held: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let let_go: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn hold_open() {
+        held.notify_all()
+        let _ = let_go.wait_timeout(10_000_000_000)
+    }
+    fn wait_held() { let _ = held.wait_timeout(10_000_000_000) }
+    fn let_open() { let_go.notify_all() }
+    fn note(call: str) { played.with_mutex { mut p => p.calls.push(call.clone()) } }
+    fn calls() -> Vec<str> { played.with_mutex { mut p => p.calls.clone() } }
+    fn open() -> u64 { played.with_mutex { mut p => { p.opens += 1; p.opens } } }
+    fn began(session_id: str, input: contracts.AdapterTurnInput) { played.with_mutex { mut p => p.turns.insert(session_id.clone(), input.clone()) } }
+    fn turn(session_id: str) -> Option<contracts.AdapterTurnInput> { played.with_mutex { mut p => p.turns.lookup(session_id) } }
+}
+
+fn nothing_played() -> Played { Played { calls: [], turns: Map.new(), opens: 0 } }
+
+fn abilities() -> contracts.ProviderCapabilities {
+    contracts.ProviderCapabilities {
+        sessions: contracts.SessionCapabilities { supports_multiple_provider_threads_per_session: false, supports_model_switch_in_session: true, supports_provider_switching_via_handoff: true, supports_runtime_mode_switch_in_session: true, pending_requests_survive_restart: false },
+        threads: contracts.ThreadCapabilities { can_create_empty_thread: true, can_read_thread_snapshot: true, can_rollback_thread: true, can_fork_thread: true, can_fork_from_turn: true, can_fork_while_source_running: .None, can_fork_from_subagent_thread: false, exposes_native_thread_id: true },
+        turns: contracts.TurnCapabilities { supports_native_goals: .None, exposes_native_turn_id: true, emits_turn_started: true, emits_turn_completed: true, supports_interrupt: true, supports_native_resume: .Some(true), supports_active_steering: true, active_steering_interrupts_tools: .None, active_steering_accepts_attachments: .Some(true), active_steering_during_compaction: .None, supports_steering_by_interrupt_restart: true, supports_queued_messages: true, terminal_status_quality: .Strong },
+        streaming: contracts.StreamingCapabilities { streams_assistant_text: true, streams_reasoning: true, streams_tool_output: true, streams_plan_text: true, emits_message_completed: true },
+        tools: contracts.ToolCapabilities { exposes_tool_item_ids: true, emits_tool_started: true, emits_tool_completed: true, emits_tool_output: true, supports_mcp_tools: true, supports_dynamic_tool_callbacks: false, supports_background_wait: .None },
+        approvals: contracts.ApprovalCapabilities { supports_command_approval: true, supports_file_read_approval: true, supports_file_change_approval: true, supports_apply_patch_approval: true, approvals_have_native_request_ids: true, approval_callbacks_are_live_only: true, approvals_can_originate_from_subagents: true },
+        planning: contracts.PlanningCapabilities { emits_plan_updated: true, emits_todo_list: true, emits_proposed_plan: true, supports_structured_questions: true, plan_deltas_have_item_ids: true },
+        subagents: contracts.SubagentCapabilities { supports_subagents: true, exposes_subagent_thread_ids: true, emits_subagent_lifecycle: true, can_wait_for_subagents: true, can_close_subagents: true, can_fork_subagent_thread: false },
+        context: contracts.ContextCapabilities { accepts_system_context: true, accepts_developer_context: true, accepts_synthetic_user_context: true, can_generate_summaries: true, can_consume_handoff_summaries: true, supports_delta_handoff: true, supports_full_thread_handoff: true, max_recommended_handoff_chars: .None },
+        checkpointing: contracts.CheckpointCapabilities { app_can_checkpoint_filesystem: true, supports_nested_checkpoint_scopes: false, provider_can_rollback_conversation: true, provider_rollback_returns_snapshot: true, provider_can_read_conversation_snapshot: true },
+        identity: contracts.IdentityCapabilities { native_thread_ids: .Strong, native_turn_ids: .Strong, native_item_ids: .Strong, native_request_ids: .Strong },
+        runtime_policy: contracts.RuntimePolicyCapabilities { enforcement: .Native },
+    }
+}
+
+fn abilities_of(instance_id: str) -> contracts.ProviderCapabilities {
+    let all = abilities()
+    if instance_id == "fixed" { all.sessions.supports_runtime_mode_switch_in_session = false }
+    all
+}
+
+fn broke(fault: contracts.AdapterFault, words: str) -> contracts.AdapterError { contracts.AdapterError { driver: "fake", fault: fault.clone(), cause: .Some(words.clone()) } }
+
+/// Instances: "fake" works, "claude" does as Claude's own driver, "flaky" opens at the second try, "signed-out" never opens, "slow" opens when it is let,
+/// and "fixed" keeps the permission it was opened with.
+pub layer ScriptedAdapters: contracts.Adapters needs { Script, contracts.AdapterEvents, std.sys.Clock } {
+    fn driver(instance_id: str) -> Option<str> { if instance_id == "nobody" { .None } else if instance_id == "claude" { .Some("claudeAgent") } else { .Some("fake") } }
+    fn capabilities(instance_id: str) -> contracts.ProviderCapabilities fails { contracts.AdapterError } { abilities_of(instance_id) }
+    fn transition(instance_id: str, current: contracts.ModelSelection, target: contracts.ModelSelection) -> contracts.SelectionTransition fails { contracts.AdapterError } { .ApplyOnNextTurn }
+    fn needs_own_turn(instance_id: str, text: str, provider_thread_id: str) -> bool { false }
+    fn open(instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        Script.note("open")
+        let id = input.provider_session_id
+        let tries = Script.open()
+        if instance_id == "signed-out" { fail broke(.OpenSession { provider_session_id: id.clone(), requires_sign_in: true }, "Sign in first.") }
+        if instance_id == "flaky" && tries == 1 { fail broke(.OpenSession { provider_session_id: id.clone(), requires_sign_in: false }, "It fell over.") }
+        if instance_id == "slow" { Script.hold_open() }
+        let now = contracts.now()
+        contracts.AdapterSession {
+            provider_session: contracts.ProviderSession {
+                id: id.clone(), driver: if instance_id == "claude" { "claudeAgent" } else { "fake" }, provider_instance_id: instance_id.clone(), status: .Ready, cwd: (input.runtime_policy.cwd ?? "").clone(), model: .Some(input.model_selection.model.clone()),
+                capabilities: abilities_of(instance_id), startup_phase: .None, startup_phase_thread_id: .None, created_at: now.clone(), updated_at: now.clone(), last_error: .None,
+            },
+            idle_timeout_ms: .None, background_tasks_end_with_process: false, supports_restart_steer_receipts: false,
+        }
+    }
+    fn call(provider_session_id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } {
+        match call {
+            .EnsureThread { input } => {
+                Script.note("ensure")
+                let .Some(t) = input.existing_provider_thread else { fail broke(.EnsureThread { thread_id: input.thread_id.clone() }, "none given") }
+                .Thread { provider_thread: contracts.ProviderThread { native_thread_ref: .Some(native_ref("native-${input.thread_id}")), ..t.clone() } }
+            },
+            .ResumeThread { input } => {
+                Script.note("resume")
+                .Thread { provider_thread: input.provider_thread.clone() }
+            },
+            .ForkThread { input } => {
+                let words = match input.message { .Some(m) => m.text.clone(), .None => "-" }
+                Script.note("fork ${input.source_provider_thread.id} ${input.provider_turn_id ?? "-"} ${(input.source_provider_turns ?? []).len()} $words")
+                if input.source_provider_thread.app_thread_id == Option.Some("lost") { fail broke(.ForkThread { provider_thread_id: input.source_provider_thread.id.clone() }, "No such conversation.") }
+                let now = contracts.now()
+                .Thread { provider_thread: contracts.ProviderThread { native_thread_ref: .Some(native_ref("native-${input.target_thread_id}")), ..new_provider_thread("forked", "fake", "fake", input.target_thread_id, now) } }
+            },
+            .StartTurn { input } => {
+                Script.note("start ${person_said(input)}")
+                Script.began(provider_session_id, input)
+                play(provider_session_id, input)?
+                .Done
+            },
+            .InterruptTurn { input } => {
+                Script.note("interrupt")
+                let .Some(turn) = Script.turn(provider_session_id) else { fail broke(.Interrupt { provider_turn_id: input.provider_turn_id.clone() }, "no turn") }
+                // "stubborn" never confirms, and "silent" confirms without the turn's last word.
+                if turn.message.text == "stubborn" { fail broke(.InterruptTimeout { provider_turn_id: input.provider_turn_id.clone(), timeout_ms: 10 }, "no answer") }
+                if turn.message.text != "silent" { end_turn(provider_session_id, turn, .Interrupted) }
+                .Done
+            },
+            .SteerTurn { input } => {
+                Script.note("steer ${input.message.text} ${input.message.attachments.len()}")
+                let .Some(turn) = Script.turn(provider_session_id) else { fail broke(.SteerDeclined, "no turn") }
+                // "late" ends as the steer comes; "decline" won't have it; "unread" takes it and never says it was read.
+                if turn.message.text == "late" {
+                    finish_turn(provider_session_id, turn)
+                    fail broke(.Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: input.provider_turn_id.clone() }, "It is over.")
+                }
+                if turn.message.text == "decline" { fail broke(.SteerDeclined, "Not now.") }
+                if turn.message.text == "unread" { say(provider_session_id, .SteerUpdated { driver: "fake", thread_id: input.thread_id.clone(), run_id: input.run_id.clone(), message_id: input.message.message_id.clone(), status: .Pending, at_prompt_start: .None }) }
+                .Done
+            },
+            .Respond { input } => {
+                Script.note("respond ${input.request_id} ${(input.decision ?? .Cancel) is .Accept}")
+                let .Some(turn) = Script.turn(provider_session_id) else { fail broke(.RuntimeRequestResponse { request_id: input.request_id.clone() }, "no turn") }
+                if person_said(turn).starts_with("limit") { hit_limit(provider_session_id, turn) } else { finish_turn(provider_session_id, turn) }
+                .Done
+            },
+            // "taker" has a place for history; the others get it in the prompt.
+            .InjectHistory { input } => {
+                Script.note("inject ${input.messages.len()}")
+                .Flag { on: input.provider_thread.provider_instance_id == "taker" }
+            },
+            .StopSubagent { input } => {
+                Script.note("stop agent ${input.native_task_id} ${input.requested_at is .Some(_)}")
+                // "deaf" never confirms, and "again" was sent on since.
+                if input.native_task_id == "deaf" { fail broke(.Protocol { detail: "Not confirmed.", reason: .None }, "Not confirmed.") }
+                if input.native_task_id == "again" { return .Subagent { outcome: .None } }
+                .Subagent { outcome: .Some(contracts.AdapterSubagentOutcome { status: .Cancelled, completed_at: contracts.now(), result: .Some("Half of it.") }) }
+            },
+            .DropWake { .. } => {
+                Script.note("drop wake")
+                .Done
+            },
+            .ApplyThreadTitle { title, .. } => {
+                Script.note("title $title")
+                .Done
+            },
+            .App { input } => {
+                let .Read { uri } = input.ask else { fail contracts.AdapterError.not_yet("fake") }
+                Script.note("read ${input.server} $uri")
+                if uri != "ui://board/show" { fail broke(.Protocol { detail: "No such page.", reason: .None }, "No such page.") }
+                .App { json: "{\"contents\":[{\"uri\":\"ui://board/show\",\"mimeType\":\"text/html;profile=mcp-app\",\"text\":\"<p>Board</p>\",\"_meta\":{\"ui\":{\"csp\":{\"connectDomains\":[\"http://localhost:4000\",\"http://localhost:8788\",\"https://a.example\"]}}}}]}" }
+            },
+            // "busy" left something running.
+            .HasBackgroundWork { .. } => .Flag { on: Script.turn(provider_session_id) is .Some(turn) && turn.message.text == "busy" },
+            _ => fail contracts.AdapterError.not_yet("fake"),
+        }
+    }
+    fn close(provider_session_id: str) {
+        Script.note("close")
+        contracts.AdapterEvents.tell(provider_session_id, .Ended)
+    }
+}
+
+fn native_ref(id: str) -> contracts.ProviderRef { contracts.ProviderRef { driver: "fake", native_id: .Some(id.clone()), strength: .Strong, fingerprint: .None, ordinal: .None } }
+
+fn say(session_id: str, move event: contracts.AdapterEvent) needs { contracts.AdapterEvents } { contracts.AdapterEvents.tell(session_id, .Event { event }) }
+
+/// The person's own words, after what the prompt tells of the past.
+fn person_said(input: contracts.AdapterTurnInput) -> str { input.message.text[input.inline_context_length ?? 0..].clone() }
+
+/// What the program itself wakes a chat with: it answers and ends, as "hello" does.
+fn is_wake(part: str) -> bool { part.starts_with("Delegated task ") || part.starts_with("Update on pull request ") || part.starts_with("Pull request ") }
+
+/// "hello" answers and ends; "ask" waits for an approval and "question" for an answer; "limit" waits for one too, and then ends on the usage limit; "work" leaves a command running; "die" loses its process in the middle
+/// of one; "refuse" never takes the prompt.
+fn play(session_id: str, input: contracts.AdapterTurnInput) needs { contracts.AdapterEvents, std.sys.Clock } fails { contracts.AdapterError } {
+    let part = person_said(input)
+    if part == "refuse" { fail broke(.TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: true }, "No, thanks.") }
+    say(session_id, turn_told(input, .Running))
+    if part == "ask" || part == "question" || part == "limit" { ask(session_id, input, part == "question") }
+    if part != "hello" && part != "draw" && part != "browse" && !part.starts_with("app") && !is_wake(part) && part != "ask" && part != "question" && part != "limit" { say(session_id, item_told(input, "command", .Running, .CommandExecution(contracts.CommandExecutionItem { input: "sleep 100", description: .None, output: .None, output_omitted: .None, output_indicates_failure: .None, exit_code: .None, monitor: .None, completion_wake: .None }))) }
+    if part == "die" {
+        contracts.AdapterEvents.tell(session_id, .Failed { error: broke(.EventStream { provider_session_id: session_id.clone(), detached_thread_id: .None, raised_by_us: false }, "It crashed.") })
+        contracts.AdapterEvents.tell(session_id, .Ended)
+    }
+    if part == "draw" || part == "browse" { for status in [contracts.TurnItemStatus.Running, contracts.TurnItemStatus.Completed] { say(session_id, item_told(input, "drawing", status, .DynamicTool(contracts.DynamicToolItem {
+        tool_name: .Some(if part == "draw" { "mcp__draw__make" } else { "mcp__intra__browser_run" }), viewed_image_path: .None, input: contracts.Any { text: "{}" }, output: .Some(contracts.Any { text: drawn_answer() }), output_omitted: .None,
+    }))) } }
+    // "app" is told twice, as a session that is taken up again does; "app gone" has a server that gives no page.
+    if part.starts_with("app") { for _ in 0..2 { say(session_id, item_told(input, "board", .Completed, .DynamicTool(contracts.DynamicToolItem {
+        tool_name: .Some("mcp__board__show"), viewed_image_path: .None, input: contracts.Any { text: "{}" }, output: .Some(contracts.Any { text: "{\"content\":[]}" }), output_omitted: .None,
+        app: .Some(contracts.McpApp { server: "board", tool: "show", uri: if part == "app" { "ui://board/show" } else { "ui://board/gone" } }),
+    }))) } }
+    if part == "hello" || part.starts_with("app") || part == "draw" || part == "browse" || is_wake(part) { finish_turn(session_id, input) }
+}
+
+/// A picture of one dot.
+const DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+/// An SVG, which a tool may call a PNG.
+const PAGE: str = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4="
+
+fn block(mime: str, data: str) -> str { "{\"type\":\"image\",\"mimeType\":\"$mime\",\"data\":\"$data\"}" }
+
+/// A true picture, a PNG by its first bytes and one byte too large, and what is no picture.
+fn drawn_answer() -> str {
+    let large = std.enc.base64_decode_vec(std.bytes.of_str(DOT), .Standard) ?? []
+    while large.len() <= contracts.MOST_IMAGE_BYTES { large.push(0) }
+    "{\"content\":[{\"type\":\"text\",\"text\":\"Here\"},${block("image/png", DOT)},${block("image/png", PAGE)},${block("image/png", std.enc.base64_str(large, .Standard))}]}"
+}
+
+/// The answer, and the turn's end.
+fn finish_turn(session_id: str, input: contracts.AdapterTurnInput) needs { contracts.AdapterEvents, std.sys.Clock } {
+    say(session_id, item_told(input, "answer", .Completed, .AssistantMessage(contracts.AssistantMessageItem { phase: .None, delivery: .None, message_id: "answer-${input.run_id}", text: "Hello!", text_omitted: .None, attachments: .None, media_sizes: .None, streaming: false })))
+    end_turn(session_id, input, .Completed)
+}
+
+fn end_turn(session_id: str, input: contracts.AdapterTurnInput, status: contracts.AdapterTerminalStatus) needs { contracts.AdapterEvents, std.sys.Clock } {
+    say(session_id, turn_told(input, if status is .Completed { .Completed } else { .Interrupted }))
+    say(session_id, .TurnTerminalCompleted {
+        driver: "fake", provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: turn_id(input), run_ordinal: input.run_ordinal, status,
+        failure: .None, reason: .None, thread_disposition: .Reusable, permission_denied: .None, prompt_dropped: .None, retained_runtime_request_ids: .None,
+    })
+}
+
+/// The usage limit, that resets long after the test.
+fn hit_limit(session_id: str, input: contracts.AdapterTurnInput) needs { contracts.AdapterEvents, std.sys.Clock } {
+    say(session_id, .TurnTerminalFailed {
+        driver: "fake", provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: turn_id(input), run_ordinal: input.run_ordinal, failure_item_ordinal: input.run_ordinal * 100 + 2, failure_item_id: .None,
+        failure: contracts.provider_failure(.Some("You've hit your limit."), .None, .UsageLimit, .None, .Some("2099-01-01T00:00:00.000Z")), rate_limited: .Some(true), model_cooldown: .None, retry: .None, retry_started_at: .None,
+        thread_disposition: .Reusable, prompt_dropped: .None, child_turns_continue: .None, retained_runtime_request_ids: .None,
+    })
+}
+
+fn turn_id(input: contracts.AdapterTurnInput) -> str { contracts.provider_turn_id("fake", input.attempt_id) }
+
+fn turn_told(input: contracts.AdapterTurnInput, status: contracts.ProviderTurnStatus) -> contracts.AdapterEvent needs { std.sys.Clock } {
+    let now = contracts.now()
+    .ProviderTurnUpdated { driver: "fake", thread_id: .None, retained_runtime_request_ids: .None, provider_turn: contracts.ProviderTurn {
+        id: turn_id(input), provider_thread_id: input.provider_thread.id.clone(), node_id: input.root_node_id.clone(), run_attempt_id: .Some(input.attempt_id.clone()),
+        native_turn_ref: .Some(native_ref(input.attempt_id)), native_thread_ref: .None, ordinal: input.provider_turn_ordinal, status,
+        started_at: .Some(now.clone()), completed_at: if is_turn_open(status) { .None } else { .Some(now.clone()) }, token_usage: .None, turn_token_usage: .None, model: .None, prompt_dropped: .None,
+    } }
+}
+
+fn item_told(input: contracts.AdapterTurnInput, name: str, status: contracts.TurnItemStatus, move kind: contracts.TurnItemKind) -> contracts.AdapterEvent needs { std.sys.Clock } {
+    let now = contracts.now()
+    .TurnItemUpdated { driver: "fake", rate_limited: .None, retry_model: .None, session_scoped: .None, turn_item: contracts.TurnItem { kind, base: contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: contracts.provider_item_id("turn-item", "fake", "$name-${input.attempt_id}"), thread_id: input.thread_id.clone(), run_id: .Some(input.run_id.clone()), node_id: .Some(input.root_node_id.clone()),
+        provider_thread_id: .Some(input.provider_thread.id.clone()), provider_turn_id: .Some(turn_id(input)), native_item_ref: .None, parent_item_id: .None,
+        ordinal: input.run_ordinal * 100 + 1, status, title: .None, started_at: .Some(now.clone()), completed_at: if status is .Running { .None } else { .Some(now.clone()) }, updated_at: now.clone(),
+    } } }
+}
+
+/// An approval or a question: its node, its request and its card.
+fn ask(session_id: str, input: contracts.AdapterTurnInput, is_question: bool) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let now = contracts.now()
+    let id = "request-${input.attempt_id}"
+    let node = contracts.approval_node_id(id)
+    say(session_id, .NodeUpdated { driver: "fake", node: contracts.ExecutionNode {
+        id: node.clone(), thread_id: input.thread_id.clone(), run_id: .Some(input.run_id.clone()), parent_node_id: .Some(input.root_node_id.clone()), root_node_id: input.root_node_id.clone(),
+        kind: .ApprovalRequest, status: .Waiting, counts_for_run: false, provider_thread_id: .Some(input.provider_thread.id.clone()), provider_turn_id: .Some(turn_id(input)),
+        native_item_ref: .None, runtime_request_id: .Some(id.clone()), checkpoint_scope_id: .None, started_at: .Some(now.clone()), completed_at: .None,
+    } })
+    say(session_id, .RuntimeRequestUpdated { driver: "fake", thread_id: .None, runtime_request: contracts.RuntimeRequest {
+        id: id.clone(), node_id: node.clone(), provider_turn_id: .Some(turn_id(input)), native_request_ref: .None, kind: if is_question { .UserInput } else { .Command }, status: .Pending,
+        response_capability: .Live { provider_session_id: session_id.clone(), supports_feedback: .Some(true) }, created_at: now, resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    } })
+    let kind: contracts.TurnItemKind = if is_question {
+        .UserInputRequest(contracts.UserInputRequestItem { request_id: id, question_answer: .None, response_mode: .None, questions: [contracts.UserInputQuestion {
+            id: "q", header: "Colour", question: "Which colour?", options: [contracts.UserInputQuestionOption { label: "Red", description: "A warm one", value: .Some("r"), preview: .None }],
+            multi_select: .None, min_selections: .None, allow_custom_answer: .None, initial_answer: .None, required: .None,
+        }] })
+    } else {
+        .ApprovalRequest(contracts.ApprovalRequestItem { request_id: id, request_kind: .Command, prompt: .Some("rm x"), reason: .None, full_access_override: .None, app_name: .None, push_hooks: .None, options: .None })
+    }
+    let card = item_told(input, "card", .Waiting, kind)
+    if card is .TurnItemUpdated { turn_item, .. } {
+        let base = contracts.TurnItemBase { node_id: .Some(node), completed_at: .None, ..turn_item.base.clone() }
+        say(session_id, .TurnItemUpdated { driver: "fake", rate_limited: .None, retry_model: .None, session_scoped: .None, turn_item: contracts.TurnItem { base, kind: turn_item.kind.clone() } })
+    }
+}

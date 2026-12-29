@@ -1,0 +1,208 @@
+/// The driver's own service: what the core calls, and the pieces of it that run as tasks of their own.
+namespace opencode
+
+shareable service Sessions {
+    fn capabilities() -> contracts.ProviderCapabilities;
+    fn open(input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError };
+    fn call(id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError };
+    fn close(id: str);
+    /// Closes every session and opens no other.
+    fn stop();
+    // The tasks.
+    fn follow(id: str);
+    fn models(id: str, directory: str);
+    fn output(id: str, tool: str, shell: str, directory: str);
+    fn command(id: str, session: str, turn_id: str, body: str);
+}
+
+/// How long opening waits for the stream. One that isn't there by then is being tried again.
+const LISTEN_NS: u64 = 15_000_000_000
+const CLOSE_NS: u64 = 5_000_000_000
+/// The first OpenCode with goals of its own.
+const NATIVE_GOALS: str = "2.2.5"
+
+layer Sessions.Live: Sessions needs { Place, Server, Wire, Work, contracts.AgentTools, contracts.Attachments, contracts.AdapterEvents, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let table: std.sync.Shared<std.sync.Mutex<Table>> = new_table()
+    defer drop_table(move table)
+    fn capabilities() -> contracts.ProviderCapabilities { capabilities_of(table.with_mutex { mut now => now.native_goals }) }
+    fn open(input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        open_session(desk, input)?
+    }
+    fn call(id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        answer_call(desk, id, call)?
+    }
+    fn close(id: str) {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        close_session(desk, id)
+    }
+    fn stop() {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        for id in desk.stopping() { close_session(desk, id) }
+    }
+    fn follow(id: str) {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        follow(desk, id)
+    }
+    fn models(id: str, directory: str) {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        read_models(desk, id, directory)
+    }
+    fn output(id: str, tool: str, shell: str, directory: str) {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        follow_output(desk, id, tool, shell, directory)
+    }
+    fn command(id: str, session: str, turn_id: str, body: str) {
+        let desk = Desk.at_table(table)
+        defer Desk.leave(move desk)
+        run_command(desk, id, session, turn_id, body)
+    }
+}
+
+/// Opens a session: the server runs and its events are heard before a turn can start, as what is said
+/// while no one listens is gone.
+fn open_session(desk: Desk, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession needs { Place, Server, Work, contracts.AdapterEvents, std.sys.Clock } fails { contracts.AdapterError } {
+    let id = input.provider_session_id.clone()
+    let at = try { Server.connect()? } catch { Trouble { detail } => fail cannot_open(id, detail) }
+    let goals: Option<bool> = .Some(at_least(at.version, NATIVE_GOALS))
+    let now = contracts.now()
+    let row = contracts.ProviderSession {
+        id: id.clone(), driver: ID.clone(), provider_instance_id: ID.clone(), status: .Ready,
+        cwd: input.runtime_policy.cwd.clone() ?? Place.scratch(),
+        model: .Some(input.model_selection.model.clone()),
+        capabilities: capabilities_of(goals),
+        startup_phase: .None, startup_phase_thread_id: .None, created_at: now.clone(), updated_at: now, last_error: .None,
+    }
+    let open = Open {
+        id: id.clone(), row: row.clone(), policy: input.runtime_policy.clone(), at: at.clone(), chats: [], turns: [], past: [], children: [], calls: [], last_call: 0, pending: [], app_calls: [], busy: [],
+        models: [], agents: [], asking: [], broken: .None, listening: false, followed: false, closing: false, out: Out { said: [] }, telling: false,
+    }
+    let added = desk.table.with_mutex { mut table =>
+        table.native_goals = goals
+        table.add(id, open)
+    }
+    if !added {
+        Server.release(at)
+        fail cannot_open(id, "The session is open already, or Intra is closing.")
+    }
+    Work.give(.Follow(id.clone()))
+    desk.wait(id, LISTEN_NS, .Listening)
+    contracts.AdapterSession { provider_session: row, idle_timeout_ms: .None, background_tasks_end_with_process: false, supports_restart_steer_receipts: false }
+}
+
+fn cannot_open(id: str, why: str) -> contracts.AdapterError {
+    contracts.AdapterError { driver: ID.clone(), fault: .OpenSession { provider_session_id: id.clone(), requires_sign_in: false }, cause: .Some(why.clone()) }
+}
+
+enum Until { Listening, LetGo }
+
+fn Open.is(open: Open, until: Until) -> bool { match until { .Listening => open.listening, .LetGo => !open.followed } }
+
+/// Waits until the session is as asked, is gone, or the time is over.
+fn Desk.wait(desk: Desk, id: str, within_ns: u64, asked: Until) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + within_ns
+    loop {
+        let next = desk.bell()
+        defer drop_flag(move next)
+        let done = desk.with(id) { mut open => open.is(asked) } ?? true
+        let now = std.sys.Clock.now()
+        if done || now >= until { return }
+        let _ = next.with { flag => flag.wait_timeout(until - now) }
+    }
+}
+
+/// The sessions there are, and no other is opened.
+fn Desk.stopping(desk: Desk) -> Vec<str> {
+    desk.table.with_mutex { mut table =>
+        table.stopping = true
+        table.ids()
+    }
+}
+
+fn Table.ids(table: Table) -> Vec<str> {
+    let ids: Vec<str> = []
+    let all = table.entries.view_linear()
+    for i in 0..all.len { ids.push(all[i].id.clone()) }
+    ids
+}
+
+/// False: it is there already, or the program stops.
+fn Table.add(mut table: Table, id: str, open: Open) -> bool {
+    if table.stopping || table.place(id) is .Some(_) { return false }
+    let line: std.sync.Channel<Open> = std.sync.Channel.new(1)
+    let back = line.sink()
+    let _ = back.try_send(open.clone())
+    table.entries.push_linear(Entry { id: id.clone(), back: move back, open: std.sync.Shared.new(move line), follow: std.tasks.CancelSource.new() })
+    true
+}
+
+fn Table.stop_following(table: Table, id: str) {
+    let .Some(at) = table.place(id) else { return }
+    table.entries.view_linear()[at].follow.cancel()
+}
+
+fn Table.take(mut table: Table, id: str) -> Option<Entry> {
+    let .Some(at) = table.place(id) else { return .None }
+    table.entries.try_remove(at)
+}
+
+/// Lets the session go. What OpenCode runs in it goes on, as it does when T3 closes one.
+fn close_session(desk: Desk, id: str) needs { Server, contracts.AdapterEvents, std.sys.Clock, std.tasks.Tasks } {
+    let _ = desk.with(id) { mut open => open.closing = true }
+    desk.table.with_mutex { mut table => table.stop_following(id) }
+    desk.wait(id, CLOSE_NS, .LetGo)
+    let gone = desk.take(id)
+    let .Some(entry) = desk.table.with_mutex({ mut table => table.take(id) }) else { return }
+    // Whoever waits for the session waits no longer.
+    entry.open.with { line => line.close() }
+    Entry.drop(move entry)
+    desk.ring()
+    let .Some(open) = gone else { return }
+    for one in open.out.said { contracts.AdapterEvents.tell(id, one.clone()) }
+    contracts.AdapterEvents.tell(id, contracts.SessionSaid.Ended)
+    Server.release(open.at)
+}
+
+fn answer_call(desk: Desk, id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer needs { Wire, Work, contracts.AgentTools, contracts.Attachments, contracts.AdapterEvents, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { contracts.AdapterError } {
+    match call {
+        .EnsureThread(input) => return .Thread(ensure_thread(desk, id, input)?),
+        .ResumeThread(input) => return .Thread(resume_thread(desk, id, input)?),
+        .ForkThread(input) => return .Thread(fork_thread(desk, id, input)?),
+        .StartTurn(input) => start_turn(desk, id, input)?,
+        .ResumeTurn(input) => start_turn(desk, id, contracts.AdapterTurnInput { resume: true, ..input.clone() })?,
+        .CompactThread(input) => {
+            let compacting = input.clone()
+            compacting.message.text = "/compact"
+            start_turn(desk, id, compacting)?
+        },
+        .SteerTurn(input) => steer_turn(desk, id, input)?,
+        .InterruptTurn(input) => interrupt_turn(desk, id, input)?,
+        .Respond(input) => respond(desk, id, input)?,
+        .UnloadThread { provider_thread, .. } => unload_thread(desk, id, provider_thread),
+        .HasBackgroundWork { provider_thread, .. } => {
+            let session: Option<str> = match provider_thread { .Some(thread) => .Some(session_of(thread)?), .None => .None }
+            return .Flag(desk.on(id) { mut open => match session { .Some(one) => open.turn(one) is .Some(_) || open.has_background(one), .None => open.turns.len() > 0 || open.chats.any({ chat => open.has_background(chat.session) }) } } ?? false)
+        },
+        .ModelContextWindow { model_selection, cwd } => {
+            let window = desk.on(id) { mut open => open.window(cwd.clone() ?? open.row.cwd.clone(), model_selection.model) } ?? Option<u64>.None
+            return .Count(if model_selection.instance_id == ID { window } else { .None })
+        },
+        .App { input } => return ask_for_app(desk, id, input)?,
+        .DropWake { provider_thread, .. } => drop_wake(desk, id, session_of(provider_thread)?),
+        .StopSubagent { input } => return stop_agent(desk, id, input)?,
+        .AwaitWork { provider_thread, tasks, waiting } => {
+            let session = session_of(provider_thread)?
+            return .Awaited(desk.on(id) { mut open => open.await_commands(session, tasks, waiting) } ?? [])
+        },
+        .RollbackThread { .. } | .InjectHistory { .. } | .ApplyModelSelection { .. } | .ApplyThreadTitle { .. } | .EndRestartLoad { .. } | .RetryRestartLoad { .. } => fail protocol("OpenCode can't do this here yet"),
+    }
+    .Done
+}

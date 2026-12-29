@@ -1,0 +1,367 @@
+/// The repositories of a folder that holds several: which of them join its project.
+/// Ported from plugins/code/house/h-repos.ts, repo-list.ts and ui/sheet-repos.tsx.
+namespace house
+
+const REPOS: str = "repo-dialog"
+const REPO_FILTER: str = "repo-filter"
+/// As many rows as stand before the list scrolls, and gets a filter.
+const LIST_ROWS: u64 = 10
+const ROW_STEP: f32 = 28.0
+/// The letters a row has for its name and folder, and the fewest worth showing of the folder.
+const LINE_CHARS: u64 = 46
+const LEAST_FOLDER: u64 = 5
+/// The hub finds them a slice at a time; asked again after this long.
+const SCAN_MS: u64 = 30
+
+@derive(kit.Takes)
+pub enum ReposMsg {
+    /// A folder being added as a project, and the name it was given.
+    Add(str, str)
+    /// A fresh clone, which is not searched.
+    Copied(str, str)
+    /// The repositories of the project of this folder.
+    Edit(str)
+    /// One was added, and the next new chat is in it: for the house.
+    Ready
+    Scanned(str, kit.Answer)
+    ScanAgain(u64)
+    Toggle(str)
+    Typed(ui.InputEvent)
+    Pasted(kit.Answer)
+    Clear
+    Move(bool)
+    TickHighlighted
+    Submit
+    Cancel
+    Opened(kit.Answer)
+    Saved(kit.Answer)
+    Added(kit.Answer)
+}
+
+@derive(std.Json, std.Default, Eq)
+struct RepoRef { pub name: str, pub path: str }
+
+struct RepoPick {
+    add: bool
+    path: str
+    name: str
+    shown: bool
+    done: bool = false
+    truncated: bool = false
+    found: Vec<hub.RepoItem> = []
+    tracked: Vec<RepoRef> = []
+    ticked: Vec<str> = []
+    /// The row the arrows are on.
+    at: str = ""
+}
+
+struct RepoLine { path: str, name: str, folder: str, worktree: bool, missing: bool }
+
+/// What is on its way to the hub once the dialog closed.
+struct RepoSave { add: bool, repos: Vec<RepoRef> }
+
+struct Repos {
+    filter: input.Input
+    pick: Option<RepoPick> = .None
+    saving: Option<RepoSave> = .None
+    seq: u64 = 0
+    /// Changes when the rows do.
+    rev: u64 = 0
+}
+
+fn Repos.new() -> Repos { Repos { filter: kit.line("") } }
+
+impl kit.Pane<code.Shared, ReposMsg> for Repos {
+    fn draw(c: Repos, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<ReposMsg>>) { () }
+
+    fn over(c: Repos, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<ReposMsg>>) {
+        if cx.open(REPOS) is .None { return }
+        let .Some(p) = c.pick else { return }
+        let words = "Only the ones you tick join the project. None is fine."
+        let filtered = lines_of(p).len() > LIST_ROWS
+        kit.dialog_told(mut v, cx, REPOS, "Repositories in ${p.name}", .{ words }, ReposMsg.Cancel, { mut v =>
+            if filtered { kit.search_field(mut v, cx, REPO_FILTER, c.filter, "Filter by path", ReposMsg.Typed, .Clear) }
+            else {
+                v.key(.Down, ui.Mods {}, .Say(.Move(true)))
+                v.key(.Up, ui.Mods {}, .Say(.Move(false)))
+                v.key(.Enter, ui.Mods {}, .Say(.Submit))
+                v.key(.Space, ui.Mods {}, .Say(.TickHighlighted))
+            }
+            if filtered { c.draw_lines(cx, mut v, p) }
+            else { kit.col(mut v, cx, "repo-keys", .{}) { mut v => c.draw_lines(cx, mut v, p) } }
+            kit.text(mut v, cx, "repo-status", status_of(p), .{ type: .Small, ink: .MutedForeground })
+        }) { mut v =>
+            kit.answer(mut v, cx, "repo-dialog-cancel", "Cancel", .{ variant: .Outline }, .Cancel)
+            kit.button(mut v, cx, "repo-dialog-submit", submit_words(p), .{ disabled: !p.add && !changed(p) }, .Submit)
+        }
+    }
+
+    fn on(mut c: Repos, mut s: code.Shared, msg: ReposMsg, mut out: kit.Out<ReposMsg>) {
+        match msg {
+            .Add(path, name) => {
+                if s.project(path) is .Some(_) { c.open_project(s, path, name, mut out, ReposMsg.Added); return }
+                c.start(mut s, true, path, name, mut out)
+            }
+            .Ready => ()
+            .Copied(path, name) => c.open_project(s, path, name, mut out, ReposMsg.Added)
+            .Edit(path) => if s.project(path) is .Some(_) { c.start(mut s, false, path, s.project_name(path), mut out) }
+            .Scanned(seq, a) => c.scanned(mut s, seq, a, mut out)
+            .ScanAgain(seq) => if seq == c.seq && c.pick is .Some(p) { c.scan(p.path, mut out) }
+            .Toggle(path) => c.toggle(path)
+            .Typed(e) => {
+                if e.kind is .Key { key, .. } && (key == .Up || key == .Down) { c.step(key == .Down); return }
+                let was = c.filter.text.clone()
+                if kit.typed(mut c.filter, e, mut out, ReposMsg.Pasted) { c.submit(mut s, mut out); return }
+                // A space typed at the end ticks the row the arrows are on.
+                if c.filter.text == "$was " {
+                    c.filter.set(was, [], was.len())
+                    if c.highlight() is .Some(at) { c.toggle(at); return }
+                    c.filter.set("$was ", [], was.len() + 1)
+                }
+                c.rev += 1
+            }
+            .Pasted(a) => { kit.paste(mut c.filter, a); c.rev += 1 }
+            .Clear => { c.filter.set("", [], 0); c.rev += 1; out.focus(REPO_FILTER) }
+            .Move(down) => c.step(down)
+            .TickHighlighted => if c.highlight() is .Some(at) { c.toggle(at) }
+            .Submit => c.submit(mut s, mut out)
+            .Cancel => { c.pick = .None; out.close(REPOS) }
+            .Opened(a) => {
+                let .Some(saving) = c.saving else { return }
+                let got = a.read<hub.ProjectsOpenOutput>() catch { kit.Refused { .. } => { s.trouble = .Some("Couldn't save the repositories. Try again."); return } }
+                let command_id = "code:repos:${got.project.id}:${s.now}"
+                out.ask(hub.projects_update(hub.ProjectsUpdateInput { command_id, project_id: got.project.id.clone(), tracked_folders: std.json.encode(saving.repos) }), ReposMsg.Saved)
+            }
+            .Saved(a) => {
+                let .Some(saving) = c.saving else { return }
+                let got = a.read<hub.ProjectsUpdateOutput>() catch { kit.Refused { .. } => { s.trouble = .Some("Couldn't save the repositories. Try again."); return } }
+                if saving.add { c.added(got.project, mut s, mut out) } else { s.keep_project(got.project) }
+                c.saving = .None
+            }
+            .Added(a) => {
+                let got = a.read<hub.ProjectsOpenOutput>() catch { kit.Refused { .. } => { s.trouble = .Some("Couldn't add the project. See that its folder is still there, then try again."); return } }
+                c.added(got.project, mut s, mut out)
+            }
+        }
+    }
+
+    fn children(mut c: Repos, mut s: code.Shared, mut all: kit.Children<ReposMsg>) { all.line(mut c.filter, REPO_FILTER) }
+}
+
+/// The next new chat is in it, and there to be written.
+fn Repos.added(c: Repos, project: hub.Project, mut s: code.Shared, mut out: kit.Out<ReposMsg>) {
+    let path = project.workspace_root.clone()
+    // It was here before: its folder is empty in the sidebar, and what became of its chats is said.
+    let away = if s.project(path) is .Some(_) { 0 } else { s.in_archive(path) }
+    s.put_project(project)
+    // Settings and the other windows have a list of their own.
+    s.tell_look(path, mut out)
+    if away > 0 {
+        let text = if away == 1 { "Its thread is in the archive, where Search finds it." } else { "Its $away threads are in the archive, where Search finds them." }
+        s.note = .Some(kit.Toast { id: NOTE, title: "Added “${code.short_name(s.project_name(path), 60)}”", text })
+    }
+    s.trouble = .None
+    out.send(.Ready)
+}
+
+fn Repos.open_project(c: Repos, s: code.Shared, path: str, name: str, mut out: kit.Out<ReposMsg>, to: fn(move kit.Answer) -> ReposMsg) {
+    let title = if s.project(path) is .Some(p) && !p.name.is_empty() { p.name.clone() } else if name.is_empty() { code.folder_name(path) } else { name.clone() }
+    out.ask(hub.projects_open(hub.ProjectsOpenInput { workspace_root: path.clone(), title: .Some(title) }), to)
+}
+
+fn Repos.start(mut c: Repos, mut s: code.Shared, add: bool, path: str, name: str, mut out: kit.Out<ReposMsg>) {
+    let tracked: Vec<RepoRef> = []
+    let id = if s.project(path) is .Some(p) { p.id.clone() } else { "" }
+    let kept = s.tracked_folders(id)
+    if !kept.is_empty() { tracked = std.json.decode<Vec<RepoRef>>(kept) catch { std.json.Bad { .. } => [] } }
+    let now = if s.now < 0 { 0 } else { s.now.to_u64() }
+    c.seq = std.num.max(c.seq + 1, now)
+    c.filter.set("", [], 0)
+    c.rev += 1
+    c.pick = .Some(RepoPick { add, path: path.clone(), name: if name.is_empty() { code.folder_name(path) } else { name.clone() }, shown: !add, tracked: tracked.clone(), ticked: [r.path.clone() for r in tracked] })
+    if !add { out.open(REPOS, "") }
+    c.scan(path, mut out)
+}
+
+fn Repos.scan(c: Repos, path: str, mut out: kit.Out<ReposMsg>) {
+    out.ask_for("${c.seq}", hub.code_repos(hub.CodeReposInput { path: path.clone(), scan_id: .Some("${c.seq}") }), ReposMsg.Scanned)
+}
+
+fn Repos.scanned(mut c: Repos, mut s: code.Shared, seq: str, a: kit.Answer, mut out: kit.Out<ReposMsg>) {
+    if seq != "${c.seq}" { return }
+    let .Some(p) = c.pick.take() else { return }
+    let got = a.read<hub.CodeReposOutput>() catch {
+        kit.Refused { .. } => {
+            if p.add && !p.shown { c.open_project(s, p.path, p.name, mut out, ReposMsg.Added); return }
+            p.done = true
+            s.note = .Some(kit.Toast { id: "repo-scan", note: .Danger, title: "Couldn't scan repositories", text: "See that the project's folder is still there, then try again." })
+            c.pick = .Some(move p)
+            return
+        }
+    }
+    if p.add && (got.is_repo || (got.done && got.repos.is_empty() && !p.shown)) { c.open_project(s, p.path, p.name, mut out, ReposMsg.Added); return }
+    let first = !p.shown
+    p.shown = true
+    p.done = got.done
+    p.truncated = got.truncated
+    p.found = got.repos.clone()
+    let long = lines_of(p).len() > LIST_ROWS
+    c.rev += 1
+    c.pick = .Some(move p)
+    if first { out.open(REPOS, "") }
+    if long { out.focus(REPO_FILTER) }
+    if !got.done { out.after(SCAN_MS, .ScanAgain(c.seq)) }
+}
+
+fn Repos.toggle(mut c: Repos, path: str) {
+    let .Some(p) = c.pick.take() else { return }
+    p.at = path.clone()
+    if p.ticked.contains(path) { p.ticked.retain(|x: str| -> bool { x != path }) } else { p.ticked.push(path.clone()) }
+    c.rev += 1
+    c.pick = .Some(move p)
+}
+
+/// The rows that can be ticked, of those the filter leaves.
+fn Repos.tickable(c: Repos) -> Vec<str> {
+    let .Some(p) = c.pick else { return [] }
+    let out: Vec<str> = []
+    for l in shown_lines(p, c.filter.text) { if !l.worktree { out.push(l.path.clone()) } }
+    out
+}
+
+fn Repos.highlight(c: Repos) -> Option<str> {
+    let .Some(p) = c.pick else { return .None }
+    let rows = c.tickable()
+    if rows.contains(p.at) { .Some(p.at.clone()) } else { rows.get_cloned(0) }
+}
+
+fn Repos.step(mut c: Repos, down: bool) {
+    let rows = c.tickable()
+    let at = c.highlight()
+    let .Some(p) = c.pick.take() else { return }
+    if !rows.is_empty() {
+        let from: u64 = 0
+        for i in 0..rows.len() { if is_at(at, rows[i]) { from = i } }
+        let to = if down { std.num.min(from + 1, rows.len() - 1) } else if from == 0 { 0 } else { from - 1 }
+        p.at = rows[to].clone()
+    }
+    c.rev += 1
+    c.pick = .Some(move p)
+}
+
+fn Repos.submit(mut c: Repos, mut s: code.Shared, mut out: kit.Out<ReposMsg>) {
+    let .Some(p) = c.pick else { return }
+    if !p.add && !changed(p) { return }
+    let known = Map.new<str, str>()
+    for r in p.tracked { known.insert(r.path.clone(), r.name.clone()) }
+    for r in p.found { known.insert(r.path.clone(), r.name.clone()) }
+    let repos: Vec<RepoRef> = []
+    for path in p.ticked { if known.get_cloned(path) is .Some(name) { repos.push(RepoRef { name, path: path.clone() }) } }
+    repos.sort_by(|a: RepoRef, b: RepoRef| -> std.Ordering { a.name.cmp(b.name) })
+    let (add, path, name) = (p.add, p.path.clone(), p.name.clone())
+    c.pick = .None
+    out.close(REPOS)
+    if add && repos.is_empty() { c.open_project(s, path, name, mut out, ReposMsg.Added); return }
+    c.saving = .Some(RepoSave { add, repos })
+    c.open_project(s, path, name, mut out, ReposMsg.Opened)
+}
+
+fn line_of(name: str, path: str, worktree: bool, missing: bool) -> RepoLine {
+    let cut = name.len()
+    let found = false
+    for i in 0..name.len() { if name.byte(i) == '/' { cut = i; found = true } }
+    if found { RepoLine { path: path.clone(), name: name[cut + 1..name.len()].clone(), folder: name[0..cut].clone(), worktree, missing } }
+    else { RepoLine { path: path.clone(), name: name.clone(), folder: "", worktree, missing } }
+}
+
+/// The repositories found, then the chosen ones that are gone, then the worktrees.
+fn lines_of(p: RepoPick) -> Vec<RepoLine> {
+    let out: Vec<RepoLine> = []
+    for r in p.found { if !r.worktree { out.push(line_of(r.name, r.path, false, false)) } }
+    if p.done { for t in p.tracked { if !p.found.any({ f => f.path == t.path }) { out.push(line_of(t.name, t.path, false, true)) } } }
+    for r in p.found { if r.worktree { out.push(line_of(r.name, r.path, true, false)) } }
+    out
+}
+
+fn shown_lines(p: RepoPick, filter: str) -> Vec<RepoLine> {
+    let q = std.text.lower(filter.trim().clone())
+    let all = lines_of(p)
+    if q.is_empty() { return all }
+    let out: Vec<RepoLine> = []
+    for l in all { if std.text.lower("${l.folder}/${l.name}").contains(q) { out.push(l.clone()) } }
+    out
+}
+
+/// The folder a row has room for beside its name, cut in the middle.
+fn folder_shown(l: RepoLine) -> str {
+    let n = letters(l.folder)
+    let used = letters(l.name)
+    let room = if used < LINE_CHARS { LINE_CHARS - used } else { 0 }
+    if n <= room { return l.folder.clone() }
+    if room < LEAST_FOLDER { return "" }
+    let tail = (room - 1) / 2
+    let head = room - 1 - tail
+    let out = ""
+    let at: u64 = 0
+    for c in l.folder.chars() {
+        if at < head || at >= n - tail { out.push(std.text.from_scalar(c)) } else if at == head { out.push("…") }
+        at += 1
+    }
+    out
+}
+
+fn is_at(at: Option<str>, path: str) -> bool { if at is .Some(a) { a == path } else { false } }
+
+fn changed(p: RepoPick) -> bool { p.tracked.len() != p.ticked.len() || p.tracked.any({ r => !p.ticked.contains(r.path) }) }
+
+fn status_of(p: RepoPick) -> str {
+    if !p.done { return "Looking for repositories…" }
+    let total: u64 = 0
+    for l in lines_of(p) { if !l.worktree { total += 1 } }
+    if total == 0 { return "No repositories found in this folder." }
+    let chosen = "${p.ticked.len()} of $total selected"
+    if p.truncated { "$chosen · only the first $total are shown" } else { chosen }
+}
+
+fn submit_words(p: RepoPick) -> str {
+    if !p.add { return "Save" }
+    let n = p.ticked.len()
+    if n == 0 { "Add project" } else if n == 1 { "Add with 1 repository" } else { "Add with $n repositories" }
+}
+
+fn Repos.draw_lines(c: Repos, cx: kit.Cx, mut v: ui.View<kit.Ev<ReposMsg>>, p: RepoPick) {
+    let lines = shown_lines(p, c.filter.text)
+    if lines.is_empty() { return }
+    let at = c.highlight()
+    let reveal: Option<u64> = .None
+    for i in 0..lines.len() { if is_at(at, lines[i].path) { reveal = .Some(i) } }
+    let h = std.num.min(lines.len(), LIST_ROWS).to_f32() * ROW_STEP
+    kit.col(mut v, cx, "repo-list-box", .{ h: .Pt(h) }) { mut v =>
+        kit.list(mut v, cx, "repo-list", lines.len(), .{ rev: c.rev, row_h: ROW_STEP, reveal, fits: true }, |n: u64| -> u64 { lines[n].path.hash() }) { mut v, n =>
+            kit.col(mut v, cx, "repo-slot-${lines[n].path}", .{ h: .Pt(ROW_STEP) }) { mut v => draw_line(cx, mut v, lines[n], p.ticked.contains(lines[n].path), is_at(at, lines[n].path)) }
+        }
+    }
+}
+
+/// A row with its tick box where another row has its icon. A worktree can't be ticked.
+fn draw_line(cx: kit.Cx, mut v: ui.View<kit.Ev<ReposMsg>>, l: RepoLine, ticked: bool, on: bool) {
+    let t = cx.theme
+    let key = "repo-${l.path}"
+    let selected = on && !l.worktree
+    let look = ui.Style { bg: if selected { .Some(t.color(.SidebarAccent)) } else { .None }, radius: t.radius(.Md), cursor: if l.worktree { .Arrow } else { .Default } }
+    let style = v.style(t.live(if selected || l.worktree { .Still } else { .Row }, false, look))
+    let edge = t.space(.S2)
+    let pad = ui.Insets { left: edge, top: 0.0, right: edge, bottom: 0.0 }
+    v.row(key, ui.Box { style, w: .Fill, h: .Fixed { pt: t.sizes.c_sm }, pad, gap: t.space(.S1_5), align: .Center }) { mut v =>
+        v.name(key, .Button, l.name, if selected { ui.engine.NAME_SELECTED } else { 0 })
+        if !l.worktree { v.on_click(.Say(.Toggle(l.path.clone()))) }
+        if l.worktree { v.spacer("repo-pad-${l.path}", .Fixed { pt: t.sizes.s_icon }, .Fixed { pt: t.sizes.s_icon }) }
+        else { kit.checkbox(mut v, cx, "repo-check-${l.path}", l.path, if ticked { .On } else { .Off }, false, .Toggle(l.path.clone())) }
+        let folder = folder_shown(l)
+        let ink: kit.Tone = if l.worktree { .MutedForeground } else { .Foreground }
+        kit.text(mut v, cx, "$key-label", l.name, .{ type: .Small, ink, w: if folder.is_empty() { .Fill } else { .Hug } })
+        if !folder.is_empty() { kit.text(mut v, cx, "$key-meta", folder, .{ type: .Small, ink: .MutedForeground, w: .Fill }) }
+        if l.worktree { kit.text(mut v, cx, "$key-hint", "Worktree", .{ type: .Small, ink: .MutedForeground }) }
+        if l.missing { kit.badge(mut v, cx, "missing-${l.path}", "Missing", .{ variant: .Warning }) }
+    }
+}

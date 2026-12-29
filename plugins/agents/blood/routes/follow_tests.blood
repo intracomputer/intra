@@ -1,0 +1,402 @@
+/// Following a chat: who leaves, who reads slowly, two at once, a long one, and one after a restart.
+namespace routes
+
+const WATCH: str = "{\"threadId\":\"t1\",\"watch\":true}"
+
+@derive(std.Json)
+struct SeenRow { id: str, text: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SeenSnapshot { sequence: u64, rows: Vec<SeenRow>, before_ordinal: Option<i64> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SeenText { sequence: u64, row_id: str, at: Option<u64>, delta: str }
+
+fn snapshot_of(line: Option<str>) -> SeenSnapshot {
+    let .Some(told) = heard_line(line).params else { return broken("not an event") }
+    assert told.event == "snapshot"
+    decoded<SeenSnapshot>(told.data.text)
+}
+
+fn text_told(line: Option<str>) -> SeenText {
+    let .Some(told) = heard_line(line).params else { return broken("not an event") }
+    assert told.event == "row.text"
+    decoded<SeenText>(told.data.text)
+}
+
+fn write(text: str) needs { World } { World.tell("t1", .TurnItemUpdated(said("a", 1, text))) }
+
+test "two screens follow one chat, and one leaves in the middle" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([said("a", 1, "He")])
+        let one_door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move one_door)
+        let two_door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move two_door)
+        let one = connect(one_door)?
+        let two = connect(two_door) catch { error => {
+            let _ = try std.sys.Net.close(move one)
+            fail error
+        } }
+        scope {
+            let first = fork { served(one_door) }
+            let second = fork { served(two_door) }
+            send_call(one, "threads.follow", WATCH, PERSON)
+            send_call(two, "threads.follow", WATCH, PERSON)
+            let (one_heard, two_heard) = (Heard.new(), Heard.new())
+            assert snapshot_of(one_heard.line(one)).rows[0].text == "He"
+            assert snapshot_of(two_heard.line(two)).rows[0].text == "He"
+            write("Hell")
+            assert text_told(one_heard.line(one)).delta == "ll"
+            assert text_told(two_heard.line(two)).delta == "ll"
+            let _ = try std.sys.Net.close(move one)
+            write("Hello")
+            // Its route ends though the program goes on; the other goes on hearing.
+            std.tasks.Task.join_ok(move first)
+            assert text_told(two_heard.line(two)).delta == "o"
+            let _ = try std.sys.Net.close(move two)
+            write("Hello!")
+            std.tasks.Task.join_ok(move second)
+        }
+    }
+}
+
+test "a message is held for as long as the line to it is open, and let go when the line goes" {
+    provide { Outside, FakeProviders(true) } {
+        put_queue()
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.steer-hold", "{\"threadId\":\"t1\",\"runId\":\"second\"}", PERSON)
+            let heard = Heard.new()
+            assert event_of(heard.line(ours)).starts_with("held ")
+            assert World.calls().contains("edit begins r3") && !World.calls().contains("edit ends r3")
+            let _ = try std.sys.Net.close(move ours)
+            std.tasks.Task.join_ok(move serving)
+        }
+        assert World.calls().contains("edit ends r3")
+    }
+}
+
+test "a caller who leaves a quiet chat is noticed" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let _ = snapshot_of(heard.line(ours))
+            let _ = try std.sys.Net.close(move ours)
+            // Nothing happens in the chat; this ends by itself or not at all.
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "what tells the agent its work ended is not shown among the messages that wait" {
+    provide { Outside, FakeProviders(true) } {
+        let all = records("t1", "running", [reply_run("running"), queued("r2", "note", 0), queued("r3", "first", 1), queued("r4", "second", 2)], [])
+        for (id, text) in [("note", "Woken"), ("first", "One"), ("second", "Two")] {
+            let m = decoded<contracts.ConversationMessage>("{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":\"$id\",\"threadId\":\"t1\",\"runId\":null,\"nodeId\":null,\"role\":\"user\",\"text\":\"$text\",\"attachments\":[],\"streaming\":false,\"createdAt\":\"$AT\",\"updatedAt\":\"$AT\"}")
+            if id == "note" { m.notification = .Some(contracts.work_notice([])) }
+            all.messages.push(m)
+        }
+        World.put(shell("t1", "running", "\"r1\""), all)
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let told = heard.line(ours) ?? ""
+            assert told.contains("One") && told.contains("Two") && !told.contains("\"note\"") && !told.contains("Background activity")
+            let _ = try std.sys.Net.close(move ours)
+            std.tasks.Task.join_ok(move serving)
+        }
+        // The chat counts only what it shows.
+        assert ask("threads.steer-move", moved("second", 0), PERSON)?.contains("{\"moved\":true}")
+        let .QueuedRunReorder(up) = last_command() else { return broken("no move") }
+        assert up.run_id == "r4" && up.before_run_id == Option<str>.Some("r3")
+    }
+}
+
+test "a slow reader misses nothing" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([said("a", 1, "")])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let _ = snapshot_of(heard.line(ours))
+            // More than a socket holds, written before any of it is read.
+            let whole = ""
+            for i in 0..2_000 {
+                whole.push("word $i ")
+                write(whole)
+            }
+            let text = ""
+            let last: u64 = 0
+            while text.len() < whole.len() {
+                let told = text_told(heard.line(ours))
+                assert told.sequence > last
+                last = told.sequence
+                text.push(told.delta)
+            }
+            assert text == whole
+            let _ = try std.sys.Net.close(move ours)
+            write("$whole.")
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "a very long chat opens with its newest page" {
+    provide { Outside, FakeProviders(true) } {
+        let items: Vec<contracts.TurnItem> = []
+        for i in 1..=20_000 { items.push(said("i$i", i, "text $i")) }
+        put_idle(move items)
+        let reply = ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?
+        let seen = decoded<SeenSnapshot>((decoded<HeardLine>(reply).result ?? contracts.Any { text: "{}" }).text)
+        assert seen.rows.len() == PAGE
+        assert seen.rows[PAGE - 1].id == "i20000"
+        assert seen.before_ordinal == Option<i64>.Some(19_801)
+        let older = ask("threads.follow", "{\"threadId\":\"t1\",\"before\":19801,\"limit\":2}", PERSON)?
+        assert older.contains("i19800") && older.contains("i19799") && !older.contains("i19801")
+    }
+}
+
+test "a follow after a restart starts where the chat stands" {
+    provide { Outside, FakeProviders(true) } {
+        // What an earlier program wrote is in the records and in the events.
+        put_running([said("a", 1, "Hello")])
+        write("Hel")
+        write("Hello")
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let seen = snapshot_of(heard.line(ours))
+            assert seen.sequence == 2
+            assert seen.rows[0].text == "Hello"
+            write("Hello again")
+            let told = text_told(heard.line(ours))
+            assert told.delta == " again"
+            assert told.sequence == 3
+            let _ = try std.sys.Net.close(move ours)
+            write("Hello again.")
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "following until idle ends with the chat as it rests" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([said("a", 1, "Done")])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", "{\"threadId\":\"t1\",\"untilIdle\":true}", PERSON)
+            let heard = Heard.new()
+            let _ = snapshot_of(heard.line(ours))
+            put_idle([said("a", 1, "Done")])
+            World.tell("t1", .RunUpdated(reply_run("completed")))
+            assert event_of(heard.line(ours)).starts_with("thread.updated")
+            assert result_of(heard.line(ours)).contains("\"status\":\"idle\"")
+            assert heard.line(ours).is_none()
+            let _ = try std.sys.Net.close(move ours)
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "following until idle has every row, though the chat rests before they are all read" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([said("a", 1, "")])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", "{\"threadId\":\"t1\",\"untilIdle\":true}", PERSON)
+            let heard = Heard.new()
+            let _ = snapshot_of(heard.line(ours))
+            // The chat rests at once, and what it wrote is more than is taken at a time.
+            put_idle([])
+            let told: Vec<contracts.DomainEventKind> = [.RunUpdated(reply_run("completed"))]
+            let whole = ""
+            for i in 0..TAKEN + 10 {
+                whole.push("$i ")
+                told.push(.TurnItemUpdated(said("a", 1, whole)))
+            }
+            World.tell_all("t1", told)
+            let last = heard.line(ours)
+            while heard_line(last).params.is_some() { last = heard.line(ours) }
+            assert result_of(last).contains(" ${TAKEN + 9} ")
+            let _ = try std.sys.Net.close(move ours)
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "following ends when the program stops" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let _ = snapshot_of(heard.line(ours))
+            contracts.Events.close()
+            assert heard.line(ours).is_none()
+            std.tasks.Task.join_ok(move serving)
+            let _ = try std.sys.Net.close(move ours)
+        }
+    }
+}
+
+fn command(id: str, ordinal: u64, status: str, output: str) -> contracts.TurnItem {
+    let one = item(id, ordinal, "\"type\":\"command_execution\",\"input\":\"make\"$output")
+    one.base.status = decoded<contracts.TurnItemStatus>("\"$status\"")
+    one
+}
+
+/// The command's text after the next event about it.
+fn retold_text(line: Option<str>, was: str) -> str {
+    let told = text_told(line)
+    "${was[0..told.at ?? was.len()]}${told.delta}"
+}
+
+test "what a command prints is told while it runs, and its end takes the place with no repeat" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([command("c", 1, "running", ""), command("d", 2, "running", "")])
+        // A screen opened in the middle sees what is there.
+        contracts.CommandOutput.append("t1", "c", "one\n", false)
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let text = snapshot_of(heard.line(ours)).rows[0].text.clone()
+            assert text == "one\n"
+            contracts.CommandOutput.append("t1", "c", "progress 50%", false)
+            text = retold_text(heard.line(ours), text)
+            assert text == "one\nprogress 50%"
+            // Written over: only the line that changed is told again.
+            contracts.CommandOutput.append("t1", "c", "\rprogress 100%\n", false)
+            let line = heard.line(ours)
+            assert text_told(line).at == Option<u64>.Some(13) && text_told(line).delta == "100%\n"
+            text = retold_text(line, text)
+            assert text == "one\nprogress 100%\n"
+            // Another command of the same chat.
+            contracts.CommandOutput.append("t1", "d", "other", false)
+            let other = text_told(heard.line(ours))
+            assert other.row_id == "d" && other.delta == "other"
+            // Another chat's is not told here.
+            contracts.CommandOutput.append("t2", "x", "hidden", false)
+            World.tell("t1", .TurnItemUpdated(command("c", 1, "completed", ",\"output\":\"one\\nprogress 100%\\n\"")))
+            let last = heard.line(ours) ?? ""
+            assert event_of(.Some(last.clone())).starts_with("row.updated") && last.contains("progress 100%") && last.contains("completed")
+            // Late words of one that is over change nothing.
+            contracts.CommandOutput.append("t1", "c", "late", false)
+            contracts.CommandOutput.append("t1", "d", "!", false)
+            assert text_told(heard.line(ours)).row_id == "d"
+            let _ = try std.sys.Net.close(move ours)
+            contracts.CommandOutput.append("t1", "d", "!", false)
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "a command that prints megabytes is told in a few bounded pieces" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([command("c", 1, "running", "")])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let text = snapshot_of(heard.line(ours)).rows[0].text.clone()
+            let block = std.text.join(["a line of what is printed, number $i\n" for i in 0..200], "")
+            for _ in 0..600 { contracts.CommandOutput.append("t1", "c", block, false) }
+            contracts.CommandOutput.append("t1", "c", "the end", false)
+            let (events, bytes) = (0u64, 0u64)
+            while !text.ends_with("the end") {
+                let line = heard.line(ours)
+                events += 1
+                bytes += text_told(line).delta.len()
+                text = retold_text(line, text)
+            }
+            assert text.len() <= contracts.OUTPUT_MOST + contracts.OUTPUT_CUT.len()
+            assert events <= 40
+            let _ = try std.sys.Net.close(move ours)
+            contracts.CommandOutput.append("t1", "c", "!", false)
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SeenLeft { id: str, kind: str, label: str, command: Option<str>, row_id: Option<str> }
+
+@derive(std.Json)
+struct SeenThread { background: Option<Vec<SeenLeft>> }
+
+@derive(std.Json)
+struct SeenChat { thread: SeenThread }
+
+fn left_told(line: Option<str>) -> Vec<SeenLeft> {
+    let .Some(told) = heard_line(line).params else { return broken("not an event") }
+    decoded<SeenChat>(told.data.text).thread.background ?? []
+}
+
+test "a command that goes on after its reply is told until it ends, and one of the running reply is not" {
+    provide { Outside, FakeProviders(true) } {
+        let going = command("c", 1, "running", "")
+        going.base.run_id = .Some("r1")
+        put_running([going.clone()])
+        assert !ask("threads.follow", "{\"threadId\":\"t1\"}", PERSON)?.contains("background")
+        put_idle([going.clone()])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.follow", WATCH, PERSON)
+            let heard = Heard.new()
+            let first = left_told(heard.line(ours))
+            assert first.len() == 1 && first[0].label == "make" && first[0].kind == "command" && first[0].row_id == Option<str>.Some("c")
+            going.base.status = .Completed
+            World.tell("t1", .TurnItemUpdated(going))
+            assert event_of(heard.line(ours)).starts_with("row.updated")
+            let last = heard.line(ours)
+            assert event_of(last).starts_with("thread.updated") && left_told(last).is_empty()
+            let _ = try std.sys.Net.close(move ours)
+            World.tell("t1", .TurnItemUpdated(said("a", 2, "x")))
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}

@@ -1,0 +1,58 @@
+namespace core
+
+/// One thread's writes, one at a time: a command plans on what it read, so nothing may change the
+/// thread between the read and the commit. Not re-entrant. `leave` in a `defer`, always.
+pub shareable service ThreadLocks {
+    fn enter(thread_id: str);
+    fn leave(thread_id: str);
+}
+
+/// How many callers may hold or wait for a thread at once; more wait their turn.
+priv const LOCK_SLOTS: u64 = 1024
+
+/// Who uses which gate: a thread takes a free one while anybody holds it or waits for it.
+struct LockTable { used: Map<str, LockUse>, free: Vec<u64> }
+
+@derive(Copy)
+struct LockUse { slot: u64, callers: u64 }
+
+pub layer ThreadLocks.Live: ThreadLocks {
+    let callers: std.sync.Semaphore = std.sync.Semaphore.new(LOCK_SLOTS)
+    let gates: Vec<std.sync.Semaphore> = lock_gates()
+    let table: std.sync.Shared<std.sync.Mutex<LockTable>> = std.sync.Shared.new_mutex(lock_table())
+    fn enter(thread_id: str) {
+        callers.acquire(1)
+        let slot = table.with_mutex { mut t =>
+            let taken = match t.used.lookup(thread_id) {
+                .Some(u) => LockUse { slot: u.slot, callers: u.callers + 1 },
+                // There are as many gates as callers, so one is free.
+                .None => LockUse { slot: t.free.pop() ?? 0, callers: 1 },
+            }
+            t.used.insert(thread_id.clone(), taken)
+            taken.slot
+        }
+        gates[slot].acquire(1)
+    }
+    fn leave(thread_id: str) {
+        table.with_mutex { mut t =>
+            if t.used.lookup(thread_id) is .Some(u) {
+                gates[u.slot].release(1)
+                if u.callers == 1 {
+                    let _ = t.used.remove(thread_id)
+                    t.free.push(u.slot)
+                } else {
+                    t.used.insert(thread_id.clone(), LockUse { slot: u.slot, callers: u.callers - 1 })
+                }
+            }
+        }
+        callers.release(1)
+    }
+}
+
+fn lock_gates() -> Vec<std.sync.Semaphore> {
+    let gates: Vec<std.sync.Semaphore> = []
+    for _ in 0..LOCK_SLOTS { gates.push(std.sync.Semaphore.new(1)) }
+    gates
+}
+
+fn lock_table() -> LockTable { LockTable { used: Map.new(), free: [slot for slot in 0..LOCK_SLOTS] } }

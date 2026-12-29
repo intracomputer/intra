@@ -1,0 +1,198 @@
+/// The dialogs an extension of the person's own opens. Nothing is answered for them, but what they
+/// allowed for this session.
+namespace pi
+
+struct Question {
+    request: contracts.RuntimeRequest,
+    node: contracts.ExecutionNode,
+    item: contracts.TurnItem,
+    /// Pi's id of the dialog, and its method.
+    native: str,
+    confirm: bool,
+    key: str,
+    expires: Option<i64>,
+    route: Option<Route>,
+}
+
+fn answer(id: str) -> Obj {
+    let o = record("extension_ui_response")
+    o.put("id", id)
+    o
+}
+
+fn Session.reply_ui(mut s: Session, o: Obj) { s.lines.push("${o.done()}\n") }
+
+fn Session.ui_request(mut s: Session, said: std.json.Value) {
+    let method = text_in(said, "method") ?? ""
+    if method == "notify" {
+        let message = text_in(said, "message") ?? ""
+        let level: contracts.SystemNoticeLevel = match text_in(said, "notifyType") ?? "" { "warning" => .Warning, "error" => .Error, _ => .Info }
+        if !message.is_empty() { s.notice("notify", message, level) }
+        return
+    }
+    if method != "select" && method != "confirm" && method != "input" && method != "editor" { return }
+    let .Some(native) = text_in(said, "id") else { return }
+    let title = text_in(said, "title") ?? method
+    if s.rpiv_follows(native, title, said) { return }
+    let key = "${title.len()}:$title${text_in(said, "message") ?? ""}"
+    let confirm = method == "confirm"
+    if confirm && s.approvals.contains(key) {
+        let o = answer(native)
+        o.raw("confirmed", "true")
+        s.reply_ui(o)
+        return
+    }
+    // With no turn there is no chat row a person could answer, so it is refused.
+    let .Some(turn) = s.turn.clone() else {
+        let o = answer(native)
+        o.raw("cancelled", "true")
+        s.reply_ui(o)
+        return
+    }
+    let timeout = count_in(said, "timeout") ?? 0
+    let request_id = contracts.join_id("runtime-request", ["provider", DRIVER, "provider-turn", turn.id.clone(), "native-request", native.clone()])
+    let place = s.place(native)
+    let .Some(node) = s.node(native, if confirm { .ApprovalRequest } else { .UserInputRequest }, .Waiting) else { return }
+    node.id = contracts.approval_node_id(request_id)
+    node.runtime_request_id = .Some(request_id.clone())
+    let base = s.base(turn, native, .Waiting, place)
+    base.id = contracts.approval_turn_item_id(request_id)
+    base.node_id = .Some(node.id.clone())
+    base.title = .Some(title.clone())
+    let rebuilt = s.rpiv_question(native, method, title, said)
+    let route: Option<Route> = match rebuilt { .Some(one) => one.1.clone(), .None => .None }
+    let shown: contracts.TurnItemKind = if confirm {
+        // `Allow edit?` is a permission extension's way to ask for a file.
+        let file = title == "Allow edit?" || title == "Allow write?"
+        .ApprovalRequest(contracts.ApprovalRequestItem {
+            request_id: request_id.clone(), request_kind: if file { .FileChange } else { .Command }, prompt: .Some(text_in(said, "message") ?? title.clone()),
+            reason: .None, full_access_override: .None, app_name: .None, push_hooks: .None, options: .None,
+        })
+    } else {
+        .UserInputRequest(contracts.UserInputRequestItem { request_id: request_id.clone(), questions: [match rebuilt { .Some(one) => one.0.clone(), .None => question_of(native, method, title, said) }], question_answer: .None, response_mode: .None })
+    }
+    let request = contracts.RuntimeRequest {
+        id: request_id, node_id: node.id.clone(), provider_turn_id: .Some(turn.id.clone()), native_request_ref: .Some(provider_ref(native, .Strong)),
+        kind: if confirm { .Command } else { .UserInput }, status: .Pending,
+        response_capability: .Live { provider_session_id: s.id.clone(), supports_feedback: .None },
+        created_at: s.now.clone(), resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    }
+    let item = contracts.TurnItem { base, kind: shown }
+    s.tell(.RuntimeRequestUpdated { driver: DRIVER, thread_id: .Some(turn.input.thread_id.clone()), runtime_request: request.clone() })
+    s.tell(.NodeUpdated { driver: DRIVER, node: node.clone() })
+    s.tell_item(item.base.clone(), item.kind.clone(), false)
+    s.questions.push(Question {
+        request, node, item, native: native.clone(), confirm, key, route,
+        expires: if timeout > 0 { .Some(s.now_ms + timeout.to_i64()) } else { .None },
+    })
+}
+
+fn question_of(id: str, method: str, title: str, said: std.json.Value) -> contracts.UserInputQuestion {
+    let options: Vec<contracts.UserInputQuestionOption> = []
+    if method == "select" {
+        for option in items_in(said, "options") {
+            let .Some(value) = option.as_str() else { continue }
+            let label = if value.is_empty() { "Empty value" } else { value.clone() }
+            options.push(contracts.UserInputQuestionOption { description: label.clone(), label, value: .Some(value.clone()), preview: .None })
+        }
+    } else if method == "input" {
+        options.push(contracts.UserInputQuestionOption { label: "Submit empty value", description: "Send an empty string to the extension.", value: .Some(""), preview: .None })
+    }
+    let named = if title.trim().is_empty() { "Question" } else { title.clone() }
+    let detail = said_in(said, "message") ?? said_in(said, "placeholder") ?? ""
+    contracts.UserInputQuestion {
+        id: id.clone(), header: if detail.is_empty() { "Question" } else { named.clone() }, question: if detail.is_empty() { named.clone() } else { detail.clone() },
+        options, multi_select: .None, min_selections: .None, allow_custom_answer: .None,
+        initial_answer: if method == "editor" { .Some(text_in(said, "prefill") ?? "") } else { .None }, required: .None,
+    }
+}
+
+/// The person's answer. A dialog is allowed only by an accept of theirs.
+fn Session.respond(mut s: Session, input: contracts.AdapterRuntimeRequestResponseInput) -> bool {
+    for i in 0..s.questions.len() {
+        if s.questions[i].request.id != input.request_id { continue }
+        let question = s.questions[i].clone()
+        let _ = s.questions.try_remove(i)
+        let o = answer(question.native)
+        if question.confirm {
+            match input.decision {
+                .Some(.Accept) => o.raw("confirmed", "true"),
+                .Some(.AcceptForSession) => { s.approvals.push(question.key.clone()); o.raw("confirmed", "true") },
+                .Some(.Decline) => o.raw("confirmed", "false"),
+                _ => o.raw("cancelled", "true"),
+            }
+        } else {
+            let said: Option<str> = match input.answers {
+                .Some(answers) => match answers.lookup(question.native) { .Some(value) => text_of(value), .None => .None },
+                .None => .None,
+            }
+            match said {
+                .Some(value) => {
+                    let value = value.clone()
+                    if question.route is .Some(route) && !value.trim().is_empty() && !route.lines.contains(value) {
+                        s.follow_ups.push((route.prefix.clone(), value))
+                        value = route.sentinel.clone()
+                    }
+                    o.put("value", value)
+                },
+                .None => o.raw("cancelled", "true"),
+            }
+        }
+        s.reply_ui(o)
+        s.close_question(question, .Resolved, .Completed)
+        return true
+    }
+    false
+}
+
+/// An answer is a text, or a list: of one, or of the numbers picked where several may be.
+fn text_of(value: contracts.Any) -> Option<str> {
+    let parsed = try { std.json.Value.parse(value.text)? } catch { _ => return .None }
+    if parsed.as_str() is .Some(text) { return .Some(text) }
+    let picked: Vec<str> = []
+    for i in 0..parsed.len() {
+        let .Some(one) = parsed.at_view(i) else { return .None }
+        let .Some(text) = one.as_str() else { return .None }
+        picked.push(text)
+    }
+    if picked.is_empty() { .None } else { .Some(std.text.join(picked, ",")) }
+}
+
+fn Session.close_question(mut s: Session, question: Question, state: contracts.RuntimeRequestStatus, status: contracts.TurnItemStatus) {
+    let request = question.request.clone()
+    request.status = state
+    request.resolved_at = .Some(s.now.clone())
+    let node = question.node.clone()
+    node.status = if status == .Completed { .Completed } else { .Cancelled }
+    node.completed_at = .Some(s.now.clone())
+    let base = question.item.base.clone()
+    base.status = status
+    base.completed_at = .Some(s.now.clone())
+    base.updated_at = s.now.clone()
+    s.tell(.RuntimeRequestUpdated { driver: DRIVER, thread_id: .Some(node.thread_id.clone()), runtime_request: request })
+    s.tell(.NodeUpdated { driver: DRIVER, node })
+    s.tell_item(base, question.item.kind.clone(), false)
+}
+
+fn Session.cancel_question(mut s: Session, question: Question) {
+    let o = answer(question.native)
+    o.raw("cancelled", "true")
+    s.reply_ui(o)
+    s.close_question(question, .Cancelled, .Cancelled)
+}
+
+fn Session.cancel_questions(mut s: Session) {
+    let open = s.questions.clone()
+    s.questions = []
+    for question in open { s.cancel_question(question.clone()) }
+}
+
+fn Session.expire_questions(mut s: Session) {
+    let kept: Vec<Question> = []
+    let gone: Vec<Question> = []
+    for question in s.questions.clone() {
+        if question.expires is .Some(at) && at <= s.now_ms { gone.push(question.clone()) } else { kept.push(question.clone()) }
+    }
+    s.questions = kept
+    for question in gone { s.cancel_question(question.clone()) }
+}

@@ -1,0 +1,668 @@
+/// Reads a shell command without running it: the script inside `bash -lc '…'`, and the program it is about.
+namespace timeline
+
+/// The first simple command of a script, and what is left after it.
+struct Cmd {
+    words: Vec<str> = []
+    /// `&&`, `;` and the like, or "" at the end of the script.
+    sep: str = ""
+    rest: str = ""
+    /// It runs another command inside one of its words.
+    runs: bool = false
+    redirects: bool = false
+}
+
+struct Word { text: str = "", end: u64, quoted: bool = false }
+
+struct Heredoc { mark: str, tabs: bool }
+
+fn has(set: str, b: u8) -> bool { std.text.skip_bytes(set, 0, |x| x != b) < set.len() }
+
+fn count_o(set: str) -> u64 {
+    let n: u64 = 0
+    for k in 0..set.len() { if set.byte(k) == 111 || set.byte(k) == 79 { n += 1 } }
+    n
+}
+
+fn blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+fn byte_at(t: str, i: u64) -> u8 { if i < t.len() { t.byte(i) } else { 0 } }
+
+fn find_or_end(t: str, what: str, from: u64) -> u64 { t.find_from(what, from) catch { NotFound => t.len() } }
+
+/// Where a `'…'` or a backtick span that began before `i` is over.
+fn past_mark(t: str, i: u64, mark: u8) -> Option<u64> {
+    let at = i
+    while at < t.len() {
+        if t.byte(at) == mark { return .Some(at + 1) }
+        at += if mark != '\'' && t.byte(at) == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+/// Where the `"…"` that began before `i` is over, or with `close` the `${…}`.
+fn past_double(t: str, i: u64, close: u8, inside: bool) -> Option<u64> {
+    let at = i
+    while at < t.len() {
+        let b = t.byte(at)
+        if b == close { return .Some(at + 1) }
+        if b == '\\' { at += 2; continue }
+        if past_open(t, at) is .Some(end) { at = end ?? return .None; continue }
+        if close == '}' && b == '"' { at = past_double(t, at + 1, '"', true) ?? return .None; continue }
+        if close == '}' && b == '\'' && !inside { at = past_mark(t, at + 1, '\'') ?? return .None; continue }
+        at += 1
+    }
+    .None
+}
+
+/// When `$(`, `${` or a backtick opens at `i`: where it is over, or none inside when it never is.
+fn past_open(t: str, i: u64) -> Option<Option<u64>> {
+    let b = t.byte(i)
+    if b == '`' { return .Some(past_mark(t, i + 1, '`')) }
+    if b != '$' { return .None }
+    match byte_at(t, i + 1) { '(' => .Some(past_sub(t, i + 2)), '{' => .Some(past_double(t, i + 2, '}', false)), _ => .None }
+}
+
+/// Where the `(…)` that began before `i` is over. It holds commands: quotes, comments and heredocs count.
+fn past_sub(t: str, i: u64) -> Option<u64> {
+    let at = i
+    let fresh = true
+    let docs: Vec<Heredoc> = []
+    while at < t.len() {
+        let b = t.byte(at)
+        let was = fresh
+        fresh = blank(b) || b == ';' || b == '&' || b == '|' || b == '('
+        if b == ')' { return .Some(at + 1) }
+        if past_open(t, at) is .Some(end) { at = end ?? return .None; continue }
+        match b {
+            '\\' => { at += 2 }
+            '\'' => { at = past_mark(t, at + 1, '\'') ?? return .None }
+            '"' => { at = past_double(t, at + 1, '"', true) ?? return .None }
+            '(' => { at = past_sub(t, at + 1) ?? return .None }
+            '#' => { at = if was { find_or_end(t, "\n", at) } else { at + 1 } }
+            '<' => {
+                if t[at..t.len()].starts_with("<<<") { at += 3; continue }
+                if byte_at(t, at + 1) != '<' { at += 1; continue }
+                if heredoc(t, at + 2) is .Some(d) { at = d.1; docs.push(d.0) } else { at += 2 }
+            }
+            '\n' => {
+                at = if docs.is_empty() { at + 1 } else { past_docs(t, at + 1, docs) ?? return .None }
+                docs.clear()
+            }
+            _ => { at += 1 }
+        }
+    }
+    .None
+}
+
+/// The word that ends a heredoc, read after its `<<`.
+fn heredoc(t: str, i: u64) -> Option<(Heredoc, u64)> {
+    let tabs = byte_at(t, i) == '-'
+    let from = std.text.skip_bytes(t, if tabs { i + 1 } else { i }, |b| b == ' ' || b == '\t')
+    let w = shell_word(t, from, true) ?? return .None
+    if w.end == from { return .None }
+    .Some((Heredoc { mark: w.text.clone(), tabs }, w.end))
+}
+
+/// The line after the bodies of these heredocs.
+fn past_docs(t: str, i: u64, docs: Vec<Heredoc>) -> Option<u64> {
+    let at = i
+    for d in docs {
+        let over = false
+        while at < t.len() && !over {
+            let end = find_or_end(t, "\n", at)
+            let line: view str = t[at..end]
+            if line.ends_with("\r") { line = line[0..line.len() - 1] }
+            if d.tabs { line = line[std.text.skip_bytes(line, 0, |b| b == '\t')..line.len()] }
+            over = line == d.mark
+            at = std.num.min(end + 1, t.len())
+        }
+        if !over { return .None }
+    }
+    .Some(at)
+}
+
+/// One word without its quotes. What it would run stays as it is written.
+fn shell_word(t: str, i: u64, mark: bool) -> Option<Word> {
+    let w = Word { end: i }
+    let at = i
+    while at < t.len() {
+        let b = t.byte(at)
+        let next = byte_at(t, at + 1)
+        if blank(b) || b == ';' || b == '&' || b == '|' || (mark && (b == '(' || b == ')')) { break }
+        if (b == '<' || b == '>') && (mark || next != '(') { break }
+        let from = at
+        if b == '\\' {
+            w.quoted = true
+            if next == '\n' { at += 2; continue }
+            if at + 1 >= t.len() { return .None }
+            at += 1 + std.text.decode_char(t, at + 1).len
+            w.text.push(t[from + 1..at])
+        } else if b == '\'' {
+            at = past_mark(t, at + 1, '\'') ?? return .None
+            w.quoted = true
+            w.text.push(t[from + 1..at - 1])
+        } else if b == '"' || (b == '$' && next == '"') {
+            let open = if b == '"' { at + 1 } else { at + 2 }
+            at = past_double(t, open, '"', true) ?? return .None
+            w.quoted = true
+            w.text.push(plain(t, open, at - 1))
+        } else if b == '$' && next == '\'' {
+            let end = at + 2
+            while byte_at(t, end) != '\'' { if end >= t.len() { return .None }; end += if t.byte(end) == '\\' { 2 } else { 1 } }
+            w.quoted = true
+            w.text.push(ansi(t, at + 2, end))
+            at = end + 1
+        } else if b == '$' && next == '$' {
+            at += 2
+            w.text.push("$$$$")
+        } else if !mark && past_open(t, at) is .Some(end) {
+            at = end ?? return .None
+            w.text.push(t[from..at])
+        } else if !mark && (b == '(' || b == '<' || b == '>') {
+            at = past_sub(t, if b == '(' { at + 1 } else { at + 2 }) ?? return .None
+            w.text.push(t[from..at])
+        } else {
+            at += std.text.decode_char(t, at).len
+            w.text.push(t[from..at])
+        }
+    }
+    w.end = at
+    .Some(w)
+}
+
+/// The inside of a `"…"`.
+fn plain(t: str, from: u64, to: u64) -> str {
+    let out = ""
+    let at = from
+    let kept = from
+    while at < to {
+        if past_open(t, at) is .Some(.Some(end)) { at = end; continue }
+        if t.byte(at) != '\\' { at += 1; continue }
+        let next = byte_at(t, at + 1)
+        if next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n' {
+            out.push(t[kept..at])
+            kept = if next == '\n' { at + 2 } else { at + 1 }
+        }
+        at += 2
+    }
+    out.push(t[kept..to])
+    out
+}
+
+/// The inside of a `$'…'`.
+fn ansi(t: str, from: u64, to: u64) -> str {
+    let out: Vec<u8> = []
+    let at = from
+    while at < to {
+        let b = t.byte(at)
+        if b != '\\' { out.push(b); at += 1; continue }
+        let c = t.byte(at + 1)
+        let (base, most, start): (u32, u64, u64) = match c { 'x' => (16, 2, at + 2), 'u' => (16, 4, at + 2), 'U' => (16, 8, at + 2), x if x >= '0' && x <= '7' => (8, 3, at + 1), _ => (0, 0, 0) }
+        let end = start
+        let n: u32 = 0
+        while base > 0 && end < start + most && end < to && nibble(t.byte(end)) < base { n = n * base + nibble(t.byte(end)); end += 1 }
+        if end > start {
+            if c == 'u' || c == 'U' { let s = ""; s.push_scalar(n); for k in 0..s.len() { out.push(s.byte(k)) } } else { out.push((n & 0xff).to_u8()) }
+            at = end
+            continue
+        }
+        match c {
+            'a' => out.push(7), 'b' => out.push(8), 'e' | 'E' => out.push(27), 'f' => out.push(12), 'n' => out.push(10), 'r' => out.push(13)
+            't' => out.push(9), 'v' => out.push(11), '\\' | '\'' | '"' | '?' => out.push(c)
+            _ => { out.push('\\'); out.push(c) }
+        }
+        at += 2
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn nibble(b: u8) -> u32 {
+    if digit(b) { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u32() + 10 }
+    if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { 99 }
+}
+
+/// Reads the first command of a script. None when a quote or a bracket never closes.
+fn cut(t: str) -> Option<Cmd> {
+    let c = Cmd {}
+    let docs: Vec<Heredoc> = []
+    // The separator found before the bodies of the heredocs, and where the line goes on after it.
+    let held: Option<u64> = .None
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        let next = byte_at(t, i + 1)
+        if b == '\n' {
+            if !docs.is_empty() {
+                let below: view str = if past_docs(t, i + 1, docs) is .Some(end) { t[end..t.len()] } else { "" }
+                if held is .Some(from) { c.rest = "${t[from..i].trim_view()}\n$below".trim() } else { c.sep = "\n"; c.rest = below.trim() }
+                return .Some(c)
+            }
+            if !c.words.is_empty() || c.redirects { c.sep = "\n"; c.rest = t[i + 1..t.len()].trim(); return .Some(c) }
+        }
+        if blank(b) { i += 1; continue }
+        if b == '#' { i = find_or_end(t, "\n", i); continue }
+        if b == '\\' && next == '\n' { i += 2; continue }
+        if b == ';' || b == '|' || (b == '&' && next != '>') {
+            let two = (b == '&' && next == '&') || (b == '|' && (next == '|' || next == '&'))
+            let end = if two { i + 2 } else { i + 1 }
+            if held is .None { c.sep = t[i..end].clone() }
+            if docs.is_empty() { c.rest = t[end..t.len()].trim(); return .Some(c) }
+            if held is .None { held = .Some(end) }
+            i = end
+            continue
+        }
+        if (b == '<' || b == '>' || b == '&') && next != '(' {
+            c.redirects = true
+            let op = operator(t[i..t.len()])
+            i += op
+            if op == 2 && t[i - 2..i] == "<<" {
+                let d = heredoc(t, i) ?? return .None
+                docs.push(d.0)
+                i = d.1
+                continue
+            }
+            i = std.text.skip_bytes(t, i, |b| b == ' ' || b == '\t')
+            let w = shell_word(t, i, false) ?? return .None
+            if w.end == i { return .None }
+            i = w.end
+            continue
+        }
+        let w = shell_word(t, i, false) ?? return .None
+        let raw: view str = t[i..w.end]
+        let after = byte_at(t, w.end)
+        i = w.end
+        if (after == '<' || after == '>') && !w.quoted && std.text.skip_bytes(raw, 0, digit) == raw.len() { continue }
+        if held is .Some(_) { continue }
+        if raw.contains("`") || (raw.contains("$(") && !raw.contains("$((")) { c.runs = true }
+        c.words.push(w.text.clone())
+    }
+    .Some(c)
+}
+
+/// How long the redirection at the start of `t` is, without the file it names. `<<-` counts as `<<`.
+fn operator(t: str) -> u64 {
+    for op in ["<<<", "&>>"] { if t.starts_with(op) { return 3 } }
+    for op in ["<<", "<>", ">>", ">|", "<&", ">&", "&>"] { if t.starts_with(op) { return 2 } }
+    1
+}
+
+fn base_of(path: str) -> str { let from = try { std.text.rfind(path, "/")? + 1 } catch { NotFound => 0 }; path[from..path.len()].clone() }
+
+fn is_shell(name: str) -> bool { match name { "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" => true, _ => false } }
+
+fn letters(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The script a shell was given with `-c`, and which word it is in.
+fn script_of(shell: str, words: Vec<str>, from: u64) -> Option<(u64, str)> {
+    let given = false
+    let i = from
+    let named = shell == "zsh" || shell == "ksh"
+    while i < words.len() {
+        let w = words[i]
+        if w == "--" || w == "-" { i += 1; break }
+        if !w.starts_with("-") && !w.starts_with("+") { break }
+        if w == "--command" { given = true; i += 1; if i < words.len() && words[i] == "--" { i += 1 }; break }
+        if shell == "fish" {
+            if w.starts_with("--command=") { return .Some((i, w[10..w.len()].clone())) }
+            if w.starts_with("--") {
+                i += match w { "--init-command" | "--debug" | "--debug-output" | "--debug-stack-frames" | "--profile" | "--profile-startup" | "--features" => 2, _ => 1 }
+                continue
+            }
+            let at = std.text.skip_bytes(w, 1, |b| has("hilnNPv", b))
+            let last = at + 1 >= w.len()
+            if byte_at(w, at) == 'c' {
+                if !last { return .Some((i, w[at + 1..w.len()].clone())) }
+                given = true
+                i += 1
+                break
+            }
+            i += if last && at < w.len() && has("CdDopf", w.byte(at)) { 2 } else { 1 }
+            continue
+        }
+        let short = std.text.skip_bytes(w, 1, letters) == w.len()
+        let flags: view str = if named { w[0..find_or_end(w, "o", 0)] } else { w }
+        let sets = short && flags.contains("c") && (w.starts_with("-") || shell == "zsh")
+        let takes: u64 = if !short { 0 } else if named { if w.ends_with("o") && flags.len() + 1 == w.len() { 1 } else { 0 } } else if sets { count_o(flags) } else if w.ends_with("o") || w.ends_with("O") { 1 } else { 0 }
+        i += 1 + takes
+        if shell == "zsh" && short && flags.contains("b") { given = given || sets; break }
+        if sets { given = true; continue }
+        if w == "--rcfile" || w == "--init-file" || (w == "--emulate" && shell == "zsh") { i += 1 }
+    }
+    if given && i < words.len() { .Some((i, words[i].clone())) } else { .None }
+}
+
+/// A command as a step shows it: the script itself when a shell only carries it.
+pub fn command_text(command: str) -> str {
+    let whole = command.trim()
+    if cut(whole) is .Some(c) && c.sep.is_empty() && !c.redirects && !c.words.is_empty() {
+        let shell = std.text.ascii_lower_str(base_of(c.words[0]))
+        if is_shell(shell) && script_of(shell, c.words, 1) is .Some(s) && s.0 + 1 == c.words.len() && !s.1.trim_view().is_empty() { whole = s.1.trim() }
+    }
+    if std.text.skip_bytes(whole, 0, |b| b != 127 && (b >= 32 || b == 9 || b == 10 || b == 13)) == whole.len() { return whole }
+    let out = ""
+    for c in whole.chars() { out.push_scalar(if c == 127 { 0x2421 } else if c < 32 && c != 9 && c != 10 && c != 13 { 0x2400 + c } else { c }) }
+    out
+}
+
+/// The program a command is about: "git" for `cd app && sudo git status`. None when no one name says it.
+pub fn program_of(command: str) -> Option<str> {
+    let .Some(name) = find(command, Hunt {}) else { return .None }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Where the search is. `shell`: the shell itself runs it, so its own words are skipped. `guard`: after `||`.
+@derive(Copy)
+struct Hunt { shell: bool = true, guard: bool = false, depth: u64 = 0, left: u64 = 64 }
+
+fn Hunt.deeper(h: Hunt, shell: bool) -> Hunt { Hunt { shell, depth: h.depth + 1, left: h.left } }
+
+/// "" is a command that no one name says, such as a wait before others.
+fn find(script: str, h: Hunt) -> Option<str> {
+    if h.depth >= 8 || h.left == 0 { return .None }
+    let c = cut(script) ?? return .None
+    let name = walk(c, h)
+    if name is .None && h.shell { alias_of(script) } else { name }
+}
+
+fn after_it(c: Cmd, h: Hunt, guard: bool) -> Option<str> {
+    if c.rest.is_empty() { .None } else { find(c.rest, Hunt { guard, depth: h.depth, left: h.left - 1 }) }
+}
+
+fn in_segment(name: Option<str>, c: Cmd) -> Option<str> {
+    if name is .Some(n) && n == "sleep" && !only_comments(c.rest) { .Some("") } else { name }
+}
+
+fn only_comments(t: str) -> bool { cut(t) is .Some(c) && c.words.is_empty() && !c.redirects && c.sep.is_empty() }
+
+fn tail(c: Cmd, from: u64) -> Cmd { Cmd { words: c.words[from..c.words.len()].to_vec() } }
+
+fn is_name(b: u8) -> bool { letters(b) || digit(b) || b == '_' }
+
+/// Where the value of `NAME=value` begins.
+fn assigned(w: str) -> Option<u64> {
+    let at = std.text.skip_bytes(w, 0, is_name)
+    if at == 0 || digit(w.byte(0)) { return .None }
+    if byte_at(w, at) == '+' { at += 1 }
+    if byte_at(w, at) == '=' { .Some(at + 1) } else { .None }
+}
+
+fn no_name(w: str) -> bool { w.is_empty() || "<>(){}[];|&$$`#!%@:".contains(w[0..1]) }
+
+fn no_end(w: str) -> bool { has("){]}`", w.byte(w.len() - 1)) }
+
+fn walk(c: Cmd, h: Hunt) -> Option<str> {
+    let shell = h.shell
+    let wrapper = ""
+    let i: u64 = 0
+    let set = false
+    if !c.words.is_empty() && c.words[0] == "[[" { return .None }
+    if shell && c.words.len() > 1 && c.words[0] == "!" { return find_in(tail(c, 1), Hunt { depth: h.depth + 1, left: 1 }) }
+    while i < c.words.len() {
+        let w = c.words[i]
+        if w.is_empty() { return .None }
+        if assigned(w) is .Some(_) { set = true; i += 1; continue }
+        if shell && w == ":" { return if c.sep == "||" { .None } else { after_it(c, h, false) } }
+        let probe = wrapper == "sudo" && (w == "[" || w == "[[" || w == "test" || w == "true")
+        if w.byte(0) > 127 { return in_segment(.Some(base_of(w)), c) }
+        if no_name(w) && !(w.starts_with("$$") && w.contains("/")) {
+            return if (shell && w.starts_with("[")) || probe { after_it(c, h, c.sep == "||") } else { .None }
+        }
+        let name = base_of(w)
+        let bare = name == w
+        if name == "env" || name == "sudo" { wrapper = name; shell = false; i += 1; continue }
+        if !wrapper.is_empty() && w == "--" { wrapper = ""; i += 1; continue }
+        if !wrapper.is_empty() && w.starts_with("-") {
+            match option_of(wrapper, c.words, i) {
+                .Skip(n) => { i += n; continue }
+                .Split(script) => { return find(script, h.deeper(shell)) }
+                .Unknown => { return .None }
+            }
+        }
+        let low = std.text.ascii_lower_str(name)
+        if is_shell(low) && script_of(low, c.words, i + 1) is .Some(s) {
+            return if s.1.is_empty() { .None } else { in_segment(find(s.1, h.deeper(true)), c) }
+        }
+        if shell && bare && (name == "time" || name == "nocorrect" || name == "noglob") {
+            i += 1
+            for o in ["-p", "--"] { if name == "time" && i < c.words.len() && c.words[i] == o { i += 1 } }
+            if i < c.words.len() && c.words[i].starts_with("-") { return .None }
+            continue
+        }
+        if bare && name == "script" && script_given(c.words, i) is .Some(s) && find(s, h.deeper(true)) is .Some(n) { return in_segment(.Some(n), c) }
+        if bare && launched(name, c.words, i) is .Some(at) && find_in(tail(c, at), h.deeper(false)) is .Some(n) { return in_segment(.Some(n), c) }
+        if bare && (name == "command" || name == "builtin" || name == "exec") { return wrapped(name, c, i + 1, h) }
+        let ends = is_final(name) && !(name == "false" && c.sep != "&&") && !leaves(name, c, h)
+        if (shell || probe) && bare && is_own(name) && !ends && !(shell && name == "true" && c.sep == "||") && !c.rest.is_empty() {
+            if c.runs && match name { "declare" | "export" | "local" | "readonly" | "typeset" => true, _ => false } { return .Some("") }
+            return after_it(c, h, name != "false" && c.sep == "||")
+        }
+        let makes = name.ends_with("()") || (i + 1 < c.words.len() && c.words[i + 1].starts_with("()"))
+        if name.is_empty() || (bare && is_own(name)) || no_name(name) || no_end(name) || makes { return .None }
+        return in_segment(.Some(name), c)
+    }
+    if (!set && !c.redirects) || !wrapper.is_empty() || c.rest.is_empty() { return .None }
+    if set && c.runs { return .Some("") }
+    find(c.rest, Hunt { shell, guard: shell && c.sep == "||", depth: h.depth, left: h.left - 1 })
+}
+
+fn find_in(c: Cmd, h: Hunt) -> Option<str> { if h.depth >= 8 || h.left == 0 { .None } else { walk(c, h) } }
+
+/// `foo || exit 1; bar` is about bar.
+fn leaves(name: str, c: Cmd, h: Hunt) -> bool { h.guard && (name == "exit" || name == "return") && !c.sep.starts_with("|") }
+
+/// `command`, `builtin` and `exec`, whose words go on at `from`.
+fn wrapped(name: str, c: Cmd, from: u64, h: Hunt) -> Option<str> {
+    let i = from
+    let looks = false
+    while i < c.words.len() {
+        let w = c.words[i]
+        if !w.starts_with("-") || (w == "-" && name != "builtin") { break }
+        i += 1
+        if w == "--" { break }
+        let flags: view str = w[1..w.len()]
+        let known = std.text.skip_bytes(flags, 0, |b| if name == "exec" { b == 'c' || b == 'l' } else { b == 'p' || b == 'v' || b == 'V' })
+        if name == "command" && known == flags.len() { looks = looks || flags.contains("v") || flags.contains("V"); continue }
+        if name != "exec" || (known < flags.len() && flags.byte(known) != 'a') { return .None }
+        if known + 1 == flags.len() { i += 1 }
+    }
+    if looks { return after_it(c, h, c.sep == "||") }
+    if i >= c.words.len() || assigned(c.words[i]) is .Some(_) { return .None }
+    if find_in(tail(c, i), h.deeper(name != "exec")) is .Some(n) { return in_segment(.Some(n), c) }
+    let w = c.words[i]
+    let ends = (is_final(w) && !leaves(w, c, h)) || ((w == "true" || w == ":") && c.sep == "||")
+    if name != "exec" && is_own(w) && !ends { after_it(c, h, c.sep == "||") } else { .None }
+}
+
+enum Step { Skip(u64), Split(str), Unknown }
+
+/// What an option of `env` or `sudo` takes.
+fn option_of(wrapper: str, words: Vec<str>, i: u64) -> Step {
+    let w = words[i]
+    let env = wrapper == "env"
+    let next = i + 1 < words.len()
+    if w.starts_with("--") {
+        let end = find_or_end(w, "=", 0)
+        let name: view str = w[0..end]
+        if env && name == "--split-string" { return if end < w.len() { .Split(w[end + 1..w.len()].clone()) } else if next { .Split(words[i + 1].clone()) } else { .Unknown } }
+        if !env && name == "--preserve-env" { return .Skip(1) }
+        let takes = if env { match name { "--argv0" | "--chdir" | "--unset" => true, _ => false } } else {
+            match name { "--close-from" | "--chdir" | "--group" | "--host" | "--prompt" | "--chroot" | "--role" | "--command-timeout" | "--type" | "--user" => true, _ => false }
+        }
+        if takes { return if end < w.len() { .Skip(1) } else if next { .Skip(2) } else { .Unknown } }
+        if end < w.len() { return .Unknown }
+        let flag = if env { match name { "--null" | "--ignore-environment" | "--debug" => true, _ => false } } else {
+            match name { "--askpass" | "--bell" | "--background" | "--set-home" | "--login" | "--reset-timestamp" | "--no-update" | "--non-interactive" | "--preserve-groups" | "--stdin" | "--shell" => true, _ => false }
+        }
+        return if flag { .Skip(1) } else { .Unknown }
+    }
+    if w == "-" { return if env { .Skip(1) } else { .Unknown } }
+    let takes: view str = if env { "aCu" } else { "CDghpRrTtu" }
+    let flags: view str = if env { "0iv" } else { "ABbEHikNnPSs" }
+    for k in 1..w.len() {
+        let b = w.byte(k)
+        let last = k + 1 == w.len()
+        if env && b == 'S' { return if !last { .Split(w[k + 1..w.len()].clone()) } else if next { .Split(words[i + 1].clone()) } else { .Unknown } }
+        if has(takes, b) { return if !last { .Skip(1) } else if next { .Skip(2) } else { .Unknown } }
+        if !has(flags, b) { return .Unknown }
+    }
+    .Skip(1)
+}
+
+/// The script of `script -c "…"`.
+fn script_given(words: Vec<str>, at: u64) -> Option<str> {
+    for i in at + 1..words.len() {
+        let w = words[i]
+        if w.starts_with("--command=") { return .Some(w[10..w.len()].clone()) }
+        if w == "--command" { return if i + 1 < words.len() { .Some(words[i + 1].clone()) } else { .None } }
+        if !w.starts_with("-") { return .None }
+        if w.starts_with("--") { continue }
+        let k = std.text.skip_bytes(w, 1, |b| has("adefkpqr", b))
+        if k == w.len() { continue }
+        if w.byte(k) != 'c' { return .None }
+        return if k + 1 < w.len() { .Some(w[k + 1..w.len()].clone()) } else if i + 1 < words.len() { .Some(words[i + 1].clone()) } else { .None }
+    }
+    .None
+}
+
+/// Where the command is that `nohup`, `nice`, `timeout` and the like start.
+fn launched(name: str, words: Vec<str>, at: u64) -> Option<u64> {
+    let n = words.len()
+    let i = at + 1
+    match name {
+        "bundle" => { return if i + 1 < n && words[i] == "exec" { .Some(i + 1) } else { .None } }
+        "arch" => {
+            if i + 1 < n && match words[i] { "-arm64" | "-arm64e" | "-i386" | "-x86_64" => true, _ => false } { return .Some(i + 1) }
+            return if i + 2 < n && words[i] == "-arch" { .Some(i + 2) } else { .None }
+        }
+        "nohup" => { if i < n && words[i] == "--" { i += 1 } }
+        "script" => {
+            // `script [options] file command`
+            while i < n && words[i].starts_with("-") { i += 1 }
+            i += 1
+        }
+        "nice" => {
+            while i < n && words[i].starts_with("-") {
+                let w = words[i]
+                i += 1
+                if w == "--" { break }
+                if w == "-n" || w == "--adjustment" {
+                    if i >= n || !is_whole(words[i]) { return .None }
+                    i += 1
+                    continue
+                }
+                let from: u64 = if w.starts_with("--adjustment=") { 13 } else if w.starts_with("-n") { 2 } else { 1 }
+                if !is_whole(w[from..w.len()]) { return .None }
+            }
+        }
+        "timeout" | "gtimeout" => {
+            while i < n && words[i].starts_with("-") {
+                let w = words[i]
+                i += 1
+                if w == "--" { break }
+                let takes = w == "--kill-after" || w == "--signal" || (!w.starts_with("--") && (w.ends_with("k") || w.ends_with("s")))
+                if takes { i += 1 }
+            }
+            if i >= n { return .None }
+            let w = words[i]
+            let end = std.text.skip_bytes(w, 0, |b| digit(b) || b == '.')
+            let unit: view str = w[end..w.len()]
+            if end == 0 || !(unit.is_empty() || unit == "s" || unit == "m" || unit == "h" || unit == "d") { return .None }
+            i += 1
+        }
+        _ => { return .None }
+    }
+    if i < n && !words[i].starts_with("-") { .Some(i) } else { .None }
+}
+
+fn is_whole(w: str) -> bool {
+    let from: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
+    from < w.len() && std.text.skip_bytes(w, from, digit) == w.len()
+}
+
+/// `PY=.venv/bin/python; $PY -m app` is about python.
+fn alias_of(script: str) -> Option<str> {
+    let names = Map.new<str, str>()
+    let left = script.clone()
+    let inside: u64 = 0
+    for _ in 0..64 {
+        let c = cut(left) ?? return .None
+        if c.words.is_empty() && !c.redirects { return .None }
+        let i: u64 = if !c.words.is_empty() && (c.words[0] == "do" || c.words[0] == "then") { 1 } else { 0 }
+        while i < c.words.len() && assigned(c.words[i]) is .Some(_) { i += 1 }
+        if i < c.words.len() && names.get_cloned(referred(c.words[i])) is .Some(name) { return in_segment(.Some(name), c) }
+        if c.runs { return .None }
+        let first: view str = if c.words.is_empty() { "" } else { c.words[0] }
+        match first {
+            "fi" | "done" | "esac" => { if inside > 0 { inside -= 1 } }
+            "if" | "for" | "while" | "until" | "select" | "case" => { inside += 1 }
+            _ => ()
+        }
+        if inside == 0 {
+            if first == "unset" { for w in c.words { let _ = names.remove(w) } }
+            let from: u64 = if first == "export" { 1 } else { 0 }
+            let all = from < c.words.len()
+            for k in from..c.words.len() { if assigned(c.words[k]) is .None || c.words[k].contains("+=") { all = false } }
+            if all {
+                for k in from..c.words.len() {
+                    let w = c.words[k]
+                    let at = assigned(w) ?? 1
+                    let name = w[0..at - 1].clone()
+                    if literal(w[at..w.len()].trim()) is .Some(program) { names.insert(name, program) } else { let _ = names.remove(name) }
+                }
+            }
+        }
+        if c.rest.is_empty() { return .None }
+        left = c.rest.clone()
+    }
+    .None
+}
+
+/// The name in `$NAME`, `${NAME}` and `${NAME[@]}`.
+fn referred(w: str) -> str {
+    if !w.starts_with("$$") { return "" }
+    let braced = byte_at(w, 1) == '{'
+    let from: u64 = if braced { 2 } else { 1 }
+    let end = std.text.skip_bytes(w, from, is_name)
+    let rest: view str = w[end..w.len()]
+    if (braced && (rest == "}" || rest == "[@]}")) || (!braced && rest.is_empty()) { w[from..end].clone() } else { "" }
+}
+
+/// The program a variable names, when its value is one.
+fn literal(value: str) -> Option<str> {
+    let v = value.clone()
+    if v.is_empty() || v.contains("$$") || v.contains("`") { return .None }
+    if v.starts_with("(") && v.ends_with(")") {
+        let c = cut(v[1..v.len() - 1]) ?? return .None
+        if c.words.is_empty() { return .None }
+        v = c.words[0].clone()
+    } else if std.text.skip_bytes(v, 0, |b| !blank(b)) < v.len() && !v.contains("/") { return .None }
+    let scheme = find_or_end(v, ":", 0)
+    if scheme > 0 && scheme < v.len() && byte_at(v, scheme + 1) != '/' { return .None }
+    let name = base_of(v)
+    if no_name(name) || no_end(name) { .None } else { .Some(name) }
+}
+
+/// The shell's own words, which say nothing of what a command is about.
+fn is_own(name: str) -> bool {
+    if is_final(name) { return true }
+    match name {
+        "!" | "#" | "." | ":" | "[" | "[[" | "alias" | "autoload" | "bg" | "bind" | "bindkey" | "builtin" | "caller" | "cd" | "command" | "compgen"
+        | "complete" | "compopt" | "declare" | "dirs" | "disown" | "enable" | "eval" | "export" | "fc" | "fg" | "getopts" | "history" | "jobs" | "let"
+        | "local" | "logout" | "mapfile" | "nocorrect" | "noglob" | "popd" | "pushd" | "read" | "readarray" | "readonly" | "set" | "setopt" | "shift"
+        | "shopt" | "source" | "suspend" | "test" | "time" | "times" | "trap" | "true" | "type" | "typeset" | "ulimit" | "umask" | "unalias" | "unset"
+        | "unsetopt" | "wait" => true
+        _ => false
+    }
+}
+
+/// The ones after which the rest is not simply next.
+fn is_final(name: str) -> bool {
+    match name {
+        "and" | "begin" | "break" | "case" | "catch" | "continue" | "coproc" | "do" | "done" | "elif" | "else" | "end" | "esac" | "exec" | "exit"
+        | "false" | "fi" | "finally" | "for" | "foreach" | "function" | "if" | "in" | "not" | "or" | "repeat" | "return" | "select" | "switch" | "then"
+        | "try" | "until" | "while" => true
+        _ => false
+    }
+}

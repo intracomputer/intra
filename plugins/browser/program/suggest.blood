@@ -1,0 +1,93 @@
+/// Search suggestions while the person types.
+namespace program
+
+const SUGGEST_AT: str = "https://suggestqueries.google.com/complete/search?client=firefox&q="
+
+/// What was answered before, by what was typed.
+struct Suggested { lists: std.SecureMap<str, Vec<str>> }
+
+fn suggest(kept: Kept, input: std.json.Value) -> std.json.Value needs { Place, std.sys.Process } fails { intra.Refusal } {
+    let query = (given_text(input, "query")? ?? "").trim()
+    // An address is never sent to a search engine: it can carry a token, and needs no completing.
+    if query.is_empty() || looks_like_address(query) { return object([("suggestions", list_of([]))]) }
+    if kept.suggestions.with_mutex({ mut all => remembered(mut all, query) }) is .Some(list) { return object([("suggestions", texts(list))]) }
+    let .Some(found) = fetch_suggestions(query) else { return object([("suggestions", list_of([]))]) }
+    let list = tidy_list(found, query)
+    kept.suggestions.with_mutex { mut all => {
+        if all.lists.len() >= 512 { all.lists.clear() }
+        all.lists.insert(query.clone(), list.clone())
+    } }
+    object([("suggestions", texts(list))])
+}
+
+/// It has a scheme or an @, starts with localhost or an IP, or is one word with a / or a : in it.
+fn looks_like_address(query: str) -> bool {
+    if query.contains("@") || query.contains("://") { return true }
+    let end = std.text.skip_bytes(query, 0, |byte| byte > ' ')
+    let first = query[0..end].lower()
+    if first == "localhost" || first.starts_with("localhost.") || first.starts_with("localhost:") || first.starts_with("localhost/") { return true }
+    let host = if first.starts_with("[") {
+        if (try first.find("]")).ok() is .Some(close) { first[1..close].clone() } else { first.clone() }
+    } else {
+        let stop = std.text.skip_bytes(first, 0, |byte| byte != '/' && byte != ':')
+        first[0..stop].clone()
+    }
+    if (try std.sys.IpAddr.parse(host)).is_ok() || (try std.sys.IpAddr.parse(first)).is_ok() { return true }
+    end == query.len() && (query.contains("/") || query.contains(":"))
+}
+
+/// At most five, trimmed, without the query itself or one said twice.
+fn tidy_list(list: Vec<str>, query: str) -> Vec<str> {
+    let seen: Vec<str> = [query.lower()]
+    let out: Vec<str> = []
+    for item in list {
+        let text = item.trim()
+        if text.is_empty() || seen.contains(text.lower()) { continue }
+        seen.push(text.lower())
+        out.push(text)
+        if out.len() == 5 { break }
+    }
+    out
+}
+
+/// The answer to this query, or the longest shorter one's when its suggestions still start with what
+/// is typed now: the common case while typing, with nothing fetched.
+fn remembered(mut all: Suggested, query: str) -> Option<Vec<str>> {
+    if all.lists.get_cloned(query) is .Some(list) { return .Some(list) }
+    let typed = query.lower()
+    let longest: u64 = 0
+    let best: Vec<str> = []
+    all.lists.for_each { key, list => {
+        if key.len() < query.len() && key.len() >= longest && typed.starts_with(key.lower()) {
+            let still = list.filter { item => item.lower().starts_with(typed) }
+            if !still.is_empty() {
+                longest = key.len()
+                best = still
+            }
+        }
+    } }
+    if best.is_empty() { return .None }
+    let list = tidy_list(best, query)
+    all.lists.insert(query.clone(), list.clone())
+    .Some(list)
+}
+
+/// The endpoint answers [query, [suggestion, ...], ...]. None for any failure.
+fn fetch_suggestions(query: str) -> Option<Vec<str>> needs { Place, std.sys.Process } {
+    let url = "${or_else(Place.suggest_url(), SUGGEST_AT)}${encode_part(query).replace("%20", "+")}"
+    let command = std.sys.command("/usr/bin/curl")
+    command.args = ["-fsS", "--max-time", "2", url]
+    command.timeout_ns = 3_000_000_000
+    let .Ok(ran) = try std.sys.run_bytes(command, 1_048_576) else { return .None }
+    if ran.timed_out || ran.truncated || !(ran.status is .Code { code } && code == 0) { return .None }
+    let .Ok(said) = try std.json.Value.parse_bytes(ran.stdout) else { return .None }
+    if !said.is_array() { return .None }
+    let .Some(list) = said.at_view(1) else { return .Some([]) }
+    if !list.is_array() { return .None }
+    let out: Vec<str> = []
+    for item in items_of(list) {
+        let .Some(text) = item.as_str() else { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}

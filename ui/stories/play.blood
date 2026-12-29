@@ -1,0 +1,471 @@
+/// One story on one screen: what is done to it, the time that passes, and what is judged.
+namespace stories
+
+const FRAME_MS: u64 = 16
+/// Motion a phase does not judge is crossed in long steps.
+const LONG_MS: u64 = 250
+/// How far a `then` may move the clock to find what it wants: a screen's 45 s timer is in reach.
+const HORIZON_MS: u64 = 60_000
+/// How long what follows may take to come to rest.
+const REST_MS: u64 = 3_000
+/// What comes due so soon after a phase belongs to it: the tip of what the pointer was left on.
+const LAND_MS: u64 = 500
+/// `said`: what its call answered last; the same again is not told.
+struct Beat { id: u64, every: u64, due: u64, call: Option<Poll> = .None, said: Option<kit.Answer> = .None }
+
+/// A call that is made on each beat.
+struct Poll { route: str, input: str }
+
+/// Something the screen asked of the world outside the hub.
+pub struct Done { pub name: str, pub input: str }
+
+pub struct Play<S, Msg> {
+    priv w: ui.Scene<kit.Ev<Msg>>,
+    priv app: kit.Stage<S, Msg>,
+    priv sh: ui.Window,
+    priv hub: Hub,
+    priv grounds: Grounds,
+    /// The clock, in ms: a story starts at 1970, and its made-up dates count from there.
+    priv now: u64 = 0,
+    priv beats: Vec<Beat> = [],
+    priv done: Vec<Done> = [],
+    priv steady: Vec<Steady> = [],
+    priv smooth: Vec<Smooth> = [],
+    priv drags: Vec<Drag> = [],
+    /// Files copied elsewhere, in the clipboard in place of words.
+    priv copied: Vec<std.json.Value> = [],
+    /// Who waits for the file picker, and who hears of files carried over the window.
+    priv picking: Option<u64> = .None,
+    priv carrying: Option<u64> = .None,
+    /// Who hears of dictation.
+    priv listening: Option<u64> = .None,
+    /// The pages of the apps on the screen, which no view runs here: a story says what an app says.
+    priv apps: kit.Apps = kit.Apps.new(),
+    /// What was told to one, newest last.
+    priv app_told: Vec<str> = [],
+    /// The kinds of part that were on screen, each with how many phases had been played when it came.
+    priv parts: Vec<(u64, str)> = [],
+    /// The kinds the keys were pressed in before this story, when they are to be pressed in the others, and how the screen stood as those came.
+    priv met: Option<Set<str>> = .None,
+    priv stood: Vec<Before<S, Msg>> = [],
+    /// What the phase's frames did.
+    priv cost: Cost = Cost {},
+    /// The screens for a `reload`, and what each is put in.
+    priv spares: Vec<S> = [],
+    priv dark: bool = false,
+    priv fonts: str = "",
+    priv frame: kit.Frame,
+    /// The Mac's clock at the last turn of a window a person uses, and whether it moved then.
+    seen: u64 = 0,
+    moving: bool = false,
+}
+
+/// How often the screen was drawn anew, and how many pieces stood in those draws together. What Rune's solver counts beside
+/// them (`layout`, `measure`) has no like here: one pass lays all of a tree.
+@derive(Copy)
+struct Cost { draws: u64 = 0, placed: u64 = 0 }
+
+fn Cost.within(c: Cost, budget: std.json.Value) fails { Wrong } {
+    let .Object { keys, values } = budget else { fail Wrong { why: "cost is an object of budgets" } }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !listed(["placed", "commits", "renders", "layout", "measure"], k) { fail Wrong { why: "cost: unknown field $k" } }
+        let most = budget_of(values.get(i))?
+        let did = if k == "placed" { c.placed } else if k == "commits" || k == "renders" { c.draws } else if most == 0 { c.draws } else { continue }
+        if did > most { fail Wrong { why: "cost $k: did $did, not $most at most" } }
+    }
+}
+
+/// `4` or `"<=4"`.
+priv fn budget_of(v: std.json.Value) -> u64 fails { Wrong } {
+    if v.as_u64() is .Some(n) { return n }
+    let said = v.as_str() ?? ""
+    if said.starts_with("<=") { return std.num.parse_u64(said[2..said.len()]) catch { _ => fail Wrong { why: "a budget is a number or \"<=\" and one" } } }
+    fail Wrong { why: "a budget is a number or \"<=\" and one" }
+}
+
+/// A story's last frame, or the frame it stopped at and what went wrong there. `shot`: the frame's picture, where asked for.
+/// `parts`: see `Play`.
+pub struct Played { pub tree: Tree, pub parts: Vec<(u64, str)> = [], pub wrong: Option<str> = .None, pub shot: Option<Shot> = .None }
+
+/// The last frame of the whole story, or what went wrong first.
+pub fn play<S: kit.Screen<Msg> + Around<Msg> + std.Clone, Msg: std.Clone + kit.Takes>(story: Story, move screen: S, dark: bool, fonts: str = "") -> Tree needs { ui.WindowHost } fails { Wrong } {
+    let Played { tree, wrong, .. } = played<S, Msg>(story, move screen, dark, fonts, false)?
+    if wrong is .Some(why) { fail Wrong { why } }
+    move tree
+}
+
+/// Plays the whole story in a window that is never shown.
+/// `fonts` is the folder of the kit's fonts; without it the Mac's own stand in, and widths are not the app's.
+/// `spares`: one more new screen for each `reload`.
+pub fn played<S: kit.Screen<Msg> + Around<Msg> + std.Clone, Msg: std.Clone + kit.Takes>(story: Story, move screen: S, dark: bool, fonts: str, shoot: bool, move spares: Vec<S> = []) -> Played needs { ui.WindowHost } fails { Wrong } {
+    let g = story.given.clone()
+    let sh = ui.Window.open(g.w, g.h, "story", if dark { .Dark } else { .Light }, .Headless {})
+    let (p, wrong) = Play.open<S, Msg>(story, move screen, dark, fonts, move sh, move spares)?
+    defer p.sh.close()
+    p.last(move wrong, shoot)
+}
+
+/// What the story ended with: the frame it stands at.
+fn Play.last<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, move wrong: Option<str>, shoot: bool) -> Played needs { ui.WindowHost } {
+    let tree = tree_of(p.w)
+    let shot: Option<Shot> = .None
+    if shoot {
+        p.w.invalidate()
+        let kind = p.app.frame(mut p.w, mut p.sh)
+        let _ = p.sh.present_offscreen(mut p.w, kind, false)
+        shot = shot_of(p.sh, p.frame.w, p.frame.h)
+    }
+    Played { tree: move tree, parts: p.parts.clone(), wrong: move wrong, shot: move shot }
+}
+
+/// The app was quit and opened again: a new screen in the same window, over the hub as it is now.
+fn Play.reload<S: kit.Screen<Msg> + Around<Msg> + std.Clone, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>) needs { ui.WindowHost } fails { Wrong } {
+    let screen = p.spares.pop() catch { _ => fail Wrong { why: "there is no second screen to reload into" } }
+    p.app = kit.Stage.new(move screen, kit.Theme.new(p.dark), p.frame)
+    if p.fonts.len() > 0 && !p.app.open_fonts(mut p.sh, p.fonts) { fail Wrong { why: "the kit's fonts are not in ${p.fonts}" } }
+    p.w = ui.Scene.open<kit.Ev<Msg>>(4096, p.frame.w, p.frame.h)
+    p.w.check_names()
+    p.hub.forget()
+    p.beats = []
+    p.picking = .None
+    p.carrying = .None
+    p.listening = .None
+    p.apps = kit.Apps.new()
+    p.app_told = []
+    for m in Around.begins(p.app.slot.screen) { ui.dispatch(mut p.w, mut p.app, .Say(m.clone())) }
+}
+
+fn Play.all<S: kit.Screen<Msg> + Around<Msg> + std.Clone, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, story: Story) needs { ui.WindowHost } fails { Wrong } {
+    try {
+        p.pass(0)?
+        p.meet(0)
+        p.keeps_rules()?
+    } catch { Wrong { why } => fail Wrong { why: "given: $why" } }
+    for n in 0..story.phases.len() {
+        try { p.phase(story.phases[n])? } catch { Wrong { why } => fail Wrong { why: "phase ${n + 1}: $why" } }
+        p.meet(n + 1)
+    }
+}
+
+/// Notes what is on screen for the first time.
+priv fn Play.meet<S: std.Clone, Msg: std.Clone>(mut p: Play<S, Msg>, after: u64) {
+    let new: Vec<str> = []
+    for part in parts_of(p.w) {
+        let kind = part.kind()
+        if p.parts.find_index({ x => x.1 == kind }) is .Some(_) { continue }
+        if p.met is .Some(met) && !met.contains(kind) { new.push(kind.clone()) }
+        p.parts.push((after, move kind))
+    }
+    if !new.is_empty() { let stood = p.stands(move new, after); p.stood.push(move stood) }
+}
+
+/// One frame of a screen nobody touches, its motion at an end: a board of the kit's pieces.
+pub fn still<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(move screen: S, frame: kit.Frame, dark: bool, fonts: str, shoot: bool = false) -> Played needs { ui.WindowHost } fails { Wrong } {
+    let sh = ui.Window.open(frame.w, frame.h, "board", if dark { .Dark } else { .Light }, .Headless {})
+    defer sh.close()
+    let app: kit.Stage<S, Msg> = kit.Stage.new(move screen, kit.Theme.new(dark), frame)
+    if !app.open_fonts(mut sh, fonts) { fail Wrong { why: "the kit's fonts are not in $fonts" } }
+    app.still = true
+    let w = ui.Scene.open<kit.Ev<Msg>>(4096, frame.w, frame.h)
+    w.prefer(.Instant)
+    let kind = app.frame(mut w, mut sh)
+    let shot: Option<Shot> = .None
+    if shoot {
+        let _ = sh.present_offscreen(mut w, kind, false)
+        shot = shot_of(sh, frame.w, frame.h)
+    }
+    Played { tree: tree_of(w), shot: move shot }
+}
+
+priv fn Play.phase<S: kit.Screen<Msg> + Around<Msg> + std.Clone, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, now: Phase) needs { ui.WindowHost } fails { Wrong } {
+    p.steady = []
+    p.smooth = []
+    p.drags = []
+    p.cost = Cost {}
+    for t in now.then {
+        if t.get_view("steady") is .Some(k) { p.steady.push(Steady { key: k.as_str() ?? "", fixed: value_at(t, "fixed").as_bool() ?? false, still: value_at(t, "still").as_bool() ?? false }) }
+        if t.get_view("smooth") is .Some(k) { p.smooth.push(Smooth { key: k.as_str() ?? "" }) }
+        if t.get_view("lands") is .Some(k) { p.drags.push(Drag { key: k.as_str() ?? "" }) }
+        if t.get_view("turns") is .Some(l) { p.drags.push(Drag { key: word(l, 0)?, most: value_or_none(l, 1) }) }
+    }
+    p.watch()?
+    for step in now.when {
+        try {
+            p.act(step)?
+            p.keeps_rules()?
+        } catch { Wrong { why } => fail Wrong { why: "when ${step.encode()}: $why" } }
+    }
+    p.reach(now.then)?
+    p.rest()?
+    let t = tree_of(p.w)
+    for d in p.drags { d.rested(t)? }
+    p.keeps_rules()?
+    p.is_fresh()?
+}
+
+priv fn value_or_none(list: std.json.Value, i: u64) -> Option<u64> {
+    let .Some(v) = list.at_view(i) else { return .None }
+    v.as_u64()
+}
+
+// ---- time ----
+
+/// Whether each frame is judged, so that none may be stepped over.
+priv fn Play.watched<S, Msg>(p: Play<S, Msg>) -> bool { p.steady.len() > 0 || p.smooth.len() > 0 || p.drags.len() > 0 }
+
+/// `ms` go by, a frame at a time while a phase judges each.
+fn Play.pass<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, ms: u64) needs { ui.WindowHost } fails { Wrong } {
+    let left = ms
+    loop {
+        let step = if p.watched() { std.num.min<u64>(left, FRAME_MS) } else { left }
+        p.frame(step)?
+        left -= step
+        if left == 0 { return }
+    }
+}
+
+priv fn Play.frame<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, ms: u64) needs { ui.WindowHost } fails { Wrong } {
+    p.now += ms
+    p.w.input(mut p.app, .Tick { now_ns: p.now * 1_000_000 })
+    p.beat()?
+    p.settle()?
+    p.draw()
+    // A frame may itself ask: what it wants is there before anyone looks.
+    p.settle()?
+    if p.w.wants_frame_now() { p.draw() }
+    p.watch()?
+}
+
+/// Tells who waits for the clock, and asks again what is asked over and over.
+fn Play.beat<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>) needs { ui.WindowHost } fails { Wrong } {
+    let beating: Vec<u64> = []
+    for i in 0..p.beats.len() {
+        if p.beats[i].due <= p.now {
+            beating.push(p.beats[i].id)
+            while p.beats[i].due <= p.now { p.beats[i].due += p.beats[i].every }
+        }
+    }
+    for id in beating {
+        let .Some(i) = p.beats.find_index { b => b.id == id } else { continue }
+        if p.beats[i].call is .Some(c) { p.hub.call(id, c.route, read_json(c.input)?) } else { p.tell(id, p.clock()) }
+    }
+}
+
+fn Play.draw<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>) needs { ui.WindowHost } {
+    if !(p.app.frame(mut p.w, mut p.sh) is .Rebuild { .. }) { return }
+    p.app.look_at_apps(p.w, mut p.apps)
+    p.cost.draws += 1
+    p.cost.placed += p.w.slab.v.decl.len()
+}
+
+priv fn Play.watch<S, Msg>(mut p: Play<S, Msg>) fails { Wrong } {
+    if !p.watched() { return }
+    let t = tree_of(p.w)
+    for s in p.steady { if t.keyed(s.key) is .Some(i) { t.els[i].turns = p.app.scrolls(t.els[i].id) } }
+    for i in 0..p.steady.len() { p.steady[i].next(t)? }
+    for i in 0..p.smooth.len() { p.smooth[i].next(t)? }
+    for i in 0..p.drags.len() { p.drags[i].next(t)? }
+}
+
+priv fn Play.clock<S, Msg>(p: Play<S, Msg>) -> kit.Answer { .Ok { json: "{\"now\":${p.now}}" } }
+
+fn Play.tell<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, id: u64, move answer: kit.Answer) needs { ui.WindowHost } {
+    ui.dispatch(mut p.w, mut p.app, .Back { id, answer: move answer })
+}
+
+/// Carries what the screen asks to the hub, and the answers back, until neither has more to say.
+fn Play.settle<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>) needs { ui.WindowHost } fails { Wrong } {
+    for _ in 0..200 {
+        let asks = p.app.take_asks()
+        for a in asks {
+            match a.what {
+                .Call { route, input } => {
+                    if a.every > 0 { p.beats.push(Beat { id: a.id, every: a.every, due: p.now + a.every, call: .Some(Poll { route: route.clone(), input: input.clone() }) }) }
+                    p.hub.call(a.id, route, read_json(input)?)
+                }
+                .Follow { route, input } => p.hub.follow(a.id, route, read_json(input)?)
+                .Stop => {
+                    p.hub.stop(a.id)
+                    let id = a.id
+                    p.beats.retain { b => b.id != id }
+                    if p.carrying == .Some(id) { p.carrying = .None }
+                    if p.listening == .Some(id) { p.listening = .None }
+                    let _ = p.apps.stop(id)
+                }
+                .Every { ms } => {
+                    p.beats.push(Beat { id: a.id, every: std.num.max<u64>(ms, 1), due: p.now + std.num.max<u64>(ms, 1) })
+                    p.tell(a.id, p.clock())
+                }
+                .Do { name, input } => {
+                    if name == "clipboard.write" {
+                        p.w.clipboard = text_at(read_json(input)?, "text")
+                        p.copied = []
+                    }
+                    if name == "clipboard.write" || name == "clipboard.read" { p.tell(a.id, .Ok { json: with(with(.Null, "text", words(p.w.clipboard)), "files", list_of(p.copied)).encode() }) }
+                    let _ = p.apps.take(a.id, name, input)
+                    if name == "files.pick" { p.picking = .Some(a.id) }
+                    if name == "files.carried" { p.carrying = .Some(a.id) }
+                    if name == "dictation.events" { p.listening = .Some(a.id) }
+                    p.done.push(Done { name: name.clone(), input: input.clone() })
+                }
+            }
+        }
+        let replies = p.hub.take_replies()
+        while p.apps.word(std.u64.MAX) is .Some(word) { p.app_told.push(word.1.clone()) }
+        let news = p.apps.news()
+        if news is .Some(all) { for one in all.1 { p.tell(all.0, .Event { name: one.0.clone(), json: one.1.clone() }) } }
+        if asks.len() == 0 && replies.len() == 0 && news is .None { return }
+        for r in replies { if p.is_news(r.id, r.answer) { p.tell(r.id, r.answer.clone()) } }
+    }
+    fail Wrong { why: "the screen never stops asking" }
+}
+
+/// False for a poll's answer that says what it said.
+priv fn Play.is_news<S, Msg>(mut p: Play<S, Msg>, id: u64, answer: kit.Answer) -> bool {
+    for b in mut p.beats {
+        if b.id != id || b.call is .None { continue }
+        if b.said is .Some(had) && had == answer { return false }
+        b.said = .Some(answer.clone())
+    }
+    true
+}
+
+fn read_json(text: str) -> std.json.Value fails { Wrong } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Wrong { why: "the screen sent what is not JSON: $text" } }
+}
+
+/// How long until something is due on its own.
+priv fn Play.wake<S, Msg>(p: Play<S, Msg>) -> Option<u64> {
+    let next: Option<u64> = .None
+    if p.w.next_deadline_ns() is .Some(ns) { next = .Some((ns + 999_999) / 1_000_000) }
+    // A movie moves without the screen asking for a frame.
+    if p.app.rolls() && (next is .None || p.now + LONG_MS < (next ?? 0)) { next = .Some(p.now + LONG_MS) }
+    for b in p.beats { if next is .None || b.due < (next ?? 0) { next = .Some(b.due) } }
+    let .Some(at) = next else { return .None }
+    .Some(if at > p.now { at - p.now } else { 0 })
+}
+
+/// Lets time pass until every check holds: motion runs on, and the clock jumps to what is due next.
+priv fn Play.reach<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>, then: Vec<std.json.Value>) needs { ui.WindowHost } fails { Wrong } {
+    let end = p.now + HORIZON_MS
+    loop {
+        let t = tree_of(p.w)
+        let why = p.not_yet(t, then)
+        if why.len() == 0 { return }
+        // A loop that never ends is not on its way anywhere.
+        let ms = if p.w.lands_later() { if p.watched() { FRAME_MS } else { LONG_MS } } else {
+            let .Some(due) = p.wake() else { fail Wrong { why } }
+            std.num.max<u64>(due, 1)
+        }
+        if p.now + ms > end { fail Wrong { why } }
+        p.pass(ms)?
+    }
+}
+
+/// What does not hold yet, or "".
+priv fn Play.not_yet<S, Msg>(p: Play<S, Msg>, t: Tree, then: Vec<std.json.Value>) -> str {
+    for c in then {
+        try { p.judge(t, c)? } catch { Wrong { why } => return "then ${c.encode()}: $why" }
+    }
+    ""
+}
+
+priv fn Play.judge<S, Msg>(p: Play<S, Msg>, t: Tree, c: std.json.Value) fails { Wrong } {
+    let what = outcome(c)?
+    if what == "steady" || what == "smooth" || what == "lands" || what == "turns" {
+        // Each frame was judged; here, that there was something to judge.
+        let key = if what == "turns" { word(value_at(c, what), 0)? } else { text_at(c, what) }
+        if t.keyed(key).is_none() { fail Wrong { why: "no element keyed $key" } }
+        return
+    }
+    if what == "copied" {
+        let all: Vec<str> = []
+        for d in p.done { if d.name == "clipboard.write" { all.push(text_at(read_json(d.input)?, "text")) } }
+        if all.contains(text_at(c, what)) { return }
+        fail Wrong { why: if all.is_empty() { "nothing was copied" } else { "what was copied is \"${std.text.join(all, "\", \"")}\"" } }
+    }
+    if what == "outside" {
+        for d in p.done { if d.name == "link.open" && text_at(read_json(d.input)?, "url") == text_at(c, what) { return } }
+        fail Wrong { why: "it was not opened outside" }
+    }
+    if what == "cost" { return p.cost.within(value_at(c, what))? }
+    if what == "dictation" {
+        let asked = "dictation.${text_at(c, what)}"
+        for d in p.done { if d.name == asked { return } }
+        fail Wrong { why: "$asked was not asked" }
+    }
+    if what == "appTold" || what == "appNotTold" {
+        let told = false
+        for one in p.app_told { if holds(value_at(c, what), read_json(one)?) { told = true } }
+        if told == (what == "appTold") { return }
+        fail Wrong { why: "an app was told: ${std.text.join(p.app_told, " | ")}" }
+    }
+    if what == "clipboard" {
+        if p.w.clipboard != text_at(c, what) { fail Wrong { why: "the clipboard holds \"${p.w.clipboard}\"" } }
+        return
+    }
+    t.holds_now(c, p.hub.sent)?
+}
+
+/// On until nothing but an endless loop moves.
+priv fn Play.rest<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>) needs { ui.WindowHost } fails { Wrong } {
+    if !p.watched() && p.wake() is .Some(ms) && ms <= LAND_MS { p.pass(LAND_MS)? }
+    let end = p.now + REST_MS
+    while p.w.lands_later() {
+        // What still moves is not judged: that must never pass for a story that held.
+        if p.now >= end { fail Wrong { why: "it never comes to rest" } }
+        p.pass(if p.watched() { FRAME_MS } else { LONG_MS })?
+    }
+}
+
+/// Nothing a person could see moved from one to the other, endless loops aside.
+fn same_place(a: Tree, b: Tree) -> bool {
+    if a.els.len() != b.els.len() { return false }
+    let looping = b.looping()
+    for i in 0..a.els.len() {
+        if looping[i] { continue }
+        if a.els[i].rect != b.els[i].rect || a.els[i].visible != b.els[i].visible || a.els[i].opacity != b.els[i].opacity || a.els[i].text != b.els[i].text { return false }
+    }
+    true
+}
+
+// ---- what always holds ----
+
+priv fn Play.keeps_rules<S, Msg>(p: Play<S, Msg>) fails { Wrong } {
+    let tree = tree_of(p.w)
+    // What stands in for the window's page has the keyboard in its place.
+    let stands = tree.els.any({ e => e.key == kit.FOR_PAGE })
+    for s in p.w.slab.v.decl.surfaces {
+        if s.slot_id == kit.SLOT_PAGE && stands { continue }
+        if (s.slot_id == kit.SLOT_PAGE || kit.is_web(s.slot_id)) && p.w.surface_id(s.slot_id).is_none() { fail Wrong { why: "rule: the page in ${s.slot_id} can't have the keyboard: it is drawn with `kit.page_place`" } }
+    }
+    if p.w.misnamed() is .Some(m) {
+        let key = if tree.els.find_index({ e => e.id == m.id }) is .Some(i) { tree.els[i].key.clone() } else { "a piece now gone" }
+        fail Wrong { why: "rule: the handler of $key answers what it says it does not hear: ${m.name}" }
+    }
+    if tree.raw(p.hub.raw) is .Some(why) { fail Wrong { why: "rule: $why" } }
+    let bad = tree.broken(p.grounds, p.w.lands_later())
+    if bad.len() > 0 { fail Wrong { why: "rule: ${std.text.join(bad.slice(0, std.num.min<u64>(bad.len(), 4)), "; ")}" } }
+}
+
+/// Everything drawn again from nothing must be what is on screen: else a part should have redrawn.
+priv fn Play.is_fresh<S: kit.Screen<Msg>, Msg: std.Clone + kit.Takes>(mut p: Play<S, Msg>) needs { ui.WindowHost } fails { Wrong } {
+    let kept = tree_of(p.w)
+    p.w.draft.reset_memo()
+    p.w.slab.v.reset_memo()
+    p.w.invalidate()
+    let _ = p.app.frame(mut p.w, mut p.sh)
+    let fresh = tree_of(p.w)
+    let .Some(at) = differs(kept, fresh) else { return }
+    if at < kept.els.len() && at < fresh.els.len() { fail Wrong { why: "stale: ${who(kept, at)} should have been drawn again, as ${who(fresh, at)}" } }
+    fail Wrong { why: "stale: ${kept.els.len()} pieces on screen, ${fresh.els.len()} drawn again" }
+}
+
+/// The first piece that is not the same in both, endless loops aside.
+fn differs(was: Tree, now: Tree) -> Option<u64> {
+    let looping = now.looping()
+    let both = std.num.min<u64>(was.els.len(), now.els.len())
+    for i in 0..both { if !looping[i] && was.els[i] != now.els[i] { return .Some(i) } }
+    if was.els.len() == now.els.len() { .None } else { .Some(both) }
+}

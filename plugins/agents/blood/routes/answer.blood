@@ -1,0 +1,104 @@
+/// Answers what a chat asks: an approval or a question. The person answers anything. An agent answers
+/// only a plain question of a chat it started, or that one of those started: never an approval, a
+/// sign-in or a secret.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AnswerInput { thread_id: Option<str>, request_id: Option<str>, decision: Option<str>, answers: Option<contracts.Any> }
+
+@derive(std.Json)
+struct Answered { answered: bool }
+
+const PERSONS: str = "Only the person answers this. You can answer plain questions of agents you started, never an approval, a sign-in or a secret: tell the person what waits."
+
+/// The texts given for a question; none when it isn't answered.
+fn given_for(answers: Option<contracts.Any>, id: str) -> Vec<str> fails { intra.Refusal } {
+    let .Some(all) = answers else { return [] }
+    if all.text == "null" { return [] }
+    try {
+        let whole = std.json.Cursor.new(std.bytes.of_str(all.text))
+        let .Some(texts) = whole.get_field(id)? else { return [] }
+        std.json.decode_bytes<Vec<str>>(texts.raw()?)?
+    } catch { _ => fail invalid("answers must give each question's id a list of texts") }
+}
+
+/// The answers as T3 takes them: an option by its value, one answer alone unless the question takes
+/// several.
+fn answers_for(questions: Vec<contracts.UserInputQuestion>, given: Option<contracts.Any>) -> Map<str, contracts.Any> fails { intra.Refusal } {
+    let answers: Map<str, contracts.Any> = Map.new()
+    for question in questions {
+        let picked: Vec<str> = []
+        for label in given_for(given, question.id)? {
+            let value = label.clone()
+            for option in question.options { if option.label == label { value = or_else(option.value, label) } }
+            picked.push(value)
+        }
+        if picked.is_empty() { continue }
+        let alone = picked.len() == 1 && !(question.multi_select ?? false)
+        answers.insert(question.id.clone(), contracts.Any { text: if alone { std.json.encode(picked[0]) } else { std.json.encode(picked) } })
+    }
+    answers
+}
+
+fn respond(thread_id: str, request_id: str, decision: Option<contracts.ProviderApprovalDecision>, answers: Option<Map<str, contracts.Any>>, who: Who) -> contracts.Command needs { std.sys.Random } fails { intra.Refusal } {
+    .RuntimeRequestRespond(contracts.RuntimeRequestRespondCommand {
+        command_id: command_id(key_of(.None)?, "answer"), thread_id: thread_id.clone(), request_id: request_id.clone(),
+        decision, feedback: .None, answers: answers.clone(), model_selection: .None, attachments_by_question_id: .None,
+        created_by: if who.is_agent() { .Some(.Agent) } else { .None }, creation_source: if who.is_agent() { .Some(.Mcp) } else { .None },
+    })
+}
+
+/// The command an answer is, by what the item asks.
+fn answer_command(item: contracts.TurnItem, thread_id: str, request_id: str, input: AnswerInput, who: Who) -> contracts.Command needs { std.sys.Random } fails { intra.Refusal } {
+    if item.kind is .UserInputRequest(ask) {
+        let answers = answers_for(ask.questions, input.answers)?
+        if answers.len() == 0 {
+            if who.is_agent() { fail invalid("answers is required: each question's id with its answer") }
+            return .ThreadUserInputDismiss(contracts.ThreadUserInputDismissCommand { command_id: command_id(key_of(.None)?, "answer"), thread_id: thread_id.clone(), request_id: request_id.clone() })
+        }
+        return respond(thread_id, request_id, .None, .Some(answers), who)?
+    }
+    let word = need(input.decision, "decision")?
+    let .Some(decision) = decision_of(word) else { fail invalid("$word is not a decision") }
+    respond(thread_id, request_id, .Some(decision), .None, who)?
+}
+
+/// Whether this chat is a child of the other, at any depth.
+fn is_under(thread_id: str, parent: str) -> bool needs { contracts.Threads } fails { intra.Refusal } {
+    let at = thread_id.clone()
+    let seen: Vec<str> = []
+    while !seen.contains(at) {
+        seen.push(at.clone())
+        let .Some(shell) = find_shell(at)? else { return false }
+        if !(shell.lineage.relationship_to_parent is .Some(.Subagent)) { return false }
+        let .Some(up) = shell.lineage.parent_thread_id else { return false }
+        if up == parent { return true }
+        at = up.clone()
+    }
+    false
+}
+
+/// Whether the request asks nothing but plain questions.
+fn is_plain_question(item: contracts.TurnItem, held: contracts.RuntimeRequest) -> bool {
+    let .UserInputRequest(ask) = item.kind else { return false }
+    held.kind is .UserInput && ask.questions.all({ question => !(question.secret ?? false) })
+}
+
+fn answer(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<AnswerInput>(call)?
+    let thread_id = need(input.thread_id, "threadId")?
+    let shell = shell_of(thread_id)?
+    if who.is_agent() {
+        who.allow(modes_of(shell))?
+        if !is_under(thread_id, who.thread)? { who.person_only(PERSONS)? }
+    }
+    let wanted = need(input.request_id, "requestId")?
+    let kept = try { contracts.Threads.records(thread_id, [.TurnItems, .RuntimeRequests], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
+    let .Some(at) = kept.turn_items.find_index({ item => request_id(item) == Option<str>.Some(wanted.clone()) }) else { fail invalid("no request $wanted in this thread") }
+    let item = kept.turn_items[at]
+    let .Some(held) = kept.runtime_requests.find({ one => one.id == wanted && one.status is .Pending }) else { return std.json.encode(Answered { answered: false }) }
+    if !is_plain_question(item, held) { who.person_only(PERSONS)? }
+    run(answer_command(item, thread_id, wanted, input, who)?, who)?
+    std.json.encode(Answered { answered: true })
+}

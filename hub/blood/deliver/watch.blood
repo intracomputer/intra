@@ -1,0 +1,159 @@
+/// Each new version that `current` names is served by the running hub, or handed over to the hub it brings.
+namespace deliver
+
+/// How often a hand-over that waits asks whether a chat still runs.
+priv const ASK_NS: u64 = 2_000_000_000
+
+pub shareable service Watching {
+    /// Waits until a name in the folder of versions came, went or names another, `limit_ns` at most when one is given.
+    /// What changed since the last wait ends it at once. False: the hub ends.
+    fn rest(limit_ns: Option<u64>) -> bool;
+    fn is_over() -> bool;
+    fn end();
+}
+
+/// The kernel tells of a change in `deliveries`, so a hub nobody uses never wakes to look. Without a folder only the
+/// end comes.
+pub layer Watching.Kept(deliveries: str): Watching needs { std.sys.Fs, std.os.KqueueSys } fails { std.sys.IoError, std.os.Errno } {
+    let line: Line = open_line(deliveries)?
+    defer shut_line(line)
+    let over: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+
+    fn rest(limit_ns: Option<u64>) -> bool {
+        let limit: Option<std.os.Timespec> = if limit_ns is .Some(ns) { .Some(std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }) } else { .None }
+        let seen = std.os.Kevent64.zero()
+        let _ = try std.os.KqueueSys.kevent64_one(line.queue, std.os.Kevent64.zero(), 0, mut seen, 1, 0, limit)
+        !over.with_mutex { mut it => it }
+    }
+    fn is_over() -> bool { over.with_mutex { mut it => it } }
+    fn end() {
+        over.with_mutex { mut it => it = true }
+        let _ = try change(line.queue, std.os.Kevent64 { ident: 0, filter: std.os.EVFILT_USER, flags: 0, fflags: TRIGGER, udata: 0 })
+    }
+}
+/// EVFILT_VNODE with NOTE_WRITE, and NOTE_TRIGGER for the end, which stays told.
+priv const FOLDER: i16 = -4
+priv const WRITTEN: u32 = 0x2
+priv const TRIGGER: u32 = 0x0100_0000
+
+priv fn change(queue: i32, what: std.os.Kevent64) -> i32 needs { std.os.KqueueSys } fails { std.os.Errno } {
+    let seen = std.os.Kevent64.zero()
+    std.os.KqueueSys.kevent64_one(queue, what, 1, mut seen, 0, 0, .None)?
+}
+/// Two descriptors: the kernel's queue, and the folder it tells of, or -1.
+@derive(Copy)
+priv struct Line { queue: i32, folder: i32 }
+
+priv fn open_line(deliveries: str) -> Line needs { std.sys.Fs, std.os.KqueueSys } fails { std.sys.IoError, std.os.Errno } {
+    let line = Line { queue: std.os.KqueueSys.kqueue()?, folder: -1 }
+    errdefer shut_line(line)
+    let _ = change(line.queue, std.os.Kevent64 { ident: 0, filter: std.os.EVFILT_USER, flags: std.os.EV_ADD, udata: 0 })?
+    if deliveries.is_empty() { return line }
+    line.folder = std.os.into_raw(std.sys.Fs.open(deliveries, .Read)?)
+    let _ = change(line.queue, std.os.Kevent64 { ident: line.folder.to_u64(), filter: FOLDER, flags: std.os.EV_ADD | std.os.EV_CLEAR, fflags: WRITTEN, udata: 0 })?
+    line
+}
+priv fn shut_line(line: Line) needs { std.sys.Fs } {
+    for raw in [line.queue, line.folder] { if raw >= 0 { let _ = try std.sys.Fs.close(std.os.from_raw(raw)) } }
+}
+
+pub bundle Serves = { contracts.Serving, contracts.Notes, contracts.Log, std.sys.Fs }
+pub bundle Watches = { Serves, Links, Watching, contracts.Admission, contracts.Here, std.sys.Clock }
+
+/// Serves the plug-ins of a folder, all of them or, when it is refused, none: what was served before stays.
+pub fn serve(plugins: str) needs { Serves } fails { Trouble } {
+    let read = programs.read_plugins(plugins, contracts.Serving.contract()) catch { programs.ContractError { cause } => fail Trouble { cause } }
+    for line in read.refused {
+        contracts.Log.line("hub: $line")
+        contracts.Notes.plugin_refused(line)
+    }
+    contracts.Serving.apply(read.delivery) catch { refusal => fail Trouble { cause: refusal.message.clone() } }
+}
+
+/// Until the hub ends, or gives way: then the hub that takes over, let in. `version` is the folder served now.
+pub fn watch(version: str) -> Option<str> needs { Watches } {
+    let deliveries = contracts.Here.setup().deliveries
+    let engine = programs.digests_beside("$version/plugins").0
+    let (seen, served) = (version.clone(), version.clone())
+    let waits = false
+    let ask_at: u64 = 0
+    clean_up(deliveries)
+    clear(seen)
+    link_command(deliveries)
+    let looked = false
+    // The first look is at once: a version may have come before anybody waited.
+    while Watching.rest(if !looked { .Some(0) } else if waits { .Some(ASK_NS) } else { .None }) {
+        looked = true
+        if (try current_version(deliveries)) is .Ok(next) && next != seen {
+            seen = next.clone()
+            let name = std.path.file_name(next) ?? ""
+            let brings = programs.digests_beside("$next/plugins").0
+            if brings.is_empty() || brings != engine {
+                contracts.Log.line("hub: $name brings a new hub or contract: its hub serves it once no thread runs")
+                waits = true
+                ask_at = 0
+            } else {
+                waits = false
+                let began = std.sys.Clock.now()
+                try { serve("$next/plugins")? } catch { Trouble { cause } => {
+                    contracts.Log.line("hub: delivery $name refused, ${std.path.file_name(served) ?? ""} stays served: $cause")
+                    contracts.Notes.delivery_refused("$name: $cause")
+                    continue
+                } }
+                served = next.clone()
+                contracts.Log.line("hub: serving $name (${(std.sys.Clock.now() - began) / 1_000_000}ms)")
+            }
+            clean_up(deliveries)
+            clear(next)
+        }
+        if !waits || std.sys.Clock.now() < ask_at { continue }
+        ask_at = std.sys.Clock.now() + ASK_NS
+        if contracts.Serving.running_threads() > 0 { continue }
+        // Its own file, not by way of `current`, which may name another by the time it starts.
+        let hub = std.sys.Fs.resolve("$seen/hub") ?? "$seen/hub"
+        contracts.Admission.file(hub) catch { refusal => {
+            contracts.Log.line("hub: no hand-over to ${std.path.file_name(seen) ?? ""}, this hub keeps serving: ${refusal.message}")
+            waits = false
+            continue
+        } }
+        return .Some(hub)
+    }
+    .None
+}
+
+priv fn clean_up(deliveries: str) needs { Serves } {
+    prune(deliveries, contracts.Serving.folders()) catch { Trouble { cause } => contracts.Log.line("hub: removing old deliveries: $cause") }
+}
+
+/// Lets in what the version may start, ahead of its first use.
+priv fn clear(version: str) needs { Watches } {
+    let refused = try {
+        for name in ["intra", "hub"] {
+            let path = "$version/$name"
+            if is_file(path) { contracts.Admission.file(path)? }
+        }
+        for entry in std.sys.Fs.list("$version/plugins") ?? [] {
+            if Watching.is_over() { return }
+            if entry.kind == .Dir { contracts.Admission.program("$version/plugins/${entry.name}", "")? }
+        }
+    }
+    if refused is .Err(why) { contracts.Log.line("hub: ${why.message}") }
+}
+
+/// `<root>/bin/intra` is the current version's command, whichever that is, once it was let in: so an agent's PATH, or
+/// his, names it once.
+priv fn link_command(deliveries: str) needs { Watches } {
+    let command = std.path.join(deliveries, "$CURRENT/intra")
+    if !is_file(command) || (try contracts.Admission.file(command)).is_err() { return }
+    let folder = std.path.join(contracts.Here.setup().root, "bin")
+    let link = "$folder/intra"
+    if (try std.sys.Fs.read_link(link)) == .Ok(command.clone()) { return }
+    let _ = try make_private(folder)
+    let _ = try std.sys.Fs.remove(link)
+    let _ = try link_soft(command, link)
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { _ => return false }
+    (try std.sys.Fs.stat(real)) is .Ok(it) && it.kind == .File
+}

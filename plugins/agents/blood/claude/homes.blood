@@ -1,0 +1,310 @@
+/// The person's Claude accounts: each folder the CLI keeps a sign-in in is a provider of its own.
+namespace claude
+
+priv const GONE: str = "That account is gone."
+priv const STATUS_NS: u64 = 20000000000
+priv const VERSION_NS: u64 = 10000000000
+/// While nobody is signed in, how long that answer stands when nothing changed on disk.
+priv const STANDS_NS: u64 = 60000000000
+
+fn cli_name() -> str needs { contracts.Environment } { contracts.Environment.var("INTRA_CLAUDE_BINARY") ?? "claude" }
+
+/// Where the CLI is; none when this Mac hasn't it.
+fn cli_path() -> Option<str> needs { contracts.Environment, std.sys.Fs } {
+    // The scripted provider is then the only one there is, and no real one is ever started (mock/mock.blood).
+    if contracts.Environment.var("INTRA_AGENTS_MOCK") == Option<str>.Some("1") { return .None }
+    let name = cli_name()
+    if name.contains("/") { return if std.sys.Fs.exists(name) ?? false { .Some(name) } else { .None } }
+    for folder in (contracts.Environment.var("PATH") ?? "").split(":") {
+        if !folder.is_empty() && (std.sys.Fs.exists("$folder/$name") ?? false) { return .Some("$folder/$name") }
+    }
+    .None
+}
+
+/// The folder the CLI itself keeps its settings in.
+fn own_folder() -> str needs { contracts.Environment } {
+    let told = contracts.Environment.var("CLAUDE_CONFIG_DIR") ?? ""
+    if told.is_empty() { "${home_or(.None)}/.claude" } else { told }
+}
+
+/// Where the folders of the accounts added in the app are.
+fn made_in() -> str needs { contracts.Folders } { "${contracts.Folders.data()}/claude-accounts" }
+
+/// What an account added in the app has in common with the CLI's own: everything the person set up. The sign-in, the chats and what
+/// the CLI works with as it runs are each account's.
+const SHARED: Vec<str> = ["settings.json", "CLAUDE.md", "skills", "agents", "commands", "rules", "plugins", "output-styles", "keybindings.json"]
+
+/// Links in what the CLI's own folder has now. Each start does it, since the person may have added something. One the account has
+/// for itself stays.
+fn share_with(folder: str) needs { contracts.Environment, std.sys.Fs } fails { std.sys.IoError } {
+    let own = own_folder()
+    for name in SHARED {
+        let (link, target) = ("$folder/$name", "$own/$name")
+        let there = (try std.sys.Fs.lstat(link)).ok()
+        let here = std.sys.Fs.exists(target)?
+        if there is .Some(stat) {
+            if stat.kind != .Symlink || (here && std.sys.Fs.read_link(link)? == target) { continue }
+            std.sys.Fs.remove(link)?
+        }
+        if here { std.sys.Fs.symlink(target, link)? }
+    }
+}
+
+/// A folder as a person writes it, and back.
+fn short_folder(folder: str) -> str needs { contracts.Environment } {
+    let home = home_or(.None)
+    if folder == home || folder.starts_with("$home/") { "~${folder[home.len()..folder.len()]}" } else { folder.clone() }
+}
+fn full_folder(folder: str) -> str needs { contracts.Environment } {
+    if folder == "~" || folder.starts_with("~/") { "${home_or(.None)}${folder[1..folder.len()]}" } else { folder.clone() }
+}
+
+fn home_in(folder: str, first: str) -> Home needs { contracts.Environment, contracts.Folders, std.sys.Fs } {
+    let own = own_folder()
+    let told = !(contracts.Environment.var("CLAUDE_CONFIG_DIR") ?? "").is_empty()
+    let is_own = folder == own || folder == "${home_or(.None)}/.claude"
+    let short = ""
+    if folder != (if first.is_empty() { own } else { first.clone() }) {
+        let digest = std.crypto.sha256(std.bytes.of_str(folder))
+        for i in 0..5 { short.push(hex_byte(digest[i])) }
+    }
+    Home {
+        id: if short.is_empty() { "claude-code" } else { "claude-code:$short" },
+        instance: if short.is_empty() { DRIVER.clone() } else { "${DRIVER}_$short" },
+        folder: folder.clone(),
+        dir: if folder == "${home_or(.None)}/.claude" && !(told && folder == own) { .None } else { .Some(folder.clone()) },
+        // The CLI's own are beside its folder, unless it was told where.
+        settings: if is_own && !(told && folder == own) { "${home_or(.None)}/.claude.json" } else { "$folder/.claude.json" },
+        used: date_of(if is_own && !(told && folder == own) { "${home_or(.None)}/.claude.json" } else { "$folder/.claude.json" }),
+        made: folder.starts_with("${made_in()}/"),
+    }
+}
+
+fn hex_byte(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let high = (b >> 4).to_u64()
+    let low = (b & 15).to_u64()
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+/// Every folder that may hold an account: the CLI's own, its namesakes the CLI has run in, such as
+/// `~/.claude-work`, and those signed in once.
+fn folders_now(known: Known) -> Vec<str> needs { contracts.Environment, std.sys.Fs } {
+    let home = home_or(.None)
+    let all: Vec<str> = [own_folder()]
+    if !known.first.is_empty() && !all.contains(known.first) { all.push(known.first.clone()) }
+    if !all.contains("$home/.claude") { all.push("$home/.claude") }
+    for entry in std.sys.Fs.list(home) ?? [] {
+        let folder = "$home/${entry.name}"
+        if entry.name.starts_with(".claude") && !all.contains(folder) && (std.sys.Fs.exists("$folder/.claude.json") ?? false) { all.push(folder) }
+    }
+    for folder in known.seen { if !all.contains(folder) { all.push(folder.clone()) } }
+    all
+}
+
+/// The accounts, read from what the last run kept when this one has not yet.
+fn accounts() -> Known needs { Account, contracts.Environment, contracts.Folders, std.sys.Fs } {
+    let known = Account.known()
+    if !known.homes.is_empty() { return known }
+    let from = Known { version: known.version.clone(), logins: known.logins.clone(), looks: known.looks.clone() }
+    let text = std.sys.Fs.read_text("${contracts.Folders.data()}/claude.json") ?? "{}"
+    let kept = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+    from.first = full_folder(text_or(kept, "folder"))
+    from.seen = folders_at(kept, "seen")
+    from.removed = folders_at(kept, "removed")
+    if kept.get_view("looks") is .Some(looks) && looks is .Object { keys, .. } {
+        for folder in keys.view_of() { if looks.get_view(folder) is .Some(look) { from.looks.insert(full_folder(folder), contracts.ProviderLook { name: text_or(look, "name"), color: text_at(look, "color") }) } }
+    }
+    for folder in folders_now(from) { from.homes.push(home_in(folder, from.first)) }
+    Account.load(from)
+    Account.known()
+}
+
+fn folders_at(kept: std.json.Value, key: str) -> Vec<str> needs { contracts.Environment } {
+    let out: Vec<str> = []
+    if kept.get_view(key) is .Some(all) && all.is_array() { for i in 0..all.len() { if all.at_view(i) is .Some(one) && one.as_str() is .Some(folder) { out.push(full_folder(folder)) } } }
+    out
+}
+
+/// Keeps what must outlive the program.
+fn save_accounts() needs { Account, contracts.Folders, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+    let known = Account.known()
+    let looks = Obj {}
+    known.looks.for_each { folder, look =>
+        let o = Obj {}
+        o.text("name", look.name)
+        if look.color is .Some(color) { o.text("color", color) } else { o.raw("color", "null") }
+        looks.raw(folder, o.done())
+    }
+    let o = Obj {}
+    o.raw("looks", looks.done())
+    o.raw("seen", texts_json(known.seen))
+    o.raw("removed", texts_json(known.removed))
+    if !known.first.is_empty() { o.text("folder", known.first) }
+    let file = "${contracts.Folders.data()}/claude.json"
+    let fresh = "$file.${new_uuid()}"
+    try {
+        std.sys.write_text(fresh, o.done())?
+        std.sys.Fs.rename(fresh, file)?
+    } catch { _ => fail no("Could not keep the change.") }
+}
+
+fn date_of(file: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(file)?.modified.ns } catch { _ => 0 } }
+
+/// What the CLI says of the sign-in in this folder; none when it can't say.
+fn ask_status(home: Home) -> Login needs { contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let login = Login { at: std.sys.Clock.now(), date: date_of(home.settings) }
+    let ran = written(cli_run(home, ["auth", "status", "--json"], home_or(.None), []), "", STATUS_NS) catch { _ => return login }
+    let said = std.json.Value.parse(std.text.join(ran.lines, "\n")) catch { _ => return login }
+    if said.get_view("loggedIn") is .Some(on) { login.signed_in = on.as_bool() }
+    login.email = first_text(said, ["email"])
+    login.plan = first_text(said, ["subscriptionType"])
+    login
+}
+
+/// Keeps an answer, and the folder as an account's from the first time somebody is signed in there.
+fn keep_login(home: Home, login: Login) needs { Account, contracts.Folders, contracts.ProviderNews, std.sys.Fs, std.sys.Random } {
+    let is_new = login.signed_in == Option<bool>.Some(true) && !Account.known().seen.contains(home.folder)
+    Account.keep_login(home.folder, login)
+    // It is found again by its settings; only one that signs out before the next start is lost.
+    if is_new { let _ = try save_accounts() }
+    contracts.ProviderNews.changed()
+}
+
+/// The accounts the person did not remove. The CLI's own comes back when nobody else is signed in.
+fn shown(known: Known) -> Vec<Home> needs { contracts.Environment } {
+    let anyone = false
+    for home in known.homes { if !known.removed.contains(home.folder) && is_signed_in(known, home) { anyone = true } }
+    let own = own_folder()
+    known.homes.filter { home => !known.removed.contains(home.folder) || (!anyone && home.folder == own) }
+}
+
+/// Whether an answer may no longer hold, or a folder is new.
+fn is_due(known: Known) -> bool needs { contracts.Environment, std.sys.Clock, std.sys.Fs } {
+    let all = shown(known)
+    let anyone = all.find_index({ home => is_signed_in(known, home) }).is_some()
+    for home in all {
+        if is_signed_in(known, home) { continue }
+        let login = login_of(known, home)
+        if login.at == 0 || login.date != date_of(home.settings) || (!anyone && std.sys.Clock.now() - login.at > STANDS_NS) { return true }
+    }
+    for folder in folders_now(known) { if known.homes.find_index({ home => home.folder == folder }).is_none() { return true } }
+    false
+}
+
+/// Asks the CLI about each folder that is not signed in. A yes counts at once; the noes count
+/// together, when it is known whether anyone is.
+fn look() needs { Account, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let known = accounts()
+    for folder in folders_now(known) { Account.add_home(home_in(folder, known.first)) }
+    let noes: Vec<(Home, Login)> = []
+    for home in shown(Account.known()) {
+        if is_signed_in(Account.known(), home) { continue }
+        let login = ask_status(home)
+        if login.signed_in == Option<bool>.Some(true) { keep_login(home, login) } else { noes.push((home.clone(), login)) }
+    }
+    for no_login in noes {
+        let (home, login) = no_login
+        if !is_signed_in(Account.known(), home) { Account.keep_login(home.folder, login) }
+    }
+    contracts.ProviderNews.changed()
+}
+
+/// Learns the CLI's version and who is signed in, then again whenever the list is looked at and an
+/// answer may no longer hold.
+fn keep_looking() needs { Account, contracts.Environment, contracts.Folders, contracts.ProviderNews, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    // It may be installed while the program runs: each look at the list asks again.
+    while cli_path().is_none() { if !Account.waits() { return } }
+    let own = home_in(own_folder(), "")
+    // "2.1.354 (Claude Code)"
+    let ran = written(cli_run(own, ["--version"], home_or(.None), []), "", VERSION_NS) catch { _ => Ran { lines: [], code: 1 } }
+    if ran.code == 0 && !ran.lines.is_empty() { Account.keep_version(first_word(ran.lines[0].trim())) }
+    look()
+    while Account.waits() { if is_due(accounts()) { look() } }
+}
+
+fn plan_name(plan: str) -> str { "Claude ${capital(plan)}" }
+
+fn capital(word: str) -> str {
+    let end = word.floor_char_boundary(1)
+    let first = word[0..end].clone()
+    "${std.text.ascii_upper_str(first)}${word[end..word.len()]}"
+}
+
+/// `~/.claude_personal` is "Claude Personal".
+fn name_of(folder: str) -> str {
+    let words: Vec<str> = []
+    let name = folder.split("/")[folder.split("/").len() - 1].replace("_", " ").replace("-", " ").replace(".", " ")
+    for word in name.split(" ") { if !word.is_empty() { words.push(capital(word)) } }
+    std.text.join(words, " ")
+}
+
+fn look_of(known: Known, home: Home) -> contracts.ProviderLook { known.looks.lookup(home.folder) ?? contracts.ProviderLook { name: name_of(home.folder), color: .None } }
+
+fn provider_of(catalog: Catalog, known: Known, home: Home, installed: bool, listed: bool) -> contracts.Provider needs { contracts.Environment } {
+    let login = login_of(known, home)
+    let look = look_of(known, home)
+    contracts.Provider {
+        id: home.id.clone(),
+        instance_id: home.instance.clone(),
+        driver: DRIVER,
+        name: look.name.clone(),
+        color: look.color.clone(),
+        installed,
+        version: known.version.clone(),
+        models: catalog.shown(known.version),
+        effort_option: "effort",
+        signed_in: login.signed_in,
+        signs_in: installed,
+        signs_in_on_page: true,
+        adds_accounts: installed,
+        removes: installed,
+        checking: installed && login.at == 0,
+        folder: if home.made { .None } else { .Some(short_folder(home.folder)) },
+        email: login.email.clone(),
+        plan: if login.plan is .Some(plan) { .Some(plan_name(plan)) } else { .None },
+        message: if !installed { .Some(NOT_HERE.clone()) } else if login.signed_in == Option<bool>.Some(false) { .Some("Claude Code is not signed in.") } else if known.version is .Some(version) && login.signed_in == Option<bool>.Some(true) { catalog.too_old(version) } else { .None },
+        listed,
+    }
+}
+
+/// Every account. Those to offer come first, the signed-in ones ahead: the CLI's own, then the one used
+/// last. The CLI's own alone until it is known who is signed in. The rest are kept for their chats.
+fn all_providers(known: Known, catalog: Catalog) -> Vec<contracts.Provider> needs { contracts.Environment, std.sys.Fs } {
+    let installed = cli_path().is_some()
+    let own = own_folder()
+    let all: Vec<(Home, i64)> = []
+    for home in shown(known) { all.push((home.clone(), home.used)) }
+    all.sort_by { a, b =>
+        let before = rank(known, a.0, own).cmp(rank(known, b.0, own))
+        if before == .Equal { b.1.cmp(a.1) } else { before }
+    }
+    let answered = true
+    let anyone = false
+    let own_in = false
+    for pair in all {
+        if login_of(known, pair.0).at == 0 { answered = false }
+        if is_signed_in(known, pair.0) { anyone = true; if pair.0.folder == own { own_in = true } }
+    }
+    let rows: Vec<contracts.Provider> = []
+    let rest: Vec<contracts.Provider> = []
+    for home in known.homes {
+        if all.find_index({ pair => pair.0.folder == home.folder }).is_none() { rest.push(provider_of(catalog, known, home, installed, false)) }
+    }
+    for pair in all {
+        let home = pair.0.clone()
+        let waits = !answered && !own_in && home.folder != own
+        let is_first = if home.folder == own { !anyone } else { home.folder == known.first }
+        let offered = !waits && (is_signed_in(known, home) || is_first || known.seen.contains(home.folder))
+        if offered { rows.push(provider_of(catalog, known, home, installed, true)) } else { rest.push(provider_of(catalog, known, home, installed, false)) }
+    }
+    for one in rest { rows.push(one.clone()) }
+    rows
+}
+
+fn rank(known: Known, home: Home, own: str) -> u64 { (if login_of(known, home).signed_in == Option<bool>.Some(false) { 2 } else { 0 }) + (if home.folder == own { 0 } else { 1 }) }
+
+fn home_of(id: str) -> Home needs { Account, contracts.Environment, contracts.Folders, std.sys.Fs } fails { contracts.ProviderError } {
+    for home in accounts().homes { if home.id == id || home.instance == id { return home.clone() } }
+    fail no(GONE)
+}

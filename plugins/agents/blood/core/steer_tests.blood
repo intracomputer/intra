@@ -1,0 +1,201 @@
+/// A message sent during a run joins its turn, and none is ever lost on the way.
+namespace core
+
+fn steer(command_id: str, thread_id: str, text: str) -> contracts.Command {
+    let .MessageDispatch(c) = message(command_id, thread_id, text) else { return message(command_id, thread_id, text) }
+    .MessageDispatch(contracts.MessageDispatchCommand {
+        dispatch_mode: .SteerActive { target_run_id: "" },
+        attachments: [contracts.Attachment { r#type: "file", id: "f1", name: "a.txt", mime_type: "text/plain", size_bytes: 3, full_size_bytes: .None, source: .None }], ..c.clone()
+    })
+}
+
+fn turn_of(thread_id: str) -> contracts.AdapterTurnInput needs { contracts.Threads, Script } fails { Missing, contracts.StoreError } {
+    if thread_now(thread_id)? is .Some(p) && p.provider_threads[0].provider_session_id is .Some(id) && Script.turn(id) is .Some(turn) { return turn }
+    fail Missing { what: "no turn began" }
+}
+
+fn session_of(p: contracts.ThreadProjection) -> str { (p.provider_threads[0].provider_session_id ?? "").clone() }
+
+fn intent_of(p: contracts.ThreadProjection, message_id: str) -> Option<contracts.UserMessageInputIntent> {
+    for i in p.turn_items { if i.kind is .UserMessage(m) && m.message_id == message_id { return .Some(m.input_intent) } }
+    .None
+}
+
+test "a message and its file join the running turn; a caller with less than the turn has may not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        assert refusal(steer("c2", "t1", "more"), .Some(HOLD)) == "above the limit"
+        let _ = contracts.Orchestrator.dispatch(steer("c3", "t1", "more"), .None)?
+        let p = once("t1", { _ => Script.calls().contains("steer more 1") })?
+        assert p.runs.len() == 1
+        assert p.runs[0].status is .Running
+        assert intent_of(p, "message-c3") is .Some(.Steer)
+        assert p.messages.any({ m => m.id == "message-c3" && m.run_id is .Some(id) && id == p.runs[0].id })
+        // A command can't join a turn, so it waits for its end.
+        let _ = contracts.Orchestrator.dispatch(steer("c4", "t1", "/review"), .None)?
+        assert once("t1", { p => p.runs.len() == 2 })?.runs[1].status is .Queued
+    } } }
+}
+
+test "messages sent while the turn is starting join it once it has begun, in their order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "slow"), .None)?
+        Script.wait_held()
+        let _ = contracts.Orchestrator.dispatch(steer("c2", "t1", "one"), .None)?
+        let _ = contracts.Orchestrator.dispatch(steer("c3", "t1", "two"), .None)?
+        assert once("t1", { p => p.runs.len() == 3 })?.runs[2].status is .Queued
+        Script.let_open()
+        let p = once("t1", { p => p.runs[1].status is .Cancelled && p.runs[2].status is .Cancelled && Script.calls().contains("steer two 1") })?
+        assert p.runs[0].status is .Running
+        assert Script.calls() == ["open", "ensure", "start work", "steer one 1", "steer two 1"]
+        assert intent_of(p, "message-c2") is .Some(.PromotedQueuedToSteer)
+    } } }
+}
+
+test "a steer that arrives as the turn ends, or that the turn declines, becomes the next turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "late", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(steer("c2", "t1", "hello"), .None)?
+        let p = once("t1", { p => over(p, 1) })?
+        assert [r.status for r in p.runs] == [.Completed, .Completed]
+        assert error_of(p) == ""
+        assert p.runs[1].user_message_id == "message-c2"
+        assert p.messages.filter({ m => m.id == "message-c2" }).len() == 1
+
+        let _ = contracts.Orchestrator.dispatch(create("c3", "t2", "decline", "fake"), .None)?
+        let _ = once("t2", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(steer("c4", "t2", "hello"), .None)?
+        // Declined, it waits; the turn goes on until it ends by itself.
+        let q = once("t2", { p => p.runs.len() == 2 })?
+        assert q.runs[0].status is .Running
+        assert q.runs[1].status is .Queued
+        finish_turn(session_of(q), turn_of("t2")?)
+        assert once("t2", { p => over(p, 1) })?.runs[1].status is .Completed
+    } } }
+}
+
+test "a steer the turn never read is sent again after it, but not after a stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "unread", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(steer("c2", "t1", "hello"), .None)?
+        let p = once("t1", { p => has_unread(p) })?
+        finish_turn(session_of(p), turn_of("t1")?)
+        let again = once("t1", { p => over(p, 1) })?
+        assert again.runs[1].status is .Completed
+        assert again.runs[1].user_message_id == "message-c2"
+
+        let _ = contracts.Orchestrator.dispatch(create("c3", "t2", "unread", "fake"), .None)?
+        let _ = once("t2", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(steer("c4", "t2", "hello"), .None)?
+        let q = once("t2", { p => has_unread(p) })?
+        let _ = contracts.Orchestrator.dispatch(stop_run("c5", "t2", q.runs[0].id), .None)?
+        let ended = once("t2", { p => over(p, 0) && !has_unread(p) })?
+        assert ended.runs.len() == 1
+        assert ended.turn_items.any({ i => i.kind is .SystemNotice(n) && n.message.ends_with("Resend it if needed: \"hello\"") })
+    } } }
+}
+
+fn has_unread(p: contracts.ThreadProjection) -> bool { p.turn_items.any({ i => i.kind is .UserMessage(m) && m.input_intent is .Steer && i.base.status is .Pending }) }
+
+test "a provider that fails eats no waiting message; the person's next one lets them go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(message("c2", "t1", "hello"), .None)?
+        contracts.AdapterEvents.tell(session_of(p), .Ended)
+        let held = once("t1", { p => p.runs[1].queue_held is .Some(true) })?
+        assert held.runs[0].status is .Failed
+        assert held.runs[1].status is .Queued
+        let _ = contracts.Orchestrator.dispatch(steer("c3", "t1", "hello"), .None)?
+        let after = once("t1", { p => over(p, 1) && over(p, 2) })?
+        assert after.runs.all({ r => !(r.status is .Queued) })
+        assert Script.calls().filter({ c => c == "start hello" }).len() == 2
+    } } }
+}
+
+test "what a cut turn never read waits behind the reply that goes on, and a later message joins that reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), StandInGit, Script.Memory, StandInTitles } {
+        provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+            let work = fork { run() }
+            defer {
+                stop()
+                std.tasks.Task.join_ok(move work)
+            }
+            make_project()?
+            let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "unread", "fake"), .None)?
+            let _ = once("t1", { p => has_command(p) })?
+            let _ = contracts.Orchestrator.dispatch(steer("c2", "t1", "hello"), .None)?
+            let _ = once("t1", { _ => Script.calls().contains("steer hello 0") })?
+        } }
+        provide { store.Live, ScriptedAdapters, GitHub.Memory, StandInPulls, StandInTools, Live } { scope {
+            let work = fork { run() }
+            defer {
+                stop()
+                std.tasks.Task.join_ok(move work)
+            }
+            let p = once("t1", { p => p.runs.len() == 3 && works_on_command(p, 1) })?
+            assert p.runs[0].status is .Cancelled && p.runs[2].status is .Queued
+            let _ = contracts.Orchestrator.dispatch(steer("c3", "t1", "and this"), .None)?
+            let _ = once("t1", { _ => Script.calls().contains("steer and this 0") })?
+            finish_turn(session_of(p), turn_of("t1")?)
+            let done = once("t1", { p => over(p, 2) })?
+            assert done.runs[1].status is .Completed && done.runs[2].status is .Completed
+        } }
+    } }
+}
+
+/// Whether that run has the command the script works on until it is stopped.
+fn works_on_command(p: contracts.ThreadProjection, run: u64) -> bool {
+    p.runs.len() > run && p.turn_items.any({ i => i.kind is .CommandExecution(_) && i.base.status is .Running && i.base.run_id == .Some(p.runs[run].id.clone()) })
+}

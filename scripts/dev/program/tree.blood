@@ -1,0 +1,95 @@
+/// The checkout as it is on disk: every file git would commit, with the git id of its content.
+namespace program
+
+struct Tree { repo: str, blobs: Map<str, str>, paths: Vec<str> }
+
+@derive(std.Eq)
+struct Change { path: str, gone: bool }
+
+const NUL: str = "\u{0}"
+
+fn command(argv: [str], cwd: str) -> std.sys.RawCommand {
+    let words: Vec<std.bytes.Bytes> = []
+    for word in argv {
+        let one = std.bytes.Bytes.new()
+        one.push_str(word)
+        words.push(move one)
+    }
+    let made = std.sys.RawCommand.new(move words)
+    made.in_dir(cwd)
+    made
+}
+
+/// `git ls-files -s -z`: `<6 of mode> <40 of id> <stage>\t<path>`.
+fn index_of(said: str) -> Map<str, str> {
+    let blobs: Map<str, str> = Map.new()
+    for row in said.split(NUL) {
+        let tab = row.find("\t") catch { _ => continue }
+        if tab > 47 { blobs.insert(row[tab + 1..row.len()].clone(), row[7..47].clone()) }
+    }
+    blobs
+}
+
+/// `git diff-files --name-status -z`: a letter, then the file, `D` for one that is gone. A file it names
+/// only for its time is read again, to the same id.
+fn changes_of(said: str) -> Vec<Change> {
+    let words = said.split(NUL)
+    let changes: Vec<Change> = []
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        changes.push(Change { path: words[i + 1].clone(), gone: words[i] == "D" })
+        i += 2
+    }
+    changes
+}
+
+/// What `git hash-object` says of the same bytes, so a commit changes no key.
+fn blob_of(content: [u8]) -> str {
+    let sum = std.crypto.Sha1.new()
+    sum.update("blob ${content.len()}$NUL")
+    sum.update(content)
+    let id = std.bytes.Bytes.new()
+    for byte in sum.finish() { id.push_hex(byte.to_u64(), 2, .Lower) }
+    id.to_str() ?? ""
+}
+
+fn Tree.read(repo: str) -> Tree needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let asked: Vec<std.sys.RawCommand> = [
+        command(["git", "ls-files", "-s", "-z"], repo),
+        command(["git", "diff-files", "--name-status", "-z"], repo),
+        command(["git", "ls-files", "-o", "-z", "--exclude-standard"], repo),
+    ]
+    let said: Vec<str> = []
+    for ran in (std.sys.run_bytes_batch(asked, 3) catch { e => fail Stop { why: "git: ${std.text.show(e)}" } }) {
+        if ran.status != std.sys.Exit.Code(0) { fail Stop { why: "git cannot list $repo: ${std.text.from_utf8_slice(ran.stderr) ?? ""}" } }
+        said.push(std.text.from_utf8_slice(ran.stdout) catch { _ => fail Stop { why: "git listed a name that is not UTF-8" } })
+    }
+    let blobs = index_of(said[0])
+    let changes = changes_of(said[1])
+    for path in said[2].split(NUL) { if !path.is_empty() { changes.push(Change { path: path.clone(), gone: false }) } }
+    for change in changes {
+        let path = "$repo/${change.path}"
+        let content: Option<Vec<u8>> = if change.gone { .None } else { read_now(path) }
+        if move content is .Some(content) { blobs.insert(change.path.clone(), blob_of(content)) } else { let _ = blobs.remove(change.path) }
+    }
+    let paths: Vec<str> = []
+    for path in blobs.keys_view() { paths.push(path.clone()) }
+    paths.sort()
+    Tree { repo: repo.clone(), blobs: move blobs, paths: move paths }
+}
+
+/// A link is its target, as in git; a file that went away meanwhile is gone.
+fn read_now(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.lstat(path)?.kind == .Symlink { .Some(std.bytes.of_str(std.sys.Fs.read_link(path)?)) } else { .Some(std.sys.Fs.read(path)?) }
+    } catch { _ => .None }
+}
+
+fn is_under(path: str, folder: str) -> bool {
+    path.starts_with(folder) && (path.len() == folder.len() || path.byte(folder.len()) == '/')
+}
+
+fn is_under_any(path: str, folders: [str]) -> bool {
+    for folder in folders { if is_under(path, folder) { return true } }
+    false
+}

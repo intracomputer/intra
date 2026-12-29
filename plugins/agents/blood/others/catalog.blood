@@ -1,0 +1,160 @@
+/// Which of them are here, and what each says of itself: it is greeted and asked for one chat, which tells its models
+/// and whether it is signed in. There is no other way to ask, so it is asked seldom.
+namespace others
+
+struct Seen {
+    about: Known,
+    /// It answered as an agent.
+    greeted: bool = false,
+    version: Option<str> = .None,
+    /// None: it couldn't say.
+    signed_in: Option<bool> = .None,
+    /// The one it would use first.
+    models: Vec<contracts.Model> = [],
+    /// Why nothing can run.
+    message: Option<str> = .None,
+    /// When it was read, in ms. None: not yet.
+    read_ms: Option<i64> = .None,
+}
+
+struct Now { seen: Vec<Seen>, wanted: bool = false, looking: bool = false, found_ms: i64 }
+
+/// How long an answer stands, one of an agent on which nothing can run, and the list of those that are here.
+const STANDS_MS: i64 = 21_600_000
+const NOTHING_STANDS_MS: i64 = 300_000
+const LIST_STANDS_MS: i64 = 60_000
+
+pub shareable service Catalog {
+    fn seen() -> Vec<Seen>;
+    /// Asks the slice's own task to look again, when it is time to.
+    fn want();
+    /// That task waits here. False: the program stops.
+    fn waiting() -> bool;
+    /// Finds those that are here, and asks each whose answer no longer stands.
+    fn look_at_due();
+    /// Asks one, unless it can run. One that came since is found first.
+    fn look_again(id: str);
+    fn stop();
+}
+
+pub layer Catalog.Kept: Catalog needs { acp.Connections, acp.Agent, contracts.Environment, contracts.Folders, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let now: std.sync.Shared<std.sync.Mutex<Now>> = new_now()
+    defer drop_now(move now)
+
+    fn seen() -> Vec<Seen> { now.with_mutex { mut n => n.seen.clone() } }
+
+    fn want() {
+        let at = wall_ms()
+        let ring = now.with_mutex { mut n =>
+            let due = !n.wanted && !n.looking && (at - n.found_ms >= LIST_STANDS_MS || n.seen.any({ one => one.is_due(at) }))
+            if due { n.wanted = true }
+            due
+        }
+        if ring { let _ = bell.send(true) }
+    }
+
+    fn waiting() -> bool { bell.recv() catch { _ => false } }
+
+    fn look_at_due() {
+        now.with_mutex { mut n => { n.wanted = false; n.looking = true } }
+        let here = find_known()
+        let at = wall_ms()
+        let changed = now.with_mutex { mut n => { n.found_ms = at; n.keep(here) } }
+        if changed { contracts.ProviderNews.changed() }
+        for one in here {
+            let due = now.with_mutex { mut n => n.seen.any({ seen => seen.about.id == one.id && seen.is_due(at) }) }
+            if due { ask(now, one) }
+        }
+        now.with_mutex { mut n => { n.looking = false } }
+    }
+
+    fn look_again(id: str) {
+        let known = now.with_mutex { mut n => n.seen.any({ seen => seen.about.id == id }) }
+        if !known && is_one(id) {
+            let here = find_known()
+            now.with_mutex { mut n => { n.keep(here) } }
+        }
+        let one = now.with_mutex { mut n => n.seen.find({ seen => seen.about.id == id }) }
+        if one is .Some(seen) && (seen.read_ms is .None || seen.message is .Some(_)) { ask(now, seen.about) }
+    }
+
+    fn stop() { bell.close() }
+}
+
+fn ask(now: std.sync.Shared<std.sync.Mutex<Now>>, one: Known) needs { acp.Connections, acp.Agent, contracts.Folders, contracts.ProviderNews, std.sys.Clock, std.sys.Random } {
+    if acp.Connections.stopping() { return }
+    let read = read_seen(one)
+    read.read_ms = .Some(wall_ms())
+    now.with_mutex { mut n => { if n.seen.find_index({ seen => seen.about.id == one.id }) is .Some(i) { n.seen[i] = read.clone() } } }
+    contracts.ProviderNews.changed()
+}
+
+fn new_now() -> std.sync.Shared<std.sync.Mutex<Now>> needs { contracts.Environment, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.new_mutex(Now { seen: [Seen { about: one.clone() } for one in find_known()], found_ms: wall_ms() })
+}
+
+fn drop_now(move now: std.sync.Shared<std.sync.Mutex<Now>>) { std.sync.Shared.release_mutex(move now) }
+
+fn drop_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn find_known() -> Vec<Known> needs { contracts.Environment, std.sys.Fs } { [one.clone() for one in known() if program_of(one) is .Some(_)] }
+
+/// True when one came or went.
+fn Now.keep(mut n: Now, here: Vec<Known>) -> bool {
+    let all: Vec<Seen> = []
+    for one in here { all.push(n.seen.find({ seen => seen.about.id == one.id }) ?? Seen { about: one.clone() }) }
+    let changed = all.len() != n.seen.len() || all.any({ one => !n.seen.any({ seen => seen.about.id == one.about.id }) })
+    n.seen = all
+    changed
+}
+
+fn Seen.is_due(seen: Seen, now_ms: i64) -> bool {
+    let .Some(read) = seen.read_ms else { return true }
+    now_ms - read >= if seen.message is .Some(_) { NOTHING_STANDS_MS } else { STANDS_MS }
+}
+
+fn read_seen(one: Known) -> Seen needs { acp.Connections, acp.Agent, contracts.Folders, std.sys.Clock, std.sys.Random } {
+    let seen = Seen { about: one.clone() }
+    let session = contracts.new_id("look", [one.id.clone()]) catch { _ => { seen.message = .Some("The Mac gave no random number."); return seen } }
+    let folder = contracts.Folders.scratch()
+    let hello = try { acp.launch(one.id, session, one.id, folder, true)? } catch { trouble => { seen.message = .Some(trouble.words.clone()); return seen } }
+    defer { acp.Connections.end(session, .None) }
+    seen.greeted = true
+    seen.version = acp.said_in(acp.in_it(hello, "agentInfo"), "version")
+    let chat = try { acp.new_chat(one.id, session, folder, acp.Given {})? } catch {
+        trouble => {
+            let out = trouble.code == acp.NEEDS_SIGN_IN
+            seen.signed_in = if out { .Some(false) } else { .None }
+            seen.message = .Some(if out { "${one.name} isn't signed in. Run `${one.sign_in}` in a terminal." } else { trouble.words.clone() })
+            return seen
+        },
+    }
+    seen.signed_in = .Some(true)
+    let offered = acp.offered(session) catch { _ => [] }
+    seen.models = models_in(offered)
+    // The chat was only to ask, so it isn't left among the person's own.
+    let can = acp.in_it(acp.in_it(hello, "agentCapabilities"), "sessionCapabilities")
+    if acp.in_it(can, "delete").is_object() { let _ = try acp.ask(one.id, session, "session/delete", "{\"sessionId\":${std.json.encode(chat)}}") }
+    seen
+}
+
+/// The one it is on comes first. It says how hard only that one can think, and the others are taken to be alike: only a level
+/// that the chat offers is set.
+fn models_in(offered: Vec<std.json.Value>) -> Vec<contracts.Model> {
+    let levels = acp.levels_in(offered)
+    let fast = acp.has_fast(offered)
+    let first: Vec<contracts.Model> = []
+    let rest: Vec<contracts.Model> = []
+    if acp.setting_of(offered, "model") is .Some(models) {
+        for one in models.choices {
+            let model = contracts.Model { id: one.value.clone(), name: one.name.clone(), levels: levels.clone(), fast, legacy: false }
+            if one.value == models.now { first.push(model) } else { rest.push(model) }
+        }
+    }
+    for one in rest { first.push(one.clone()) }
+    if first.is_empty() { [contracts.Model { id: acp.ITS_OWN, name: "Default", levels, fast, legacy: false }] } else { first }
+}

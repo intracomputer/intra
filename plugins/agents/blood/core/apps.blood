@@ -1,0 +1,63 @@
+/// The small apps MCP servers bring (`contracts.McpApp`): a tool's row names one, and its page is kept with the chat.
+namespace core
+
+/// The event with what the row's app had: a driver tells a step again and knows nothing of the kept page.
+fn app_kept(event: contracts.AdapterEvent) -> contracts.AdapterEvent needs { contracts.Threads } fails { contracts.StoreError } {
+    let .TurnItemUpdated { driver, turn_item, rate_limited, retry_model, session_scoped } = event else { return event.clone() }
+    if !(turn_item.kind is .DynamicTool(_)) || turn_item.base.status is .Pending | .Running | .Waiting { return event.clone() }
+    let .Some(stored) = contracts.Threads.turn_item(turn_item.base.thread_id, turn_item.base.id)? else { return event.clone() }
+    let .Some(app) = stored.app() else { return event.clone() }
+    .TurnItemUpdated { driver: driver.clone(), turn_item: turn_item.with_app(app), rate_limited: rate_limited, retry_model: retry_model.clone(), session_scoped: session_scoped }
+}
+
+/// The work a row leaves whose app came with it: its page is still to be read.
+fn app_effects(live: LiveRun, event: contracts.AdapterEvent) -> Vec<contracts.PendingEffect> {
+    let .TurnItemUpdated { turn_item, .. } = event else { return [] }
+    let .Some(app) = turn_item.app() else { return [] }
+    if app.page is .Some(_) || app.no_page { return [] }
+    let item_id = turn_item.base.id
+    let id = "effect:app:$item_id"
+    [contracts.PendingEffect { command_id: "command:app:$item_id", thread_id: turn_item.base.thread_id.clone(), request: .McpAppKeep { item_id: item_id.clone(), provider_session_id: live.session_id.clone() }, id }]
+}
+
+/// `mcp-app.keep`: reads the page while the server is there to give it. One that can't be read now never is:
+/// the server may make another of it later.
+fn keep_app(thread_id: str, item_id: str, session_id: str) needs { contracts.Threads, contracts.Events, contracts.Adapters, contracts.AgentTools, contracts.Environment, contracts.Attachments, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let .Some(item) = contracts.Threads.turn_item(thread_id, item_id)? else { return }
+    let .Some(app) = item.app() else { return }
+    if app.page is .Some(_) || app.no_page { return }
+    let page = try { read_page(thread_id, item, app, session_id)? } catch {
+        contracts.AdapterError { driver, fault, cause } => {
+            std.sys.Stdio.eprintln("agents: an app could not be read: ${contracts.without_secrets(contracts.AdapterError { driver, fault, cause }.message())}")
+            Option<contracts.AppPage>.None
+        },
+        contracts.StoreError.Failed { operation, cause } => {
+            std.sys.Stdio.eprintln("agents: an app could not be kept: $operation: $cause")
+            Option<contracts.AppPage>.None
+        },
+        _ => Option<contracts.AppPage>.None,
+    }
+    let _ = contracts.change_app(thread_id, item_id, { was => contracts.McpApp { page: page.clone(), no_page: page.is_none(), ..was.clone() } })?
+}
+
+fn read_page(thread_id: str, item: contracts.TurnItem, app: contracts.McpApp, session_id: str) -> Option<contracts.AppPage> needs { contracts.Threads, contracts.Adapters, contracts.AgentTools, contracts.Environment, contracts.Attachments } fails { contracts.StoreError, contracts.AdapterError } {
+    let owners = contracts.Threads.records(thread_id, [.ProviderThreads], contracts.RecordFilter { provider_thread_ids: .Some([(item.base.provider_thread_id ?? "").clone()]) })?.provider_threads
+    if owners.is_empty() { return .None }
+    let answer = contracts.Adapters.call(session_id, .App { input: contracts.AdapterAppInput { provider_thread: owners[0].clone(), server: app.server.clone(), ask: .Read { uri: app.uri.clone() } } })?
+    let .App { json } = answer else { return .None }
+    let said = std.json.Value.parse(json) catch { _ => return .None }
+    let contents: std.json.Value = if said.get_view("contents") is .Some(list) { list.to_owned() } else { .Null }
+    let .Some(found) = contracts.app_document(contents, app.uri, place_of_server(thread_id, app.server), contracts.hub_port()) else { return .None }
+    let file = contracts.Attachments.keep(thread_id, "app.html", "text/html", std.bytes.of_str(found.html))?
+    .Some(contracts.AppPage { file, connects: found.connects.clone(), resources: found.resources.clone(), frames: found.frames.clone(), bases: found.bases.clone(), border: found.border })
+}
+
+/// One of the person's connected servers is where its address says. Of any other, a provider's own, nothing is known:
+/// it counts as far away, and its app reaches nothing near this Mac.
+fn place_of_server(thread_id: str, name: str) -> contracts.ServerPlace needs { contracts.AgentTools } {
+    for one in contracts.AgentTools.connected(thread_id) {
+        if one.name != name { continue }
+        return match one.transport { .Local { .. } => .ThisMac, .Remote { url, .. } => contracts.place_of(url) }
+    }
+    .Away
+}

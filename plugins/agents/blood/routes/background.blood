@@ -1,0 +1,85 @@
+/// The commands and watchers an agent left running, as an open chat shows them: T3's
+/// `derivePendingBackgroundWork`. Its sub-agents are listed by `threads.subagents`.
+namespace routes
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+struct Background {
+    id: str,
+    kind: str,
+    label: str,
+    @std.Json(omit_empty: true)
+    command: Option<str>,
+    @std.Json(omit_empty: true)
+    row_id: Option<str>,
+    @std.Json(omit_empty: true)
+    started_at: Option<str>,
+    @std.Json(omit_empty: true)
+    awaited: Option<bool>,
+}
+
+fn is_left(task: contracts.PendingBackgroundTask) -> bool { task.kind != "subagent" && !task.task_id.is_empty() }
+
+/// Whether the thread's agent left something running after its reply.
+fn left_running(shell: contracts.ThreadShell) -> bool { shell.pending_background_tasks.any { task => is_left(task) } }
+
+fn command_in(item: contracts.TurnItem) -> Option<str> { if item.kind is .CommandExecution(ran) { .Some(ran.input.clone()) } else { .None } }
+
+fn is_open(item: contracts.TurnItem) -> bool { item.base.status is .Pending | .Running | .Waiting }
+
+fn View.shown_task(view: View, task: contracts.PendingBackgroundTask) -> Background {
+    let found: Option<contracts.TurnItem> = if task.item_id is .Some(id) { view.items.get_cloned(id) } else { .None }
+    let command: Option<str> = if task.command.is_some() { task.command.clone() } else if found is .Some(item) { command_in(item) } else { .None }
+    let label = (task.description ?? "").trim()
+    if label.is_empty() { label = (command ?? "").trim() }
+    Background {
+        id: task.task_id.clone(), kind: task.kind.clone(), label: label.clone(), command,
+        row_id: if found is .Some(item) { .Some(item.base.id.clone()) } else { .None },
+        started_at: if found is .Some(item) { item.base.started_at.clone() } else { .None },
+        awaited: task.awaited,
+    }
+}
+
+/// A command whose reply is over and which goes on. One of the running reply is its own work.
+fn View.outlives(view: View, item: contracts.TurnItem) -> bool {
+    if !is_open(item) || command_in(item).is_none() || item.base.thread_id != view.thread_id { return false }
+    let .Some(id) = item.base.run_id else { return false }
+    let .Some(run) = view.runs.get_view(id) else { return false }
+    run.status is .Completed | .Failed | .Cancelled | .Interrupted
+}
+
+fn View.background(view: View) -> Option<Vec<Background>> {
+    let all: Vec<Background> = []
+    for tasks in view.left.values_view() {
+        for task in tasks { if is_left(task) && !all.any({ one => one.id == task.task_id }) { all.push(view.shown_task(task)) } }
+    }
+    for item in view.items.values_view() {
+        if !view.outlives(item) || all.any({ one => one.row_id == Option<str>.Some(item.base.id.clone()) }) { continue }
+        let command = command_in(item) ?? ""
+        let title = (item.base.title ?? "").trim()
+        all.push(Background {
+            id: item.base.id.clone(), kind: "command", label: if title.is_empty() { command.trim().clone() } else { title.clone() }, command: .Some(command),
+            row_id: .Some(item.base.id.clone()), started_at: item.base.started_at.clone(), awaited: .None,
+        })
+    }
+    if all.is_empty() { .None } else { .Some(all) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct LeftWaitInput { task_ids: Vec<str> = [], waiting: Option<bool> }
+
+@derive(std.Json)
+struct LeftWaitAnswer { matched: Vec<str>, unmatched: Vec<str> }
+
+const MOST_WAITED: u64 = 20
+
+/// `background.wait`: T3's `t3_background_wait`. An agent speaks for its own chat alone.
+fn await_background(call: intra.Call, who: Who) -> str needs { contracts.Orchestrator } fails { intra.Refusal } {
+    if who.limit is .None || who.thread.is_empty() { fail invalid("Only the agent of a chat can wait for its commands.") }
+    let input = read<LeftWaitInput>(call)?
+    let ids = [id.trim().clone() for id in input.task_ids if !id.trim().is_empty()]
+    if ids.is_empty() || ids.len() > MOST_WAITED { fail invalid("taskIds takes 1 to $MOST_WAITED ids.") }
+    let matched = try { contracts.Orchestrator.await_work(who.thread, ids, input.waiting ?? true)? } catch { error => fail refused_task(error) }
+    std.json.encode(LeftWaitAnswer { unmatched: [id.clone() for id in ids if !matched.contains(id)], matched })
+}

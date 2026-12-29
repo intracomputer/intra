@@ -1,0 +1,85 @@
+/// Sessions nobody uses, and the agents a chat had before.
+namespace core
+
+fn closes() -> u64 needs { Script } { Script.calls().filter({ c => c == "close" }).len() }
+
+test "an idle session is closed unless something runs in it, and the next message opens it again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let pinned: Map<str, u64> = Map.new()
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "ask", "fake"), .None)?
+        let asking = once("t1", { p => p.runtime_requests.any({ r => r.status is .Pending }) })?
+        close_resting(mut pinned, 0)?
+        assert closes() == 0
+        let _ = contracts.Orchestrator.dispatch(respond("c2", "t1", asking.runtime_requests[0].id, .Some(.Accept), .None), .None)?
+        let answered = once("t1", { p => over(p, 0) })?
+        close_resting(mut pinned, 60_000_000_000)?
+        assert closes() == 0
+        // An app that asks its server for something keeps the session from resting, whatever it is answered.
+        let used = session_of(answered)
+        // The chat shows its reply as over a moment before the session is free.
+        let before = std.sys.Clock.now()
+        for _ in 0..500 {
+            if LiveRuns.resting(before).contains(used) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+            before = std.sys.Clock.now()
+        }
+        assert LiveRuns.resting(before).contains(used)
+        let _ = try contracts.Orchestrator.ask_for_app(used, contracts.AdapterAppInput { provider_thread: answered.provider_threads[0].clone(), server: "board", ask: .Tools })
+        assert !LiveRuns.resting(before).contains(used)
+        close_resting(mut pinned, 0)?
+        assert closes() == 1
+        assert once("t1", { p => p.provider_sessions[0].status is .Stopped })?.runs[0].status is .Completed
+        assert LiveRuns.session(session_of(answered)) is .None
+
+        // Its old end, told late, does not end the new one.
+        let _ = contracts.Orchestrator.dispatch(message("c3", "t1", "ask"), .None)?
+        let again = once("t1", { p => p.runtime_requests.any({ r => r.status is .Pending }) })?
+        assert Script.calls().filter({ c => c == "open" || c == "resume" }) == ["open", "open", "resume"]
+        assert LiveRuns.session(session_of(again)) is .Some(_)
+        assert !(again.provider_sessions[0].status is .Stopped)
+        assert again.runs[1].status is .Running | .Waiting
+    } } }
+}
+
+test "a turn is told how far the chat's agents have come" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "ask", "claude"), .None)?
+        let first = once("t1", { p => p.runtime_requests.any({ r => r.status is .Pending }) })?
+        let input = turn_of("t1")?
+        assert input.agent_turns.is_empty()
+        start_agent(first, input, "one")
+        let known = once("t1", { p => p.subagents.len() == 1 })?
+        let _ = once("chat-one", { p => has_command(p) })?
+        let session = session_of(first)
+        say(session, .SubagentUpdated { driver: "claudeAgent", session_scoped: .None, subagent: contracts.Subagent { provider_thread_id: .Some("agent-thread"), ..known.subagents[0].clone() } })
+        for ordinal in 1..=2 {
+            if turn_told(input, .Completed) is .ProviderTurnUpdated { provider_turn, .. } {
+                say(session, .ProviderTurnUpdated { driver: "claudeAgent", thread_id: .Some("chat-one"), retained_runtime_request_ids: .None, provider_turn: contracts.ProviderTurn { id: "agent-turn-$ordinal", provider_thread_id: "agent-thread", run_attempt_id: .None, ordinal, ..provider_turn.clone() } })
+            }
+        }
+        let _ = once("chat-one", { p => p.provider_turns.len() == 2 })?
+        let _ = contracts.Orchestrator.dispatch(respond("c2", "t1", first.runtime_requests[0].id, .Some(.Accept), .None), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(message("c3", "t1", "hello"), .None)?
+        let _ = once("t1", { p => over(p, 1) })?
+        assert turn_of("t1")?.agent_turns == [contracts.AgentTurns { provider_thread_id: "agent-thread", last_ordinal: 2 }]
+    } } }
+}

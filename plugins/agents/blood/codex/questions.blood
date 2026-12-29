@@ -1,0 +1,292 @@
+/// What Codex asks a person: leave to do something, or a choice.
+namespace codex
+
+enum QuestionKind {
+    Command, FileChange, Permissions { asked: std.json.Value }, OldCommand, OldFileChange,
+    Mcp { asked: std.json.Value },
+    /// The native id of each question, by the one it is shown under.
+    Choice { ids: Vec<(str, str)> },
+}
+
+/// `asked`: what was told of it, when an agent asks.
+struct Question { request_id: str, rpc: str, thread: str, turn: str, kind: QuestionKind, asked: Option<Asked> = .None }
+
+fn QuestionKind.shown_as(kind: QuestionKind) -> contracts.ProviderRequestKind {
+    match kind {
+        .Command | .OldCommand | .Choice { .. } => .Command,
+        .FileChange | .OldFileChange => .FileChange,
+        .Permissions { asked } => permissions_kind(asked),
+        .Mcp { .. } => .McpElicitation,
+    }
+}
+
+/// A request of Codex's. One nobody can answer is refused at once.
+fn Session.asked(mut s: Session, rpc: str, method: str, said: std.json.Value) {
+    let old = method == "execCommandApproval" || method == "applyPatchApproval"
+    let found = if old { s.turn_of_thread(text_in(said, "conversationId") ?? "") }
+        else if method == "mcpServer/elicitation/request" && text_in(said, "turnId") is .None { s.turn_of_thread(text_in(said, "threadId") ?? "") }
+        else { s.live_turn(said) }
+    if method == "mcpServer/elicitation/request" {
+        let accepted = elicitation_answer(said, .Accept)
+        let .Some(t) = found else { s.answer(rpc, "{\"action\":\"cancel\"}"); return }
+        if !accepted.starts_with("{\"action\":\"accept\"") { s.answer(rpc, "{\"action\":\"cancel\"}"); return }
+        if s.turns[t].input.runtime_policy.runtime_mode == .FullAccess { s.answer(rpc, accepted); return }
+        let native = if text_in(said, "mode") == .Some("url") { text_in(said, "elicitationId") ?? "" } else { "mcp-elicitation:${text_in(said, "serverName") ?? ""}" }
+        s.ask_leave(t, rpc, native, native, .Mcp { asked: said.clone() }, text_in(said, "message"), .None)
+        return
+    }
+    let item = text_in(said, if old { "callId" } else { "itemId" }) ?? ""
+    let native = text_in(said, "approvalId") ?? item.clone()
+    let reason = said_in(said, "reason")
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let .Some(t) = found else { s.no_turn(rpc, said); return }
+            if !old && s.runs_freely(t, said) { s.answer(rpc, "{\"decision\":\"accept\"}"); return }
+            if s.is_allowed(t, .Command) { s.answer(rpc, if old { "{\"decision\":\"approved_for_session\"}" } else { "{\"decision\":\"acceptForSession\"}" }); return }
+            s.ask_leave(t, rpc, item, native, if old { .OldCommand } else { .Command }, command_prompt(said), reason)
+        },
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let .Some(t) = found else { s.no_turn(rpc, said); return }
+            if s.is_allowed(t, .FileChange) { s.answer(rpc, if old { "{\"decision\":\"approved_for_session\"}" } else { "{\"decision\":\"acceptForSession\"}" }); return }
+            let prompt = s.changes_prompt(t, item, said)
+            s.ask_leave(t, rpc, item, item, if old { .OldFileChange } else { .FileChange }, prompt, reason)
+        },
+        "item/permissions/requestApproval" => {
+            let .Some(t) = found else { s.no_turn(rpc, said); return }
+            let asked = in_it(said, "permissions")
+            let prompt = permissions_prompt(asked)
+            s.ask_leave(t, rpc, item, item, .Permissions { asked }, prompt, reason)
+        },
+        "item/tool/requestUserInput" => {
+            let .Some(t) = found else { s.no_turn(rpc, said); return }
+            s.ask_choice(t, rpc, item, item, items_in(said, "questions"), false)
+        },
+        _ => s.refuse(rpc, -32601, "Method not found"),
+    }
+}
+
+fn Session.no_turn(mut s: Session, rpc: str, said: std.json.Value) {
+    s.refuse(rpc, -32603, "No active Codex turn context for approval turn ${text_in(said, "turnId") ?? text_in(said, "conversationId") ?? ""}.")
+}
+
+fn Session.turn_of_thread(s: Session, thread: str) -> Option<u64> {
+    for i in 0..s.turns.len() { if s.turns[i].thread == thread && !s.turns[i].settled { return .Some(i) } }
+    .None
+}
+
+/// Full access asks nothing, but for a network the user's own list doesn't allow.
+fn Session.runs_freely(s: Session, t: u64, said: std.json.Value) -> bool {
+    let policy = s.turns[t].input.runtime_policy
+    policy.runtime_mode == .FullAccess && policy.approval_policy is .None && policy.sandbox_policy is .None
+        && !in_it(said, "networkApprovalContext").is_object() && items_in(said, "proposedNetworkPolicyAmendments").is_empty()
+}
+
+fn Session.is_allowed(mut s: Session, t: u64, kind: contracts.ProviderRequestKind) -> bool {
+    let thread = s.thread_at(s.turns[t].thread.clone())
+    s.threads[thread].allowed_mode == .Some(s.turns[t].input.runtime_policy.runtime_mode) && s.threads[thread].allowed.contains(kind)
+}
+
+/// Named after the turn and Codex's own request, so no two are ever the same.
+fn Session.request_id(s: Session, turn: str, native: str, rpc: str) -> str {
+    contracts.join_id("runtime-request", ["provider", DRIVER, "provider-turn", turn.clone(), "native-request", native.clone(), rpc.clone()])
+}
+
+fn Session.ask_leave(mut s: Session, t: u64, rpc: str, item: str, native: str, move kind: QuestionKind, prompt: Option<str>, reason: Option<str>) {
+    let shown = kind.shown_as()
+    let now = s.now.clone()
+    let key = "$item:approval:$native"
+    let agent = s.first_agent(s.turns[t].agent.clone())
+    let asking = match agent { .Some(found) => found.0.turn.clone(), .None => s.turns[t].id.clone() }
+    let request_id = s.request_id(asking, native, rpc)
+    let node = s.node(t, key, .ApprovalRequest, .Waiting, now)
+    node.id = contracts.approval_node_id(request_id)
+    node.parent_node_id = .Some(contracts.provider_item_id("node", DRIVER, item))
+    node.native_item_ref = .Some(native_ref(item))
+    node.runtime_request_id = .Some(request_id.clone())
+    node.started_at = .Some(now.clone())
+    let base = s.base(t, key, .Waiting, now)
+    base.id = contracts.approval_turn_item_id(request_id)
+    base.node_id = .Some(node.id.clone())
+    base.native_item_ref = .Some(native_ref(item))
+    base.started_at = .Some(now.clone())
+    if agent is .Some(found) {
+        let owner = found.0.clone()
+        node.thread_id = owner.input.thread_id.clone()
+        node.run_id = .Some(owner.input.run_id.clone())
+        node.parent_node_id = .Some(found.1.clone())
+        node.root_node_id = owner.input.root_node_id.clone()
+        node.provider_thread_id = .Some(owner.provider_thread_id.clone())
+        node.provider_turn_id = .Some(owner.turn.clone())
+        base.thread_id = node.thread_id.clone()
+        base.run_id = node.run_id.clone()
+        base.provider_thread_id = node.provider_thread_id.clone()
+        base.provider_turn_id = node.provider_turn_id.clone()
+        let place = s.turns.find_index { turn => turn.id == owner.turn }
+        if place is .Some(first) { base.ordinal = s.place(first, key, .None).ordinal }
+    }
+    let app: Option<str> = .None
+    let options: Option<Vec<contracts.ProviderApprovalOption>> = .None
+    if kind is .Mcp { asked } { app = .Some(elicitation_app(asked)); options = .Some(elicitation_options(asked)) }
+    let request_kind: contracts.RuntimeRequestKind = match shown { .Command => .Command, .FileRead => .FileRead, .FileChange => .FileChange, .McpElicitation => .McpElicitation, .Permission => .Permission }
+    let shown_item = contracts.TurnItemKind.ApprovalRequest(contracts.ApprovalRequestItem {
+        request_id: request_id.clone(), request_kind: shown, prompt: prompt.clone(), reason: reason.clone(),
+        full_access_override: .None, app_name: app, push_hooks: .None, options,
+    })
+    let request = s.request_row(asking, request_id, node.id, native, request_kind, false)
+    let asked: Option<Asked> = if agent is .Some(_) { .Some(Asked { node: node.clone(), item: contracts.TurnItem { base: base.clone(), kind: shown_item.clone() }, request: request.clone() }) } else { .None }
+    let chat = node.thread_id.clone()
+    s.tell_node(move node)
+    s.tell_item(move base, shown_item, false)
+    s.tell(.RuntimeRequestUpdated { driver: DRIVER, thread_id: .Some(chat), runtime_request: request })
+    let turn = s.turns[t].native.clone()
+    let thread = s.turns[t].thread.clone()
+    s.questions.push(Question { request_id, rpc: rpc.clone(), thread, turn, kind, asked })
+}
+
+fn Session.request_row(s: Session, turn: str, id: str, node_id: str, native: str, kind: contracts.RuntimeRequestKind, by_message: bool) -> contracts.RuntimeRequest {
+    contracts.RuntimeRequest {
+        id: id.clone(), node_id: node_id.clone(), provider_turn_id: .Some(turn.clone()), native_request_ref: .Some(native_ref(native)),
+        kind, status: .Pending,
+        response_capability: if by_message { .Message } else { .Live { provider_session_id: s.id.clone(), supports_feedback: .None } },
+        created_at: s.now.clone(), resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    }
+}
+
+/// Whether only the person may answer: a secret, or leave to use a connected server's tool, which
+/// Codex asks as a question when its elicitations are off.
+fn is_persons(question: std.json.Value) -> bool {
+    is_true(question, "isSecret") || (text_in(question, "id") ?? "").starts_with("mcp_tool_call_approval")
+}
+
+/// A choice Codex waits for, or one it put in a message and goes on without.
+fn Session.ask_choice(mut s: Session, t: u64, rpc: str, item: str, native: str, asked: Vec<std.json.Value>, by_message: bool) {
+    let ids: Vec<(str, str)> = []
+    let questions: Vec<contracts.UserInputQuestion> = []
+    for one in asked {
+        let n = ids.len() + 1
+        let id = said_in(one, "id") ?? "question-$n"
+        ids.push((id.clone(), text_in(one, "id") ?? ""))
+        let options: Vec<contracts.UserInputQuestionOption> = []
+        for option in items_in(one, "options") {
+            let label = said_in(option, "label") ?? "Option ${options.len() + 1}"
+            options.push(contracts.UserInputQuestionOption { description: said_in(option, "description") ?? label.clone(), label, value: .None, preview: .None })
+        }
+        questions.push(contracts.UserInputQuestion {
+            id, header: said_in(one, "header") ?? "Question", question: said_in(one, "question") ?? "Choose an answer.", options,
+            multi_select: .None, min_selections: .None, allow_custom_answer: .None, initial_answer: .None, required: .None,
+            secret: if is_persons(one) { .Some(true) } else { .None },
+        })
+    }
+    let now = s.now.clone()
+    let request_id = s.request_id(s.turns[t].id.clone(), native, rpc)
+    let node = s.node(t, item, .UserInputRequest, .Waiting, now)
+    node.runtime_request_id = .Some(request_id.clone())
+    node.started_at = .Some(now.clone())
+    let node_id = node.id.clone()
+    s.tell_node(move node)
+    let base = s.base(t, item, .Waiting, now)
+    base.started_at = .Some(now)
+    s.tell_item(move base, .UserInputRequest(contracts.UserInputRequestItem {
+        request_id: request_id.clone(), questions, question_answer: .None, response_mode: if by_message { .Some(.Message) } else { .None },
+    }), false)
+    let runtime_request = s.request_row(s.turns[t].id.clone(), request_id, node_id, native, .UserInput, by_message)
+    s.tell(.RuntimeRequestUpdated { driver: DRIVER, thread_id: .Some(s.turns[t].input.thread_id.clone()), runtime_request })
+    if by_message { return }
+    let turn = s.turns[t].native.clone()
+    let thread = s.turns[t].thread.clone()
+    s.questions.push(Question { request_id, rpc: rpc.clone(), thread, turn, kind: .Choice { ids } })
+}
+
+fn Session.ask_by_message(mut s: Session, t: u64, item: std.json.Value, id: str) {
+    let asked: Vec<std.json.Value> = []
+    for one in items_in(item, "questions") {
+        let options: Vec<str> = []
+        for label in texts_in(one, "options") { options.push("{\"label\":${std.json.encode(label)}}") }
+        let written = Obj {}
+        written.put("id", "${asked.len()}")
+        written.put("question", text_in(one, "title") ?? "")
+        written.raw("options", json_list(options))
+        asked.push(std.json.Value.parse(written.done()) ?? .Null)
+    }
+    s.ask_choice(t, "message", id, "async:$id", asked, true)
+}
+
+/// The person's answer, as each kind of question takes it.
+fn Session.respond(mut s: Session, input: contracts.AdapterRuntimeRequestResponseInput) -> Option<str> {
+    for i in 0..s.questions.len() {
+        if s.questions[i].request_id != input.request_id { continue }
+        let question = s.questions[i].clone()
+        if question.kind is .Choice { ids } {
+            // Skipped: no question has an answer.
+            let given: Option<Map<str, contracts.Any>> = if input.decision == .Some(.Cancel) { .Some(Map.new()) } else { input.answers.clone() }
+            let .Some(answers) = given else { return .Some("Codex user input request ${input.request_id} requires answers.") }
+            s.answer(question.rpc, choice_answer(ids, answers))
+        } else {
+            let .Some(decision) = input.decision else { return .Some("Codex ${std.json.encode(question.kind.shown_as()).replace("\"", "")} request ${input.request_id} requires an approval decision.") }
+            s.answer(question.rpc, question.kind.answer(decision))
+            let lasting = (decision == .AcceptForSession || decision == .AcceptAlways) && match question.kind { .Command | .OldCommand | .FileChange | .OldFileChange => true, _ => false }
+            if lasting { s.allow(question) }
+        }
+        let _ = s.questions.try_remove(i)
+        return .None
+    }
+    .Some("No pending Codex runtime request ${input.request_id}.")
+}
+
+fn Session.allow(mut s: Session, question: Question) {
+    let thread = s.thread_at(question.thread)
+    let kind = question.kind.shown_as()
+    // An answer given after the mode changed allows only what it answers.
+    if s.turn_at(question.turn) is .Some(t) && s.threads[thread].allowed_mode == .Some(s.turns[t].input.runtime_policy.runtime_mode) && !s.threads[thread].allowed.contains(kind) {
+        s.threads[thread].allowed.push(kind)
+    }
+}
+
+fn Session.drop_questions(mut s: Session, t: u64) {
+    let kept: Vec<Question> = []
+    let over: Vec<Asked> = []
+    for question in s.questions {
+        if question.turn != s.turns[t].native { kept.push(question.clone()) } else if question.asked is .Some(asked) { over.push(asked.clone()) }
+    }
+    s.questions = kept
+    for asked in over { s.withdraw(asked) }
+}
+
+fn QuestionKind.answer(kind: QuestionKind, decision: contracts.ProviderApprovalDecision) -> str {
+    let lasting = decision == .AcceptForSession || decision == .AcceptAlways
+    match kind {
+        .OldCommand | .OldFileChange => match decision {
+            .Accept => "{\"decision\":\"approved\"}",
+            .Decline => "{\"decision\":{\"denied\":{\"rejection\":\"User declined the request.\"}}}",
+            .Cancel => "{\"decision\":\"abort\"}",
+            _ => "{\"decision\":\"approved_for_session\"}",
+        },
+        .Permissions { asked } => {
+            if decision != .Accept && decision != .AcceptForSession { return "{\"permissions\":{},\"scope\":\"turn\"}" }
+            let granted = Obj {}
+            for key in ["fileSystem", "network"] { if in_it(asked, key).is_object() { granted.raw(key, in_it(asked, key).encode()) } }
+            "{\"permissions\":${granted.done()},\"scope\":\"${if lasting { "session" } else { "turn" }}\"}"
+        },
+        .Mcp { asked } => elicitation_answer(asked, decision),
+        _ => match decision {
+            .Accept => "{\"decision\":\"accept\"}",
+            .Decline => "{\"decision\":\"decline\"}",
+            .Cancel => "{\"decision\":\"cancel\"}",
+            _ => "{\"decision\":\"acceptForSession\"}",
+        },
+    }
+}
+
+fn choice_answer(ids: Vec<(str, str)>, answers: Map<str, contracts.Any>) -> str {
+    let all = Obj {}
+    for pair in ids {
+        let .Some(given) = answers.lookup(pair.0) else { continue }
+        let value = try { std.json.Value.parse(given.text)? } catch { _ => std.json.Value.Null }
+        let texts: Vec<str> = []
+        if value.is_array() {
+            for i in 0..value.len() { if value.at_view(i) is .Some(one) { texts.push(one.as_str() ?? one.encode()) } }
+        } else if !value.is_null() { texts.push(value.as_str() ?? value.encode()) }
+        all.raw(pair.1, "{\"answers\":${json_texts(texts)}}")
+    }
+    "{\"answers\":${all.done()}}"
+}

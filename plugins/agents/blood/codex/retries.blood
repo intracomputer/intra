@@ -1,0 +1,103 @@
+/// A turn Codex refused because it was too busy begins again by itself, with no message: the thread
+/// has it already. So does one that failed on an interrupt that came after its answer ended.
+namespace codex
+
+const BUSY_TRIES: u64 = 5
+const LATE_TRIES: u64 = 2
+
+/// Whether a turn that failed begins again. If so its row says when.
+fn Session.tries_again(mut s: Session, t: u64, error: std.json.Value) -> bool {
+    let told = s.turns[t].failure.clone()
+    let info = in_it(error, "codexErrorInfo")
+    let code: Option<str> = if info.is_null() { match told { .Some(failure) => failure.code.clone(), .None => .None } } else { error_code(info) }
+    let message: Option<str> = match text_in(error, "message") { .Some(words) => .Some(words), .None => match told { .Some(failure) => .Some(failure.native_message.clone()), .None => .None } }
+    let input = s.turns[t].input.message
+    if s.turns[t].agent is .Some(_) || s.turns[t].interrupting || (input.attachments.is_empty() && std.text.lower(input.text.trim()) == "/compact") { return false }
+    // Only the first time is the message being there enough: a turn begun again brings none.
+    let late = code == .Some("other") && s.turns[t].prompt_pending != .Some(true)
+        && (s.turns[t].said_since || (s.turns[t].late_tries == 0 && s.turns[t].prompt_pending == .Some(false))) && is_late_interrupt(message ?? "")
+    if code != .Some("serverOverloaded") && !late { return false }
+    let most = if late { LATE_TRIES } else { BUSY_TRIES }
+    let tries = (if late { s.turns[t].late_tries } else { s.turns[t].busy_tries }) + 1
+    if tries > most { return false }
+    let delay: i64 = 2_000
+    for _ in 1..tries { delay = delay * 2 }
+    // Several agents refused at once don't all come back at once.
+    if !late && input.created_by == .Agent && contracts.is_delegated_task_thread(s.turns[t].input.thread_id) { delay += s.now_ms % 1_000 }
+    delay = std.num.min(delay, 30_000)
+    let before = s.turns[t].retry.clone()
+    if before is .Some(old) && old.started_ms + contracts.PROVIDER_RETRY_BUDGET_MS - s.now_ms <= delay { return false }
+    if late { s.turns[t].late_tries = tries; s.turns[t].said_since = false } else { s.turns[t].busy_tries = tries }
+    let words: Option<str> = match told { .Some(failure) => .Some(failure.failure.message.clone()), .None => message.clone() }
+    let own = s.failure_row(t)
+    let row = match before { .Some(old) => old.row.clone(), .None => own }
+    let ordinal = match before { .Some(old) => old.ordinal, .None => s.place(t, row, .None).ordinal }
+    s.turns[t].retry = .Some(Retry {
+        failure: Failure { native_message: message ?? "Selected model is at capacity.", code: code.clone(), info: .Null, failure: contracts.provider_failure(words, code, .ProviderError, .Some(true), .None) },
+        details: "", attempt: tries, most: .Some(most),
+        started_at: match before { .Some(old) => old.started_at.clone(), .None => s.now.clone() },
+        started_ms: match before { .Some(old) => old.started_ms, .None => s.now_ms },
+        ordinal, row, delay_ms: .Some(delay.to_u64()),
+    })
+    s.turns[t].again_at = .Some(s.now_ms + delay)
+    let now = s.now.clone()
+    s.tell_retry(t, .Running, now, false)
+    true
+}
+
+/// A proxy can refuse an interrupt whose answer has ended; Codex reads that with its next request.
+fn is_late_interrupt(message: str) -> bool {
+    let said = try { std.json.Value.parse(message)? } catch { _ => return false }
+    let error = in_it(said, "error")
+    text_in(said, "type") == .Some("error") && whole_in(said, "status") == .Some(400)
+        && text_in(error, "type") == .Some("invalid_request_error") && text_in(error, "message") == .Some("no active upstream websocket for response.interrupt")
+}
+
+/// Ends the turn as Codex knows it, not the run, and asks for the next one.
+fn Session.begin_again(mut s: Session, t: u64) {
+    s.turns[t].again_at = .None
+    let now = s.now.clone()
+    s.close_rows(t, .Failed, now, false, [])
+    s.drop_questions(t)
+    let before = s.turns[t].clone()
+    let _ = s.turns.try_remove(t)
+    let input = before.input.clone()
+    input.provider_turn_ordinal += 1
+    let request = s.ask("turn/start", before.again)
+    s.starts.push(Start { request, thread: before.thread.clone(), input, has_prompt: .None, again: before.again.clone(), after: .Some(before.clone()), due: s.now_ms + ANSWER_MS.to_i64() })
+}
+
+/// Whether a run is between two turns of Codex's.
+fn Session.is_between(s: Session, id: str) -> bool {
+    for turn in s.turns { if turn.again_at is .Some(_) && (turn.id == id || turn.names.contains(id)) { return true } }
+    for start in s.starts { if start.after is .Some(before) && (before.id == id || before.names.contains(id)) { return true } }
+    false
+}
+
+/// The next turn began: it is the same run's.
+fn Session.go_on_from(mut s: Session, t: u64, before: Turn) {
+    s.turns[t].names = before.names.clone()
+    s.turns[t].names.push(before.id.clone())
+    s.turns[t].retry = before.retry.clone()
+    s.turns[t].busy_tries = before.busy_tries
+    s.turns[t].late_tries = before.late_tries
+    s.turns[t].carried_recorded = before.carried_recorded
+    let busy = match before.retry { .Some(retry) => retry.failure.code == .Some("serverOverloaded"), .None => false }
+    if busy {
+        s.turns[t].said_since = before.said_since
+        if before.prompt_pending == .Some(false) { s.turns[t].prompt_pending = .Some(false) }
+    }
+    for id in s.turns[t].names.clone() { s.over.push("again:$id") }
+}
+
+/// The next turn never began: the run ends with the failure it had, or as the person stopped it.
+fn Session.never_began(mut s: Session, start: Start, words: str) {
+    let .Some(before) = start.after.clone() else { return }
+    s.turns.push(before)
+    let t = s.turns.len() - 1
+    let now = s.now.clone()
+    let _ = words
+    for id in s.turns[t].names.clone() { s.over.push("again:$id") }
+    s.over.push("again:${s.turns[t].id}")
+    s.end_turn(t, if start.stop { .Interrupted } else { .Failed }, now, .Null, false, [])
+}

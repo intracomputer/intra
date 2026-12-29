@@ -1,0 +1,325 @@
+/// What agents work in beside their chats: tabs of the browser and windows of other apps (`apps`), each with the chat it is worked in from. Whatever shows
+/// one (the view over a chat, the panel's tab, the question over the box, a step's icon) reads it here.
+namespace code
+
+/// How long the agent's pointer stays bright after it last did something.
+const POINTED_MS: u64 = kit.POINTER_STAYS
+/// How far up a chat's parents are followed.
+const DEEPEST: u64 = 16
+
+@derive(Eq)
+pub struct Spot {
+    pub tab: str
+    pub title: str
+    pub url: str = ""
+    /// The site's own picture, or where the app is, whose icon it is then; "" without one.
+    pub icon: str = ""
+    /// The chat whose agent works in it.
+    pub thread: str
+    /// An agent did something in it just now, or waits there for the person.
+    pub busy: bool = false
+    pub state: Option<hub.AgentControlState> = .None
+    /// What it waits with.
+    pub step: str = ""
+    pub point: Option<hub.AgentPointer> = .None
+    /// It pointed just now.
+    pub fresh: bool = false
+    /// Rises with every call in an app: its window looks different after it.
+    pub turn: u64 = 0
+}
+
+pub fn Spot.lead(p: Spot) -> kit.Lead {
+    let own = kit.letter_of(p.title)
+    if p.icon.is_empty() { .Letter(own.0, own.1) } else { .Picture(p.icon.clone(), own.0, own.1) }
+}
+
+/// An agent waits there for a yes.
+pub fn Spot.asks(p: Spot) -> bool { p.state == .Some(.Gate) || p.state == .Some(.Prompt) }
+
+pub struct Works {
+    pub spots: Vec<Spot> = []
+    /// What agents wait with in no tab, such as deleting a bookmark: `tab` is who asks.
+    pub asks: Vec<Spot> = []
+    /// What chats' agents changed of the person's own and can be taken back.
+    pub undos: Vec<hub.BrowserAgentActivityOutputUndo> = []
+    /// Those the person keeps, and those whose undo is on its way: neither shows.
+    priv keeps: Vec<hub.BrowserAgentActivityOutputUndo> = []
+    priv undoing: Vec<str> = []
+    priv apps: Apps = Apps {}
+    priv said: hub.BrowserAgentActivityOutput
+    /// The holds as they show: the hub's, with what the person just answered.
+    priv control: Vec<hub.AgentControl> = []
+    /// The tabs whose answer is on its way to the hub: what it says of them until then is older than the answer.
+    priv sent: Vec<str> = []
+    priv tabs: hub.TabsSnapshot
+    priv spaces: Vec<hub.AgentSpace> = []
+    /// Who last worked in each open tab and where they pointed: the browser forgets it a while after they stop.
+    priv last: Map<str, hub.AgentWork>
+    /// The activity came once: what it said first is not news.
+    priv heard: bool = false
+    priv listed: bool = false
+    /// Counts what may have put a tab in a Space: they are asked for again then.
+    priv turns: u64 = 0
+    /// Counts the pointers' moves, the last of each tab, and the last that has rested.
+    priv points: u64 = 0
+    priv pointed: Map<str, u64>
+    priv rested: u64 = 0
+    /// The tabs agents went to work in, the last one last, and those they are in now.
+    priv came: Vec<str> = []
+    priv busy: Vec<str> = []
+    /// The last picture of each, for every view of it.
+    reels: Vec<Reel> = []
+    /// Those the open panel has.
+    pub docked: Vec<str> = []
+}
+
+fn Works.new() -> Works { Works { said: std.Default.default(), tabs: std.Default.default(), pointed: Map.new<str, u64>(), last: Map.new<str, hub.AgentWork>() } }
+
+/// Who works in the tab: who holds it, who last did something in it, or whose Space it is in.
+fn Works.by(w: Works, t: hub.Tab) -> str {
+    for c in w.said.control { if c.tab == t.id && c.by is .Some(by) && !by.is_empty() { return by.clone() } }
+    if w.last.get_cloned(t.id) is .Some(x) && !x.by.is_empty() { return x.by }
+    if t.agent_space is .None { return "" }
+    for sp in w.spaces { if sp.tabs.contains(t.id) { return sp.owner.clone() ?? "" } }
+    ""
+}
+
+/// Whether a chat's agent has a tab, or may have: only then are the browser's tabs followed.
+fn Works.any(w: Works) -> bool { !w.said.tabs.is_empty() || w.spaces.any({ sp => !hub.chat_of(sp.owner.clone() ?? "").is_empty() }) }
+
+fn Works.fill(mut w: Works) {
+    let all: Vec<Spot> = []
+    for t in w.tabs.tabs {
+        let thread = hub.chat_of(w.by(t))
+        if thread.is_empty() { continue }
+        let one = Spot { tab: t.id.clone(), title: hub.called(t), url: t.url.clone(), icon: t.favicon.clone() ?? "", thread, busy: w.said.tabs.contains(t.id) }
+        for c in w.control { if c.tab == t.id { one.state = .Some(c.state); one.step = c.step.clone() ?? "" } }
+        one.point = w.pointer_of(t.id)
+        one.fresh = (w.pointed.get_cloned(t.id) ?? 0) > w.rested
+        all.push(move one)
+    }
+    for p in w.app_spots() { all.push(p.clone()) }
+    w.spots = move all
+    w.follow_reels()
+    w.asks = [Spot { tab: c.tab.clone(), title: "the browser", thread: hub.chat_of(c.tab), state: .Some(c.state), step: c.step.clone() ?? "" } for c in w.control if hub.in_no_tab(c.tab) && !hub.chat_of(c.tab).is_empty()]
+    w.undos = [u.clone() for u in w.said.undo if !hub.chat_of(u.tab).is_empty() && !w.keeps.contains(u) && !w.undoing.contains(u.tab)]
+}
+
+/// The person has the tab, and the browser shows it, or has the window: no picture of it counts, not even one that was on its way.
+pub fn Works.theirs(w: Works, tab: str) -> bool { (is_window(tab) || w.in_front(tab)) && w.spots.any({ p => p.tab == tab && p.state == .Some(.Takeover) }) }
+
+pub fn Works.reel(w: Works, tab: str) -> Option<view Reel> { if w.reels.find_index({ r => r.tab == tab }) is .Some(i) { w.reels.get_view(i) } else { .None } }
+
+/// What tab `tab` shows now.
+pub fn Works.hear_picture(mut w: Works, tab: str, a: kit.Answer) {
+    if w.theirs(tab) { return }
+    if w.reels.find_index({ r => r.tab == tab }) is .Some(i) { if is_window(tab) { w.reels[i].hear_still(a) } else { w.reels[i].hear(a) } }
+}
+
+/// After the tabs changed: one picture for each, and which was gone to last.
+fn Works.follow_reels(mut w: Works) {
+    let busy = [p.tab.clone() for p in w.spots if p.busy]
+    for id in busy { if !w.busy.contains(id) { w.came.retain({ c => c != id }); w.came.push(id.clone()) } }
+    w.busy = move busy
+    let all = [p.tab.clone() for p in w.spots]
+    w.came.retain({ c => all.contains(c) })
+    w.reels.retain({ r => all.contains(r.tab) })
+    for id in all {
+        if w.reel(id) is .None { w.reels.push(Reel { tab: id.clone() }) }
+        // What it looked like before the person had it is no longer so.
+        if w.theirs(id) && w.reels.find_index({ r => r.tab == id }) is .Some(i) { w.reels[i].stop(if is_window(id) { "You have this window now." } else { "" }) }
+    }
+}
+
+/// Everything that waits for the person's yes.
+fn Works.waiting(w: Works) -> Vec<Spot> {
+    let all = [p.clone() for p in w.spots if p.asks()]
+    for p in w.asks { if p.asks() { all.push(p.clone()) } }
+    all
+}
+
+fn Works.pointer_of(w: Works, tab: str) -> Option<hub.AgentPointer> { if w.last.get_cloned(tab) is .Some(x) { x.pointer } else { .None } }
+
+fn Works.hear(mut w: Works, a: kit.Answer) -> bool {
+    let got = a.read<hub.BrowserAgentActivityOutput>() catch { kit.Refused { .. } => { return false } }
+    if got == w.said { return false }
+    let moved = false
+    for x in got.work {
+        if x.pointer is .None || w.pointer_of(x.tab) == x.pointer { continue }
+        if !moved { w.points += 1; moved = true }
+        w.pointed.insert(x.tab.clone(), w.points)
+    }
+    if !w.heard { w.rested = w.points; moved = false }
+    w.heard = true
+    if got.tabs != w.said.tabs { w.turns += 1 }
+    for x in got.work { w.last.insert(x.tab.clone(), x.clone()) }
+    // Asked anew since the answer, it is not older than that.
+    let older = [id.clone() for id in w.sent if !got.control.any({ c => c.tab == id && c.hold is .Some(_) && !w.said.control.any({ was => was.tab == id && was.hold == c.hold }) })]
+    let ours = [c.clone() for c in w.control if older.contains(c.tab)]
+    w.control = [c.clone() for c in got.control if !older.contains(c.tab)]
+    for c in move ours { w.control.push(move c) }
+    w.said = move got
+    let undo = w.said.undo.clone()
+    w.keeps.retain({ u => undo.contains(u) })
+    w.fill()
+    moved
+}
+
+fn Works.hear_tabs(mut w: Works, a: kit.Answer) {
+    match hub.fold(mut w.tabs, a) {
+        .None => { return }
+        .Whole => { w.listed = true; w.turns += 1 }
+        .Gone(id) => {
+            let _ = w.pointed.remove(id)
+            let _ = w.last.remove(id)
+        }
+        .Put(id) => if !w.spots.any({ p => p.tab == id }) { w.turns += 1 }
+        .Grew(_) => ()
+    }
+    w.fill()
+}
+
+fn Works.hear_spaces(mut w: Works, a: kit.Answer) {
+    let got = a.read<hub.BrowserSpaceListOutput>() catch { kit.Refused { .. } => { return } }
+    if got.spaces == w.spaces { return }
+    w.spaces = got.spaces.clone()
+    w.fill()
+}
+
+/// The tab the person has in front in the browser; "" when that is an agent's.
+pub fn Works.own_tab(w: Works) -> str {
+    for t in w.tabs.tabs { if t.active && t.agent_space is .None { return t.id.clone() } }
+    ""
+}
+
+/// The browser shows it now.
+pub fn Works.in_front(w: Works, tab: str) -> bool { w.tabs.tabs.any({ t => t.active && t.id == tab }) }
+
+/// The tabs are known: one that is not among them is gone.
+pub fn Works.knows(w: Works) -> bool { w.listed }
+
+pub fn Shared.spot(s: Shared, tab: str) -> Option<view Spot> {
+    let .Some(i) = s.works.spots.find_index({ p => p.tab == tab }) else { return .None }
+    s.works.spots.get_view(i)
+}
+
+/// Whether chat `id` is `top`, or does work that `top` handed out, however deep. A side chat is a chat of its own.
+pub fn Shared.works_for(s: Shared, id: str, top: str) -> bool {
+    let at = id.clone()
+    for _ in 0..DEEPEST {
+        if at == top { return true }
+        let .Some(t) = s.thread(at) else { return false }
+        if t.child_kind != .Some(.Subagent) { return false }
+        let .Some(over) = t.parent_id else { return false }
+        at = over.clone()
+    }
+    false
+}
+
+/// An agent is in the tab: its run may be over a moment before the browser says the tab is left.
+pub fn Shared.at_work(s: Shared, p: Spot) -> bool { p.busy && (if s.thread(p.thread) is .Some(t) { live(t) } else { false }) }
+
+/// The tab that shows in the open chat: the last one its agent went to, for as long as it did nothing else since, or one
+/// it set to work is in, unless the open panel has it already. That the chat still has the tab is not enough: it does until its turn ends.
+pub fn Shared.site_on(s: Shared) -> Option<Spot> {
+    let .Some(top) = s.open_id() else { return .None }
+    if !s.running() { return .None }
+    for back in 1..=s.works.came.len() {
+        let id = s.works.came[s.works.came.len() - back]
+        if s.works.docked.contains(id) { continue }
+        if s.spot(id) is .Some(p) && p.state != .Some(.Takeover) && s.works_for(p.thread, top) && (if p.thread == top { s.last_there() } else { s.at_work(p) }) { return .Some(p.to_owned()) }
+    }
+    .None
+}
+
+/// More than this is an answer, not a line about the next step.
+const A_LINE: u64 = 240
+
+/// The open chat's agent is in a tab or a window: a step there runs, or was the last thing it did but for a line on what it does next.
+fn Shared.last_there(s: Shared) -> bool {
+    let .Some(f) = s.follow else { return false }
+    let .Some(rows) = f.live.value else { return false }
+    let wrote: u64 = 0
+    for back in 1..=rows.rows.len() {
+        let r = rows.rows[rows.rows.len() - back]
+        if r.kind == .AssistantMessage { wrote += r.text.len() }
+        if r.tool is .Some(t) { return (t.kind == .Browser || t.kind == .App) && wrote <= A_LINE }
+    }
+    false
+}
+
+/// What the open chat, or an agent it set to work, waits for the person with in a tab.
+pub fn Shared.work_ask(s: Shared) -> Option<Spot> {
+    let .Some(id) = s.open_id() else { return .None }
+    for p in s.works.waiting() { if !is_window(p.tab) && s.works_for(p.thread, id) { return .Some(p.clone()) } }
+    .None
+}
+
+/// What the open chat's agent changed of the person's own, until they keep it or take it back.
+pub fn Shared.work_undo(s: Shared) -> Option<hub.BrowserAgentActivityOutputUndo> {
+    let .Some(id) = s.open_id() else { return .None }
+    for u in s.works.undos { if hub.chat_of(u.tab) == id { return .Some(u.clone()) } }
+    .None
+}
+
+/// It stays as the agent made it, and is offered no more.
+pub fn Shared.keep_work(mut s: Shared, who: str) {
+    for u in s.works.said.undo { if u.tab == who { s.works.keeps.push(u.clone()) } }
+    s.works.fill()
+}
+
+/// Whether an agent of the chat itself waits so.
+pub fn Shared.asks_in_work(s: Shared, thread: str) -> bool { s.works.waiting().any({ p => p.thread == thread }) || s.works.apps.asks.any({ q => q.thread == thread }) }
+
+/// The person takes the tab, hands it back, or says yes. It shows at once; the answer goes to `held_work`.
+pub fn Shared.hold_work<M: kit.Takes>(mut s: Shared, tab: str, action: hub.BrowserAgentControlInputAction, mut out: kit.Out<M>, to: fn(move kit.Answer) -> M) {
+    if is_window(tab) {
+        // A question about an app is answered where it is read whole.
+        if action != .Approve { s.hold_app(tab, action == .TakeOver, mut out, to) }
+        return
+    }
+    s.works.control.retain({ c => c.tab != tab })
+    if action == .Undo { s.works.undoing.push(tab.clone()) }
+    // A step in no tab leaves nothing to hold: the person said no.
+    if action == .TakeOver && !hub.in_no_tab(tab) { s.works.control.push(hub.AgentControl { tab: tab.clone(), state: .Takeover, step: .None }) }
+    if !s.works.sent.contains(tab) { s.works.sent.push(tab.clone()) }
+    s.works.fill()
+    s.moves += 1
+    s.trouble = .None
+    out.ask(hub.browser_agent_control(.{ tab: tab.clone(), action }), to)
+}
+
+/// One the hub did not take is as it was.
+pub fn Shared.held_work(mut s: Shared, a: kit.Answer) {
+    let app = s.works.sent.any({ id => is_window(id) })
+    s.works.sent.clear()
+    let undone = std.mem.take(mut s.works.undoing)
+    let .Failed { .. } = a else {
+        // What the hub says next has it gone too.
+        s.works.said.undo.retain({ u => !undone.contains(u.tab) })
+        return
+    }
+    s.works.control = s.works.said.control.clone()
+    s.works.apps.control = s.works.apps.said.clone()
+    s.works.fill()
+    s.moves += 1
+    s.trouble = .Some("That didn't reach the ${if app { "app" } else { "browser" }}. Press it again.")
+}
+
+fn Shared.hear_works(mut s: Shared, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let waited = [p.thread.clone() for p in s.works.waiting()]
+    let held = s.works.control.clone()
+    if s.works.hear(a) { out.after(POINTED_MS, .WorkRests(s.works.points)) }
+    // Who has a tab says which page stands in the panel, and that is the house's.
+    if held != s.works.control { out.send(.WorkTurned) }
+    // A chat that waits is marked in the sidebar.
+    if waited != [p.thread.clone() for p in s.works.waiting()] { s.moves += 1 }
+}
+
+fn Shared.reads_works(s: Shared, mut r: kit.Reads<Msg>) {
+    r.follow(hub.browser_agent_activity(.{}), Msg.Works)
+    r.since(s.works.turns)
+    r.query(hub.browser_space_list(.{}), Msg.WorkSpaces)
+    r.since(0)
+    if s.works.any() || s.works.listed { r.follow(hub.browser_native_tabs(.{}), Msg.WorkTabs) }
+}

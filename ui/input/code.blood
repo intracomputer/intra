@@ -1,0 +1,198 @@
+/// What a file's keys do beyond a message's: Tab moves lines in and out, Return keeps the indentation,
+/// and the bracket beside the caret finds its other half.
+namespace input
+
+/// Spaces in one step of indentation.
+const STEP: u64 = 4
+/// How far the other half of a bracket is looked for.
+const REACH: u64 = 65536
+
+/// Replaces `lo..hi`, one step to undo, and leaves `s` selected.
+priv fn Input.put_and_select(mut i: Input, lo: u64, hi: u64, words: str, s: ui.doc.Selection) {
+    i.put(lo, hi, words, .Other, [])
+    i.select(s)
+    let n = i.history.undo.len()
+    if n > 0 { i.history.undo[n - 1].after = s }
+}
+
+/// The first byte of the lines selected and the end of the last. One that ends at the start of a line
+/// leaves that line out.
+priv fn Input.block(i: Input) -> (u64, u64) {
+    let (lo, hi) = i.selected()
+    let last = if hi > lo && i.text.byte(hi - 1) == '\n' { hi - 1 } else { hi }
+    (para_start(i.text, lo), para_end(i.text, last))
+}
+
+/// Tab: to the next stop, or every line selected one step in.
+fn Input.indent(mut i: Input) {
+    let (lo, hi) = i.selected()
+    if lo == hi {
+        let column: u64 = 0
+        for b in para_start(i.text, lo)..lo {
+            if i.text.byte(b) == '\t' { column += STEP - column % STEP } else if i.text.is_char_boundary(b) { column += 1 }
+        }
+        i.put(lo, lo, spaces(STEP - column % STEP), .Other, [])
+        return
+    }
+    let (from, to) = i.block()
+    let out: str = spaces(STEP)
+    let a = if i.anchor > from { i.anchor + STEP } else { i.anchor }
+    let c = if i.caret > from { i.caret + STEP } else { i.caret }
+    for b in from..to {
+        if i.text.byte(b) != '\n' { continue }
+        if i.anchor > b + 1 { a += STEP }
+        if i.caret > b + 1 { c += STEP }
+    }
+    let at = from
+    for b in from..to {
+        if i.text.byte(b) != '\n' { continue }
+        out.push(i.text[at..b + 1])
+        out.push(spaces(STEP))
+        at = b + 1
+    }
+    out.push(i.text[at..to])
+    i.put_and_select(from, to, out, ui.doc.Selection { anchor: a, caret: c })
+}
+
+/// Shift-Tab: every line selected, or the caret's, one step out.
+fn Input.outdent(mut i: Input) {
+    let (from, to) = i.block()
+    let out: str = ""
+    let a = i.anchor
+    let c = i.caret
+    let at = from
+    loop {
+        let end = para_end(i.text, at)
+        let gone = outer(i.text, at, end)
+        out.push(i.text[at + gone..end])
+        if i.anchor > at { a -= if i.anchor - at < gone { i.anchor - at } else { gone } }
+        if i.caret > at { c -= if i.caret - at < gone { i.caret - at } else { gone } }
+        if end >= to { break }
+        out.push("\n")
+        at = end + 1
+    }
+    if out.len == to - from { return }
+    i.put_and_select(from, to, out, ui.doc.Selection { anchor: a, caret: c })
+}
+
+/// The bytes one step out takes from a line: a tab, or up to four spaces.
+@budget(max_heap_allocs: 0)
+priv fn outer(s: [u8], at: u64, end: u64) -> u64 {
+    if at < end && s[at] == '\t' { return 1 }
+    let n: u64 = 0
+    while n < STEP && at + n < end && s[at + n] == ' ' { n += 1 }
+    n
+}
+
+/// Return: the line's own indentation, one step more after an opening bracket, and a closing one right
+/// after it on its own line.
+fn Input.new_line(mut i: Input) {
+    let (lo, hi) = i.selected()
+    let start = para_start(i.text, lo)
+    let inner = start
+    while inner < lo && gap(i.text, inner) { inner += 1 }
+    let before = lo
+    while before > start && gap(i.text, before - 1) { before -= 1 }
+    let after = hi
+    while after < i.text.len && gap(i.text, after) { after += 1 }
+    let open: u8 = if before > start { i.text.byte(before - 1) } else { 0u8 }
+    let close: u8 = if after < i.text.len { i.text.byte(after) } else { 0u8 }
+    let own = i.text[start..inner].clone()
+    let split = close != 0u8 && partner(open) == close && (open == '{' || open == '[' || open == '(')
+    let deeper = open == '{' || open == '[' || open == '(' || open == ':'
+    let words = if deeper { "\n$own${spaces(STEP)}" } else { "\n$own" }
+    if !split {
+        i.put(lo, hi, words, .Other, [])
+        return
+    }
+    let caret = lo + words.len
+    i.put_and_select(lo, hi, "$words\n$own", ui.doc.Selection { anchor: caret, caret })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gap(s: [u8], at: u64) -> bool { s[at] == ' ' || s[at] == '\t' }
+
+priv fn spaces(n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn partner(b: u8) -> u8 {
+    if b == '(' { ')' } else if b == ')' { '(' } else if b == '[' { ']' } else if b == ']' { '[' } else if b == '{' { '}' } else if b == '}' { '{' } else { 0u8 }
+}
+
+/// The bracket at the caret, or the one before it, and its other half. Text in quotes doesn't count.
+@budget(max_heap_allocs: 0)
+fn brackets(s: [u8], caret: u64) -> Option<(u64, u64)> {
+    for back in 0..2u64 {
+        if caret < back || caret - back >= s.len { continue }
+        let at = caret - back
+        let b = s[at]
+        if partner(b) == 0u8 { continue }
+        let other = if b == '(' || b == '[' || b == '{' { closing(s, at) } else { opening(s, at) }
+        if other is .Some(o) { return .Some((at, o)) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn closing(s: [u8], at: u64) -> Option<u64> {
+    let end = if s.len - at > REACH { at + REACH } else { s.len }
+    let depth: u64 = 1
+    let quote: u8 = 0u8
+    let k = at + 1
+    while k < end {
+        let b = s[k]
+        if quote != 0u8 {
+            if b == '\\' { k += 2; continue }
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '`' {
+            quote = b
+        } else if b == '\'' {
+            // One letter in quotes, and not a Rust lifetime.
+            if k + 3 < s.len && s[k + 1] == '\\' && s[k + 3] == '\'' { k += 4; continue }
+            if k + 2 < s.len && s[k + 1] != '\\' && s[k + 1] != '\'' && s[k + 1] != '\n' && s[k + 2] == '\'' { k += 3; continue }
+        } else if b == s[at] {
+            depth += 1
+        } else if b == partner(s[at]) {
+            depth -= 1
+            if depth == 0 { return .Some(k) }
+        }
+        k += 1
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opening(s: [u8], at: u64) -> Option<u64> {
+    let floor = if at > REACH { at - REACH } else { 0 }
+    let depth: u64 = 1
+    let quote: u8 = 0u8
+    let k = at
+    while k > floor {
+        k -= 1
+        let b = s[k]
+        if quote != 0u8 {
+            if b == quote && !escaped(s, k) { quote = 0u8 }
+        } else if (b == '"' || b == '`') && !escaped(s, k) {
+            quote = b
+        } else if b == '\'' && !escaped(s, k) {
+            if k >= 3 && s[k - 2] == '\\' && s[k - 3] == '\'' { k -= 3 } else if k >= 2 && s[k - 1] != '\'' && s[k - 1] != '\n' && s[k - 2] == '\'' { k -= 2 }
+        } else if b == s[at] {
+            depth += 1
+        } else if b == partner(s[at]) {
+            depth -= 1
+            if depth == 0 { return .Some(k) }
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn escaped(s: [u8], at: u64) -> bool {
+    let k = at
+    while k > 0 && s[k - 1] == '\\' { k -= 1 }
+    (at - k) % 2 == 1
+}

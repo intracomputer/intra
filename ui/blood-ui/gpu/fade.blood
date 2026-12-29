@@ -1,0 +1,121 @@
+/// Fades a box and all in it as one picture (`Style.fades_whole`), as CSS `opacity` does. Drawn each for itself, the words of a
+/// faded button would mix with the page through its faded fill, and once more by themselves. What the box stands on is one
+/// colour, so nothing has to be drawn apart: that much of a picture over a ground is the same picture, each of its colours
+/// moved towards the ground. On a ground that is no single colour each piece fades for itself.
+namespace ui.engine
+
+/// The rows `lo..hi`, of which `k` shows.
+@derive(Copy)
+pub struct FadeAt { lo: u32, hi: u32, k: f32 }
+
+/// The deepest whole fades may stand in each other; one below that fades piece by piece.
+const FADE_DEPTH: u64 = 4
+
+@derive(Copy)
+struct OpenFade { at: FadeAt = FadeAt { lo: 0u32, hi: 0u32, k: 1.0 }, first: Marks = Marks {} }
+
+/// How much of row `row` all the whole fades it stands in leave.
+@budget(max_heap_allocs: 0)
+fn DrawBands.faded(b: DrawBands, row: u64) -> f32 {
+    let k: f32 = 1.0
+    for i in 0..b.fade_n { if b.fades[i].at.lo.to_u64() <= row { k *= b.fades[i].at.k } }
+    k
+}
+
+/// The one colour under row `row`: the fills of what holds it, down to the first that covers all behind it.
+@budget(max_heap_allocs: 0)
+priv fn ground_of(decl: Decl, shown: Shown, theme: ui.tokens.Theme, bands: DrawBands, row: u64) -> Option<ui.Color> {
+    let (over, left): (ui.Color, f32) = (ui.Color.clear(), 1.0)
+    loop (at: u32 = decl.parent[row], steps: u64 = 0) {
+        if at == ui.NO_NODE || steps >= decl.len() { return .None }
+        let p = at.to_u64()
+        let st = shown.style[p]
+        if st.vibrancy || st.gradient is .Some(_) || st.glass != .Flat { return .None }
+        let fill = resolve_quad_fill(st, shown.kind[p] is .Button, shown.painted(shown.state[p]), theme)
+        let a = ui.clamp01(fill.a * shown.alpha[p] / bands.faded(p))
+        if a > 0.0 {
+            // Laid under what was gathered: that much of it still shows.
+            let share = left * a
+            over = if left >= 1.0 { fill.with_alpha(a) } else { ui.Color.mix_srgb(over.with_alpha(1.0), fill.with_alpha(1.0), share / (1.0 - left + share)).with_alpha(1.0 - left + share) }
+            left -= share
+            if a >= 0.996 { return .Some(over.with_alpha(1.0)) }
+        }
+        continue(decl.parent[p], steps + 1)
+    }
+}
+
+/// `ink`, of which `k` was to show, as it is with all of it showing and moved towards `ground`.
+@budget(max_heap_allocs: 0)
+priv fn settled_ink(ink: simd<f16, 4>, k: f32, ground: ui.Color) -> simd<f16, 4> {
+    let c = std.simd.f16x4.to_array(ink)
+    let a = c[3].to_f32()
+    if !(a > 0.0) { return ink }
+    let own = ui.Color { r: ui.clamp01(c[0].to_f32() / a), g: ui.clamp01(c[1].to_f32() / a), b: ui.clamp01(c[2].to_f32() / a), a: 1.0 }
+    premul(ui.Color.mix_srgb(ground, own, k).with_alpha(ui.clamp01(a / k)), 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn settled_bytes(c: [u8; 4], k: f32, g: [u8; 3]) -> [u8; 4] {
+    if c[3] == 0u8 { return c }
+    let to = [between(g[0], c[0], k), between(g[1], c[1], k), between(g[2], c[2], k)]
+    [to[0], to[1], to[2], (ui.clamp01(c[3].to_f32() / 255.0 / k) * 255.0 + 0.5).to_u8()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn between(a: u8, b: u8, k: f32) -> u8 { (a.to_f32() + (b.to_f32() - a.to_f32()) * k + 0.5).to_u8() }
+
+@budget(max_heap_allocs: 0)
+priv fn settle_span(mut fb: FrameBuffers, first: Marks, k: f32, ground: ui.Color) {
+    let end = fb.marks()
+    let bytes = [ui.linear_to_srgb_u8(ground.r), ui.linear_to_srgb_u8(ground.g), ui.linear_to_srgb_u8(ground.b)]
+    for i in first.quads..end.quads {
+        let q = fb.quads[i]
+        if !(q.kind == QUAD_RECT || q.kind == QUAD_LAYER || q.kind == QUAD_GRADIENT || q.kind == QUAD_GLOW) { continue }
+        fb.quads[i] = QuadInst { fill: settled_ink(q.fill, k, ground), second_ink: settled_ink(q.second_ink, k, ground), ..q }
+    }
+    for i in first.tris..end.tris {
+        let t = fb.tris[i]
+        fb.tris[i] = TriInst { ink_a: settled_ink(t.ink_a, k, ground), ink_b: settled_ink(t.ink_b, k, ground), ink_c: settled_ink(t.ink_c, k, ground), ..t }
+    }
+    for i in first.strokes..end.strokes { fb.strokes[i] = StrokeInst { ink: settled_ink(fb.strokes[i].ink, k, ground), ..fb.strokes[i] } }
+    // A picture has no colour to move: it fades by itself. So does a sign with colours of its own, and an emoji in a text.
+    for i in first.icons..end.icons {
+        let t = fb.icons[i]
+        if (t.kind & ICON_KIND_MASK) != ICON_SYMBOL || (t.weight & ICON_MULTICOLOR) != 0u8 { continue }
+        fb.icons[i] = IconRun { rgba: settled_bytes(t.rgba, k, bytes), ..t }
+    }
+    for i in first.runs..end.runs {
+        let t = fb.runs[i]
+        fb.runs[i] = TextRun { rgba: settled_bytes(t.rgba, k, bytes), lit: settled_bytes(t.lit, k, bytes), faint: (1.0 - (1.0 - t.faint.to_f32()) * k).to_f16(), ..t }
+    }
+}
+
+/// Ends the innermost open fade.
+@budget(max_heap_allocs: 0)
+fn end_fade(decl: Decl, shown: Shown, theme: ui.tokens.Theme, mut bands: DrawBands, mut fb: FrameBuffers) {
+    bands.fade_n -= 1
+    let o = bands.fades[bands.fade_n]
+    if ground_of(decl, shown, theme, bands, o.at.lo.to_u64()) is .Some(ground) { settle_span(mut fb, o.first, o.at.k, ground) }
+}
+
+/// Starts those that start there.
+@budget(max_heap_allocs: 0)
+fn start_fades(shown: Shown, row: u64, mut bands: DrawBands, fb: FrameBuffers) {
+    while bands.fade_cur < shown.fades.len() && shown.fades[bands.fade_cur].lo.to_u64() <= row {
+        let at = shown.fades[bands.fade_cur]
+        if at.lo.to_u64() == row && bands.fade_n < FADE_DEPTH {
+            bands.fades[bands.fade_n] = OpenFade { at, first: fb.marks() }
+            bands.fade_n += 1
+        }
+        bands.fade_cur += 1
+    }
+}
+
+/// The next row after `row` where a fade starts or ends, or `end`.
+@budget(max_heap_allocs: 0)
+fn next_fade(shown: Shown, bands: DrawBands, row: u64, end: u64) -> u64 {
+    let stop = end
+    if bands.fade_cur < shown.fades.len() { stop = std.num.min<u64>(stop, shown.fades[bands.fade_cur].lo.to_u64()) }
+    if bands.fade_n > 0 { stop = std.num.min<u64>(stop, bands.fades[bands.fade_n - 1].at.hi.to_u64()) }
+    std.num.max<u64>(stop, row + 1)
+}

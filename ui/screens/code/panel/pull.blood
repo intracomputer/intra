@@ -1,0 +1,196 @@
+/// A pull request opened as a thread: its record, its review comments, and what is written on them.
+/// Ported from plugins/code/house/h-pr.ts, h-pr-comments.ts and pr.ts.
+namespace panel
+
+/// A line of the pull request's head.
+@derive(Eq, Hash, Show)
+pub struct Spot { pub path: str, pub line: u64 }
+
+@derive(kit.Takes)
+pub enum PullMsg {
+    Record(kit.Answer)
+    Comments(kit.Answer)
+    /// Push the thread's fix, or approve: the one action it offers now.
+    Act
+    Acted(kit.Answer)
+    /// The next comment is about this line; none lets go of it.
+    Line(Option<Spot>)
+    /// The words written for the line go to the forge, or to the agent.
+    Post(str)
+    AskLine(str)
+    /// Asks the agent to fix what a comment says.
+    Ask(str)
+    Asked(kit.Answer)
+    Reply(Option<str>)
+    ReplyText(str)
+    ReplySend
+    Posted(kit.Answer)
+    CloseNote
+    /// Said to whoever holds the words: they went out.
+    Sent
+    /// Said to whoever holds the corner notices: a read was answered. `had`: something was read before.
+    Heard { route: str, had: bool, refused: Option<kit.Refused> }
+}
+
+pub struct Pull {
+    pub thread: str
+    pub pr: Option<hub.PrThread> = .None
+    /// As it was last read: the same read again says nothing new, and what an action made of it stays.
+    pub was: Option<hub.PrThread> = .None
+    pub comments: Vec<hub.ReviewComment> = []
+    pub acting: bool = false
+    pub line: Option<Spot> = .None
+    /// The comment being answered, and the answer so far.
+    pub reply_to: Option<str> = .None
+    pub reply: str = ""
+    /// What went wrong, over the composer.
+    pub note: str = ""
+    /// How often a failed read was asked for again.
+    pub retried: u64 = 0
+}
+
+/// A comment under a line: a thread's first, then its answers.
+@derive(Eq, Hash)
+pub struct Said { pub id: str, pub author: str, pub body: str, pub reply: bool }
+
+/// The comment that began the thread `c` is in. A circle of answers ends where it began.
+fn Pull.root(p: Pull, c: hub.ReviewComment) -> view hub.ReviewComment {
+    let at = p.comments.find_index(|x: hub.ReviewComment| -> bool { x.id == c.id }) ?? 0
+    for _ in 0..p.comments.len() {
+        let .Some(up) = p.comments[at].reply_to else { break }
+        let .Some(i) = p.comments.find_index(|x: hub.ReviewComment| -> bool { x.id == up }) else { break }
+        at = i
+    }
+    p.comments[at]
+}
+
+/// What is said on `path`, by the line it stands under.
+pub fn Pull.under(p: Pull, path: str) -> Map<u64, Vec<Said>> {
+    let out = Map.new<u64, Vec<Said>>()
+    for answers in [false, true] {
+        for c in p.comments {
+            if (c.reply_to is .Some(_)) != answers { continue }
+            let root = p.root(c)
+            if root.path != path { continue }
+            let list = out.remove(root.line) ?? []
+            list.push(Said { id: c.id.clone(), author: c.author.clone(), body: c.body.clone(), reply: answers })
+            out.insert(root.line, move list)
+        }
+    }
+    out
+}
+
+fn read_heard(route: str, had: bool, a: kit.Answer) -> PullMsg {
+    let refused: Option<kit.Refused> = if a is .Failed { code, message, field } { .Some(kit.Refused { code: code.clone(), message: message.clone(), field: field.clone() }) } else { .None }
+    .Heard { route: route.clone(), had, refused: move refused }
+}
+
+fn why(a: kit.Answer, none: str) -> str { if a is .Failed { message, .. } && !message.is_empty() { message.clone() } else { none.clone() } }
+
+fn Pull.send(p: Pull, body: str, at: Option<Spot>, reply_to: Option<str>, mut out: kit.Out<PullMsg>) {
+    let (path, line): (Option<str>, Option<u64>) = if at is .Some(s) { (.Some(s.path.clone()), .Some(s.line)) } else { (.None, .None) }
+    out.ask(hub.code_pr_comment(hub.CodePrCommentInput { thread_id: .Some(p.thread.clone()), body: body.clone(), path: move path, line, reply_to: reply_to.clone() }), PullMsg.Posted)
+}
+
+fn Pull.ask(p: Pull, text: str, mut out: kit.Out<PullMsg>) {
+    out.ask(hub.threads_send(hub.ThreadsSendInput { thread_id: p.thread.clone(), text: text.clone() }), PullMsg.Asked)
+}
+
+fn fix_words(c: hub.ReviewComment) -> str {
+    let who = if c.author.is_empty() { "a reviewer" } else { c.author.clone() }
+    "Fix review comment ${c.id} by $who on ${c.path}:${c.line}:\n> ${c.body}\n\nThen answer it with code_pr-comment (replyTo ${c.id})."
+}
+
+fn Pull.reads_of(p: Pull, mut r: kit.Reads<PullMsg>) {
+    r.since(p.retried)
+    r.query(hub.code_pr_get(hub.CodePrGetInput { thread_id: .Some(p.thread.clone()) }), PullMsg.Record)
+    r.query(hub.code_pr_comments(hub.CodePrCommentsInput { thread_id: .Some(p.thread.clone()) }), PullMsg.Comments)
+}
+
+impl kit.Screen<PullMsg> for Pull {
+    fn draw(s: Pull, cx: kit.Cx, mut v: ui.View<kit.Ev<PullMsg>>) { () }
+    fn on(mut s: Pull, msg: PullMsg, mut out: kit.Out<PullMsg>) {
+        match msg {
+            .Record(a) => {
+                out.send(read_heard("code.pr-get", false, a))
+                let got = try a.read<hub.CodePrGetOutput>()
+                let .Ok(o) = move got else { return }
+                let hub.CodePrGetOutput { pr } = move o
+                if s.was is .Some(w) && w == pr { return }
+                s.was = .Some(pr.clone())
+                s.pr = .Some(move pr)
+            }
+            .Comments(a) => {
+                out.send(read_heard("code.pr-comments", !s.comments.is_empty(), a))
+                let got = try a.read<hub.CodePrCommentsOutput>()
+                if move got is .Ok(o) { let hub.CodePrCommentsOutput { comments } = move o; s.comments = move comments }
+            }
+            .Act => {
+                let .Some(pr) = s.pr else { return }
+                if s.acting || pr.action == .Approved { return }
+                let action: hub.CodePrActInputAction = if pr.action == .Push { .Push } else { .Approve }
+                s.acting = true
+                s.note = ""
+                out.ask(hub.code_pr_act(hub.CodePrActInput { thread_id: .Some(s.thread.clone()), action }), PullMsg.Acted)
+            }
+            .Acted(a) => {
+                s.acting = false
+                let got = try a.read<hub.CodePrActOutput>()
+                let .Ok(o) = move got else {
+                    s.note = "Pull request action failed: ${why(a, "the forge refused it.")}"
+                    return
+                }
+                let hub.CodePrActOutput { pr } = move o
+                s.pr = .Some(move pr)
+                for route in ["code.pr-get", "code.pr-diff", "code.pr-comments"] { out.refresh(route) }
+            }
+            .Line(at) => {
+                s.line = at.clone()
+                s.reply_to = .None
+                s.reply = ""
+                s.note = ""
+            }
+            .Post(words) => {
+                if s.line is .None { return }
+                let body = words.trim()
+                s.note = if body.is_empty() { "Write a comment first." } else { "" }
+                if !body.is_empty() { s.send(body, s.line, .None, mut out) }
+            }
+            .AskLine(words) => {
+                let .Some(at) = s.line else { return }
+                let body = words.trim()
+                let place = "${at.path}:${at.line}"
+                s.ask(if body.is_empty() { "Look at $place in the pull request and fix it." } else { "On $place:\n> $body\n\nLook at this and fix it." }, mut out)
+                s.line = .None
+                s.note = ""
+                out.send(.Sent)
+            }
+            .Ask(id) => for c in s.comments { if c.id == id { s.ask(fix_words(c), mut out) } }
+            .Asked(a) => if a is .Failed { .. } { s.note = "Couldn't ask the agent: ${why(a, "the thread refused it.")}" }
+            .Reply(id) => { s.reply_to = id.clone(); s.reply = "" }
+            .ReplyText(text) => { s.reply = text.clone() }
+            .ReplySend => {
+                let body = s.reply.trim()
+                if body.is_empty() || s.reply_to is .None { return }
+                s.note = ""
+                s.send(body, .None, s.reply_to, mut out)
+                s.reply_to = .None
+                s.reply = ""
+            }
+            .Posted(a) => {
+                let got = try a.read<hub.CodePrCommentOutput>()
+                let .Ok(o) = move got else {
+                    s.note = "Comment not posted: ${why(a, "the forge refused it.")}"
+                    return
+                }
+                let hub.CodePrCommentOutput { comment } = move o
+                if comment.reply_to is .None && s.line is .Some(_) { s.line = .None; out.send(.Sent) }
+                s.comments.push(move comment)
+                s.note = ""
+            }
+            .CloseNote => { s.note = "" }
+            .Sent | .Heard { .. } => ()
+        }
+    }
+    fn reads(s: Pull, mut r: kit.Reads<PullMsg>) { s.reads_of(mut r) }
+}

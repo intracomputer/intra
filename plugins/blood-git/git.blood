@@ -1,0 +1,115 @@
+/// Git for a program that keeps checkpoints: worktrees, and the hidden refs that checkpoints are.
+namespace git
+
+pub struct GitError {
+    pub command: str,
+    pub cwd: str,
+    pub exit_code: Option<i64>,
+    pub stderr: str,
+}
+
+@derive(std.Eq)
+pub struct LinkedWorktree {
+    pub project_root: str,
+    pub path: str,
+    pub branch: Option<str>,
+}
+
+@derive(std.Eq)
+pub struct CheckpointRange { pub from: str, pub to: str }
+
+/// A binary file has no lines: both counts are 0.
+@derive(std.Eq)
+pub struct ChangedFile {
+    pub path: str,
+    /// Its name before, when it was renamed.
+    pub previous_path: Option<str> = .None,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// A changed file and its change. A binary file has no words to show; `cut`: not all of them are here.
+pub struct FilePatch { pub file: ChangedFile, pub patch: str, pub cut: bool }
+
+pub shareable service Git {
+    fn is_repository(cwd: str) -> bool;
+    /// The worktree a folder is in, when it is a linked one.
+    fn linked_worktree(cwd: str) -> Option<LinkedWorktree>;
+    /// The commit a revision names there. None: there is none.
+    fn commit(cwd: str, revision: str) -> Option<str> fails { GitError };
+    fn add_worktree(cwd: str, path: str, branch: str, base: Option<str>) fails { GitError };
+    /// HEAD's commit when the folder is exactly it.
+    fn clean_head(cwd: str) -> Option<str> fails { GitError };
+    /// Snapshots the folder as a hidden ref, without touching its index.
+    fn capture(cwd: str, reference: str, previous: Option<str>, exclude: Vec<str>) -> Option<CheckpointRange> fails { GitError };
+    /// False: there was no such ref.
+    fn restore(cwd: str, reference: str) -> bool fails { GitError };
+    fn has_ref(cwd: str, reference: str) -> bool fails { GitError };
+    fn delete_refs(cwd: str, references: Vec<str>) fails { GitError };
+    /// The folder's own path in its repository, "" for the top or with a slash at its end.
+    fn prefix(cwd: str) -> str fails { GitError };
+    /// What changed in each of `files`, by path, with at most `each` bytes of any.
+    fn patches(cwd: str, from: str, to: str, files: Vec<ChangedFile>, each: u64) -> Vec<FilePatch> fails { GitError };
+    /// Every file that differs, by path from the top of the repository.
+    fn changed_files(cwd: str, from: str, to: str) -> Vec<ChangedFile> fails { GitError };
+    /// The paths that did not only come with a pull, a merge or a rebase between two checkpoints.
+    /// None: HEAD did not move.
+    fn authored_paths(cwd: str, from: str, to: str) -> Option<Vec<str>> fails { GitError };
+}
+
+pub layer Git.Live: Git needs { Command, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn is_repository(cwd: str) -> bool { asked(cwd, ["rev-parse", "--is-inside-work-tree"]) == Option<str>.Some("true") }
+    fn linked_worktree(cwd: str) -> Option<LinkedWorktree> { linked_worktree(cwd) }
+    fn commit(cwd: str, revision: str) -> Option<str> fails { GitError } { commit_of(cwd, revision)? }
+    fn add_worktree(cwd: str, path: str, branch: str, base: Option<str>) fails { GitError } { add_worktree(cwd, path, branch, base)? }
+    fn clean_head(cwd: str) -> Option<str> fails { GitError } { clean_head(cwd)? }
+    fn capture(cwd: str, reference: str, previous: Option<str>, exclude: Vec<str>) -> Option<CheckpointRange> fails { GitError } { capture(cwd, reference, previous, exclude)? }
+    fn restore(cwd: str, reference: str) -> bool fails { GitError } { restore(cwd, reference)? }
+    fn has_ref(cwd: str, reference: str) -> bool fails { GitError } { commit_of(cwd, reference)?.is_some() }
+    fn delete_refs(cwd: str, references: Vec<str>) fails { GitError } { delete_refs(cwd, references)? }
+    fn prefix(cwd: str) -> str fails { GitError } { git(cwd, ["rev-parse", "--show-prefix"])? }
+    fn patches(cwd: str, from: str, to: str, files: Vec<ChangedFile>, each: u64) -> Vec<FilePatch> fails { GitError } { patches(cwd, from, to, files, each)? }
+    fn changed_files(cwd: str, from: str, to: str) -> Vec<ChangedFile> fails { GitError } { changed_files(cwd, from, to)? }
+    fn authored_paths(cwd: str, from: str, to: str) -> Option<Vec<str>> fails { GitError } { authored_paths(cwd, from, to)? }
+}
+
+/// Never the person's bare repository in a parent folder, and no cleaning up after each of many
+/// small commands.
+const OURS: [str; 6] = ["-c", "safe.bareRepository=explicit", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+const OUTPUT_BYTES: u64 = 1_000_000
+const LOCKED: str = "Git's index is locked. Wait for other Git operations to finish, then try again."
+
+/// `git` with our configuration and `env`. Past `limit` bytes it is cut short.
+fn ask(cwd: str, args: Vec<str>, env: Vec<str>, limit: u64) -> Ran needs { Command } {
+    Command.run(Ask { cwd: cwd.clone(), args: command_of(OURS, args), env: env.clone(), limit })
+}
+
+fn Ran.error(ran: Ran) -> GitError {
+    let said = ran.words()
+    GitError {
+        command: "git ${std.text.join(ran.args, " ")}",
+        cwd: ran.cwd.clone(),
+        exit_code: ran.code,
+        stderr: match ran.stopped {
+            .Some(.TimedOut) => "Git took too long.",
+            .Some(.Cancelled) => "Git was stopped.",
+            .Some(.NotStarted { why }) => "Git could not run: $why",
+            .None => if said.contains("index.lock': File exists") { LOCKED.clone() } else { said },
+        },
+    }
+}
+
+/// A command that must end well: its output, without the last line's end.
+fn git_in(cwd: str, args: Vec<str>, env: Vec<str>) -> str needs { Command } fails { GitError } {
+    let ran = ask(cwd, args, env, OUTPUT_BYTES)
+    if !ran.ok() { fail ran.error() }
+    ran.line()
+}
+
+fn git(cwd: str, args: Vec<str>) -> str needs { Command } fails { GitError } { git_in(cwd, args, [])? }
+
+/// One whose refusal is an answer: its output, or none.
+fn asked(cwd: str, args: Vec<str>) -> Option<str> needs { Command } {
+    let ran = ask(cwd, args, [], OUTPUT_BYTES)
+    if ran.ok() { .Some(ran.line()) } else { .None }
+}

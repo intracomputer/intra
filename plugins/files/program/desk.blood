@@ -1,0 +1,272 @@
+/// What the program keeps between calls: the folders being watched or searched, the names under home,
+/// and the tasks that keep both right.
+namespace program
+
+const MOST_INDEXES: u64 = 7
+/// What a search waits for a first walk before it answers with what there is.
+const INDEX_WAIT_NS: u64 = 1_000_000_000
+/// What a call waits for a folder's watcher to be up.
+const OPEN_WAIT_NS: u64 = 2_000_000_000
+
+pub linear enum Job {
+    Follow(Folder),
+    CatchUp { folder: Folder, index: Index },
+    Home { names: Names, home: str },
+}
+
+pub shareable service Desk {
+    /// files.watch.
+    fn stream(root: str, mut out: intra.Stream);
+    /// Tells the readers of a folder of a change made through us, or to look again.
+    fn tell(root: str, outcome: Outcome);
+    fn search(root: str, query: str, pictures: bool, limit: u64, at: intra.Listener) -> Matches;
+    fn search_home(query: str, limit: u64) -> HomeMatches;
+}
+
+/// `home` is the folder; `shown` as the person's own settings spell it. `main` holds what is kept and
+/// runs `run_jobs` beside.
+pub layer Desk.Kept(home: str, shown: str, move folders: std.sync.Shared<Mutex<Vec<Folder>>>, move names: std.sync.Shared<Mutex<HomeNames>>, move jobs: std.sync.Sink<Job>): Desk needs { git.Command, intra.Own, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    defer drop_folders(move folders)
+    defer drop_home(move names)
+    defer drop_sink(move jobs)
+
+    fn stream(root: str, mut out: intra.Stream) {
+        let folder = folder_of(folders, jobs, root, root != home)
+        folder.wait_open(OPEN_WAIT_NS)
+        folder.stream(mut out)
+        folder.drop()
+    }
+
+    fn tell(root: str, outcome: Outcome) {
+        if outcome.change.is_none() && !outcome.look_again { return }
+        let .Some(folder) = existing(folders, root) else { return }
+        folder.publish(outcome.look_again, if outcome.change is .Some(change) { [change.clone()] } else { [] })
+        folder.drop()
+    }
+
+    fn search(root: str, query: str, pictures: bool, limit: u64, at: intra.Listener) -> Matches {
+        if root == home {
+            let (hits, indexing) = home_hits(names, jobs, home, query, limit, !query.trim().is_empty(), false)
+            if pictures { hits.retain { one => !one.folder && is_picture(one.path) } }
+            return Matches { matches: matches_of(root, hits), indexing }
+        }
+        let folder = folder_of(folders, jobs, root, true)
+        let index = index_of(folders, jobs, folder)
+        let ready = index.listing.wait(INDEX_WAIT_NS)
+        let hits = hits_of(index, root, query, pictures, limit, at)
+        index.drop()
+        folder.drop()
+        Matches { matches: matches_of(root, hits), indexing: !ready }
+    }
+
+    fn search_home(query: str, limit: u64) -> HomeMatches {
+        if home.is_empty() { return HomeMatches { matches: [], indexing: false } }
+        let query = query.trim()
+        let (name, most) = asked_name(query)
+        let (hits, indexing) = home_hits(names, jobs, home, name, most, !query.is_empty(), true)
+        HomeMatches { matches: home_matches(home, shown, query, hits, limit), indexing }
+    }
+}
+
+pub fn new_folders() -> std.sync.Shared<Mutex<Vec<Folder>>> { std.sync.Shared.new_mutex(Vec.new_linear()) }
+
+fn drop_folders(move folders: std.sync.Shared<Mutex<Vec<Folder>>>) {
+    folders.release_mutex_with { move all => all.drain_with { move one => one.drop() } }
+}
+
+fn drop_sink(move jobs: std.sync.Sink<Job>) { std.sync.Sink.release(move jobs) }
+
+fn drop_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.into_vec(move jobs).drain_with { move job => drop_job(move job) } }
+
+fn drop_job(move job: Job) {
+    match move job {
+        .Follow(folder) => folder.drop(),
+        .CatchUp { folder, index } => { folder.drop(); index.drop() },
+        .Home { names, home: _ } => names.drop(),
+    }
+}
+
+fn ask_for(jobs: std.sync.Sink<Job>, move job: Job) {
+    let sent = jobs.send(move job)
+    match move sent {
+        .Ok(_) => {},
+        .Err(.Full { item }) => drop_job(move item),
+        .Err(.Closed { item }) => drop_job(move item),
+    }
+}
+
+// std.sync.Shared<Mutex<Vec<Folder>>>
+
+fn find_folder(all: [Folder], root: str) -> Option<u64> {
+    for at in 0..all.len { if all[at].root == root { return .Some(at) } }
+    .None
+}
+
+fn existing(folders: std.sync.Shared<Mutex<Vec<Folder>>>, root: str) -> Option<Folder> {
+    folders.with_mutex { mut all =>
+        match find_folder(all.view_linear(), root) {
+            .Some(at) => .Some(all.view_linear()[at].share()),
+            .None => .None,
+        }
+    }
+}
+
+/// The folder, followed from now on if it wasn't.
+fn folder_of(folders: std.sync.Shared<Mutex<Vec<Folder>>>, jobs: std.sync.Sink<Job>, root: str, watched: bool) -> Folder {
+    folders.with_mutex { mut all =>
+        if find_folder(all.view_linear(), root) is .Some(at) { return all.view_linear()[at].share() }
+        let folder = Folder.new(root, watched)
+        all.push_linear(folder.share())
+        ask_for(jobs, .Follow(folder.share()))
+        move folder
+    }
+}
+
+/// Only the desk and its own task still hold it, and nothing searches it.
+fn is_unwanted(folder: Folder) -> bool {
+    folder.open.strong_count() <= 2 && folder.index.with_mutex { mut has => has.is_empty_linear() }
+}
+
+/// Lets go of a folder nobody wants.
+fn let_go(folders: std.sync.Shared<Mutex<Vec<Folder>>>, folder: Folder) -> bool {
+    folders.with_mutex { mut all =>
+        if !is_unwanted(folder) { return false }
+        let .Some(at) = find_folder(all.view_linear(), folder.root) else { return true }
+        let gone = all.swap_remove(at) catch { _ => return true }
+        gone.drop()
+        true
+    }
+}
+
+// Indexes
+
+fn forget_index(mut has: Vec<Index>) {
+    let old = has.pop_linear() catch { _ => return }
+    old.listing.halt()
+    old.drop()
+}
+
+fn forget_all(all: [Folder]) {
+    for at in 0..all.len { all[at].index.with_mutex { mut has => forget_index(mut has) } }
+}
+
+fn used_at(folder: Folder) -> Option<u64> {
+    folder.index.with_mutex { mut has =>
+        if has.is_empty_linear() { .None } else { .Some(has.view_linear()[0].used.with { used => used.load(.Acquire) }) }
+    }
+}
+
+/// The folder's index, its walk started if this is the first search or another folder took its place.
+/// Past seven, the one searched longest ago goes.
+fn index_of(folders: std.sync.Shared<Mutex<Vec<Folder>>>, jobs: std.sync.Sink<Job>, folder: Folder) -> Index needs { std.sys.Fs, std.sys.Clock } {
+    let place = place_of(folder.root)
+    let now = std.sys.Clock.now()
+    folders.with_mutex { mut all => make_room(all.view_linear(), folder.root) }
+    let index = folder.index.with_mutex { mut has => index_at(mut has, jobs, folder, place) }
+    index.used.with { used => used.store(now, .Release) }
+    index
+}
+
+fn index_at(mut has: Vec<Index>, jobs: std.sync.Sink<Job>, folder: Folder, place: Option<Place>) -> Index {
+    if !has.is_empty_linear() && has.view_linear()[0].place != place { forget_index(mut has) }
+    if has.is_empty_linear() {
+        let index = Index.new(place)
+        has.push_linear(index.share())
+        ask_for(jobs, .CatchUp { folder: folder.share(), index: move index })
+    }
+    has.view_linear()[0].share()
+}
+
+fn make_room(all: [Folder], root: str) {
+    let count: u64 = 0
+    let oldest: u64 = 0
+    let least: u64 = 0
+    for at in 0..all.len {
+        if all[at].root == root { continue }
+        let .Some(used) = used_at(all[at]) else { continue }
+        if count == 0 || used < least { oldest = at; least = used }
+        count += 1
+    }
+    if count >= MOST_INDEXES { all[oldest].index.with_mutex { mut has => forget_index(mut has) } }
+}
+
+/// The folder's index, if it has one, is to look again: at `paths`, or at everything.
+fn note(jobs: std.sync.Sink<Job>, folder: Folder, all: bool, paths: Vec<str>) {
+    let rules = all
+    for path in paths { if name_of(path) == ".gitignore" { rules = true } }
+    folder.index.with_mutex { mut has =>
+        if !has.is_empty_linear() && has.view_linear()[0].note(rules, paths) {
+            ask_for(jobs, .CatchUp { folder: folder.share(), index: has.view_linear()[0].share() })
+        }
+    }
+}
+
+/// The best of the index for a query, once no newer search of it waits for its answer.
+fn hits_of(index: Index, root: str, query: str, pictures: bool, limit: u64, at: intra.Listener) -> Vec<Hit> needs { git.Command, intra.Own, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    index.turns.with { turns => answer(index.listing, root, query, pictures, limit, at, turns) }
+}
+
+fn answer(listing: Listing, root: str, query: str, pictures: bool, limit: u64, at: intra.Listener, turns: Turns) -> Vec<Hit> needs { git.Command, intra.Own, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let turn = turns.take()
+    defer turns.over(turn)
+    let by = if query.trim().is_empty() { By.Recent { root: root.clone(), commits: commits_of(root) } } else { By.Typed(query.clone()) }
+    while at.there() {
+        if turns.must_wait(turn) {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        let hits = listing.found.with_mutex { mut all => best(all, by, pictures, limit, turns, turn) }
+        if hits is .Some(found) { return found.clone() }
+    }
+    []
+}
+
+// Background work
+
+pub fn run_jobs(folders: std.sync.Shared<Mutex<Vec<Folder>>>, jobs: std.sync.Channel<Job>) needs { git.Command, Person, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    let more = jobs.sink()
+    defer std.sync.Sink.release(move more)
+    let taken: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_jobs(move taken)
+    let into = taken.sink()
+    defer std.sync.Sink.release(move into)
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer ended.release()
+    scope {
+        let crew = intra.Crew.new()
+        loop {
+            let job = jobs.recv() catch { _ => break }
+            crew.reap(ended)
+            ask_for(into, move job)
+            let key = crew.next_key()
+            crew.add(fork { do_next(folders, more, taken, ended, key) })
+        }
+        // Nothing is searched any more, so no folder is followed on.
+        folders.with_mutex { mut all => forget_all(all.view_linear()) }
+        intra.Crew.finish(move crew)
+    }
+}
+
+fn do_next(folders: std.sync.Shared<Mutex<Vec<Folder>>>, jobs: std.sync.Sink<Job>, taken: std.sync.Channel<Job>, ended: std.sync.Channel<u64>, key: u64) needs { git.Command, std.tasks.Tasks, std.sys.Clock, Person, std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    if taken.try_recv().ok() is .Some(job) { do_job(folders, jobs, move job) }
+    let _ = ended.send(key)
+}
+
+fn do_job(folders: std.sync.Shared<Mutex<Vec<Folder>>>, jobs: std.sync.Sink<Job>, move job: Job) needs { git.Command, std.tasks.Tasks, std.sys.Clock, Person, std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    match move job {
+        .Follow(folder) => {
+            follow(folders, jobs, folder)
+            folder.drop()
+        },
+        .CatchUp { folder, index } => {
+            folder.wait_open(OPEN_WAIT_NS)
+            index.catch_up(folder.root)
+            index.drop()
+            folder.drop()
+        },
+        .Home { names, home } => {
+            names.walk(home)
+            names.drop()
+        },
+    }
+}

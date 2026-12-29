@@ -1,0 +1,82 @@
+/// What the core asks of a provider, answered by an ACP agent. An agent's own driver passes it on.
+namespace acp
+
+/// How long a session nobody looks at stays open.
+const IDLE_MS: u64 = 1_800_000
+
+fn failed(driver: str, fault: contracts.AdapterFault, trouble: Trouble) -> contracts.AdapterError needs { Agent } {
+    contracts.AdapterError { driver: driver.clone(), fault: fault.clone(), cause: .Some(trouble.words.clone()) }
+}
+
+pub fn open(driver: str, instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession needs { Connections, Agent, contracts.Folders, std.sys.Clock } fails { contracts.AdapterError } {
+    let id = input.provider_session_id.clone()
+    let cwd = folder_of(.Some(input.runtime_policy.clone()))
+    // The one before it, of the same name, may still be ending.
+    wait_gone(id)
+    let _ = try { launch(driver, id, instance_id, cwd, false)? } catch {
+        trouble => fail failed(driver, .OpenSession { provider_session_id: id.clone(), requires_sign_in: trouble.code == NEEDS_SIGN_IN }, trouble),
+    }
+    let now = contracts.now()
+    contracts.AdapterSession {
+        provider_session: contracts.ProviderSession {
+            id, driver: driver.clone(), provider_instance_id: instance_id.clone(), status: .Ready, cwd, model: .Some(input.model_selection.model.clone()),
+            capabilities: capabilities(driver), extension_statuses: [], startup_phase: .None, startup_phase_thread_id: .None,
+            created_at: now.clone(), updated_at: now, last_error: .None,
+        },
+        idle_timeout_ms: .Some(IDLE_MS), background_tasks_end_with_process: true, supports_restart_steer_receipts: false,
+    }
+}
+
+pub fn answer_call(driver: str, session: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer needs { Connections, Agent, contracts.AgentTools, contracts.Attachments, contracts.Folders, std.sys.Clock, std.sys.Fs } fails { contracts.AdapterError } {
+    // A session is one instance's, whose thread carries its name.
+    let .Some(seen) = look(session) else { fail contracts.AdapterError { driver: driver.clone(), fault: .SessionStopped } }
+    match call {
+        .EnsureThread { input } => {
+            let provider_thread = try { ensure_thread(driver, session, seen.instance_id, input)? } catch { trouble => fail failed(driver, .EnsureThread { thread_id: input.thread_id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .ResumeThread { input } => {
+            let provider_thread = try { resume_thread(driver, session, seen.instance_id, input)? } catch { trouble => fail failed(driver, .ResumeThread { provider_thread_id: input.provider_thread.id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .StartTurn { input } | .ResumeTurn { input } => {
+            try { start_turn(driver, session, input)? } catch {
+                trouble => fail failed(driver, if trouble.reason is .Some(_) { .Protocol { detail: trouble.words.clone(), reason: trouble.reason } } else { .TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: true } }, trouble),
+            }
+            .Done
+        },
+        .InterruptTurn { input } => {
+            try { interrupt_turn(driver, session, input)? } catch { trouble => fail failed(driver, .Interrupt { provider_turn_id: input.provider_turn_id.clone() }, trouble) }
+            .Done
+        },
+        .HasBackgroundWork { .. } => .Flag { on: match Connections.step(session, .Working) { .Some(.Flag { on }) => on, _ => false } },
+        .ModelContextWindow { .. } => .Count { count: .None },
+        .CompactThread { input } => {
+            let begun = try { compact_thread(driver, session, input)? } catch {
+                trouble => fail failed(driver, if trouble.reason is .Some(_) { .Protocol { detail: trouble.words.clone(), reason: trouble.reason } } else { .TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: true } }, trouble),
+            }
+            if !begun { fail contracts.AdapterError { driver: driver.clone(), fault: .CompactionUnsupported } }
+            .Done
+        },
+        .ForkThread { input } => {
+            let instance_id = input.source_provider_thread.provider_instance_id.clone()
+            let provider_thread = try { fork_thread(driver, session, instance_id, input)? } catch { trouble => fail failed(driver, .ForkThread { provider_thread_id: input.source_provider_thread.id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .SteerTurn { input } => {
+            let fault: contracts.AdapterFault = .Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: input.provider_turn_id.clone() }
+            if try { steer_turn(session, input)? } catch { trouble => fail failed(driver, fault, trouble) } { fail contracts.AdapterError { driver: driver.clone(), fault: .SteerDeclined } }
+            .Done
+        },
+        .Respond { input } => match Connections.step(session, .Respond { input: input.clone() }) {
+            .Some(.Refused { reason }) => fail failed(driver, .RuntimeRequestResponse { request_id: input.request_id.clone() }, Trouble { words: reason.clone() }),
+            _ => .Done,
+        },
+        // Each turn says its own model, and the process keeps one chat for as long as it lives.
+        .ApplyModelSelection { .. } | .ApplyThreadTitle { .. } | .UnloadThread { .. } | .EndRestartLoad { .. } | .RetryRestartLoad { .. } => .Done,
+        .DropWake { .. } => { note(session, .DropWake); .Done },
+        .InjectHistory { .. } => .Flag { on: false },
+        // Its agents hand no app over: no row has one.
+        .App { .. } | .AwaitWork { .. } | .RollbackThread { .. } | .StopSubagent { .. } => fail contracts.AdapterError.not_yet(driver),
+    }
+}

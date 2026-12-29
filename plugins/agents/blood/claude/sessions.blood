@@ -1,0 +1,121 @@
+/// The sessions that are open, and the ones about to be.
+namespace claude
+
+linear struct Door { id: str, to: std.sync.Sink<Mail> }
+linear struct Desk { doors: Vec<Door>, jobs: Vec<Job>, stopped: bool }
+
+pub shareable service Sessions {
+    /// False once the program stops.
+    priv fn open(id: str, provider: contracts.ProviderSession, folder: Option<str>) -> bool;
+    /// None when no such session runs.
+    priv fn ask(id: str, call: contracts.AdapterCall) -> Option<Answered>;
+    /// Returns once the session is over.
+    priv fn close(id: str);
+    priv fn close_all();
+    /// Waits for a session to run; false once there will be none.
+    priv fn waits() -> bool;
+    priv fn take() -> Option<Job> from {};
+    priv fn forget(id: str);
+    /// The last one is over, and waiting for that.
+    priv fn over();
+    priv fn wait_over();
+}
+
+layer Desk.Open: Sessions {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk { doors: Vec.new_linear(), jobs: Vec.new_linear(), stopped: false })
+    defer drop_shared(move desk)
+    let bell: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer drop_bell(move ended)
+
+    fn open(id: str, provider: contracts.ProviderSession, folder: Option<str>) -> bool {
+        let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+        let to = mail.sink()
+        let job = Job { id: id.clone(), provider: provider.clone(), folder: folder.clone(), mail: move mail }
+        let taken = desk.with_mutex { mut d => d.admit(Door { id: id.clone(), to: move to }, move job) }
+        if taken { let _ = bell.send(1) }
+        taken
+    }
+    fn ask(id: str, call: contracts.AdapterCall) -> Option<Answered> {
+        let answer: std.sync.Channel<Answered> = std.sync.Channel.new(1)
+        defer answer.release()
+        let to = answer.sink()
+        desk.with_mutex { mut d => d.mail(id, .Ask { call: call.clone(), answer: move to }) }
+        // The session lets go of the sink when it is over, which ends this wait.
+        try { .Some(answer.recv()?) } catch { _ => .None }
+    }
+    fn close(id: str) {
+        let over: std.sync.Channel<Answered> = std.sync.Channel.new(1)
+        defer over.release()
+        let to = over.sink()
+        desk.with_mutex { mut d => d.mail(id, .Close { over: move to }) }
+        let _ = try over.recv()
+    }
+    fn close_all() {
+        let ids = desk.with_mutex { mut d => d.stop() }
+        for id in ids {
+            let nobody: std.sync.Channel<Answered> = std.sync.Channel.new(1)
+            let to = nobody.sink()
+            desk.with_mutex { mut d => d.mail(id, .Close { over: move to }) }
+            nobody.release()
+        }
+        bell.close()
+    }
+    fn waits() -> bool { try { bell.recv()? > 0 } catch { _ => false } }
+    fn take() -> Option<Job> { desk.with_mutex { mut d => d.next() } }
+    fn forget(id: str) { desk.with_mutex { mut d => d.forget(id) } }
+    fn over() { ended.close() }
+    fn wait_over() { let _ = try ended.recv() }
+}
+
+fn drop_bell(move bell: std.sync.Channel<u64>) { std.sync.Channel.release(move bell) }
+fn drop_shared(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.release_mutex_with(move desk) { move left => drop_desk(move left) } }
+fn drop_door(move door: Door) { let Door { to, .. } = move door; std.sync.Sink.release(move to) }
+
+fn drop_desk(move desk: Desk) {
+    let Desk { doors, jobs, .. } = move desk
+    doors.drain_with { move door => drop_door(move door) }
+    jobs.drain_with { move job => drop_job(move job) }
+}
+
+fn Desk.admit(mut d: Desk, move door: Door, move job: Job) -> bool {
+    if d.stopped {
+        drop_door(move door)
+        drop_job(move job)
+        return false
+    }
+    d.doors.push_linear(move door)
+    d.jobs.push_linear(move job)
+    true
+}
+
+fn Desk.next(mut d: Desk) -> Option<Job> { try { .Some(d.jobs.pop_linear()?) } catch { _ => .None } }
+
+fn Desk.stop(mut d: Desk) -> Vec<str> {
+    d.stopped = true
+    let ids: Vec<str> = []
+    for i in 0..d.doors.len_linear() { ids.push(d.doors[i].id.clone()) }
+    ids
+}
+
+/// To the session of this id; dropped when there is none.
+fn Desk.mail(mut d: Desk, id: str, move mail: Mail) {
+    for i in 0..d.doors.len_linear() {
+        if d.doors[i].id == id { post(d.doors[i].to, move mail); return }
+    }
+    drop_mail(move mail)
+}
+
+fn Desk.forget(mut d: Desk, id: str) {
+    let kept: Vec<Door> = Vec.new_linear()
+    while !d.doors.is_empty_linear() {
+        let door = d.doors.pop_linear() catch { _ => break }
+        if door.id == id { drop_door(move door) } else { kept.push_linear(move door) }
+    }
+    while !kept.is_empty_linear() {
+        let door = kept.pop_linear() catch { _ => break }
+        d.doors.push_linear(move door)
+    }
+    kept.drain_with { move door => drop_door(move door) }
+}

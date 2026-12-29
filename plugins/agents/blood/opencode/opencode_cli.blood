@@ -1,0 +1,199 @@
+/// The person's own `opencode` CLI. Its models are those of the providers that CLI is connected to.
+namespace opencode
+
+const ID: str = "opencode"
+const SITE: str = "https://opencode.ai"
+const MISSING: str = "OpenCode isn't installed. Install it from opencode.ai."
+const TOO_OLD: str = "This OpenCode is too old. Get OpenCode 2 from opencode.ai."
+const NO_PROVIDER: str = "OpenCode isn't connected yet."
+const NO_VERSION: str = "OpenCode did not say its version."
+
+/// How long what was listed stands: an account connected outside Intra shows after that.
+const LOOK_AGAIN_NS: u64 = 300_000_000_000
+/// The same while nothing can run.
+const ASK_AGAIN_NS: u64 = 20_000_000_000
+const VERSION_NS: u64 = 10_000_000_000
+
+struct Listed { folder: str, at: u64, rows: Vec<contracts.Invocation> }
+
+linear struct Seen {
+    version: Option<str>,
+    models: Vec<contracts.Model>,
+    message: Option<str>,
+    /// When it was read; none before the first time.
+    read: Option<u64>,
+    /// A look was asked of `run`, or is under way. The menu's list has its own.
+    asked: bool,
+    looking: bool,
+    listing: bool,
+    /// By the folder worked in.
+    rows: Vec<Listed>,
+    bell: Bell,
+}
+
+fn drop_seen(move seen: std.sync.Shared<std.sync.Mutex<Seen>>) {
+    std.sync.Shared.release_mutex_with(move seen) { move last =>
+        let Seen { bell, .. } = move last
+        Bell.drop(move bell)
+    }
+}
+
+fn Seen.is_due(seen: Seen, now: u64) -> bool {
+    let .Some(read) = seen.read else { return true }
+    now >= read + if seen.models.len() == 0 { ASK_AGAIN_NS } else { LOOK_AGAIN_NS }
+}
+
+fn Seen.provider(seen: Seen, installed: bool) -> contracts.Provider {
+    let checking = installed && seen.read is .None
+    let message: Option<str> = if installed { seen.message.clone() } else { .Some(MISSING.clone()) }
+    contracts.Provider {
+        id: ID.clone(), instance_id: ID.clone(), driver: ID.clone(), name: "OpenCode", color: .None,
+        installed, version: seen.version.clone(), models: seen.models.clone(), effort_option: "effort",
+        signed_in: if checking { .None } else { .Some(message is .None) },
+        signs_in: installed && seen.message == .Some(NO_PROVIDER), signs_in_on_page: true, checking, folder: .None, email: .None, plan: .None, message, site: .Some(SITE.clone()),
+    }
+}
+
+/// Whose turn it is to do a thing that is done by one at a time.
+enum Whose { Done, Mine, Wait }
+
+pub layer OpencodeCli: contracts.OpencodeCli needs { Place, Server, SignIn, Wire, Work, contracts.ProviderNews, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex(Seen {
+        version: .None, models: [], message: .None, read: .None, asked: false, looking: false, listing: false, rows: [], bell: Bell.new(),
+    })
+    defer drop_seen(move seen)
+    fn providers() -> Vec<contracts.Provider> {
+        let installed = Place.binary() is .Some(_)
+        let at = std.sys.Clock.now()
+        let (provider, ask) = seen.with_mutex { mut now =>
+            let ask = installed && !now.asked && now.is_due(at)
+            if ask { now.asked = true }
+            (now.provider(installed), ask)
+        }
+        if ask { Work.give(.Look) }
+        [provider]
+    }
+    fn check_sign_in(id: str) -> Option<bool> {
+        let installed = Place.binary() is .Some(_)
+        if !installed { return .Some(false) }
+        // Whoever just connected an account is not told what was seen before.
+        let connected = SignIn.now().step is .Checking
+        loop {
+            let at = std.sys.Clock.now()
+            let (turn, next) = seen.with_mutex { mut now =>
+                let turn = if now.looking { Whose.Wait } else if connected || now.is_due(at) { Whose.Mine } else { Whose.Done }
+                if turn is .Mine { now.looking = true }
+                (turn, now.bell.now.share())
+            }
+            defer drop_flag(move next)
+            match turn {
+                .Done => break,
+                .Wait => { let _ = next.with { flag => flag.wait_timeout(LOOK_AGAIN_NS) } },
+                .Mine => {
+                    let found = look()
+                    let read = std.sys.Clock.now()
+                    seen.with_mutex { mut now =>
+                        now.version = found.version.clone()
+                        now.models = found.models.clone()
+                        now.message = found.message.clone()
+                        now.read = .Some(read)
+                        now.asked = false
+                        now.looking = false
+                        now.bell.wake()
+                    }
+                    contracts.ProviderNews.changed()
+                    break
+                },
+            }
+        }
+        seen.with_mutex { mut now => now.provider(true).signed_in }
+    }
+    fn invocations(id: str, cwd: str, cached: bool) -> Vec<contracts.Invocation> fails { contracts.ProviderError } {
+        if cached { return seen.with_mutex { mut now => now.known(cwd) } }
+        loop {
+            let at = std.sys.Clock.now()
+            let (turn, next, rows) = seen.with_mutex { mut now =>
+                let turn = if now.is_fresh(cwd, at) { Whose.Done } else if now.listing { Whose.Wait } else { Whose.Mine }
+                if turn is .Mine { now.listing = true }
+                (turn, now.bell.now.share(), now.known(cwd))
+            }
+            defer drop_flag(move next)
+            match turn {
+                .Done => return rows,
+                .Wait => { let _ = next.with { flag => flag.wait_timeout(LOOK_AGAIN_NS) } },
+                .Mine => {
+                    let found: Result<Vec<contracts.Invocation>, Trouble> = try { .Ok(list_rows(cwd)?) } catch { trouble => .Err(trouble) }
+                    let read = std.sys.Clock.now()
+                    seen.with_mutex { mut now =>
+                        if found is .Ok(rows) { now.keep_rows(Listed { folder: cwd.clone(), at: read, rows: rows.clone() }) }
+                        now.listing = false
+                        now.bell.wake()
+                    }
+                    match found {
+                        .Ok(rows) => return rows.clone(),
+                        .Err(trouble) => fail contracts.ProviderError { reason: trouble.detail.clone() },
+                    }
+                },
+            }
+        }
+    }
+    /// OpenCode has no plan of its own to tell.
+    fn account(id: str, again: bool) -> Option<contracts.Any> fails { contracts.ProviderError } { .None }
+    fn title(instance_id: str, request: contracts.TitleRequest) -> str fails { contracts.ProviderError } {
+        try { name_chat(request)? } catch { Trouble { detail } => fail contracts.ProviderError { reason: detail.clone() } }
+    }
+    fn signing_in() -> Option<contracts.Any> { SignIn.now().told(ID) }
+    fn sign_in() -> str fails { contracts.ProviderError } {
+        if Place.binary() is .None { fail no(MISSING) }
+        start_sign_in()?
+    }
+    fn sign_in_cancel() { cancel_sign_in() }
+}
+
+fn Seen.known(seen: Seen, cwd: str) -> Vec<contracts.Invocation> {
+    for one in seen.rows { if one.folder == cwd { return one.rows.clone() } }
+    []
+}
+
+fn Seen.keep_rows(mut seen: Seen, move listed: Listed) {
+    let others = seen.rows.filter({ one => one.folder != listed.folder })
+    others.push(move listed)
+    seen.rows = others
+}
+
+fn Seen.is_fresh(seen: Seen, cwd: str, now: u64) -> bool {
+    for one in seen.rows { if one.folder == cwd { return now < one.at + LOOK_AGAIN_NS } }
+    false
+}
+
+struct Sight { version: Option<str>, models: Vec<contracts.Model>, message: Option<str> }
+
+/// Asks the CLI its version, and its server the models.
+fn look() -> Sight needs { Place, Server, Wire, std.sys.Clock, std.sys.Process } {
+    let version = probe()
+    let .Some(number) = version else { return Sight { version: .None, models: [], message: .Some(NO_VERSION.clone()) } }
+    if !at_least(number, "2.0.0") { return Sight { version, models: [], message: .Some(TOO_OLD.clone()) } }
+    try {
+        let at = Server.connect()?
+        defer Server.release(at)
+        let models = models_of(offers(at, Place.scratch())?)
+        let message: Option<str> = if models.len() == 0 { .Some(NO_PROVIDER.clone()) } else { .None }
+        Sight { version, models, message }
+    } catch { Trouble { detail } => Sight { version: .Some(number.clone()), models: [], message: .Some("OpenCode could not start: $detail") } }
+}
+
+fn probe() -> Option<str> needs { Place, std.sys.Process } {
+    let command = std.sys.command(Place.binary() ?? "")
+    command.args = ["--version"]
+    command.timeout_ns = VERSION_NS
+    let said = try { std.sys.run_bytes(command, 65_536)? } catch { std.sys.IoError { .. } => return .None }
+    if said.timed_out || said.spawn is .Some(_) { return .None }
+    version_in(std.text.from_utf8_lossy(said.stdout))
+}
+
+fn list_rows(cwd: str) -> Vec<contracts.Invocation> needs { Place, Server, Wire } fails { Trouble } {
+    if Place.binary() is .None { fail Trouble { detail: MISSING.clone() } }
+    let at = Server.connect()?
+    defer Server.release(at)
+    invocations_in(at, cwd)?
+}

@@ -1,0 +1,199 @@
+/// The window's line to the hub: every `kit.Ask` goes out over a connection of its own, and what comes back
+/// is an answer for `kit.Ev.Back`. A stream that ends is asked for again until the screen stops it.
+///
+/// Nothing here waits. The host runs `turn` when `bell` turns readable and when `wait` is over.
+namespace link
+
+const MS: u64 = 1_000_000
+/// How long a stream or a standing read rests before it is asked again: twice as long each time, up to the most.
+const REST_FIRST: u64 = 250 * MS
+const REST_MOST: u64 = 2000 * MS
+/// A refused connection carried nothing, so anything may be asked again: a hub that restarts is crossed unseen.
+const DIAL_AGAIN: u64 = 40 * MS
+const DIAL_WINDOW: u64 = 600 * MS
+/// How long the application may take to say where the hub is.
+const AIM_WINDOW: u64 = 60_000 * MS
+/// What is read at once, and how often in one turn, so that a long answer leaves room for a frame.
+const BITE: u64 = 262_144
+const BITES: u64 = 16
+
+/// The code of what is asked once no hub comes any more.
+pub const GONE: str = "gone"
+
+pub struct Link { priv hub: Option<Hub> = .None, priv gone: bool = false, priv queue: Queue, priv lines: Vec<Line> = [], priv beats: Vec<Beat> = [], priv polls: Vec<Poll> = [], priv unseen: bool = false }
+
+/// An answer, and the ask it is for.
+pub struct Reply { pub id: u64, pub answer: kit.Answer }
+
+struct Beat { id: u64, every: u64, due: u64 }
+
+/// A call that is made again and again, and what it answered last.
+struct Poll { id: u64, route: str, input: str, every: u64, due: u64, said: Option<kit.Answer> = .None }
+
+@derive(Eq)
+enum Step { Rest, Dial, Send, Read, Over }
+
+/// One ask, and the connection it has now.
+struct Line {
+    id: u64
+    route: str
+    input: str
+    follow: bool
+    standing: bool
+    asked: u64
+    step: Step = .Rest
+    /// When its rest is over, and how long the next one is.
+    due: u64
+    rest: u64 = REST_FIRST
+    /// Since when it has been refused a connection; 0 when it has not.
+    refused: u64 = 0
+    /// The screen knows that it does not answer.
+    down: bool = false
+    /// It knows that nothing will either.
+    lost: bool = false
+    /// Something came over this connection.
+    heard: bool = false
+    fd: i32 = -1
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far `got` was looked through for a line's end.
+    seen: u64 = 0
+    /// Past the answer's head.
+    body: bool = false
+}
+
+pub fn Link.new() -> Link needs { std.os.KqueueSys } { Link { queue: Queue.new() } }
+
+/// Readable when a turn is due before `wait` says so.
+pub fn Link.bell(l: Link) -> i32 { l.queue.fd }
+
+/// Says where the hub is, at first and whenever that changes. What is on its way is left to come.
+pub fn Link.aim(mut l: Link, move hub: Hub) needs { std.sys.Clock } {
+    l.gone = false
+    if l.hub is .Some(had) && had == hub { return }
+    l.hub = .Some(move hub)
+    let now = std.sys.Clock.now()
+    for line in mut l.lines { if line.step == .Rest { line.due = now } }
+}
+
+/// Says that no hub comes any more while this app is open: what is asked is answered so at once.
+pub fn Link.lose(mut l: Link) needs { std.sys.Clock } {
+    l.gone = true
+    let now = std.sys.Clock.now()
+    for line in mut l.lines { if line.step == .Rest { line.due = now } }
+}
+
+/// Whether nobody can see the window: what is asked again and again rests then, and is asked at once when the window shows.
+pub fn Link.hide(mut l: Link, unseen: bool) needs { std.sys.Clock } {
+    if l.unseen == unseen { return }
+    l.unseen = unseen
+    if unseen { return }
+    let now = std.sys.Clock.now()
+    for p in mut l.polls { p.due = now }
+}
+
+pub fn Link.ask(mut l: Link, move ask: kit.Ask) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let kit.Ask { id, what, standing, every, .. } = move ask
+    match move what {
+        .Call { route, input } => {
+            if every > 0 { l.polls.push(Poll { id, route: route.clone(), input: input.clone(), every: every * MS, due: now + every * MS }) }
+            l.add(Line { id, route: move route, input: move input, follow: false, standing, asked: now, due: now })
+        }
+        .Follow { route, input } => l.add(Line { id, route: move route, input: move input, follow: true, standing: true, asked: now, due: now })
+        .Every { ms } => l.beats.push(Beat { id, every: ms * MS, due: now })
+        .Stop => {
+            l.beats.retain(|b: Beat| -> bool { b.id != id })
+            l.polls.retain(|p: Poll| -> bool { p.id != id })
+            for line in mut l.lines { if line.id == id { line.hang_up(); line.step = .Over } }
+            l.lines.retain(|x: Line| -> bool { x.step != .Over })
+        }
+        .Do { .. } => {}
+    }
+}
+
+fn Link.add(mut l: Link, move line: Line) {
+    if l.hub is .None { line.due = line.asked + AIM_WINDOW }
+    l.lines.push(move line)
+}
+
+/// Does what can be done now, and answers what came.
+pub fn Link.turn(mut l: Link) -> Vec<Reply> needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys } {
+    let out: Vec<Reply> = []
+    let now = std.sys.Clock.now()
+    for i in 0..l.polls.len() {
+        if l.unseen || l.polls[i].due > now { continue }
+        l.polls[i].due = now + l.polls[i].every
+        let (id, route, input) = (l.polls[i].id, l.polls[i].route.clone(), l.polls[i].input.clone())
+        // One that is not answered yet is not asked beside itself.
+        if !l.lines.any(|x: Line| -> bool { x.id == id }) { l.add(Line { id, route: move route, input: move input, follow: false, standing: true, asked: now, due: now }) }
+    }
+    for fd in l.queue.ready(0) {
+        for line in mut l.lines { if line.fd == fd { line.go(l.queue, now, mut out) } }
+    }
+    for line in mut l.lines { if line.step == .Rest && line.due <= now { if l.gone { line.end(.Refused { code: GONE, message: "Quit Intra, then open it again.", field: "" }, now, mut out) } else { line.dial(l.hub, l.queue, now, mut out) } } }
+    l.lines.retain(|x: Line| -> bool { x.step != .Over })
+    for p in mut l.polls { p.hear(mut out) }
+    for b in mut l.beats {
+        if b.due > now { continue }
+        b.due = now + b.every
+        let at = std.sys.Clock.wall()
+        let ms = (at.ns / 1_000_000).to_u64()
+        let zone = zone_of(at)
+        out.push(Reply { id: b.id, answer: .Ok { json: std.json.encode(kit.Now { now: ms, zone }) } })
+    }
+    out
+}
+
+/// Keeps back what it already told.
+fn Poll.hear(mut p: Poll, mut out: Vec<Reply>) {
+    let .Some(i) = out.find_index(|r: Reply| -> bool { r.id == p.id }) else { return }
+    if p.said is .Some(had) && had == out[i].answer {
+        let _ = out.try_remove(i)
+        return
+    }
+    p.said = .Some(out[i].answer.clone())
+}
+
+/// Nanoseconds until the next turn that nothing rings for.
+pub fn Link.wait(l: Link) -> Option<u64> needs { std.sys.Clock } {
+    let next: Option<u64> = .None
+    for line in l.lines { if line.step == .Rest { next = .Some(std.num.min(line.due, next ?? line.due)) } }
+    if !l.unseen { for p in l.polls { next = .Some(std.num.min(p.due, next ?? p.due)) } }
+    for b in l.beats { next = .Some(std.num.min(b.due, next ?? b.due)) }
+    let .Some(due) = next else { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if due <= now { 0 } else { due - now })
+}
+
+/// Goes on until every call has gone out whole and the hub has answered for what it is to keep, for at most `most` milliseconds.
+/// For a window that closes: what it asked first counts too. Answers what came.
+pub fn Link.finish(mut l: Link, most: u64) -> Vec<Reply> needs { std.sys.Net, std.sys.Clock, std.os.KqueueSys } {
+    let out: Vec<Reply> = []
+    if l.hub is .None { return out }
+    let end = std.sys.Clock.now() + most * MS
+    while l.lines.any(|x: Line| -> bool { !x.standing && (x.step != .Read || x.route.starts_with("data.")) }) && std.sys.Clock.now() < end {
+        let came = l.turn()
+        for r in move came { out.push(move r) }
+        let _ = l.queue.ready(5)
+    }
+    out
+}
+
+pub fn Link.close(mut l: Link) needs { std.sys.Net } {
+    for line in mut l.lines { line.hang_up() }
+    l.lines.clear()
+    l.beats.clear()
+    l.polls.clear()
+    if l.queue.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(l.queue.fd)) }
+    l.queue.fd = -1
+}
+
+/// How far this Mac's clock is from UTC at `at`, in seconds; 0 when the Mac doesn't say.
+fn zone_of(at: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
+    let here = try { std.time.local(at)? } catch { std.sys.IoError { .. } => return 0 }
+    seconds_of(here) - seconds_of(std.time.utc(at))
+}
+
+fn seconds_of(t: std.time.DateTime) -> i64 { std.time.days_from_civil(t.date) * 86_400 + t.time.hour.to_i64() * 3_600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64() }

@@ -1,0 +1,141 @@
+/// The running hub, and calls to it.
+namespace command
+
+/// Where the hub listens, and the token the root's own file has for whoever may read it: the person's, or an agent's
+/// in a root made for that agent. The command holds no other.
+@derive(std.Json)
+struct Address { url: str = "", token: str = "" }
+
+priv const HERE: str = "http://127.0.0.1:"
+
+fn closed() -> Wrong { Wrong { text: "Intra is not open", closed: true } }
+
+/// The hub, and its file as it stands: another when another hub runs.
+fn read_address() -> (Address, str) needs { std.sys.Env, std.sys.Fs } fails { Wrong } {
+    let file = std.path.join(root(), "hub")
+    let no = Wrong { text: "$file is not a hub address" }
+    let raw = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail closed(),
+        std.sys.IoError { .. } => fail Wrong { text: "$file can't be read" },
+        _ => fail no,
+    }
+    let it = std.json.decode<Address>(raw) catch { _ => fail no }
+    // A token never leaves this Mac.
+    if !it.url.starts_with(HERE) || !is_digits(it.url[HERE.len()..it.url.len()]) { fail no }
+    (it, raw)
+}
+
+/// The hub's folder.
+priv fn root() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("INTRA_ROOT") ?? ""
+    if root.is_empty() { std.path.join(std.sys.Env.var("HOME") ?? "", ".intra") } else { root }
+}
+
+priv fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+struct Reply { status: u16, body: str }
+
+/// As much as the hub answers at once: a thread's whole history among it.
+priv const LONGEST: u64 = 268_435_456
+
+/// `limit_ms` 0: for as long as the hub takes.
+priv fn request(method: http.Method, url: str, token: str, body: str, limit_ms: u64) -> http.ClientRequest fails { Wrong } {
+    let it = http.ClientRequest.new(method, url).with_max_response_bytes(LONGEST).with_header("accept", "application/json, text/event-stream") catch { _ => fail closed() }
+    if !body.is_empty() { it = it.with_json_body(body) }
+    if !token.is_empty() { it = it.with_header("authorization", "Bearer $token") catch { _ => fail Wrong { text: "the hub's address has no usable token" } } }
+    it.with_timeout(http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: limit_ms })
+}
+
+/// One request, one whole answer. Whatever breaks on the way, the hub is not there.
+fn ask(method: http.Method, url: str, token: str, body: str, limit_ms: u64) -> Reply needs { http.Client } fails { Wrong } {
+    let answer = http.Client.execute(request(method, url, token, body, limit_ms)?) catch { _ => fail closed() }
+    Reply { status: answer.status, body: std.text.from_utf8_lossy(answer.body) }
+}
+
+/// Calls a route and prints its answer; before it, a line for each event of a route that streams.
+fn call(route: str, input: str) needs { Machine } fails { Wrong } { say(pretty(exchange(route, input, true)?)) }
+
+/// The first thing to read when something in the app "does nothing": the hub's report, and under `browser` its windows,
+/// which of them can be seen, and its extensions; null while no browser is there.
+fn state() needs { Machine } fails { Wrong } {
+    let told = exchange("state.get", "{}", false)?
+    let browser = (try exchange("browser-native.windows", "{}", false)).ok() ?? "null"
+    let text = told.trim()
+    if !text.ends_with("}") { fail Wrong { text: "the hub's answer is not a report" } }
+    say(pretty("${text[0..text.len() - 1]},\"browser\":$browser}"))
+}
+
+/// The answer as JSON text; an agent's is what its tool says.
+fn exchange(route: str, input: str, events: bool) -> str needs { Machine } fails { Wrong } {
+    if !agent_here().is_empty() { return as_tool(route, input)? }
+    let (hub, _) = read_address()?
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${contracts.quoted(route)},\"params\":$input}"
+    let opened = http.Client.open(request(.Post, "${hub.url}/rpc", hub.token, body, 0)?) catch { _ => fail closed() }
+    let status = opened.status
+    let heard = try { hear(mut opened.body, status, events)? }
+    let _ = try http.OpenedResponse.close(move opened)
+    match heard { .Ok(it) => it.clone(), .Err(why) => fail why.clone() }
+}
+
+priv fn hear(mut body: http.BodyHandle, status: u16, events: bool) -> str needs { http.Client, std.sys.Stdio } fails { Wrong } {
+    let got = std.bytes.Bytes.new()
+    let looked: u64 = 0
+    loop {
+        let chunk = http.Client.read_body(mut body, 65_536) catch { _ => fail Wrong { text: "the hub ended the call without an answer" } }
+        got.push_bytes(chunk.data)
+        if status != 200 {
+            if !chunk.done && got.len() < 4_096 { continue }
+            fail Wrong { text: "the hub answered $status: ${std.text.from_utf8_lossy(got).trim()}" }
+        }
+        loop {
+            let end = std.bytes.find(got.view_of(), looked, got.len(), "\n")
+            looked = got.len()
+            if end == got.len() && !chunk.done { break }
+            if heard_line(got.view_range(0, end), events)? is .Some(answer) { return answer.clone() }
+            if end == got.len() { fail Wrong { text: "the hub ended the call without an answer" } }
+            got.consume(end + 1)
+            looked = 0
+        }
+    }
+}
+
+/// The answer, when this line is it.
+priv fn heard_line(line: [u8], events: bool) -> Option<str> needs { std.sys.Stdio } fails { Wrong } {
+    if std.text.from_utf8_lossy(line).trim().is_empty() { return .None }
+    let all = members_of(line) ?? fail Wrong { text: "the hub answered something not JSON" }
+    let method = programs.text_at(all, "method")
+    if method == "event" {
+        let it = contracts.members(contracts.member(all, "params") ?? "") ?? []
+        let data = contracts.compact(contracts.member(it, "data") ?? "null") ?? "null"
+        if events { say("{\"event\":${contracts.quoted(programs.text_at(it, "event"))},\"data\":$data}") }
+        return .None
+    }
+    if contracts.members(contracts.member(all, "error") ?? "") is .Some(it) {
+        fail Wrong { text: "${programs.text_at(it, "message")} (${contracts.member(it, "code") ?? "0"})" }
+    }
+    if method.is_empty() { .Some(contracts.member(all, "result") ?? "null") } else { .None }
+}
+
+/// The members of an object, with its text as it is written.
+fn members_of(json: [u8]) -> Option<Vec<contracts.Member>> { contracts.members(contracts.tight(json)?) }
+
+fn object_of(all: Vec<contracts.Member>) -> str { "{${std.text.join(["${contracts.quoted(it.name)}:${it.value}" for it in all], ",")}}" }
+
+/// Replaces the member of that name, or adds it.
+fn set(mut all: Vec<contracts.Member>, name: str, value: str) {
+    for i in 0..all.len() {
+        if all[i].name == name {
+            all[i].value = value.clone()
+            return
+        }
+    }
+    all.push(contracts.Member { name: name.clone(), value: value.clone() })
+}
+
+fn pretty(json: str) -> str { std.json.format_pretty(json) ?? json.clone() }
+
+/// A member of an answer that is text.
+fn text_in(json: str, name: str) -> str { programs.text_at(members_of(json) ?? [], name) }

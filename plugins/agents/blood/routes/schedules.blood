@@ -1,0 +1,121 @@
+/// The tools an agent schedules its own work with, T3's (`OrchestratorMcpService.ts`), and what the person
+/// sees and deletes of it. An agent reaches the schedules of its chat's project; what a run may do is the
+/// core's to hold.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScheduleInput {
+    prompt: Option<str>,
+    schedule: Option<contracts.Any>,
+    title: Option<str>,
+    bind_to_current_thread: Option<bool>,
+    client_request_id: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScheduleNamed { scheduled_task_id: Option<str>, thread_id: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScheduleAnswer {
+    scheduled_task_id: str,
+    title: str,
+    /// A list leaves it out unless it was asked for one schedule.
+    @std.Json(omit_empty: true)
+    prompt: Option<str>,
+    thread_id: str,
+    /// Whether it posts in that chat, or starts a new one each time.
+    bind_to_current_thread: bool,
+    schedule: contracts.TaskSchedule,
+    next_run_at: Option<str>,
+    last_run_at: Option<str>,
+    last_run_status: contracts.ScheduledRunStatus,
+    last_run_error: Option<str>,
+}
+
+@derive(std.Json)
+struct ScheduleList { tasks: Vec<ScheduleAnswer>, watching: Vec<WatchedAnswer> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScheduleRan { scheduled_task_id: str, thread_id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScheduleGone { scheduled_task_id: str }
+
+fn told_schedule(task: contracts.ScheduledTask, whole: bool) -> ScheduleAnswer {
+    ScheduleAnswer {
+        scheduled_task_id: task.id.clone(), title: task.title.clone(), prompt: if whole { .Some(task.prompt.clone()) } else { .None },
+        thread_id: task.thread_id.clone(), bind_to_current_thread: !task.in_new_chat, schedule: task.schedule.clone(), next_run_at: task.next_run_at.clone(),
+        last_run_at: task.last_run_at.clone(), last_run_status: task.last_run_status, last_run_error: task.last_run_error.clone(),
+    }
+}
+
+/// Some providers send a whole object as JSON text.
+fn schedule_given(given: Option<contracts.Any>) -> contracts.TaskSchedule fails { intra.Refusal } {
+    let .Some(any) = given else { fail required("schedule") }
+    let text = std.json.decode<str>(any.text) catch { _ => any.text.clone() }
+    std.json.decode<contracts.TaskSchedule>(text) catch { _ => fail invalid("schedule must be {type:'once', runAt}, {type:'interval', everyMs} or {type:'fixed_time', timeOfDay, weekdays?}") }
+}
+
+fn scheduling_chat(who: Who) -> contracts.ThreadShell needs { contracts.Threads } fails { intra.Refusal } {
+    if who.thread.is_empty() { fail invalid("Only the agent of a chat can schedule work.") }
+    shell_of(who.thread)?
+}
+
+fn schedule_task(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Schedules, std.sys.Random } fails { intra.Refusal } {
+    let chat = scheduling_chat(who)?
+    let input = read<ScheduleInput>(call)?
+    let asked = contracts.TaskToSchedule {
+        thread_id: chat.id.clone(), request_id: request_key(input.client_request_id)?, title: or_else(input.title, ""), prompt: need(input.prompt, "prompt")?,
+        schedule: schedule_given(input.schedule)?, in_new_chat: !(input.bind_to_current_thread ?? true),
+    }
+    let task = try { contracts.Schedules.schedule(asked)? } catch { error => fail refused_task(error) }
+    std.json.encode(told_schedule(task, true))
+}
+
+fn list_schedules(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.ScheduledTasks } fails { intra.Refusal } {
+    let asked = read<ScheduleNamed>(call)?
+    let one = asked.scheduled_task_id.clone()
+    let chats: Option<Vec<contracts.ThreadShell>> = if asked.thread_id is .Some(id) { .Some(with_agents(shell_of(id)?, every_shell()?)) } else { .None }
+    let projects = [chat.project_id.clone() for chat in chats ?? []]
+    // The person names a chat. An agent has its project, whatever it names.
+    if who.limit is .Some(_) || chats is .None { projects = [scheduling_chat(who)?.project_id.clone()] }
+    projects.sort()
+    projects.dedup()
+    let tasks: Vec<ScheduleAnswer> = []
+    for project in projects {
+        for task in try { contracts.ScheduledTasks.of_project(project)? } catch { error => fail no_store(error) } {
+            if one is .Some(id) && id != task.id { continue }
+            if chats is .Some(those) && !those.any({ chat => chat.id == task.thread_id }) { continue }
+            tasks.push(told_schedule(task, one is .Some(_)))
+        }
+    }
+    let watching = if one is .Some(_) { [] } else { watched_by(if chats is .Some(those) && who.limit is .None { [chat.id.clone() for chat in those] } else { [who.thread.clone()] }, who.limit is .None)? }
+    std.json.encode(ScheduleList { tasks, watching })
+}
+
+/// The id a call names. A schedule of another project is not there for an agent.
+fn schedule_named(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.ScheduledTasks } fails { intra.Refusal } {
+    let id = need(read<ScheduleNamed>(call)?.scheduled_task_id, "scheduledTaskId")?
+    let found = try { contracts.ScheduledTasks.task(id)? } catch { error => fail no_store(error) }
+    let reached = found is .Some(task) && (who.limit is .None || task.project_id == scheduling_chat(who)?.project_id)
+    if !reached { fail invalid("Scheduled task $id was not found.") }
+    id
+}
+
+fn run_schedule(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.ScheduledTasks, contracts.Schedules } fails { intra.Refusal } {
+    let id = schedule_named(call, who)?
+    let by = if who.limit is .None { "" } else { who.thread.clone() }
+    let chat = try { contracts.Schedules.run_now(id, by, who.limit)? } catch { error => fail refused_task(error) }
+    std.json.encode(ScheduleRan { scheduled_task_id: id, thread_id: chat })
+}
+
+fn delete_schedule(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.ScheduledTasks, contracts.Schedules } fails { intra.Refusal } {
+    let id = schedule_named(call, who)?
+    try { contracts.Schedules.remove(id, who.limit)? } catch { error => fail refused_task(error) }
+    std.json.encode(ScheduleGone { scheduled_task_id: id })
+}

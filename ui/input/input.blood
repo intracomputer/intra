@@ -1,0 +1,342 @@
+/// The multi-line text input's state: the text, the caret, undo, and the lines as laid out. `on` takes
+/// what the person does, `settle` measures what changed, `paint` draws.
+namespace input
+
+/// What sets one input apart from another.
+@derive(Copy)
+pub struct Rules {
+    /// Several lines. One line drops the line breaks of a paste, and Return always sends.
+    pub lines: bool = true
+    /// Return starts a line and Command-Return sends, as in a form and a file.
+    pub return_breaks: bool = false
+    /// A file: Tab and Shift-Tab move lines in and out, Return starts a line as deep as this one, and Home
+    /// and End go to the ends of the line.
+    pub code: bool = false
+    /// Long lines go on below; else the input scrolls sideways.
+    pub wrap: bool = true
+    /// Line numbers beside the text. A press on them answers `Did.Lines`.
+    pub numbers: bool = false
+    pub read_only: bool = false
+    /// A password: dots stand for its letters, as wide as each other, and nothing takes the words out of it: no
+    /// copy, no cut, and no stop at a word inside. `hide` changes it.
+    pub secret: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Face {
+    pub font: ui.Font
+    pub line_h: f32
+    /// Between tab stops.
+    pub tab: f32 = 32.0
+}
+
+/// What came of an event. The text changed when `rev` did.
+@derive(Eq)
+pub enum Did {
+    /// Not for the input.
+    Pass
+    Took
+    /// Pressed on this pill.
+    Pill { id: str }
+    /// The line numbers pressed and dragged over, from 0; `done` when let go.
+    Lines { from: u64, to: u64, done: bool }
+    /// Return, where it sends.
+    Send
+    /// Put this on the clipboard.
+    Copy { text: str }
+    /// Read the clipboard and call `paste`.
+    Paste
+}
+
+/// What a drag selects by: the run first pressed stays selected.
+@derive(Copy, Eq)
+enum Grab {
+    Nothing
+    Letters
+    Words { from: u64, to: u64 }
+    Paras { from: u64, to: u64 }
+    /// Line numbers, from the one pressed to the one under the pointer.
+    Numbers { from: u64, to: u64 }
+}
+
+/// Room under the text's own line `line`, from 0, for something of the app's: a comment, a draft.
+@derive(Copy, Eq)
+pub struct Block { pub line: u64, pub height: f32 }
+
+/// What a stretch of a file is, for a colour picked when it is drawn (`Ink.tones`). `Own` keeps the tint's colour.
+@derive(Copy, Eq, Show)
+pub enum Tone { Own, Keyword, Function, Type, String, Number, Comment, Found, Current }
+
+/// Bytes `from..to` in a colour, or in the colour its tone has as it is drawn.
+@derive(Copy, Eq)
+pub struct Tint { pub from: u64, pub to: u64, pub color: ui.Color = ui.Color.clear(), pub tone: Tone = .Own }
+
+/// Text an input method is still composing, `len` bytes at `at`, over what it replaced.
+struct Marked { at: u64, len: u64, removed: str, before: ui.doc.Selection, atoms: Vec<Atom> }
+
+const NOWHERE: (f32, f32) = (0.0, 0.0)
+
+pub struct Input {
+    pub text: str = ""
+    /// The pills, in order.
+    pub atoms: Vec<Atom> = []
+    /// How wide each is.
+    wide: Vec<f32> = []
+    pub rev: u64 = 0
+    pub rules: Rules = Rules {}
+    pub face: Face
+    pub focused: bool = false
+    /// The caret doesn't blink, for who asked for less motion.
+    pub steady: bool = false
+    pub lines: text.Lines = text.Lines {}
+    /// The colours of the words, in order and apart; what they leave out has `Ink.text`. Only the bytes
+    /// `in_view` need any.
+    pub inks: Vec<Tint> = []
+    /// Behind the words: what a search found.
+    pub grounds: Vec<Tint> = []
+    /// The text's own lines lit across, first and last, from 0.
+    pub lit: Option<(u64, u64)> = .None
+    /// By line, the first first.
+    pub blocks: Vec<Block> = []
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Which side of a wrap the caret stands on (`text.Spot`).
+    after: bool = true
+    column: Option<f32> = .None
+    grab: Grab = .Nothing
+    /// Where the pointer that drags is.
+    hand: (f32, f32) = NOWHERE
+    marked: Option<Marked> = .None
+    /// How many of the last bytes are offered (`offer`).
+    offered: u64 = 0
+    history: History = History {}
+    killed: str = ""
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// How far the lines are scrolled up.
+    top: f32 = 0.0
+    /// And sideways.
+    left: f32 = 0.0
+    /// Room for the line numbers, and a digit's width.
+    side: f32 = 0.0
+    digit: f32 = 0.0
+    /// The bracket at the caret and its other half.
+    pair: Option<(u64, u64)> = .None
+    /// A line `reveal` asked for.
+    wanted: Option<u64> = .None
+    laid: bool = false
+    /// Changed since the last `settle`.
+    changed: Option<ui.doc.EditDelta> = .None
+    /// Other pills than at the last `settle`.
+    recut: bool = false
+    /// The caret moved, so `settle` brings it into view.
+    follow: bool = false
+    /// The caret's half of a blink that doesn't show it.
+    dark: bool = false
+    /// The last time known, from events and beats, and when the caret last did something.
+    now: u64 = 0
+    woke: u64 = 0
+    /// The beats asked for and not here yet, and when the blink's is due.
+    beating: bool = false
+    pulling: bool = false
+    due: u64 = 0
+}
+
+/// The selection, first byte and end.
+@budget(max_heap_allocs: 0)
+pub fn Input.selected(i: Input) -> (u64, u64) { if i.anchor < i.caret { (i.anchor, i.caret) } else { (i.caret, i.anchor) } }
+
+/// Whether an input method is composing: its keys are its own.
+@budget(max_heap_allocs: 0)
+pub fn Input.composing(i: Input) -> bool { i.marked is .Some(_) }
+
+/// Replaces it all, as the app does with a draft or an old message: nothing to undo, the caret at
+/// `caret`.
+pub fn Input.set(mut i: Input, s: str, atoms: [Atom], caret: u64) {
+    i.marked = .None
+    i.offered = 0
+    i.history = History {}
+    let n = i.text.len
+    i.splice(0, n, i.clean(s))
+    i.atoms = i.sound(atoms, 0)
+    i.recut = true
+    let (at, _) = i.cover(caret, caret)
+    i.stand(ui.doc.boundary(i.text, at, .Before))
+    i.rev += 1
+}
+
+/// Puts `s` in place of bytes `from..to` as one step to undo: a menu's pick over what was typed. The
+/// places of `atoms` count from the start of `s`.
+pub fn Input.replace(mut i: Input, from: u64, to: u64, s: str, atoms: [Atom]) {
+    i.unmark()
+    let n = i.text.len
+    let lo = ui.doc.boundary(i.text, from, .Before)
+    let hi = if to > from { ui.doc.boundary(i.text, if to < n { to } else { n }, .After) } else { lo }
+    i.put(lo, hi, i.clean(s), .Other, atoms)
+}
+
+pub fn Input.paste(mut i: Input, s: str) {
+    if i.rules.read_only { return }
+    let _ = i.unoffer()
+    let (lo, hi) = i.selected()
+    i.replace(lo, hi, s, [])
+}
+
+pub fn Input.undo(mut i: Input) {
+    i.unmark()
+    let _ = i.unoffer()
+    i.history.open = .Nothing
+    let s = try { i.history.undo.pop()? } catch { NotFound { .. } => return }
+    i.splice(s.at, s.at + s.added.len, s.removed)
+    i.restore(s.atoms_before)
+    i.select(s.before)
+    i.rev += 1
+    i.history.redo.push(move s)
+}
+
+pub fn Input.redo(mut i: Input) {
+    i.unmark()
+    let _ = i.unoffer()
+    i.history.open = .Nothing
+    let s = try { i.history.redo.pop()? } catch { NotFound { .. } => return }
+    i.splice(s.at, s.at + s.removed.len, s.added)
+    i.restore(s.atoms_after)
+    i.select(s.after)
+    i.rev += 1
+    i.history.undo.push(move s)
+}
+
+@budget(max_heap_allocs: 0)
+fn Input.selection(i: Input) -> ui.doc.Selection { ui.doc.Selection { anchor: i.anchor, caret: i.caret } }
+
+/// The one place a selection is set. An offer is lit by itself and nothing else is: under any other selection it is the
+/// person's own, so what is lit is always what the next letter replaces.
+fn Input.select(mut i: Input, s: ui.doc.Selection) {
+    if s != i.offer_lit() { i.take_offer() }
+    i.anchor = s.anchor
+    i.caret = s.caret
+    i.after = true
+    i.column = .None
+    i.follow = true
+    i.wake()
+}
+
+/// Selects every word, for a name about to be typed over.
+pub fn Input.select_all(mut i: Input) {
+    i.history.open = .Nothing
+    i.select(ui.doc.Selection { anchor: 0, caret: i.text.len })
+}
+
+fn Input.stand(mut i: Input, at: u64) { i.select(ui.doc.Selection { anchor: at, caret: at }) }
+
+fn Input.restore(mut i: Input, atoms: Vec<Atom>) {
+    if i.atoms == atoms { return }
+    i.atoms = atoms.clone()
+    i.recut = true
+}
+
+/// One edit by the person, kept for undo. A pill it cuts goes whole.
+fn Input.put(mut i: Input, from: u64, to: u64, s: str, kind: Kind, atoms: [Atom]) {
+    if from == to && s.is_empty() { return }
+    i.take_offer()
+    let (lo, hi) = i.cover(from, to)
+    let atoms_before = i.atoms.clone()
+    let before = i.selection()
+    let first = kind == .Typed && i.text.is_empty()
+    let removed = i.text[lo..hi].clone()
+    i.splice(lo, hi, s)
+    if atoms.len > 0 {
+        let all = i.atoms.clone()
+        for a in i.sound(atoms, lo) { all.push(a.clone()) }
+        i.atoms = i.sound(all, 0)
+        i.recut = true
+    }
+    i.stand(ui.doc.boundary(i.text, lo + s.len, .After))
+    i.rev += 1
+    i.history.keep(Step { at: lo, removed: move removed, added: s.clone(), before, after: i.selection(), atoms_before: move atoms_before, atoms_after: i.atoms.clone() }, kind, first)
+}
+
+/// Text from the keyboard, over the selection or what was being composed.
+fn Input.typed(mut i: Input, s: str) {
+    if s.is_empty() { return }
+    if i.marked is .None {
+        let (lo, hi) = i.selected()
+        i.put(lo, hi, s, .Typed, [])
+        return
+    }
+    i.compose(s, s.len)
+    i.unmark()
+}
+
+/// Shows `s` where the input method composes; empty takes it away again.
+fn Input.compose(mut i: Input, s: str, caret: u64) {
+    let (lo, hi) = i.selected()
+    let m = std.mem.take(mut i.marked) ?? Marked { at: lo, len: hi - lo, removed: i.text[lo..hi].clone(), before: i.selection(), atoms: i.atoms.clone() }
+    if s.is_empty() {
+        i.splice(m.at, m.at + m.len, m.removed)
+        i.restore(m.atoms)
+        i.select(m.before)
+        return
+    }
+    i.splice(m.at, m.at + m.len, s)
+    i.stand(ui.doc.boundary(i.text, m.at + (if caret < s.len { caret } else { s.len }), .After))
+    m.len = s.len
+    i.marked = .Some(move m)
+}
+
+/// What was being composed becomes text, as typed.
+fn Input.unmark(mut i: Input) {
+    let .Some(m) = std.mem.take(mut i.marked) else { return }
+    let first = i.text.len == m.len
+    let added = i.text[m.at..m.at + m.len].clone()
+    i.stand(m.at + m.len)
+    i.rev += 1
+    i.history.keep(Step { at: m.at, removed: move m.removed, added: move added, before: m.before, after: i.selection(), atoms_before: move m.atoms, atoms_after: i.atoms.clone() }, .Typed, first)
+}
+
+/// The text without what an input can't hold: other line breaks, control characters, and on one line
+/// every break.
+fn Input.clean(i: Input, s: str) -> str {
+    let bad = false
+    for b in 0..s.len { if s.byte(b) < 32u8 && s.byte(b) != '\t' && (s.byte(b) != '\n' || !i.rules.lines) || s.byte(b) == 127u8 { bad = true; break } }
+    if !bad { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    for k in 0..s.len {
+        let b = s.byte(k)
+        let c = if b == '\r' && !(k + 1 < s.len && s.byte(k + 1) == '\n') { '\n' } else { b }
+        if c == '\n' { if i.rules.lines { out.push_byte(c) } } else if c == '\t' || (c >= 32u8 && c != 127u8) { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Changes the bytes, and notes for `settle` the one stretch that changed.
+fn Input.splice(mut i: Input, lo: u64, hi: u64, s: str) {
+    let out: str = ""
+    std.text.reserve(mut out, i.text.len - (hi - lo) + s.len)
+    out.push(i.text[0..lo])
+    out.push(s)
+    out.push(i.text[hi..i.text.len])
+    i.text = move out
+    i.shift_atoms(lo, hi, s.len)
+    shift_tints(mut i.inks, lo, hi, s.len)
+    shift_tints(mut i.grounds, lo, hi, s.len)
+    i.changed = .Some(ui.doc.EditDelta { at: lo, deleted_len: hi - lo, inserted_len: s.len, rev: 0 }.after(i.changed))
+}
+
+/// Keeps the colours on their words until the app gives new ones.
+@budget(max_heap_allocs: 0)
+priv fn shift_tints(mut tints: Vec<Tint>, lo: u64, hi: u64, added: u64) {
+    for t in mut tints {
+        if t.from >= hi { t.from = t.from - (hi - lo) + added } else if t.from > lo { t.from = lo }
+        if t.to >= hi && t.to > lo { t.to = t.to - (hi - lo) + added } else if t.to > lo { t.to = lo }
+    }
+}
+
+/// This change and the one before it as one.
+@budget(max_heap_allocs: 0)
+priv fn ui.doc.EditDelta.after(d: ui.doc.EditDelta, first: Option<ui.doc.EditDelta>) -> ui.doc.EditDelta {
+    let .Some(f) = first else { return d }
+    let lo = if d.at < f.at { d.at } else { f.at }
+    let mid = std.num.max(f.at + f.inserted_len, d.at + d.deleted_len)
+    ui.doc.EditDelta { at: lo, deleted_len: mid - f.inserted_len + f.deleted_len - lo, inserted_len: mid - d.deleted_len + d.inserted_len - lo, rev: 0 }
+}

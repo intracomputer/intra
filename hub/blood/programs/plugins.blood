@@ -1,0 +1,129 @@
+/// The plug-ins of a folder, read and checked against the hub's own sets.
+namespace programs
+
+pub struct Read {
+    pub delivery: contracts.Delivery,
+    /// Each plug-in left out for its routes.json, a line for the log and for `state.get`.
+    pub refused: Vec<str>,
+}
+
+/// Every folder under `folder` with a plugin.json is a plug-in. Any problem but a routes.json's refuses the whole
+/// folder, so a bad delivery leaves the served one up.
+pub fn read_plugins(folder: str, own: Vec<contracts.RouteSet>) -> Read needs { std.sys.Fs } fails { ContractError } {
+    let entries = std.sys.Fs.list(folder) catch { _ => fail ContractError { cause: "plug-ins: $folder can't be read" } }
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+    let refused: Vec<str> = []
+    let plugins: Vec<contracts.Plugin> = []
+    for id in names {
+        let place = std.path.join(folder, id)
+        let file = "$place/plugin.json"
+        if !(std.sys.Fs.exists(file) ?? false) { continue }
+        let text = std.sys.Fs.read_text(file) catch { _ => fail ContractError { cause: "plug-in $place: plugin.json can't be read" } }
+        let manifest = manifest_in(text) ?? fail ContractError { cause: "plug-in $place: plugin.json is not a manifest" }
+        if !can_name_plugin(id) { fail ContractError { cause: "plug-in $place: ${contracts.quoted(id)} is not a plug-in id" } }
+        let routes = try { read_routes(place, id, own)? } catch { ContractError { cause } => {
+            refused.push("plug-in $id is refused: $cause")
+            continue
+        } }
+        plugins.push(contracts.Plugin { id: id.clone(), folder: place.clone(), files: files_folder(place, manifest), manifest, routes })
+    }
+    let sets: Vec<Named> = []
+    for set in own { sets.push(Named { name: set.name.clone(), version: set.version.clone() }) }
+    for plugin in plugins { if plugin.routes is .Some(set) { sets.push(Named { name: set.name.clone(), version: set.version.clone() }) } }
+    for plugin in plugins { if problem_of(plugin.manifest, sets) is .Some(why) { fail ContractError { cause: "plug-in ${plugin.folder}: $why" } } }
+    let (engine, digests) = digests_beside(folder)
+    let bundle = std.path.parent(folder) ?? folder.clone()
+    // `<commit> <unix seconds>`; a folder that was never delivered has none.
+    let version = (std.sys.Fs.read_text(std.path.join(bundle, "version")) ?? "").trim().split(" ")[0].clone()
+    Read { delivery: contracts.Delivery { bundle, version, engine, digests, plugins }, refused }
+}
+
+/// A set and its version.
+priv struct Named { name: str, version: str }
+
+/// It is also a folder under the hub's root, where "hub" and "plugins" are the hub's own.
+priv fn can_name_plugin(id: str) -> bool { is_word(id) && id != "hub" && id != "plugins" }
+
+/// Lowercase letters, digits and dashes, a letter first.
+fn is_word(text: str) -> bool {
+    if text.is_empty() || text.byte(0) < 'a' || text.byte(0) > 'z' { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn texts(all: Vec<contracts.Member>, name: str) -> Option<Vec<str>> {
+    let raw = contracts.member(all, name) ?? return .Some([])
+    if raw == "null" { return .Some([]) }
+    if !raw.starts_with("[") { return .None }
+    let out: Vec<str> = []
+    for one in contracts.items(raw) { out.push(std.json.decode<str>(one) catch { _ => return .None }) }
+    .Some(out)
+}
+
+priv fn object(all: Vec<contracts.Member>, name: str) -> Option<Vec<contracts.Member>> {
+    let raw = contracts.member(all, name) ?? return .Some([])
+    if raw == "null" { .Some([]) } else { contracts.members(raw) }
+}
+
+/// Sorted by name.
+priv fn offered(all: Vec<contracts.Member>, name: str) -> Option<Vec<contracts.Offered>> {
+    let out: Vec<contracts.Offered> = []
+    for one in object(all, name)? { out.push(contracts.Offered { name: one.name.clone(), file: std.json.decode<str>(one.value) catch { _ => return .None } }) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    .Some(out)
+}
+
+priv fn manifest_in(text: str) -> Option<contracts.Manifest> {
+    let all = contracts.members(contracts.compact(text)?)?
+    let uses = object(all, "uses")?
+    let programs: Vec<contracts.Program> = []
+    for one in object(all, "programs")? {
+        let it = contracts.members(one.value)?
+        programs.push(contracts.Program { kind: one.name.clone(), command: texts(it, "command")?, warm: is_true(it, "warm") })
+    }
+    .Some(contracts.Manifest {
+        name: text_at(all, "name"), version: text_at(all, "version"), provides: texts(all, "provides")?, programs,
+        pages: offered(all, "pages")?, views: offered(all, "views")?, exports: offered(all, "exports")?,
+        uses_routes: texts(uses, "routes")?, uses_optional: texts(uses, "optional")?, uses_views: texts(uses, "views")?, uses_modules: texts(uses, "modules")?, permissions: texts(all, "permissions")?,
+    })
+}
+
+/// The one folder that holds its pages, views and exports; empty with none.
+priv fn files_folder(folder: str, it: contracts.Manifest) -> str {
+    let first = ""
+    for all in [it.pages.view_of(), it.views.view_of(), it.exports.view_of()] {
+        for one in all { if first.is_empty() || one.file.cmp(first) == .Less { first = one.file.clone() } }
+    }
+    if first.is_empty() { "" } else { std.path.normalize(std.path.join(folder, std.path.parent(first) ?? "")) }
+}
+
+/// Its program and what it provides: each a set there is, at the set's major, once.
+priv fn problem_of(it: contracts.Manifest, sets: Vec<Named>) -> Option<str> {
+    for program in it.programs {
+        if program.kind != "routes" { return .Some("unknown program kind ${contracts.quoted(program.kind)}") }
+        if program.command.is_empty() { return .Some("${program.kind} program has no command") }
+    }
+    let seen: Vec<str> = []
+    for entry in it.provides {
+        let .Some((set, want)) = split_use(entry) else { return .Some("provides ${contracts.quoted(entry)}: not <set>@<major>") }
+        let version: Option<str> = .None
+        for one in sets { if one.name == set { version = .Some(one.version.clone()) } }
+        let .Some(known) = version else { return .Some("provides $entry: no route set ${contracts.quoted(set)} in the hub's contract") }
+        if major(known) != want { return .Some("provides $entry: the hub's $set contract is $known (major ${major(known)})") }
+        if seen.contains(set) { return .Some("provides $set more than once") }
+        seen.push(set.clone())
+    }
+    if !it.provides.is_empty() && it.programs.is_empty() { return .Some("provides routes but has no routes program") }
+    .None
+}
+
+/// digests.json beside the folder: the engine's, and each plug-in's. A folder without one is served as it is.
+pub fn digests_beside(folder: str) -> (str, Vec<contracts.Offered>) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(std.path.parent(folder) ?? "", "digests.json")) catch { _ => return ("", []) }
+    let all = contracts.members(contracts.compact(text) ?? "") ?? return ("", [])
+    (text_at(all, "engine"), offered(all, "plugins") ?? [])
+}

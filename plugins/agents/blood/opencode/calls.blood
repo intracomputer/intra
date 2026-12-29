@@ -1,0 +1,310 @@
+/// The agents OpenCode starts itself. Each has a session of OpenCode's own, a child of the one that
+/// called it, and is shown as a chat beside that one. T3's `SubagentCall`.
+namespace opencode
+
+/// One call that starts an agent, or sends one on.
+struct Call {
+    n: u64,
+    /// OpenCode's own id of it, which another session's call may have too.
+    tool: str,
+    /// The session that made it, its provider thread, and the turn it was made in, kept after that turn is gone.
+    session: str,
+    provider_thread_id: str,
+    turn_id: str,
+    run: Option<str>,
+    input: contracts.AdapterTurnInput,
+    ordinal: u64,
+    row: contracts.Subagent,
+    agent: Option<str>,
+    /// The caller goes on without it, and hears of its end by a report.
+    background: bool,
+    /// The agent's session; empty until OpenCode names it.
+    kid: str,
+    /// The agent's turn it began or joined; 0 until that one starts. `answer` is that turn's last text.
+    kid_turn: u64,
+    answer: Option<str>,
+}
+
+/// What a chat has that is an agent's.
+struct Kid {
+    /// The last call to it.
+    call: u64,
+    app: contracts.AppThread,
+    turns: u64,
+    /// What its next turn was asked.
+    prompt: Option<str>,
+}
+
+/// A session OpenCode made under another. `joined`: a call has named it.
+struct Child { session: str, parent: str, title: Option<str>, agent: Option<str>, model: Option<ModelRef>, rules: Vec<Rule>, joined: bool }
+
+fn child_in(data: std.json.Value, session: str) -> Child {
+    Child { session: session.clone(), parent: text(data, "parentID"), title: words_at(data, "title"), agent: words_at(data, "agent"), model: model_in(data, "model"), rules: rules_in(list_at(data, "permissions")), joined: false }
+}
+
+fn is_working(status: contracts.SubagentStatus) -> bool { status is .Pending | .Running | .Waiting }
+
+fn Open.call_at(open: Open, n: u64) -> Option<u64> { open.calls.find_index({ one => one.n == n }) }
+
+/// The last call to the agent of this session.
+fn Open.call_to(open: Open, session: str) -> Option<u64> {
+    let .Some(at) = open.chat(session) else { return .None }
+    let .Some(kid) = open.chats[at].kid else { return .None }
+    open.call_at(kid.call)
+}
+
+/// The sessions above an agent's, nearest first.
+fn Open.above(open: Open, session: str) -> Vec<u64> {
+    let calls: Vec<u64> = []
+    let next = open.call_to(session)
+    while next is .Some(c) && !calls.contains(c) {
+        calls.push(c)
+        next = open.call_to(open.calls[c].session)
+    }
+    calls
+}
+
+/// This session and every agent's under it.
+fn Open.tree(open: Open, session: str) -> Vec<str> {
+    let all: Vec<str> = [session.clone()]
+    for chat in open.chats {
+        if open.above(chat.session).any({ c => open.calls[c].session == session }) { all.push(chat.session.clone()) }
+    }
+    all
+}
+
+/// The calls at work of these sessions, by their number.
+fn Open.working(open: Open, sessions: Vec<str>) -> Vec<u64> {
+    [one.n for one in open.calls if is_working(one.row.status) && sessions.contains(one.session)]
+}
+
+/// The calls the agent of this session answers for: the one that began it, and those that joined it.
+fn Open.calls_joined(open: Open, session: str) -> Vec<u64> {
+    let .Some(last) = open.call_to(session) else { return [] }
+    let by = open.calls[last].session
+    [one.n for one in open.calls if one.kid == session && one.session == by && is_working(one.row.status)]
+}
+
+/// What a tool's event says of an agent. None: it is another tool's.
+fn Open.call_step(mut open: Open, at: u64, kind: str, data: std.json.Value) -> Option<After> needs { std.sys.Clock, std.sys.Random } {
+    let tool = text(data, "id")
+    if kind == "session.tool.input.started" {
+        if text(data, "name") != "subagent" { return .None }
+        open.begin_call(at, tool)
+        return .Some(.Nothing)
+    }
+    let session = open.turns[at].session.clone()
+    let .Some(c) = open.calls.find_index({ one => one.tool == tool && one.session == session && is_working(one.row.status) }) else { return .None }
+    let n = open.calls[c].n
+    match kind {
+        "session.tool.called" => {
+            let input = piece(data, "input")
+            if words_at(input, "prompt") is .Some(_) { open.calls[c].row.prompt = text(input, "prompt") }
+            if words_at(input, "description") is .Some(title) { open.calls[c].row.title = .Some(title) }
+            if words_at(input, "model") is .Some(model) { open.calls[c].row.model = .Some(model) }
+            open.calls[c].agent = words_at(input, "agent")
+            open.calls[c].background = is_on(input, "background")
+            open.tell_call(n)
+        },
+        "session.tool.progress" => return .Some(open.join(n, text(data, "metadata.sessionID"))),
+        "session.tool.success" => {
+            let after = open.join(n, text(data, "metadata.sessionID"))
+            open.call_worked(n, data)
+            return .Some(after)
+        },
+        "session.tool.failed" => open.settle_call(n, if text(data, "error.type") == "aborted" { .Interrupted } else { .Failed }, .Some(text(data, "error.message"))),
+        _ => {},
+    }
+    .Some(.Nothing)
+}
+
+/// The call came back: with the agent's answer, or at once because the agent goes on by itself.
+fn Open.call_worked(mut open: Open, n: u64, data: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(c) = open.call_at(n) else { return }
+    if text(data, "metadata.status") != "running" {
+        let said = [text(part, "text") for part in list_at(data, "content") if text(part, "type") == "text"]
+        open.settle_call(n, .Completed, .Some(agent_answer(std.text.join(said, "\n"))))
+        return
+    }
+    if open.calls[c].background { return }
+    open.calls[c].background = true
+    open.tell_call(n)
+}
+
+/// What the agent said, without the tag OpenCode puts round it: its own, or the one of work left in the background.
+fn agent_answer(said: str) -> str {
+    let whole = said.trim()
+    let tag = if whole.starts_with("<background-result") { "background-result" } else { "subagent" }
+    if !whole.starts_with("<$tag") || !whole.ends_with("</$tag>") { return said.clone() }
+    let start = whole.find(">") catch { _ => return said.clone() }
+    let inner = whole[start + 1..whole.len() - "</$tag>".len()].clone()
+    let from: u64 = if inner.starts_with("\n") { 1 } else { 0 }
+    let to = if inner.len() > from && inner.ends_with("\n") { inner.len() - 1 } else { inner.len() }
+    inner[from..to].clone()
+}
+
+fn Open.begin_call(mut open: Open, at: u64, tool: str) needs { std.sys.Clock } {
+    let native = "${open.turns[at].scope}$tool"
+    let ordinal = open.turns[at].place(native)
+    open.turns[at].used_agents = true
+    let turn = open.turns[at].clone()
+    let now = contracts.now()
+    let row = contracts.Subagent {
+        id: contracts.provider_item_id("node", ID, native), thread_id: turn.input.thread_id.clone(), run_id: turn.run(), parent_node_id: turn.input.root_node_id.clone(),
+        origin: .ProviderNative, created_by: .Agent, driver: ID.clone(), provider_instance_id: open.row.provider_instance_id.clone(), provider_thread_id: .None,
+        child_thread_id: .None, remote_child: .None, native_task_ref: .Some(ref_to(native, .Strong)), prompt: "", title: .None, model: .None, model_selection: .None,
+        executed_model: .None, completion_wake: .None, completion_delivery: .None, cancelled_run_id: .None, status: .Running, parked: .None, progress: .None,
+        workflow: .None, result: .None, started_at: .Some(now.clone()), completed_at: .None, updated_at: now, prompt_omitted: .None, result_omitted: .None,
+    }
+    open.last_call += 1
+    let n = open.last_call
+    open.calls.push(Call {
+        n, tool: tool.clone(), session: turn.session.clone(), provider_thread_id: turn.provider_thread_id.clone(), turn_id: turn.row.id.clone(), run: turn.run(), input: turn.input.clone(),
+        ordinal, row, agent: .None, background: false, kid: "", kid_turn: 0, answer: .None,
+    })
+    open.tell_call(n)
+}
+
+/// OpenCode named the session of the call's agent: it gets a chat, or goes on in the one it has.
+fn Open.join(mut open: Open, n: u64, session: str) -> After needs { std.sys.Clock } {
+    let .Some(c) = open.call_at(n) else { return .Nothing }
+    if session.is_empty() || !open.calls[c].kid.is_empty() { return .Nothing }
+    let info: Option<Child> = .None
+    if open.children.find_index({ one => one.session == session }) is .Some(at) {
+        if !open.children[at].joined { info = .Some(open.children[at].clone()) }
+        open.children[at].joined = true
+        open.children[at].parent = open.calls[c].session.clone()
+    } else {
+        // One from before this session, sent on.
+        open.children.push(Child { session: session.clone(), parent: open.calls[c].session.clone(), title: .None, agent: .None, model: .None, rules: [], joined: true })
+    }
+    open.calls[c].kid = session.clone()
+    if info is .Some(child) {
+        if child.model is .Some(model) { open.calls[c].row.model = .Some("${model.provider_id}/${model.id}") }
+        if open.calls[c].row.title is .None { open.calls[c].row.title = child.title.clone() }
+    }
+    let call = open.calls[c].clone()
+    let now = contracts.now()
+    let chat_id = contracts.subagent_thread_id(ID, session, .None)
+    let thread = contracts.ProviderThread {
+        id: contracts.provider_thread_id(ID, session, .None), driver: ID.clone(), provider_instance_id: call.row.provider_instance_id.clone(),
+        provider_session_id: .Some(open.id.clone()), app_thread_id: .Some(chat_id.clone()), owner_node_id: .Some(call.row.id.clone()),
+        native_thread_ref: .Some(ref_to(session, .Strong)), native_conversation_head_ref: .None, status: .Active, first_run_ordinal: .None, last_run_ordinal: .None,
+        handoff_ids: [], forked_from: .None, pending_background_tasks: [], context_usage: .None, native_metadata: .None, goal: .None, created_at: now.clone(), updated_at: now.clone(),
+    }
+    let choice = contracts.ModelSelection { instance_id: call.row.provider_instance_id.clone(), model: call.row.model.clone() ?? call.input.model_selection.model.clone(), options: .None }
+    let parent = call.input.app_thread
+    let app = contracts.agent_chat(parent, contracts.Subagent { updated_at: now, model_selection: .Some(choice), ..call.row.clone() }, chat_id, contracts.agent_chat_title(parent.title, call.row.title, call.row.prompt, call.ordinal))
+    app.provider_instance_id = call.row.provider_instance_id.clone()
+    app.active_provider_thread_id = .Some(thread.id.clone())
+    open.calls[c].row.provider_thread_id = .Some(thread.id.clone())
+    open.calls[c].row.child_thread_id = .Some(chat_id)
+    let turns: u64 = 0
+    for known in call.input.agent_turns { if known.provider_thread_id == thread.id { turns = known.last_ordinal } }
+    let place = open.chat(session) ?? {
+        open.chats.push(Chat.new(session, thread, call.input.runtime_policy))
+        open.chats.len() - 1
+    }
+    let before = turns > 0 || open.chats[place].kid is .Some(_)
+    if open.chats[place].kid is .Some(kid) { turns = kid.turns }
+    // Sent to one at work, it is read in the turn that runs.
+    if open.turn(session) is .Some(_) { open.calls[c].kid_turn = turns }
+    open.chats[place].kid = .Some(Kid { call: n, app: app.clone(), turns, prompt: .Some(call.row.prompt.clone()) })
+    open.chats[place].thread = thread
+    if open.chat(call.session) is .Some(by) { open.chats[place].directory = open.chats[by].directory.clone() }
+    if info is .Some(child) {
+        open.chats[place].rules = child.rules.clone()
+        if child.model is .Some(_) { open.chats[place].model = child.model.clone() }
+        if child.agent is .Some(name) { open.chats[place].agent = name.clone() }
+    } else if call.agent is .Some(name) { open.chats[place].agent = name.clone() }
+    let _ = report_model(mut open.chats[place].thread, open.row.provider_instance_id, open.chats[place].model.clone())
+    open.out.tell(contracts.AdapterEvent.AppThreadCreated { driver: ID.clone(), app_thread: app, create_only: if before { .Some(true) } else { .None } })
+    open.tell_thread(place)
+    open.tell_call(n)
+    // One that ran before may still have the rules of another mode.
+    if info is .None { .Rules { session: session.clone() } } else { .Nothing }
+}
+
+/// The agent's session began to run.
+fn Open.begin_kid_turn(mut open: Open, session: str) needs { std.sys.Clock } {
+    let .Some(place) = open.chat(session) else { return }
+    let .Some(kid) = open.chats[place].kid.clone() else { return }
+    let .Some(c) = open.call_at(kid.call) else { return }
+    let ordinal = kid.turns + 1
+    for n in open.calls_joined(session) { if open.call_at(n) is .Some(at) && open.calls[at].kid_turn == 0 { open.calls[at].kid_turn = ordinal } }
+    open.chats[place].kid = .Some(Kid { turns: ordinal, prompt: .None, ..kid.clone() })
+    let native = "$session:turn:$ordinal"
+    let now = contracts.now()
+    let asked_by = open.calls[c].input.thread_id.clone()
+    let input = open.calls[c].input.clone()
+    input.app_thread = kid.app.clone()
+    input.thread_id = kid.app.id.clone()
+    input.root_node_id = contracts.provider_item_id("node", ID, "$native:root")
+    input.provider_turn_ordinal = ordinal
+    input.model_selection = kid.app.model_selection.clone()
+    input.provider_thread = open.chats[place].thread.clone()
+    let turn = Turn.begin(input, session, open.chats[place].servers, false, now)
+    turn.scope = "$session:"
+    turn.row.id = contracts.provider_turn_id(ID, native)
+    turn.row.run_attempt_id = .None
+    turn.row.native_turn_ref = .Some(ref_to(native, .Weak))
+    tell_kid_root(mut open.out, turn, .Running, .None)
+    open.out.turn(turn, turn.row.clone())
+    if kid.prompt is .Some(asked) && !asked.is_empty() { show_agent_prompt(mut open.out, mut turn, "$native:prompt", asked, asked_by, now) }
+    open.turns.push(turn)
+}
+
+/// The agent's work for this call is over, and with it what the agent itself waits for.
+fn Open.settle_call(mut open: Open, n: u64, status: contracts.SubagentStatus, result: Option<str>) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(c) = open.call_at(n) else { return }
+    if !is_working(open.calls[c].row.status) { return }
+    let now = contracts.now()
+    open.calls[c].row.status = status
+    open.calls[c].row.completed_at = .Some(now.clone())
+    if result is .Some(_) { open.calls[c].row.result = result.clone() }
+    let session = open.calls[c].kid.clone()
+    if open.chat(session) is .Some(_) {
+        for nested in open.working([session.clone()]) {
+            let .Some(at) = open.call_at(nested) else { continue }
+            if open.calls[at].background && status != .Failed { continue }
+            open.settle_call(nested, if status == .Completed { .Interrupted } else { status }, .None)
+        }
+        if status != .Completed && open.turn(session) is .Some(at) {
+            let _ = open.finish(Ending { session: session.clone(), turn_id: open.turns[at].row.id.clone(), terminal: .Interrupted })
+        }
+        if open.chat(session) is .Some(place) {
+            open.chats[place].thread.status = .Idle
+            open.chats[place].thread.updated_at = now
+            open.tell_thread(place)
+        }
+    }
+    open.tell_call(n)
+    open.forget_calls()
+}
+
+/// Lets go of the calls that are over, but for the last one to each agent, which its next turn is told under.
+fn Open.forget_calls(mut open: Open) {
+    let last: Vec<u64> = []
+    for chat in open.chats { if chat.kid is .Some(kid) { last.push(kid.call) } }
+    open.calls.retain({ one => is_working(one.row.status) || last.contains(one.n) })
+    let turns = [one.turn_id.clone() for one in open.calls if is_working(one.row.status)]
+    open.past.retain({ one => turns.contains(one.row.id) })
+}
+
+/// An agent's turn is over: what that means for the calls it worked for.
+fn Open.kid_turn_over(mut open: Open, session: str, turn: Turn, terminal: Terminal) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(c) = open.call_to(session) else { return }
+    let turns = match open.chat(session) { .Some(at) => if open.chats[at].kid is .Some(kid) { kid.turns } else { 0 }, .None => 0 }
+    let joined = open.calls_joined(session)
+    for n in joined { if open.call_at(n) is .Some(at) && open.calls[at].kid_turn == turns { open.calls[at].answer = turn.answer.clone() } }
+    let (last, background) = (open.calls[c].n, open.calls[c].background)
+    match terminal {
+        .Completed => {},
+        .Interrupted => if !background { open.settle_call(last, .Interrupted, .None) },
+        // One that failed sends no report, so nothing else would end its calls.
+        .Failed { failure } => {
+            if !background { open.settle_call(last, .Failed, .None) }
+            for n in joined { open.settle_call(n, .Failed, .Some(failure.message.clone())) }
+        },
+    }
+}

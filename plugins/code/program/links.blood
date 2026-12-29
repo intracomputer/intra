@@ -1,0 +1,158 @@
+/// The worktrees and pull requests a thread touched over its life: one record under
+/// links/<threadId>, which the House follows.
+namespace program
+
+@derive(std.Json)
+struct Key { key: str }
+
+@derive(std.Json)
+struct Prefix { prefix: str }
+
+/// `repo` is the name of the folder the repository is in, `repository` its `owner/name` on GitHub, empty for none.
+/// `added` and `removed` are its lines since it left the default branch. `gone`: the folder is, or its branch is no
+/// longer this thread's. `base` is the default branch, empty for none, and `commits` those it doesn't have. `linked`: it
+/// hangs off another checkout, so it can go.
+@derive(std.Json)
+struct WorktreeLink {
+    path: str, branch: str, at: str, repo: str = "", repository: str = "", added: u64 = 0, removed: u64 = 0, gone: bool = false,
+    base: str = "", commits: u64 = 0, linked: bool = false,
+}
+
+/// `state` is "open", "closed" or "merged", `checks` "pending", "success" or "failure"; empty: not known.
+@derive(std.Json)
+struct PullLink {
+    number: i64, title: Option<str>, head: Option<str>, base: Option<str>, worktree: Option<str>, at: str,
+    repository: str = "", url: Option<str>, state: str = "", draft: bool = false, checks: str = "", added: u64 = 0, removed: u64 = 0,
+}
+
+/// How far the thread's replies were read for places.
+@derive(std.Json)
+struct ReadTo { after: str, cwd: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Links { thread_id: str, worktrees: Vec<WorktreeLink> = [], prs: Vec<PullLink> = [], @std.Json(omit_empty: true) read: Option<ReadTo> = .None }
+
+@derive(std.Json)
+struct LinksHeld { value: Option<Links> }
+
+@derive(std.Json)
+struct LinksKept { key: str, value: Links }
+
+@derive(std.Json)
+struct Linked { links: Links }
+
+@derive(std.Json)
+struct PullLinked { links: Links, pr: Pull }
+
+fn links_of(id: str) -> Links needs { intra.Hub } fails { intra.Refusal } {
+    let held = ask<Key, LinksHeld>("data.get", Key { key: "links/$id" })?
+    held.value ?? Links { thread_id: id.clone() }
+}
+
+fn keep_links(links: Links) needs { intra.Hub } fails { intra.Refusal } {
+    let _ = intra.Hub.call("data.set", std.json.encode(LinksKept { key: "links/${links.thread_id}", value: links.clone() }))?
+}
+
+/// The same folder is the same link: what is new of it takes the place of what was known, and it stays where it is.
+fn Links.put_worktree(mut links: Links, one: WorktreeLink) {
+    for i in 0..links.worktrees.len() {
+        if links.worktrees[i].path != one.path { continue }
+        let at = links.worktrees[i].at.clone()
+        links.worktrees[i] = one.clone()
+        links.worktrees[i].at = at
+        return
+    }
+    links.worktrees.push(one.clone())
+}
+
+fn PullLink.is_over(one: PullLink) -> bool { one.state == "merged" || one.state == "closed" }
+
+/// It is this checkout's: opened for it, or from its branch.
+fn PullLink.is_of(one: PullLink, tree: WorktreeLink) -> bool { one.worktree == .Some(tree.path.clone()) || (std.text.lower(one.repository) == std.text.lower(tree.repository) && !tree.branch.is_empty() && one.head == .Some(tree.branch.clone())) }
+
+/// Whether something is left to do: a pull request that is open, or a branch with work and no pull request that is over.
+fn Links.is_open(links: Links) -> bool {
+    if links.prs.any({ one => !one.is_over() }) { return true }
+    links.worktrees.any({ tree => !tree.gone && !tree.branch.is_empty() && tree.branch != tree.base && tree.commits + tree.added + tree.removed > 0 && !links.prs.any({ one => one.is_of(tree) }) })
+}
+
+fn PullLink.is(one: PullLink, repository: str, number: i64) -> bool { one.number == number && std.text.lower(one.repository) == std.text.lower(repository) }
+
+/// The same number in the same repository is the same link.
+fn Links.put_pull(mut links: Links, one: PullLink) {
+    for i in 0..links.prs.len() {
+        if !links.prs[i].is(one.repository, one.number) { continue }
+        let (at, worktree) = (links.prs[i].at.clone(), links.prs[i].worktree.clone())
+        links.prs[i] = one.clone()
+        links.prs[i].at = at
+        if worktree.is_some() { links.prs[i].worktree = worktree }
+        return
+    }
+    links.prs.push(one.clone())
+}
+
+/// The repository on GitHub the folder's origin is; empty for another, or none.
+fn repository_at(cwd: str) -> str needs { intra.Hub } {
+    let remote = ask<Folder, Remote>("git.remote", Folder { cwd: cwd.clone() }) catch { intra.Refusal { .. } => return "" }
+    repository_in(given(remote.url)) ?? ""
+}
+
+/// Links kept before a repository was kept with them have none: theirs is that of their worktree, else of the thread's folder.
+fn Links.name_repositories(mut links: Links, own: str) needs { intra.Hub } {
+    for i in 0..links.prs.len() { if links.prs[i].repository.is_empty() { links.prs[i].repository = repository_at(links.prs[i].worktree.clone() ?? own) } }
+}
+
+fn link_worktree(id: str, path: str, branch: str) -> Links needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let links = links_of(id)?
+    if links.worktrees.any({ one => one.path == path }) { return links }
+    links.put_worktree(WorktreeLink { path: path.clone(), branch: branch.clone(), at: now_text() })
+    keep_links(links)?
+    links
+}
+
+/// `cwd`: the checkout the pull request was found from.
+fn link_pull(id: str, pull: Pull, cwd: str, worktree: Option<str>) -> Links needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let links = links_of(id)?
+    links.name_repositories(cwd)
+    let repository = repository_at(cwd)
+    if links.prs.any({ one => one.is(repository, pull.number) }) { return links }
+    links.put_pull(PullLink { number: pull.number, title: .Some(pull.title.clone()), head: pull.head.clone(), base: pull.base.clone(), worktree: worktree.clone(), at: now_text(), repository, url: .None, state: "open" })
+    keep_links(links)?
+    links
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct LinkInput { thread_id: Option<str>, number: Option<f64>, cwd: Option<str>, worktree: Option<str> }
+
+fn pr_link(call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { intra.Refusal } {
+    let input = intra.input<LinkInput>(call)?
+    let id = need(input.thread_id, "threadId")?
+    if (given(input.cwd)) == "" { fail intra.bad_input("cwd: the checkout the pull request is in") }
+    let number = number_of(input.number)?
+    let cwd = cwd_of(input.cwd)?
+    let pull = pull_of(cwd, number)?
+    let links = link_pull(id, pull, cwd, input.worktree)?
+    std.json.encode(PullLinked { links, pr: pull })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AddInput { thread_id: Option<str>, cwd: Option<str>, repository: Option<str> }
+
+@derive(std.Json)
+struct AddAsked { cwd: str, repository: str }
+
+@derive(std.Json)
+struct Added { path: Option<str>, branch: Option<str> }
+
+/// One more repository of a thread's task folder gets its worktree there.
+fn worktree_add(call: intra.Call) -> str needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let input = intra.input<AddInput>(call)?
+    let id = need(input.thread_id, "threadId")?
+    let asked = AddAsked { cwd: given(input.cwd), repository: given(input.repository) }
+    if asked.cwd.is_empty() || asked.repository.is_empty() { fail intra.bad_input("cwd and repository: not empty") }
+    let made = ask_as<AddAsked, Added>(call, "threads.worktree-add", asked)?
+    std.json.encode(Linked { links: link_worktree(id, given(made.path), given(made.branch))? })
+}

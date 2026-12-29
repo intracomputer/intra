@@ -1,0 +1,314 @@
+/// Scheduled prompts, on the real store. Only the first test lets the workers run; in the others a turn
+/// that began stays so, and the test itself brings the time.
+namespace core
+
+const LONG_AGO: str = "2026-01-02T03:04:05.000Z"
+
+layer At(at: str): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { moment(at) }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+fn hourly(thread_id: str, request_id: str, in_new_chat: bool) -> contracts.TaskToSchedule {
+    contracts.TaskToSchedule { thread_id: thread_id.clone(), request_id: request_id.clone(), title: "", prompt: "hello", schedule: .Interval { every_ms: 3_600_000 }, in_new_chat }
+}
+
+/// The same schedule, due since long ago.
+fn overdue(made: contracts.ScheduledTask, id: str) -> contracts.ScheduledTask needs { contracts.ScheduledTasks } fails { contracts.StoreError } {
+    contracts.ScheduledTasks.keep(contracts.ScheduledTask { id: id.clone(), next_run_at: .Some(LONG_AGO), ..made.clone() })?
+}
+
+/// The time of a schedule comes.
+fn come(task: contracts.ScheduledTask) needs { Scheduling } fails { contracts.CommandError, contracts.StoreError } { run_due(task.id, task.next_run_at ?? "")? }
+
+fn task_now(id: str) -> contracts.ScheduledTask needs { contracts.ScheduledTasks } fails { contracts.StoreError, Missing } { contracts.ScheduledTasks.task(id)? ?? fail Missing { what: "no schedule $id" } }
+
+fn chat_now(id: str) -> contracts.ThreadProjection needs { contracts.Threads } fails { contracts.StoreError, Missing } { thread_now(id)? ?? fail Missing { what: "no chat $id" } }
+
+fn sent_by(p: contracts.ThreadProjection, task_id: str) -> u64 { p.messages.filter({ m => m.scheduled_task_id == Option<str>.Some(task_id.clone()) }).len() }
+
+fn is_there(thread_id: str) -> bool needs { contracts.Threads } { try { thread_now(thread_id)? is .Some(_) } catch { _ => false } }
+
+/// How the last run went. None: there is no such schedule.
+fn status_of(task_id: str) -> Option<contracts.ScheduledRunStatus> needs { contracts.ScheduledTasks } { try { contracts.ScheduledTasks.task(task_id)?.map({ move t => t.last_run_status }) } catch { _ => .None } }
+
+/// The chat a schedule's run of that time started.
+fn chat_of(task: contracts.ScheduledTask, at: str) -> contracts.ThreadProjection needs { contracts.Threads } fails { contracts.StoreError, Missing } { chat_now(contracts.scheduled_run_thread_id(task.id, at))? }
+
+fn set_mode(command_id: str, thread_id: str, mode: contracts.RuntimeMode) needs { contracts.Orchestrator } fails { contracts.CommandError } { let _ = contracts.Orchestrator.dispatch(pick_mode(command_id, thread_id, mode), .None)? }
+
+/// Why it didn't run or go, for a caller that may do this much.
+fn why_no_run(task_id: str, limit: Option<contracts.DispatchLimit>) -> str needs { contracts.Schedules } { try { let _ = contracts.Schedules.run_now(task_id, "", limit)?; "" } catch { failure => not_sent(failure) } }
+fn why_not_kept(task: contracts.TaskToSchedule) -> str needs { contracts.Schedules } { try { let _ = contracts.Schedules.schedule(task)?; "" } catch { failure => not_sent(failure) } }
+fn why_no_removal(task_id: str, limit: Option<contracts.DispatchLimit>) -> str needs { contracts.Schedules } { try { contracts.Schedules.remove(task_id, limit)?; "" } catch { failure => not_sent(failure) } }
+
+test "a scheduled prompt is sent when it is due, into its chat or a new one, and one sent once is spent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let made = contracts.Schedules.schedule(hourly("t1", "k1", false))?
+        assert contracts.Schedules.schedule(hourly("t1", "k1", false))? == made
+        assert made.title == "hello" && made.last_run_status is .Never
+        let single = overdue(contracts.ScheduledTask { schedule: .Once { run_at: LONG_AGO }, ..made.clone() }, "single")?
+        let p = once("t1", { p => over(p, 1) })?
+        assert p.runs[1].status is .Completed && sent_by(p, single.id) == 1
+        let apart = overdue(contracts.ScheduledTask { in_new_chat: true, ..made.clone() }, "apart")?
+        let chat = contracts.scheduled_run_thread_id(apart.id, LONG_AGO)
+        let _ = once("t1", { _ => is_there(chat) })?
+        assert once(chat, { p => over(p, 0) })?.runs[0].status is .Completed
+        // Once noted, the one sent once is gone and the other waits for its next hour.
+        let _ = once("t1", { _ => status_of("single") is .None })?
+        let _ = once("t1", { _ => status_of("apart") is .Some(.Succeeded) })?
+        assert contracts.ScheduledTasks.task("single")? is .None
+        assert task_now("apart")?.next_run_at.map({ move at => at > contracts.now() }) ?? false
+    } } }
+}
+
+test "a scheduled run tried again after a crash is sent once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let made = contracts.Schedules.schedule(hourly("t1", "k1", false))?
+        let here = overdue(made, "here")?
+        let apart = overdue(contracts.ScheduledTask { in_new_chat: true, ..made.clone() }, "apart")?
+        // Sent, and the program ended before it noted so.
+        let _ = send_scheduled(here, LONG_AGO, .None)?
+        let _ = send_scheduled(apart, LONG_AGO, .None)?
+        assert send_scheduled(here, LONG_AGO, .None)? == "t1"
+        assert send_scheduled(apart, LONG_AGO, .None)? == chat_of(apart, LONG_AGO)?.thread.id
+        assert sent_by(chat_now("t1")?, here.id) == 1 && sent_by(chat_of(apart, LONG_AGO)?, apart.id) == 1
+        // The same time told once more, after it was noted, is over.
+        come(apart)?
+        let noted = task_now(apart.id)?
+        come(apart)?
+        assert task_now(apart.id)? == noted && noted.last_run_status is .Succeeded
+    } }
+}
+
+test "a chat that stays busy gathers no second copy of a scheduled prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let task = overdue(contracts.Schedules.schedule(hourly("t1", "k1", false))?, "here")?
+        provide { At("2026-01-02T03:05:00Z") } { come(task)? }
+        assert task_now(task.id)?.next_run_at == Option.Some("2026-01-02T04:04:05.000Z")
+        provide { At("2026-01-02T04:05:00Z") } { come(task_now(task.id)?)? }
+        let after = task_now(task.id)?
+        assert after.next_run_at == Option.Some("2026-01-02T05:04:05.000Z") && after.last_run_status is .Succeeded
+        assert sent_by(chat_now("t1")?, task.id) == 1
+    } }
+}
+
+test "a scheduled time of day the app slept through is noted and left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let made = contracts.Schedules.schedule(hourly("t1", "k1", false))?
+        let task = overdue(contracts.ScheduledTask { schedule: .FixedTime { time_of_day: "03:04", weekdays: .None }, ..made }, "morning")?
+        provide { At("2026-01-02T09:00:00Z") } { come(task)? }
+        let after = task_now(task.id)?
+        assert after.last_run_status is .Failed && after.last_run_error == Option.Some(MISSED)
+        assert after.next_run_at == Option.Some("2026-01-03T03:04:00.000Z")
+        assert sent_by(chat_now("t1")?, task.id) == 0
+    } }
+}
+
+test "a scheduled new chat runs as the chat that made it, and never with more than it had or has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let made = contracts.Schedules.schedule(hourly("t1", "k1", true))?
+        let first = overdue(made, "first")?
+        come(first)?
+        let chat = chat_of(first, LONG_AGO)?.thread
+        let maker = chat_now("t1")?.thread
+        assert chat.runtime_mode is .FullAccess && chat.model_selection == maker.model_selection && chat.project_id == maker.project_id && chat.worktree_path == maker.worktree_path
+        // The chat has less now.
+        set_mode("c2", "t1", .ApprovalRequired)?
+        let second = overdue(made, "second")?
+        come(second)?
+        assert chat_of(second, LONG_AGO)?.thread.runtime_mode is .ApprovalRequired
+        // It had less when it scheduled, and the person gave it more since.
+        let small = contracts.Schedules.schedule(hourly("t1", "k2", true))?
+        set_mode("c3", "t1", .FullAccess)?
+        let third = overdue(small, "third")?
+        come(third)?
+        assert chat_of(third, LONG_AGO)?.thread.runtime_mode is .ApprovalRequired
+    } }
+}
+
+test "a child's schedule does no more than its parent may" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let child = contracts.DelegatedTasks.delegate(give("t1", "one", "hello", false), .None)?.child_thread_id
+        assert chat_now(child)?.thread.runtime_mode is .FullAccess
+        let here = contracts.Schedules.schedule(hourly(child, "k1", false))?
+        let apart = contracts.Schedules.schedule(hourly(child, "k2", true))?
+        set_mode("c2", "t1", .ApprovalRequired)?
+        assert chat_now(child)?.thread.runtime_mode is .FullAccess
+        // Kept from now on with the parent's, too.
+        assert contracts.Schedules.schedule(hourly(child, "k3", true))?.limit.runtime_mode is .ApprovalRequired
+        assert why_no_run(here.id, .None) == RAISED
+        assert task_now(here.id)?.last_run_error == Option.Some(RAISED)
+        assert sent_by(chat_now(child)?, here.id) == 0
+        assert chat_now(contracts.Schedules.run_now(apart.id, "", .None)?)?.thread.runtime_mode is .ApprovalRequired
+        // The person sees it through its parent alone.
+        let _ = once("t1", { p => !p.subagents.any({ one => one.status is .Pending | .Running | .Waiting }) })?
+        let _ = contracts.Orchestrator.dispatch(archive("c3", "t1"), .None)?
+        assert why_no_run(apart.id, .None).contains("archived")
+    } } }
+}
+
+test "a caller neither runs nor deletes a schedule that may do more than it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let task = contracts.Schedules.schedule(hourly("t1", "k1", true))?
+        assert why_no_run(task.id, .Some(HOLD)) == RAISED && why_no_removal(task.id, .Some(HOLD)) == RAISED
+        assert task_now(task.id)? == task
+        // By hand it runs beside its times.
+        let chat = chat_now(contracts.Schedules.run_now(task.id, "", .None)?)?
+        assert sent_by(chat, task.id) == 1 && task_now(task.id)?.next_run_at == task.next_run_at
+        assert why_no_removal(task.id, .None) == ""
+        assert why_no_run(task.id, .None) == "Scheduled task ${task.id} was not found." && why_no_removal(task.id, .None) == "Scheduled task ${task.id} was not found."
+    } }
+}
+
+test "an archived chat's schedule waits for it, and a deleted chat takes its own along" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let _ = contracts.Orchestrator.dispatch(create("c2", "t2", "hello", "fake"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let gone = contracts.Schedules.schedule(hourly("t1", "k1", true))?
+        let stays = contracts.Schedules.schedule(hourly("t2", "k1", true))?
+        let _ = contracts.Orchestrator.dispatch(archive("c3", "t1"), .None)?
+        assert why_no_run(gone.id, .None).contains("archived")
+        let _ = contracts.Orchestrator.dispatch(delete("c4", "t1", false), .None)?
+        let _ = once("t1", { p => is_purged(p) })?
+        assert contracts.ScheduledTasks.task(gone.id)? is .None
+        assert contracts.ScheduledTasks.of_project("project")? == [stays]
+    } } }
+}
+
+test "no new chat starts while the one of the last run still works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let task = overdue(contracts.Schedules.schedule(hourly("t1", "k1", true))?, "apart")?
+        provide { At("2026-01-02T03:05:00Z") } { come(task)? }
+        let chat = contracts.scheduled_run_thread_id(task.id, LONG_AGO)
+        assert task_now(task.id)?.last_run_thread_id == Option.Some(chat.clone()) && is_busy(chat)?
+        provide { At("2026-01-02T04:05:00Z") } { come(task_now(task.id)?)? }
+        let left = task_now(task.id)?
+        assert left.next_run_at == Option.Some("2026-01-02T05:04:05.000Z") && left.last_run_status is .Succeeded && left.last_run_thread_id == Option.Some(chat.clone())
+        assert !is_there(contracts.scheduled_run_thread_id(task.id, "2026-01-02T04:04:05.000Z"))
+        // Its work over, the next time counts again.
+        let _ = contracts.Orchestrator.dispatch(archive("c2", chat), .None)?
+        provide { At("2026-01-02T05:05:00Z") } { come(left)? }
+        assert is_there(contracts.scheduled_run_thread_id(task.id, "2026-01-02T05:04:05.000Z"))
+    } }
+}
+
+test "a chat a schedule started has no schedule start more chats, nor has one it gave work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let made = contracts.Schedules.schedule(hourly("t1", "k1", true))?
+        let task = contracts.ScheduledTasks.keep(contracts.ScheduledTask { id: "works", prompt: "work", ..made })?
+        let chat = contracts.Schedules.run_now(task.id, "", .None)?
+        let _ = once(chat, { p => has_command(p) })?
+        assert why_not_kept(hourly(chat, "k1", true)) == GROWS
+        assert why_not_kept(hourly(chat, "k2", false)) == ""
+        let child = contracts.DelegatedTasks.delegate(give(chat, "one", "hello", false), .None)?.child_thread_id
+        assert why_not_kept(hourly(child, "k1", true)) == GROWS
+        assert why_not_kept(hourly(child, "k2", false)) == ""
+        // One it opened with a first message, as `threads.start` does for an agent.
+        let .ThreadCreate(c) = create("c2", "t2", "hello", "fake") else { return }
+        let .Some(first) = c.initial_message else { return }
+        c.initial_message = .Some(contracts.ThreadCreateInitialMessage { sender_thread_id: .Some(chat.clone()), ..first.clone() })
+        let _ = contracts.Orchestrator.dispatch(.ThreadCreate(c), .None)?
+        assert why_not_kept(hourly("t2", "k1", true)) == GROWS
+        // Nor does it run by hand one that starts chats. Any other chat may.
+        for one in [chat, child, "t2"] { assert (try contracts.Schedules.run_now(made.id, one, .None)).is_err() }
+        assert (try contracts.Schedules.run_now(made.id, "t1", .None)).is_ok()
+    } } }
+}
+
+test "a schedule whose chat is gone answers no caller with a limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } {
+        Lifetime.recovered()
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let made = contracts.Schedules.schedule(hourly("t1", "k1", true))?
+        let lost = contracts.ScheduledTasks.keep(contracts.ScheduledTask { id: "lost", thread_id: "nobody", ..made })?
+        let all: contracts.DispatchLimit = contracts.DispatchLimit { runtime_mode: .FullAccess, interaction_mode: .Default }
+        assert why_no_run(lost.id, .Some(all)) == RAISED && why_no_removal(lost.id, .Some(all)) == RAISED
+        assert task_now(lost.id)? == lost
+        assert why_no_removal(lost.id, .None) == ""
+    } }
+}

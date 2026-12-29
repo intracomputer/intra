@@ -1,0 +1,70 @@
+namespace core
+
+/// How long a stopped turn has to say its last word before the core ends the run itself.
+priv const LAST_WORD_MS: u64 = 2000
+
+/// `provider-turn.interrupt`: asks the provider to stop, waits for the turn's own end, and ends what
+/// it left open. A provider that doesn't answer is left alone: Force stop is the person's choice.
+fn interrupt_turn(effect: contracts.Effect, session_id: str, provider_thread_id: str, turn_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, StartFailed } {
+    let owner = contracts.Threads.records(effect.thread_id, [.ProviderThreads], contracts.RecordFilter { provider_thread_ids: .Some([provider_thread_id.clone()]) })?.provider_threads.find({ t => t.id == provider_thread_id })
+    let .Some(owner) = owner else { return }
+    if LiveRuns.session(session_id) is .Some(_) {
+        let call: contracts.AdapterCall = .InterruptTurn { input: contracts.AdapterInterruptInput { provider_thread: contracts.ProviderThread { provider_session_id: .Some(session_id.clone()), ..owner.clone() }, provider_turn_id: turn_id.clone(), request_runtime_restart: .Some(true) } }
+        let confirmed = try { let _ = contracts.Adapters.call(session_id, call)?; true } catch {
+            contracts.AdapterError { driver, fault, cause } => {
+                if fault is .InterruptTimeout { .. } { false } else if fault is .SessionStopped { true } else { fail StartFailed { words: contracts.AdapterError { driver, fault, cause }.message() } }
+            },
+        }
+        if !confirmed {
+            let _ = dispatch(.ThreadInterruptUnresponsive(contracts.ThreadInterruptUnresponsiveCommand { command_id: "${effect.id}:unresponsive", thread_id: effect.thread_id.clone(), provider_thread_id: provider_thread_id.clone(), provider_turn_id: turn_id.clone() }), .None)?
+            return
+        }
+        wait_for_last_word(effect.thread_id, turn_id)?
+    }
+    let _ = dispatch(.ThreadBackgroundWorkSettle(contracts.ThreadBackgroundWorkSettleCommand { command_id: "${effect.id}:background-work-settled", thread_id: effect.thread_id.clone(), provider_thread_id: provider_thread_id.clone(), provider_turn_id: turn_id.clone(), reason: .None, subagent: .None }), .None)?
+}
+
+/// Waits until the turn and its attempt are stored as over, or the time is.
+fn wait_for_last_word(thread_id: str, turn_id: str) needs { contracts.Threads, contracts.Events, std.sys.Clock } fails { contracts.StoreError } {
+    let end = std.sys.Clock.now() + LAST_WORD_MS * 1_000_000
+    loop {
+        // Read before the look, so what is written between the look and the wait ends the wait.
+        let seen = contracts.Events.latest(.Some(thread_id.clone()))?
+        if is_turn_over(thread_id, turn_id)? { return }
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        // False: the time is over, or the store is closing.
+        if !contracts.Events.wait(.Some(thread_id.clone()), seen, (end - now) / 1_000_000 + 1) { return }
+    }
+}
+
+fn is_turn_over(thread_id: str, turn_id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    let seen = contracts.Threads.records(thread_id, [.ProviderTurns, .Attempts], contracts.RecordFilter { provider_turn_ids: .Some([turn_id.clone()]) })?
+    let .Some(turn) = seen.provider_turns.find({ t => t.id == turn_id }) else { return true }
+    let running = seen.attempts.any({ a => turn.run_attempt_id is .Some(id) && id == a.id && a.status is .Running })
+    !is_turn_open(turn.status) && !running
+}
+
+/// `runtime-request.respond`: hands a stored answer to the session that asked. When it can't be
+/// handed over, the chat says so.
+fn give_answer(effect: contracts.Effect, session_id: str, answer: contracts.AdapterRuntimeRequestResponseInput, will_retry: bool) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, StartFailed } {
+    let words = why_not_given(effect.thread_id, session_id, answer)?
+    let .Some(words) = words else { return }
+    if !will_retry && !Lifetime.is_stopping() {
+        let _ = dispatch(.RuntimeRequestDeliveryFail(contracts.RuntimeRequestDeliveryFailCommand { command_id: "${effect.command_id}:delivery-failed", thread_id: effect.thread_id.clone(), request_id: answer.request_id.clone() }), .None)?
+    }
+    fail StartFailed { words }
+}
+
+/// None: the provider has the answer.
+fn why_not_given(thread_id: str, session_id: str, answer: contracts.AdapterRuntimeRequestResponseInput) -> Option<str> needs { contracts.Threads, contracts.Adapters, LiveRuns } fails { contracts.StoreError } {
+    let id = answer.request_id
+    let .Some(request) = contracts.Threads.runtime_request(thread_id, id)? else { return .Some("Runtime request $id no longer exists on thread $thread_id.") }
+    if !(request.status is .Resolved) { return .Some("Runtime request $id on thread $thread_id is not ready for response execution.") }
+    let theirs = request.response_capability is .Live { provider_session_id, .. } && provider_session_id == session_id
+    if !theirs { return .Some("Runtime request $id on thread $thread_id is not resumable on provider session $session_id.") }
+    if LiveRuns.session(session_id) is .None { return .Some("Provider session $session_id is not active for runtime request $id on thread $thread_id.") }
+    try { let _ = contracts.Adapters.call(session_id, .Respond { input: answer.clone() })?; Option<str>.None } catch {
+        contracts.AdapterError { driver, fault, cause } => Option.Some(contracts.AdapterError { driver, fault, cause }.message()),
+    }
+}

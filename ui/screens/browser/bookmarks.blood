@@ -1,0 +1,327 @@
+/// Bookmark folders: what the hub says, with the drops it has not answered yet laid over it, and
+/// the tab each bookmark has open.
+namespace browser
+
+/// The folder that is not one: bookmarks kept outside every folder.
+pub const ROOT: str = "bookmarks"
+
+/// A bookmark dropped somewhere, until the hub's list has it there. `added`: it is new. `from` is the folder the hub had it
+/// in, or "". `done`: the browser did it, and the next list says so.
+struct Drop { move_id: u64, folder: str, index: u64, item: hub.BookmarkTreeItem, added: bool, from: str = "", done: bool = false }
+
+pub struct Bookmarks {
+    /// What is drawn.
+    pub folders: Vec<hub.BookmarkTreeFolder> = []
+    pub loaded: bool = false
+    heard: Vec<hub.BookmarkTreeFolder> = []
+    drops: Vec<Drop> = []
+    /// Removed here, until the hub has done it.
+    gone: Vec<str> = []
+    last: u64 = 0
+    /// The tab each bookmark has open.
+    pub tabs: Map<str, str> = Map.new<str, str>()
+    /// The page each bookmark is opening.
+    pub opening: Map<str, str> = Map.new<str, str>()
+    /// The tabs that showed it already when it was asked for: none of them is its own.
+    pub before: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// Where each open bookmark's page landed, when that is not its address.
+    pub homes: Map<str, str> = Map.new<str, str>()
+    /// The browser has not answered for every bookmark's icon yet.
+    pub icons_late: bool = false
+    /// The icon each bookmark's tab showed last: its row keeps it when the tab is closed.
+    icons: Map<str, str> = Map.new<str, str>()
+    /// By a bookmark's host: the other one its tab showed an icon on, once it is noted.
+    homes_told: Map<str, str> = Map.new<str, str>()
+    /// The ids the browser gave to new ones, by those they had here until then.
+    given: Map<str, str> = Map.new<str, str>()
+}
+
+/// A bookmark's icon while no tab of its own is open: the browser's for its page, else its tab's last.
+pub fn Bookmarks.icon(b: Bookmarks, item: hub.BookmarkTreeItem) -> str {
+    let own = item.favicon.clone() ?? ""
+    if own.is_empty() { b.icons.get_cloned(item.id) ?? "" } else { own }
+}
+
+/// Keeps the icons the bookmarks' tabs show. Answers a bookmark's host and the page its tab has an icon on, when the
+/// browser's store has none for the bookmark by that: it knows an icon by its page's address, and by the host of one that
+/// names no port. Each other host is told once, and nothing of the private window.
+pub fn Bookmarks.learn_icons(mut b: Bookmarks, tabs: Vec<hub.Tab>) -> Vec<(str, str)> {
+    let new: Vec<(str, str)> = []
+    for open in b.tabs.entries() {
+        let .Some(t) = tab_of(tabs, open.1) else { continue }
+        let icon = t.favicon.clone() ?? ""
+        if icon.is_empty() || t.loading || is_private(t) || !t.url.lower().starts_with("http") { continue }
+        let .Some(it) = b.item(open.0) else { continue }
+        b.icons.insert(open.0.clone(), icon)
+        let own = icon_home(it.url)
+        let at = icon_home(t.url)
+        let ported = at != lock_host(t.url)
+        if own.is_empty() || at.is_empty() || (own == at && !ported) || t.url == it.url || b.homes_told.get_cloned(own) == .Some(at.clone()) { continue }
+        b.homes_told.insert(own.clone(), at.clone())
+        new.push((own, if ported { t.url[0..first_of(t.url, "#")].clone() } else { "https://$at/" }))
+    }
+    new
+}
+
+/// Takes the tree the hub has now.
+pub fn Bookmarks.take(mut b: Bookmarks, tree: hub.BrowserBookmarkTreeOutput) {
+    b.heard = tree.folders.clone()
+    b.loaded = true
+    b.icons_late = tree.icons_late == .Some(true)
+    // The browser's own list is the truth about what it did. One without a new bookmark was written before that was made.
+    let left = b.drops.filter({ d => !d.done || (d.added && b.lacks(d)) })
+    b.drops = move left
+    b.redo()
+}
+
+fn Bookmarks.redo(mut b: Bookmarks) {
+    b.folders = b.heard.clone()
+    for d in b.drops { place(mut b.folders, d) }
+    without(mut b.folders, b.gone)
+}
+
+fn without(mut folders: Vec<hub.BookmarkTreeFolder>, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    let out: Set<str> = Set.new<str>()
+    for id in ids { let _ = out.insert(id.clone()) }
+    for i in 0..folders.len() {
+        let had = folders[i].items.len()
+        let left = folders[i].items.filter(|it: hub.BookmarkTreeItem| -> bool { !out.contains(it.id) })
+        folders[i].item_count = folders[i].item_count.saturating_sub(had - left.len())
+        folders[i].items = move left
+    }
+}
+
+/// Takes bookmarks away now; `removed` says what the hub made of it.
+pub fn Bookmarks.remove(mut b: Bookmarks, ids: Vec<str>) {
+    b.gone.append_move(ids.clone())
+    b.redo()
+}
+
+pub fn Bookmarks.removed(mut b: Bookmarks, ids: Vec<str>, done: bool) {
+    if done {
+        without(mut b.heard, ids)
+        b.drops.retain(|d: Drop| -> bool { !ids.contains(d.item.id) })
+    }
+    b.gone.retain(|id: str| -> bool { !ids.contains(id) })
+    b.redo()
+}
+
+/// Where each of `ids` goes, one after the other, so that all stand together in `folder` at `index` of what stays there.
+/// `added`: the first so many are at its end already.
+pub fn Bookmarks.places(b: Bookmarks, ids: Vec<str>, folder: str, index: u64) -> Vec<u64> {
+    let row: Vec<str> = if b.folder(folder) is .Some(f) { b.folders[f].items.map(|it: hub.BookmarkTreeItem| -> str { it.id.clone() }) } else { [] }
+    let next = row.filter(|id: str| -> bool { !ids.contains(id) }).get_cloned(index) ?? ""
+    let out: Vec<u64> = []
+    for k in 0..ids.len() {
+        row.retain(|id: str| -> bool { id != ids[k] })
+        let at = row.find_index(|id: str| -> bool { id == next }) ?? std.num.max(index + k, row.len())
+        row.insert(std.num.min(at, row.len()), ids[k].clone()) ?? ()
+        out.push(at)
+    }
+    out
+}
+
+/// Puts it in its folder and takes it out of every other. Where that folder is gone it stays where it is.
+fn place(mut folders: Vec<hub.BookmarkTreeFolder>, d: Drop) {
+    if !folders.any(|f: hub.BookmarkTreeFolder| -> bool { f.id == d.folder }) {
+        if d.folder != ROOT { return }
+        folders.insert(0, hub.BookmarkTreeFolder { id: ROOT.clone(), title: "Bookmarks", items: [], item_count: 0 }) ?? ()
+    }
+    for i in 0..folders.len() {
+        let here = folders[i].id == d.folder
+        let item = d.item.clone()
+        let left: Vec<hub.BookmarkTreeItem> = []
+        // Of several with its address it is one, and the others stay.
+        let own = here_as(folders[i].items, d)
+        for k in 0..folders[i].items.len() {
+            let it = folders[i].items[k].clone()
+            if here && own == .Some(k) { item = move it } else if it.id != d.item.id { left.push(move it) }
+        }
+        if here { left.insert(std.num.min(d.index, left.len()), move item) ?? () }
+        let had = folders[i].items.len()
+        folders[i].item_count = std.num.max(left.len(), (folders[i].item_count + left.len()).saturating_sub(had))
+        folders[i].items = left
+    }
+}
+
+/// Which of `items` it is: itself, or for a new one the bookmark that the page has there already.
+fn here_as(items: Vec<hub.BookmarkTreeItem>, d: Drop) -> Option<u64> {
+    if items.find_index(|it: hub.BookmarkTreeItem| -> bool { it.id == d.item.id }) is .Some(i) { return .Some(i) }
+    if !d.added { return .None }
+    items.find_index(|it: hub.BookmarkTreeItem| -> bool { it.url == d.item.url })
+}
+
+/// Whether the hub's list is older than this drop, which the browser did. A bookmark that is gone since, or somewhere else,
+/// is not drawn where it was dropped.
+fn Bookmarks.awaits(b: Bookmarks, d: Drop) -> bool {
+    if b.folder_heard(d.folder) is .Some(f) && here_as(b.heard[f].items, d) is .Some(i) { return i != d.index && d.index < b.heard[f].items.len() }
+    let at = b.heard_in(d.item.id)
+    if at.is_empty() { d.added } else { at == d.from }
+}
+
+fn Bookmarks.folder_heard(b: Bookmarks, id: str) -> Option<u64> { b.heard.find_index(|f: hub.BookmarkTreeFolder| -> bool { f.id == id }) }
+
+/// The folder the hub has a bookmark in, or "".
+fn Bookmarks.heard_in(b: Bookmarks, id: str) -> str {
+    for f in b.heard { if f.items.any(|it: hub.BookmarkTreeItem| -> bool { it.id == id }) { return f.id.clone() } }
+    ""
+}
+
+/// Whether the hub's list has this new bookmark nowhere.
+fn Bookmarks.lacks(b: Bookmarks, d: Drop) -> bool {
+    b.heard_in(d.item.id).is_empty() && !b.heard.any({ f => f.id == d.folder && here_as(f.items, d) is .Some(_) })
+}
+
+/// The rows of what was dropped after `n`, as they are drawn.
+fn Bookmarks.since(b: Bookmarks, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in b.drops {
+        if d.move_id <= n { continue }
+        if b.folder(d.folder) is .Some(f) && here_as(b.folders[f].items, d) is .Some(i) { out.push(b.folders[f].items[i].id.clone()) }
+    }
+    out
+}
+
+pub fn Bookmarks.item(b: Bookmarks, id: str) -> Option<hub.BookmarkTreeItem> {
+    for f in b.folders { for it in f.items { if it.id == id { return .Some(it.clone()) } } }
+    .None
+}
+
+/// The folder a bookmark is drawn in, and which of its rows it is.
+fn Bookmarks.place_of(b: Bookmarks, id: str) -> Option<(str, u64)> {
+    for f in b.folders { if f.items.find_index(|it: hub.BookmarkTreeItem| -> bool { it.id == id }) is .Some(i) { return .Some((f.id.clone(), i)) } }
+    .None
+}
+
+pub fn Bookmarks.folder(b: Bookmarks, id: str) -> Option<u64> { b.folders.find_index(|f: hub.BookmarkTreeFolder| -> bool { f.id == id }) }
+
+/// Shows `item` at `index` of `folder` now, and answers the number that says when the hub has it
+/// there (`settled`), or won't.
+pub fn Bookmarks.drop_at(mut b: Bookmarks, item: hub.BookmarkTreeItem, folder: str, index: u64, added: bool = false) -> u64 {
+    b.last += 1
+    let d = Drop { move_id: b.last, folder: folder.clone(), index, item: item.clone(), added, from: b.heard_in(item.id) }
+    place(mut b.folders, d)
+    b.drops.push(move d)
+    b.last
+}
+
+/// The hub has the drops from `first` on, `many` of them, or refused them and they go back. Its answer and its next list
+/// come in either order, and answers to two drops of one bookmark too: until the list says it, a drop lies over the list.
+pub fn Bookmarks.settled(mut b: Bookmarks, first: u64, kept: bool, many: u64 = 1) {
+    let left: Vec<Drop> = []
+    for d in b.drops {
+        let one = d.clone()
+        if d.move_id >= first && d.move_id < first + many {
+            if !kept || !b.awaits(d) { continue }
+            one.done = true
+        }
+        left.push(move one)
+    }
+    b.drops = move left
+    b.redo()
+}
+
+/// A new bookmark got its own id.
+pub fn Bookmarks.named(mut b: Bookmarks, temp: str, id: str) {
+    for d in mut b.drops { if d.item.id == temp { d.item.id = id.clone() } }
+    b.given.insert(temp.clone(), id.clone())
+    if b.tabs.remove(temp) is .Some(tab) { b.tabs.insert(id.clone(), tab) }
+    if b.opening.remove(temp) is .Some(url) { b.opening.insert(id.clone(), url) }
+    if b.before.remove(temp) is .Some(tabs) { b.before.insert(id.clone(), tabs) }
+    if b.homes.remove(temp) is .Some(at) { b.homes.insert(id.clone(), at) }
+    b.redo()
+}
+
+/// What a bookmark is called now that was new when it was asked for.
+fn Bookmarks.real(b: Bookmarks, id: str) -> str { b.given.get_cloned(id) ?? id.clone() }
+
+/// Another name or address, until the hub has it.
+pub fn Bookmarks.edit(mut b: Bookmarks, item: hub.BookmarkTreeItem) {
+    for i in 0..b.heard.len() {
+        for k in 0..b.heard[i].items.len() { if b.heard[i].items[k].id == item.id { b.heard[i].items[k] = item.clone() } }
+    }
+    for d in mut b.drops { if d.item.id == item.id { d.item = item.clone() } }
+    b.redo()
+}
+
+pub fn Bookmarks.rename_folder(mut b: Bookmarks, id: str, title: str) {
+    for f in mut b.heard { if f.id == id { f.title = title.clone() } }
+    b.redo()
+}
+
+pub fn Bookmarks.add_folder(mut b: Bookmarks, id: str, title: str) {
+    if !b.heard.any(|f: hub.BookmarkTreeFolder| -> bool { f.id == id }) { b.heard.push(hub.BookmarkTreeFolder { id: id.clone(), title: title.clone(), items: [], item_count: 0 }) }
+    b.redo()
+}
+
+pub fn Bookmarks.remove_folder(mut b: Bookmarks, id: str) {
+    // What was dropped in it goes with it.
+    let inside = b.drops.filter(|d: Drop| -> bool { d.folder == id }).map(|d: Drop| -> str { d.item.id.clone() })
+    without(mut b.heard, inside)
+    b.drops.retain(|d: Drop| -> bool { d.folder != id })
+    b.heard.retain(|f: hub.BookmarkTreeFolder| -> bool { f.id != id })
+    b.redo()
+}
+
+/// Which folders are open: as the person left them, else only the first one.
+pub fn open_folders(folders: Vec<hub.BookmarkTreeFolder>, left: Map<str, bool>) -> Vec<bool> {
+    let first = true
+    let out: Vec<bool> = []
+    for f in folders {
+        let root = f.id == ROOT
+        out.push(left.get_cloned(f.id) ?? (!root && first))
+        if !root { first = false }
+    }
+    out
+}
+
+/// Whether an open bookmark's tab has gone to another page than the one it is for.
+pub fn Bookmarks.is_away(b: Bookmarks, item: hub.BookmarkTreeItem, tab: hub.Tab) -> bool {
+    if is_blank(tab.url) { return false }
+    let at = page_key(tab.url)
+    at != page_key(item.url) && b.homes.get_cloned(item.id) != .Some(at)
+}
+
+/// Whether `tab` is a bookmark's.
+pub fn Bookmarks.has_tab(b: Bookmarks, tab: str) -> bool {
+    for t in b.tabs.values_view() { if t == tab { return true } }
+    false
+}
+
+/// Follows the tabs: gives a bookmark that is opening its tab, which comes in the window `own`, notes where its page landed, and
+/// forgets bookmarks that are gone. Answers the tabs that are a bookmark's now, and those no more.
+pub fn Bookmarks.follow(mut b: Bookmarks, tabs: Vec<hub.Tab>, own: str) -> (Vec<str>, Vec<str>) {
+    let kept: Vec<str> = []
+    let freed: Vec<str> = []
+    let live: Set<str> = Set.new<str>()
+    for f in b.folders { for it in f.items { let _ = live.insert(it.id.clone()) } }
+    b.tabs.for_each(|id: str, tab: str| -> () { if !live.contains(id) { freed.push(tab.clone()) } })
+    b.tabs.retain(|id: str, _tab: str| -> bool { live.contains(id) })
+    b.opening.retain(|id: str, _url: str| -> bool { live.contains(id) })
+    b.before.retain(|id: str, _tabs: Vec<str>| -> bool { b.opening.contains(id) })
+    for want in b.opening.entries() {
+        let others = b.before.get_cloned(want.0) ?? []
+        if b.tabs.get_cloned(want.0) is .Some(own) && tab_at(tabs, own) is .Some(_) {
+            let _ = b.opening.remove(want.0)
+            continue
+        }
+        let key = page_key(want.1)
+        let hit: Option<u64> = .None
+        for i in 0..tabs.len() {
+            let t = tabs[i].clone()
+            if t.pinned || !holds(own, t) || is_agents(t) || is_blank(t.url) || page_key(t.url) != key || b.has_tab(t.id) || others.contains(t.id) { continue }
+            if hit is .None || (t.active && !tabs[hit ?? 0].active) { hit = .Some(i) }
+        }
+        let .Some(i) = hit else { continue }
+        b.tabs.insert(want.0.clone(), tabs[i].id.clone())
+        let _ = b.opening.remove(want.0)
+        kept.push(tabs[i].id.clone())
+    }
+    b.homes.retain(|id: str, _at: str| -> bool { b.tabs.get_cloned(id) is .Some(t) && tab_at(tabs, t) is .Some(_) })
+    for open in b.tabs.entries() {
+        if b.homes.contains(open.0) { continue }
+        if tab_of(tabs, open.1) is .Some(t) && !t.loading && !is_blank(t.url) { b.homes.insert(open.0.clone(), page_key(t.url)) }
+    }
+    (kept, freed)
+}

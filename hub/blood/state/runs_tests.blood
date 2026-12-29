@@ -1,0 +1,187 @@
+namespace state
+
+layer Log.Silent: contracts.Log { fn line(text: str) {} }
+
+/// A program that answers what the test lined up, one for each call, and says what it was asked.
+shareable service Script {
+    fn asked() -> Vec<str>;
+    fn line_up(answers: Vec<str>);
+    fn answer(asked: str) -> str;
+}
+
+struct Scripted { answers: Vec<str>, asked: Vec<str> }
+
+layer Script.Kept: Script {
+    let it: std.sync.Shared<std.sync.Mutex<Scripted>> = std.sync.Shared.new_mutex(no_script())
+    fn asked() -> Vec<str> { it.with_mutex { mut s => std.mem.replace(mut s.asked, []) } }
+    fn line_up(answers: Vec<str>) { it.with_mutex { mut s => s.answers = answers.clone() } }
+    fn answer(asked: str) -> str { it.with_mutex { mut s => scripted(mut s, asked) } }
+}
+
+fn no_script() -> Scripted { Scripted { answers: [], asked: [] } }
+
+fn scripted(mut it: Scripted, asked: str) -> str {
+    it.asked.push(asked.clone())
+    if it.answers.len() == 0 { return "{}" }
+    let answer = it.answers[0].clone()
+    it.answers = [it.answers[i].clone() for i in 1..it.answers.len()]
+    answer
+}
+
+layer Forward.Scripted: contracts.Forward needs { Script } {
+    fn call(route: str, params: str, by: contracts.Admitted) -> str fails { contracts.Failure } {
+        let answer = Script.answer("$route ${by.caller.kind} $params")
+        if answer == "gone" { fail contracts.Failure.Gone { cause: "no program serves it" } }
+        if answer == "half gone" { fail contracts.Failure.Refused { refusal: contracts.Refusal { code: -32050, message: "too long", gone: ["a"] } } }
+        if answer == "refused" { fail contracts.Failure.Refused { refusal: contracts.Refusal { code: -32050, message: "too long" } } }
+        answer
+    }
+    fn call_within(route: str, params: str, by: contracts.Admitted, limit_ms: u64) -> str fails { contracts.Failure } { fail .Gone { cause: "not used here" } }
+    fn tell(routes: Vec<str>, params: Vec<str>, by: contracts.Admitted) { for one in params { for route in routes { let _ = Script.answer("$route ${by.caller.kind} $one") } } }
+}
+
+/// Without the pauses between tries.
+layer Runs.Quick: Runs needs { Runs } {
+    fn wait(ns: u64) -> bool { true }
+    ..
+}
+
+fn sent(route: str, params: str) -> str needs { Runs, contracts.Forward, contracts.Log, std.sys.Random } {
+    said_to(try threads(contracts.Call { number: 1, route: route.clone(), params: params.clone(), by: person() }))
+}
+
+fn only_run(root: str) -> str needs { std.sys.Fs } {
+    let paths = json_files(std.path.join(root, "runs")) catch { Trouble { what } => return what.clone() }
+    if paths.len() != 1 { return "${paths.len()} runs" }
+    try { std.sys.Fs.read_text(paths[0])? } catch { _ => "unreadable" }
+}
+
+const LEFT: str = "{\"id\":\"send-t9-1\",\"threadId\":\"t9\",\"provider\":\"providers\",\"steps\":[{\"id\":\"reply\",\"tool\":\"threads.send\",\"input\":{\"threadId\":\"t9\",\"text\":\"<hi>\",\"idempotencyKey\":\"send-t9-1\"},\"caller\":{\"kind\":\"agent\",\"id\":\"claude-code\",\"thread\":\"t1\"}}],\"done\":{},\"attempts\":{\"reply\":1},\"maxAttempts\":6,\"status\":\"waiting\",\"lastError\":\"provider crashed mid-step: x\",\"createdAt\":\"2026-12-22T23:10:11.123456-03:00\",\"updatedAt\":\"2026-12-22T23:10:12-03:00\"}"
+
+test "a run reads and is written as Go keeps it" {
+    let .Some(run) = run_in(LEFT) else {
+        assert false
+        return
+    }
+    assert run_text(run) == LEFT.replace("<hi>", "\\u003chi\\u003e") && made_at(run) == 1_797_991_811_123_456_000
+}
+
+test "a cut-off message is tried again with the same key, and what was said does not stay on disk" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        provide { contracts.Here.At(at(folder.path())), Log.Silent, Script.Kept, Forward.Scripted, Runs.Kept, Runs.Quick } {
+            Script.line_up(["gone", "{\"runId\":\"r1\"}"])
+            assert sent("threads.send", "{\"threadId\":\"t/1\",\"text\":\"secret words\"}") == "{\"runId\":\"r1\"}"
+            let asked = Script.asked()
+            assert asked.len() == 2 && asked[0] == asked[1] && asked[0].starts_with("threads.send person {\"idempotencyKey\":\"send-t-1-")
+            let kept = only_run(folder.path())
+            assert kept.contains("\"status\":\"completed\"") && kept.contains("\"attempts\":{\"reply\":2}") && !kept.contains("secret") && !kept.contains("r1")
+        }
+    }
+}
+
+test "a provider's own refusal ends the run, and six cut-offs do" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        provide { contracts.Here.At(at(folder.path())), Log.Silent, Script.Kept, Forward.Scripted, Runs.Kept, Runs.Quick } {
+            Script.line_up(["refused"])
+            assert sent("threads.start", "{\"text\":\"x\"}") == "-32050 too long"
+            assert only_run(folder.path()).contains("\"status\":\"failed\",\"lastError\":\"too long\"")
+            Script.line_up(["gone", "gone", "gone", "gone", "gone", "gone", "gone"])
+            let _ = Script.asked()
+            assert sent("threads.send", "{\"threadId\":\"t\",\"text\":\"x\"}").starts_with("-32004 threads.send: run failed: step reply: provider crashed")
+            assert Script.asked().len() == 6
+            assert sent("threads.send", "[1]") == "-32602 params must be an object"
+        }
+    }
+}
+
+test "what an earlier hub left is sent once, a stop cancels it, and a damaged one is left alone" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        let runs = std.path.join(folder.path(), "runs")
+        make_folder(runs)?
+        std.sys.write_text(std.path.join(runs, "send-t9-1.json"), LEFT)?
+        std.sys.write_text(std.path.join(runs, "aaa.json"), "{not json")?
+        std.sys.write_text(std.path.join(runs, "send-t8-1.json"), LEFT.replace("t9", "t8"))?
+        provide { contracts.Here.At(at(folder.path())), Log.Silent, Script.Kept, Forward.Scripted, Runs.Kept, Runs.Quick } {
+            assert sent("threads.stop", "{\"threadId\":\"t8\"}") == "{}"
+            let _ = Script.asked()
+            resume_runs()
+            resume_runs()
+            let asked = Script.asked()
+            assert asked.len() == 1 && asked[0].starts_with("threads.send agent {\"threadId\":\"t9\"")
+            assert std.sys.Fs.read_text(std.path.join(runs, "send-t8-1.json"))?.contains("\"status\":\"cancelled\",\"lastError\":\"stopped by the person\"")
+            assert std.sys.Fs.read_text(std.path.join(runs, "aaa.json"))? == "{not json"
+        }
+    }
+}
+
+test "a chat's turn is told to the browser with the chat's id and whether it runs, and needs both" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        provide { contracts.Here.At(at(folder.path())), Log.Silent, Script.Kept, Forward.Scripted, Runs.Kept, Runs.Quick } {
+            assert sent("threads.turn-changed", "{\"threadId\":\"t\",\"running\":false,\"text\":\"secret\"}") == "{}"
+            assert Script.asked() == ["browser.turn-changed person {\"threadId\":\"t\",\"running\":false}"]
+            assert sent("threads.turn-changed", "{}") == "-32602 threadId is required"
+            assert sent("threads.turn-changed", "{\"threadId\":\"t\"}") == "-32602 running is required"
+        }
+    }
+}
+
+test "deleting a chat stops it first and ends its shells last" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        provide { contracts.Here.At(at(folder.path())), Log.Silent, Script.Kept, Forward.Scripted, Runs.Kept, Runs.Quick } {
+            Script.line_up(["{}", "{\"threadIds\":[\"t\"]}"])
+            assert sent("threads.delete", "{\"threadId\":\"t\"}") == "{\"threadIds\":[\"t\"]}"
+            let asked = Script.asked()
+            assert asked.len() == 4 && asked[0].starts_with("threads.stop") && asked[1].starts_with("threads.delete")
+            assert asked[2] == "terminal.close-thread person {\"threadId\":\"t\"}" && asked[3] == "browser.close-thread person {\"threadId\":\"t\"}"
+            let _ = sent("threads.archive", "{\"threadId\":\"t\",\"archived\":false}")
+            assert Script.asked().len() == 1
+            // Its worktree goes only once what ran in it was ended, and what that answers is the answer.
+            Script.line_up(["{\"thread\":1}", "{}", "{}", "{\"thread\":2}"])
+            assert sent("threads.archive", "{\"threadId\":\"t\",\"archived\":true}") == "{\"thread\":2}"
+            let put_away = Script.asked()
+            assert put_away.len() == 4 && put_away[1].starts_with("terminal.close-thread") && put_away[3] == "threads.release person {\"threadId\":\"t\"}"
+            // Only the chats the program says went, all it names, and also when a delete then failed.
+            Script.line_up(["{\"threadIds\":[\"a\",\"b\"]}"])
+            let _ = sent("projects.remove", "{\"projectId\":\"p\",\"threadIds\":[\"z\"]}")
+            let closed = Script.asked()
+            assert closed.len() == 5 && closed[1].ends_with("{\"threadId\":\"a\"}") && closed[4] == "browser.close-thread person {\"threadId\":\"b\"}"
+            Script.line_up(["{}", "half gone"])
+            assert sent("threads.delete", "{\"threadId\":\"p\"}").contains("too long") && Script.asked().len() == 4
+            Script.line_up(["refused"])
+            let _ = sent("projects.remove", "{\"projectId\":\"p\"}")
+            assert Script.asked().len() == 1
+        }
+    }
+}
+
+test "of a doubled member of a message the last counts" {
+    provide { std.sys.Random.Live } { assert keyed_input("{\"cwd\":\"/a\",\"idempotencyKey\":\"mine\",\"text\":\"x\",\"cwd\":\"/b\"}", "k")? == "{\"idempotencyKey\":\"k\",\"text\":\"x\",\"cwd\":\"/b\"}" }
+}
+
+test "a message on its way is never taken by a resume" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        let left = run_in(LEFT) ?? {
+            assert false
+            return
+        }
+        provide { contracts.Here.At(at(folder.path())), Log.Silent, Runs.Kept } {
+            Runs.create(left)?
+            assert Runs.take_pending().len() == 0
+            // Once nobody is at it, it is an earlier hub's as any other, and one resume takes it.
+            Runs.over(left.id)
+            assert Runs.take_pending() == ["send-t9-1"] && Runs.take_pending().len() == 0
+        }
+    }
+}

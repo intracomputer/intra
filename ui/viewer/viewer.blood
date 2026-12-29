@@ -1,0 +1,166 @@
+/// What the sheet shows: the files it was opened with, which one, and what was read of it.
+namespace viewer
+
+@derive(kit.Takes)
+pub enum Msg {
+    Opened(kit.Answer)
+    Close
+    Closed(kit.Answer)
+    /// The next file, or the one before; round at the ends.
+    Next(bool)
+    /// The next page of a PDF, or the one before.
+    Turn(bool)
+    /// The file, in the browser: it can't be played here.
+    Elsewhere
+    /// A link of a Markdown file: a page of the web opens, and the sheet steps aside for it.
+    Link(kit.Went)
+    /// What is done with the file, and what the Mac said to it.
+    Media(kit.MediaAsk)
+    MediaDone(str, kit.Answer)
+    Notes(kit.ToastEv)
+    Text(str, kit.Answer)
+    Page(str, kit.Answer)
+}
+
+/// The one key it is opened by, among the entries of `files`.
+const OPEN: str = "viewer/open"
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+struct Request { id: str, items: Vec<hub.ViewerItem>, @std.Json(default: true) index: u64 }
+
+pub struct Viewer {
+    /// Empty while it is closed.
+    pub items: Vec<hub.ViewerItem> = []
+    pub index: u64 = 0
+    pub page: u64 = 0
+    pub pages: u64 = 0
+    /// What was read of the file shown, by its place on disk.
+    pub text: Option<hub.ViewerReadOutput> = .None
+    /// The same words as code.
+    pub doc: kit.CodeDoc = kit.CodeDoc.file("", "")
+    /// The picture of the PDF's page.
+    pub picture: str = ""
+    /// What it says in the corner, over the sheet.
+    priv notes: kit.Toasts = kit.Toasts.new()
+    /// Why the file shown can't be.
+    pub trouble: str = ""
+    priv entries: kit.Data<hub.DataSnapshot> = kit.Data.new<hub.DataSnapshot>()
+    /// The last request shown: the same one never opens again once it was closed.
+    priv seen: str = ""
+}
+
+pub fn Viewer.new() -> Viewer { Viewer {} }
+
+pub fn Viewer.item(s: Viewer) -> Option<view hub.ViewerItem> { s.items.get_view(s.index) }
+
+fn Viewer.fresh(mut s: Viewer) {
+    s.page = 0
+    s.pages = 0
+    s.text = .None
+    s.picture = ""
+    s.trouble = ""
+}
+
+fn Viewer.show(mut s: Viewer, mut out: kit.Out<Msg>) {
+    let .Some(all) = s.entries.value else { return }
+    for e in all.entries {
+        if e.key != OPEN { continue }
+        let got = try std.json.decode<Request>(e.value)
+        let .Ok(r) = move got else { return }
+        if r.id == s.seen || r.items.is_empty() { return }
+        let Request { id, items, index } = move r
+        s.seen = id
+        s.index = std.num.min(index, items.len() - 1)
+        s.items = move items
+        s.fresh()
+        out.open(SHEET, "")
+        if s.item() is .Some(i) && (i.kind == .Image || i.kind == .Pdf) { out.focus(PICTURE) }
+        return
+    }
+}
+
+fn is_text(k: hub.ViewerType) -> bool { k == .Text || k == .Code || k == .Markdown }
+
+/// An answer that is still about the file shown.
+fn Viewer.about(s: Viewer, src: str) -> bool { if s.item() is .Some(i) { i.src == src } else { false } }
+
+impl kit.Screen<Msg> for Viewer {
+    /// Alone in a window, as in its stories; in the app the page is another screen's.
+    fn draw(s: Viewer, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+        if s.items.is_empty() { kit.text(mut v, cx, "none", "No file open.", .{ type: .Small, ink: .MutedForeground }) }
+    }
+    fn over(s: Viewer, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) { 
+        if cx.open(SHEET) is .Some(_) { s.sheet(cx, mut v) }
+        kit.media_menu(mut v, cx, MENU, "", Msg.Media)
+        kit.toasts(mut v, cx, "viewer-notes", s.notes.said(), Msg.Notes)
+    }
+    fn on(mut s: Viewer, msg: Msg, mut out: kit.Out<Msg>) {
+        match msg {
+            .Opened(a) => if hub.take(mut s.entries, a) != .None { s.show(mut out) }
+            .Close => {
+                if s.items.is_empty() { return }
+                s.items = []
+                s.index = 0
+                s.fresh()
+                out.close(SHEET)
+                out.ask(hub.data_delete(hub.DataDeleteInput { plugin: .Some("files"), key: OPEN.clone() }), Msg.Closed)
+            }
+            .Closed(_) => ()
+            .Media(a) => out.media(MENU, a, Msg.MediaDone)
+            .MediaDone(failed, a) => if kit.media_said(failed, a) is .Some(n) { s.notes.say(n, mut out, Msg.Notes) }
+            .Notes(e) => s.notes.on(e.clone(), mut out, Msg.Notes)
+            .Link(to) => if hub.is_page(to.href) {
+                hub.open_page(to, mut out)
+                if !to.behind { out.send(.Close) }
+            }
+            .Next(on) => {
+                let n = s.items.len()
+                if n < 2 { return }
+                s.index = (s.index + (if on { 1 } else { n - 1 })) % n
+                s.fresh()
+            }
+            .Turn(on) => {
+                if on && s.page + 1 < s.pages { s.page += 1 } else if !on && s.page > 0 { s.page -= 1 } else { return }
+                s.picture = ""
+                s.trouble = ""
+            }
+            .Elsewhere => if s.item() is .Some(i) {
+                if hub.is_page(i.src) { hub.open_page(kit.Went { href: i.src.clone() }, mut out) } else { hub.open_file(i.src, mut out) }
+                out.send(.Close)
+            }
+            .Text(src, a) => {
+                if !s.about(src) { return }
+                let got = try a.read<hub.ViewerReadOutput>()
+                match move got {
+                    .Ok(t) => {
+                        if s.item() is .Some(i) { s.doc = kit.CodeDoc.file(i.name, t.text) }
+                        s.text = .Some(move t)
+                        s.trouble = ""
+                    }
+                    .Err(e) => { s.trouble = e.message.clone() }
+                }
+            }
+            .Page(src, a) => {
+                if !s.about(src) { return }
+                let got = try a.read<hub.ViewerPageOutput>()
+                match move got {
+                    .Ok(p) => {
+                        // The page before may answer after the one now asked for.
+                        if p.page != s.page { return }
+                        s.pages = p.pages
+                        s.picture = p.path.clone()
+                        s.trouble = ""
+                    }
+                    .Err(e) => { s.trouble = e.message.clone() }
+                }
+            }
+        }
+    }
+    fn reads(s: Viewer, mut r: kit.Reads<Msg>) {
+        r.follow(hub.data_list(hub.DataListInput { plugin: .Some("files"), prefix: .Some("viewer/") }), Msg.Opened)
+        let .Some(i) = s.item() else { return }
+        if is_text(i.kind) { r.query_for(i.src, hub.viewer_read(hub.ViewerReadInput { src: i.src.clone() }), Msg.Text) }
+        if i.kind == .Pdf { r.query_for(i.src, hub.viewer_page(hub.ViewerPageInput { src: i.src.clone(), page: s.page }), Msg.Page) }
+    }
+}

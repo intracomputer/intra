@@ -1,0 +1,242 @@
+/// `intra mcp`: an MCP server on stdio that passes tools/list and tools/call on to the hub's own door. The token of the
+/// address file only mints an agent's (POST /mcp/token), which reaches the routes marked for agents and nothing else.
+/// It is taken back when the client goes, and ends with the connection it was asked for on however this program ends.
+/// INTRA_MCP_BROWSER=1 asks for the browser too, and INTRA_MCP_THREAD for that of a chat of the app, known by its id; the hub
+/// decides. With either, every other command of `intra` is an agent's tool call as well. With no hub it still answers, and says
+/// so on a tool call.
+namespace command
+
+priv struct Door {
+    /// The address file the token was minted from; "" with none.
+    seen: str = "",
+    hub: Address = Address {},
+    agent: str = "",
+    /// The connection the token was asked for on, open as long as the token is used; -1 with none.
+    link: i32 = -1,
+    /// The tools the client was last told of.
+    tools: str = NO_TOOLS,
+    /// It asked for them when there were none to tell.
+    owed: bool = false,
+    initialized: bool = false,
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const NO_TOOLS: str = "{\"tools\":[]}"
+priv const REVOKE_MS: u64 = 2_000
+priv const VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// What the hub is asked for as whom this command was started; "" for the person.
+fn agent_here() -> str needs { std.sys.Env } {
+    let thread = std.sys.Env.var("INTRA_MCP_THREAD") ?? ""
+    if !thread.is_empty() { return "{\"thread\":${contracts.quoted(thread)}}" }
+    if (std.sys.Env.var("INTRA_MCP_BROWSER") ?? "") == "1" { "{\"browser\":true}" } else { "" }
+}
+
+/// What the tool of a route answers an agent: what it reads there, whole.
+fn as_tool(route: str, input: str) -> str needs { Machine } fails { Wrong } {
+    let door = Door {}
+    let said = try { door.forward("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${contracts.quoted(programs.tool_name(route))},\"arguments\":$input}}")? }
+    door.hang_up()
+    let all = match said { .Ok(it) => members_of(std.bytes.of_str(it)) ?? [], .Err(why) => fail why.clone() }
+    if contracts.member(all, "error") is .Some(it) { fail Wrong { text: text_in(it, "message") } }
+    let result = contracts.members(contracts.member(all, "result") ?? "") ?? []
+    let texts = [text_in(it, "text") for it in contracts.items(contracts.member(result, "content") ?? "[]")]
+    let text = std.text.join(texts, "\n").trim()
+    if programs.is_true(result, "isError") { fail Wrong { text } }
+    text
+}
+
+/// One task does it all, a message at a time, and looks at the address file once a second between them.
+fn serve_mcp() needs { Machine } fails { Wrong } {
+    let door = Door {}
+    let input = std.bytes.Bytes.new()
+    let poller = std.sys.Poll.open() catch { _ => fail Wrong { text: "it can't wait for its client" } }
+    let events: Vec<std.sys.PollEvent> = []
+    // One that can't be waited for, such as /dev/null, is only read.
+    let waits = (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+    let looked = std.sys.Clock.now()
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find(input.view_of(), from, input.len(), "\n")
+        if end < input.len() {
+            door.handle(input.view_range(0, end))
+            input.consume(end + 1)
+            from = 0
+            continue
+        }
+        from = input.len()
+        let since = std.sys.Clock.now() - looked
+        if since >= SECOND_NS {
+            door.look()
+            looked = std.sys.Clock.now()
+            since = 0
+        }
+        if waits && (std.sys.Poll.wait(mut poller, mut events, .Some(SECOND_NS - since)) ?? 0) == 0 { continue }
+        if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break }
+    }
+    if !input.is_empty() { door.handle(input) }
+    let _ = try std.sys.Poll.close(mut poller)
+    door.revoke()
+}
+
+priv fn answer(id: str, result: str) needs { std.sys.Stdio } { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+
+priv fn refuse(id: str, code: str, why: str) needs { std.sys.Stdio } { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${contracts.quoted(why)}}}") }
+
+/// A tool call that didn't work, told to the agent as its answer.
+priv fn failed(id: str, why: str) needs { std.sys.Stdio } { answer(id, "{\"content\":[{\"type\":\"text\",\"text\":${contracts.quoted(why)}}],\"isError\":true}") }
+
+priv fn Door.handle(mut door: Door, raw: [u8]) needs { Machine } {
+    let line = std.text.from_utf8_lossy(raw).trim()
+    if line.is_empty() { return }
+    let .Some(all) = members_of(std.bytes.of_str(line)) else { return refuse("null", "-32700", "not one JSON-RPC message") }
+    let method = programs.text_at(all, "method")
+    let .Some(id) = contracts.member(all, "id") else {
+        if method == "notifications/initialized" { door.initialized = true }
+        return
+    }
+    match method {
+        "initialize" => {
+            let asked = text_in(contracts.member(all, "params") ?? "", "protocolVersion")
+            let version = if has(VERSIONS, asked) { asked } else { VERSIONS[0].clone() }
+            // What the hub tells an agent of its tools.
+            let told = door.forward(line) catch { _ => "" }
+            let instructions = text_in(result_of(told), "instructions")
+            answer(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"intra\",\"version\":\"0.1.0\"},\"instructions\":${contracts.quoted(instructions)}}")
+        },
+        "ping" => answer(id, "{}"),
+        "tools/list" => {
+            let list = door.forward(line) catch { _ => {
+                door.tools = NO_TOOLS
+                door.owed = true
+                return answer(id, NO_TOOLS)
+            } }
+            door.tools = result_of(list)
+            door.owed = false
+            say(list)
+        },
+        "tools/call" => {
+            let said = try { door.forward(line)? } catch { Wrong { text, .. } => return failed(id, text) }
+            say(said)
+        },
+        _ => refuse(id, "-32601", "no MCP method $method"),
+    }
+}
+
+/// The result of an answer, as JSON text; "" with none.
+priv fn result_of(json: str) -> str { contracts.member(members_of(std.bytes.of_str(json)) ?? [], "result") ?? "" }
+
+/// Posts one message to the hub's door as the agent, once more with a new token when the hub knows this one no longer.
+priv fn Door.forward(mut door: Door, line: str) -> str needs { Machine } fails { Wrong } {
+    for fresh in [false, true] {
+        door.connect(fresh)?
+        let answer = ask(.Post, "${door.hub.url}/mcp", door.agent, line, 0)?
+        if answer.status == 200 { return answer.body.trim() }
+        if answer.status != 401 { break }
+    }
+    fail closed()
+}
+
+/// Asks for an agent's token when the address file is another, or `fresh`, and fails while there is none.
+priv fn Door.connect(mut door: Door, fresh: bool) needs { Machine } fails { Wrong } {
+    let (hub, raw) = read_address() catch { why => {
+        door.hang_up()
+        door.seen = ""
+        fail why
+    } }
+    if fresh || raw != door.seen { door.hang_up() }
+    if !door.agent.is_empty() { return }
+    door.seen = raw
+    door.hub = hub
+    try { door.dial()? } catch { why => {
+        door.hang_up()
+        fail why
+    } }
+}
+
+priv fn Door.dial(mut door: Door) needs { Machine } fails { Wrong } {
+    let who = agent_here()
+    if who.is_empty() { who = "{\"agent\":true}" }
+    if door.hub.token.contains("\r") || door.hub.token.contains("\n") { fail Wrong { text: "the hub's address has no usable token" } }
+    let host = door.hub.url[7..door.hub.url.len()].clone()
+    let request = "POST /mcp/token HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer ${door.hub.token}\r\nX-Intra-Token: connection\r\nContent-Type: application/json\r\nContent-Length: ${who.len()}\r\n\r\n$who"
+    let io = try { std.sys.Net.connect(std.sys.SocketAddr.parse(host)?, .None)? } catch { _ => fail closed() }
+    door.link = std.os.into_raw(move io)
+    if send_on(door.link, request).is_none() { fail closed() }
+    let said = std.bytes.Bytes.new()
+    let body: Option<str> = .None
+    while body.is_none() {
+        if heard_on(door.link, mut said) == .Some(0) { fail closed() }
+        body = whole_body(said)
+    }
+    let minted = members_of(std.bytes.of_str(body ?? "")) ?? []
+    door.agent = programs.text_at(minted, "token")
+    if !door.agent.is_empty() { return }
+    let why = text_in(contracts.member(minted, "error") ?? "", "message")
+    fail Wrong { text: if why.is_empty() { "this Intra's hub cannot give an agent's token: intra mcp needs a newer Intra" } else { why } }
+}
+
+/// Drops the connection, and with it the token.
+priv fn Door.hang_up(mut door: Door) needs { std.sys.Net } {
+    if door.link >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(door.link)) }
+    door.link = -1
+    door.agent = ""
+}
+
+priv fn send_on(link: i32, text: str) -> Option<()> needs { std.sys.Net } {
+    let io = std.os.from_raw(link)
+    defer { let _ = std.os.into_raw(move io) }
+    (try std.sys.Net.send(io, std.bytes.of_str(text))).ok()
+}
+
+/// How much came, 0 when the other end is gone. None: nothing yet.
+priv fn heard_on(link: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let io = std.os.from_raw(link)
+    defer { let _ = std.os.into_raw(move io) }
+    try { .Some(std.sys.Net.recv_upto(io, mut into, 65_536)?) } catch { error => if error.kind is .WouldBlock { .None } else { .Some(0) } }
+}
+
+/// The hub ended the connection, and the token with it.
+priv fn Door.is_cut(door: Door) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if door.link < 0 { return false }
+    let poller = std.sys.Poll.open() catch { _ => return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let came = try {
+        std.sys.Poll.register(mut poller, door.link, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+    } catch { _ => false }
+    let _ = try std.sys.Poll.close(mut poller)
+    let more = std.bytes.Bytes.new()
+    came && heard_on(door.link, mut more) == .Some(0)
+}
+
+/// The body of an HTTP answer that says its length, as the hub's do. None: it isn't whole yet.
+priv fn whole_body(said: std.bytes.Bytes) -> Option<str> {
+    let end = std.bytes.find(said.view_of(), 0, said.len(), "\r\n\r\n")
+    if end == said.len() { return .None }
+    let length: u64 = 0
+    for line in std.text.from_utf8_lossy(said.view_range(0, end)).lines() {
+        let colon = line.find(":") catch { _ => continue }
+        if std.text.eq_ignore_ascii_case(line[0..colon], "content-length") { length = std.num.parse_u64(line[colon + 1..line.len()].trim()) ?? 0 }
+    }
+    if said.len() - end - 4 < length { return .None }
+    .Some(std.text.from_utf8_lossy(said.view_range(end + 4, end + 4 + length)))
+}
+
+/// When the hub appears, restarts or goes, reads its tools again and tells the client if they are others.
+priv fn Door.look(mut door: Door) needs { Machine } {
+    if door.is_cut() { door.hang_up() }
+    let now = try { let (_, raw) = read_address()?; raw } catch { _ => "" }
+    if now == door.seen && now.is_empty() == door.agent.is_empty() && !door.owed { return }
+    let read = try { door.forward("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}")? }
+    let tools = if read is .Ok(list) { result_of(list) } else { NO_TOOLS }
+    if read.is_ok() { door.owed = false }
+    if tools == door.tools { return }
+    door.tools = tools
+    if door.initialized { say("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}") }
+}
+
+priv fn Door.revoke(mut door: Door) needs { Machine } {
+    if !door.agent.is_empty() { let _ = try ask(.Delete, "${door.hub.url}/mcp/token", door.hub.token, "{\"token\":${contracts.quoted(door.agent)}}", REVOKE_MS) }
+    door.hang_up()
+}

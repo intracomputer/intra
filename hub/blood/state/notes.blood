@@ -1,0 +1,170 @@
+/// What the hub keeps for its other parts: phone access, backups; and what is running (state.get).
+namespace state
+
+const NEWEST_ERRORS: u64 = 20
+
+/// What the Mac does with a file that std.sys.Fs has no word for.
+pub shareable extern service Mac {
+    fn clone(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    fn chmod(path: std.ffi.CStr, mode: u16) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+@derive(std.Json)
+priv struct ServedPlugin { id: str = "", sha: str = "" }
+
+/// What the window last said of itself (shell.report).
+@derive(std.Json)
+priv struct ShellReport {
+    @std.Json(rename: "engineSha") engine: str = "",
+    @std.Json(rename: "browserBuild") browser: str = "",
+    front: str = "",
+    @std.Json(rename: "openSheets") sheets: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct StateOut {
+    @std.Json(rename: "shellLoaded") loaded: bool,
+    @std.Json(rename: "shellEngineSha") engine: str,
+    plugins: Vec<ServedPlugin>,
+    front: str,
+    @std.Json(rename: "openSheets") sheets: Vec<str>,
+    errors: Vec<str>,
+    @std.Json(rename: "browserBuild") browser: str,
+    @std.Json(rename: "hubVersion") version: str,
+    @std.Json(rename: "deliveryRefused") refused: str,
+}
+
+priv struct Running { version: str = "", engine: str = "", served: Vec<contracts.Offered> = [], shell: Option<ShellReport> = .None, errors: Vec<str> = [], refused: str = "" }
+
+pub shareable service Reports {
+    fn served(version: str, engine: str, digests: Vec<contracts.Offered>);
+    fn plugin_refused(line: str);
+    fn delivery_refused(line: str);
+    /// shell.report, state.get and about.get.
+    fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal };
+}
+
+layer Reports.Kept: Reports needs { contracts.Here, std.sys.Fs, std.sys.Clock } {
+    let now: std.sync.Shared<std.sync.Mutex<Running>> = std.sync.Shared.new_mutex(Running {})
+    fn served(version: str, engine: str, digests: Vec<contracts.Offered>) {
+        now.with_mutex { mut it =>
+            it.version = version.clone()
+            it.engine = engine.clone()
+            it.served = digests.clone()
+        }
+    }
+    fn plugin_refused(line: str) { now.with_mutex { mut it => add_error(mut it.errors, line) } }
+    fn delivery_refused(line: str) { now.with_mutex { mut it => it.refused = line.clone() } }
+    fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal } {
+        if call.route == "about.get" { return about() }
+        if call.route == "state.get" { return result(now.with_mutex { mut it => state_out(it) }) }
+        let report = input<ShellReport>(call)?
+        now.with_mutex { mut it => it.shell = .Some(report.clone()) }
+        .Result { json: "{}" }
+    }
+}
+
+fn report_routes() -> Vec<str> { ["shell.report", "state.get", "about.get"] }
+
+priv fn add_error(mut all: Vec<str>, line: str) {
+    all.push(line.clone())
+    if all.len() > NEWEST_ERRORS { all = [all[i].clone() for i in all.len() - NEWEST_ERRORS..all.len()] }
+}
+
+priv fn state_out(it: Running) -> StateOut {
+    let shell = it.shell.clone() ?? ShellReport {}
+    let plugins = [ServedPlugin { id: one.name.clone(), sha: one.file.clone() } for one in it.served]
+    plugins.sort_by { a, b => a.id.cmp(b.id) }
+    StateOut {
+        loaded: it.shell.is_some(), engine: shell.engine.clone(), plugins, front: shell.front.clone(), sheets: shell.sheets.clone(),
+        errors: it.errors.clone(), browser: shell.browser.clone(), version: if it.version != "" { it.version.clone() } else { it.engine.clone() }, refused: it.refused.clone(),
+    }
+}
+
+/// The delivery this hub came with says the app's version in <deliveries>/current/app-version, and its commit and day in
+/// `version` beside it: `<sha> <unix seconds>`. The page there has the licences of all the app holds
+/// (scripts/lib/licences.py).
+priv fn about() -> contracts.Answer needs { contracts.Here, std.sys.Fs, std.sys.Clock } {
+    let setup = contracts.Here.setup()
+    let t = Tally {}
+    let told = if setup.deliveries == "" { "" } else { try { read_words(mut t, std.path.join(setup.deliveries, "current/app-version"))? ?? "" } catch { Trouble { .. } => "" } }
+    let version = contracts.quoted(if told.trim() == "" { "(devel)" } else { told.trim() })
+    let text = if setup.deliveries == "" { "" } else { try { read_words(mut t, std.path.join(setup.deliveries, "current/version"))? ?? "" } catch { Trouble { .. } => "" } }
+    let words = text.trim().split(" ")
+    if words.len() != 2 { return .Result { json: "{\"version\":$version,\"build\":null,\"licences\":null}" } }
+    let page = "file://"
+    std.enc.push_percent(mut page, std.path.join(setup.deliveries, "current/licences.html"), .Path)
+    let day = std.time.format_rfc3339(std.time.Timestamp { ns: (std.num.parse_i64(words[1]) ?? 0) * 1_000_000_000 })
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(std.num.parse_u64(day[5..7]) ?? 1) - 1]
+    .Result { json: "{\"version\":$version,\"build\":${contracts.quoted("${words[0][0..std.num.min(words[0].len(), 7)]} · $month ${std.num.parse_u64(day[8..10]) ?? 1}, ${day[0..4]}")},\"licences\":${contracts.quoted(page)}}" }
+}
+
+layer Notes.Kept: contracts.Notes needs { Houses, Reports, Mac, contracts.Here, contracts.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn phone() -> bool fails { contracts.KeptError } { Houses.phone() catch { error => fail kept_error("settings.json", error) } }
+    fn set_phone(on: bool) fails { contracts.KeptError } { Houses.set_phone(on) catch { error => fail kept_error("settings.json", error) } }
+    fn back_up(delivery: contracts.Delivery) fails { contracts.KeptError } {
+        let folder = contracts.Here.setup().backups
+        if folder == "" { return }
+        for one in delivery.plugins { back_up_plugin(folder, one) catch { error => fail kept_error(one.id, error) } }
+    }
+    fn served(version: str, engine: str, digests: Vec<contracts.Offered>) { Reports.served(version, engine, digests) }
+    fn plugin_refused(line: str) { Reports.plugin_refused(line) }
+    fn delivery_refused(line: str) { Reports.delivery_refused(line) }
+}
+
+/// How a plug-in's code reaches its data. A delivery that changes it hands the data to new code.
+priv fn run_kind(it: contracts.Manifest) -> str {
+    if it.programs.len() > 0 { return if it.pages.len() > 0 { "programs+pages" } else { "programs" } }
+    if it.pages.len() > 0 { "pages" } else { "" }
+}
+
+/// Copies <root>/<id> to <backups>/<id>-data-<time>/data when its last copy was for another kind of code. No copy is
+/// ever removed here.
+priv fn back_up_plugin(backups: str, plugin: contracts.Plugin) needs { Mac, contracts.Here, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let data = std.path.join(contracts.Here.setup().root, plugin.id)
+    let entries = std.sys.Fs.list(data) catch { error => { if error.kind == .NotFound { return }; fail trouble_of(error) } }
+    if entries.len() == 0 { return }
+    let kind = run_kind(plugin.manifest)
+    if last_kind(backups, plugin.id) is .Some(last) && last == kind { return }
+    let ms = std.sys.Clock.wall().ns / 1_000_000 % 1000
+    let folder = std.path.join(backups, "${plugin.id}-data-${local_stamp()}.${if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }}$ms")
+    make_folder(folder)?
+    let to = std.path.join(folder, "data")
+    if !cloned(data, to) { copy_tree(data, to)? }
+    // Written last: without it the copy may not be whole, and the next start makes another.
+    put_new(std.path.join(folder, "kind"), std.bytes.of_str("$kind\n")) catch { error => fail trouble_of(error) }
+}
+
+priv fn last_kind(backups: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(backups) catch { _ => return .None }
+    for back in 1..=entries.len() {
+        let name = entries[entries.len() - back].name.clone()
+        if !name.starts_with("$id-data-") { continue }
+        if (try std.sys.Fs.read(std.path.join(std.path.join(backups, name), "kind"))) is .Ok(kind) { return .Some((std.text.from_utf8_slice(kind) ?? "").trim()) }
+    }
+    .None
+}
+
+/// A whole folder in one call, sharing its blocks until either changes; false where the disk can't.
+priv fn cloned(from: str, to: str) -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        // CLONE_NOFOLLOW.
+        try { Mac.clone(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, 1)? >= 0 } catch { _ => false }
+    }
+}
+
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    make_folder(to)?
+    for entry in std.sys.Fs.list(from) catch { error => fail trouble_of(error) } {
+        let (source, target) = (std.path.join(from, entry.name), std.path.join(to, entry.name))
+        if entry.kind == .Dir {
+            copy_tree(source, target)?
+            continue
+        }
+        try {
+            if entry.kind == .Symlink { std.sys.Fs.symlink(std.sys.Fs.read_link(source)?, target)? }
+            else if entry.kind == .File { put_new(target, std.sys.Fs.read(source)?)? }
+            else { fail std.sys.io_of(std.os.EINVAL, source) }
+        } catch { error => fail trouble_of(error) }
+    }
+}

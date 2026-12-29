@@ -1,0 +1,149 @@
+/// What an agent says, each word to the step it is for.
+namespace acp
+
+/// What an agent's package has a frame say, where the standard has no word for it. `id`: the agent's
+/// name of the message that began the turn, or of the one sent into it that it now read.
+pub const PROMPT_NAMED: str = "prompt_named"
+pub const STEER_READ: str = "steer_read"
+/// In its greeting: this version of it takes no words into a turn.
+pub const NO_STEERS: str = "noSteers"
+/// It began to work on the message.
+pub const BEGUN: str = "user_message_chunk"
+/// A request: here is a plan for the person, `markdown`, of the call `toolCallId`. It is sent `answer` at once.
+pub const PLAN_PROPOSED: str = "plan_proposed"
+
+fn Session.notified(mut s: Session, method: str, said: std.json.Value) {
+    if method != "session/update" { return }
+    let update = in_it(said, "update")
+    let kind = text_in(update, "sessionUpdate") ?? ""
+    // While the chat is opened its id isn't known, and only its settings are news.
+    let opening = s.native.is_empty()
+    if !opening && text_in(said, "sessionId") != .Some(s.native.clone()) { return }
+    match kind {
+        "config_option_update" => {
+            s.options_given(items_in(update, "configOptions"))
+            s.options_told += 1
+            return
+        },
+        "current_mode_update" => { s.mode = text_in(update, "currentModeId") ?? s.mode; return },
+        _ => {},
+    }
+    // An update that can't be read may be of any call: what each of them changes is no longer known.
+    if !s.turns.is_empty() && (kind.is_empty() || (kind.starts_with("tool_call") && said_in(update, "toolCallId") is .None)) {
+        for i in 0..s.turns[0].tools.len() { s.turns[0].tools[i].changed = .Unknown }
+    }
+    // Nothing is new that is said again.
+    if opening || is_true(in_it(said, "_meta"), "isReplay") { return }
+    if kind == PROMPT_NAMED {
+        if !s.turns.is_empty() && s.turns[0].prompt is .None { s.turns[0].prompt = text_in(update, "id") }
+        return
+    }
+    if kind == STEER_READ { s.steer_read(text_in(update, "id") ?? ""); return }
+    if text_in(update, OF_HELPER) is .Some(owner) {
+        if !s.turns.is_empty() { s.worked() }
+        if s.helper_at(owner) is .Some(i) { s.helper_spoke(i, kind, update) }
+        return
+    }
+    let call = if kind.starts_with("tool_call") { said_in(update, "toolCallId") ?? "" } else { "" }
+    if kind == "tool_call_update" && s.past.contains(call) { return }
+    let of_helper = !call.is_empty() && s.helper_at(call) is .Some(_)
+    if of_helper { let _ = s.helper_told(update) }
+    if s.turns.is_empty() {
+        if s.apart { s.answered_apart(kind, update) } else if !of_helper { s.keep("", method, said) }
+        return
+    }
+    match kind {
+        "agent_message_chunk" | "agent_thought_chunk" | "plan" => { s.worked(); s.reply_goes_on() },
+        "tool_call" | "tool_call_update" => {
+            s.worked()
+            if !of_helper && !s.turns[0].tools.any({ tool => tool.id == call }) { s.reply_goes_on() }
+        },
+        "user_message_chunk" => s.worked(),
+        "usage_update" => s.reply_ended(),
+        _ => {},
+    }
+    match kind {
+        "agent_message_chunk" => s.spoken(update, .Answer),
+        "agent_thought_chunk" => s.spoken(update, .Thought),
+        "tool_call" | "tool_call_update" => if !of_helper && !s.helper_told(update) { s.tool_told(0, update) },
+        "plan" => s.steps_told(0, update),
+        "usage_update" => {
+            if count_in(update, "used") is .Some(used) { s.context = .Some((used, count_in(update, "size") ?? 0)) }
+            let turn = s.provider_turn(0, .Running, .None)
+            s.tell_turn(0, move turn)
+            if s.turns[0].held { s.close_text(0, .Completed) }
+        },
+        _ => {},
+    }
+    s.still_here()
+}
+
+/// What one says that only answers a question of ours. It has nothing to do but answer.
+fn Session.answered_apart(mut s: Session, kind: str, update: std.json.Value) {
+    match kind {
+        "agent_message_chunk" => s.words.push(text_in(in_it(update, "content"), "text") ?? ""),
+        "tool_call" | "tool_call_update" => s.stray(),
+        _ => {},
+    }
+}
+
+fn Session.stray(mut s: Session) {
+    if s.strayed { return }
+    s.strayed = true
+    s.say("session/cancel", "{\"sessionId\":${std.json.encode(s.native)}}")
+}
+
+fn Session.spoken(mut s: Session, update: std.json.Value, stream: Stream) {
+    let content = in_it(update, "content")
+    let text = match text_in(content, "type") ?? "" {
+        "text" => text_in(content, "text") ?? "",
+        "resource_link" => link_words(content),
+        _ => "",
+    }
+    s.append(0, stream, text, contracts.unless_blank(text_in(update, "messageId")))
+}
+
+fn link_words(content: std.json.Value) -> str {
+    let uri = text_in(content, "uri") ?? ""
+    if uri.is_empty() { "" } else { "[${said_in(content, "name") ?? uri}]($uri)" }
+}
+
+const NO_METHOD: i64 = -32601
+
+/// A request of the agent's. What it may do is judged by its turn's policy, outside the lock.
+fn Session.asked(mut s: Session, id: str, method: str, said: std.json.Value) {
+    if s.apart { s.stray() }
+    if (method == "elicitation/create" || (method == "session/request_permission" && text_in(said, "sessionId") == .Some(s.native.clone()))) && s.may_wake() { s.keep(id, method, said); return }
+    match method {
+        "session/request_permission" => {
+            // Only the chat's own turn has someone to ask.
+            if !s.can_ask() || text_in(said, "sessionId") != .Some(s.native.clone()) { s.answer(id, NO_LEAVE); return }
+            s.worked()
+            let call = text_in(in_it(said, "toolCall"), "toolCallId") ?? ""
+            let known: Option<Tool> = .None
+            for tool in s.turns[0].tools { if tool.id == call { known = .Some(tool.clone()) } }
+            if s.helper_at(call) is .Some(i) { known = .Some(s.helpers[i].tool.clone()) }
+            if known is .None { s.reply_goes_on() }
+            let policy = s.turns[0].input.runtime_policy.clone()
+            s.outside.push(.Leave { rpc: id.clone(), shown: with_known(said, known, false), judged: with_known(said, known, true), policy })
+            s.still_here()
+        },
+        "elicitation/create" => {
+            if !s.can_ask() { s.answer(id, NO_ANSWER); return }
+            s.worked()
+            s.reply_goes_on()
+            let policy = s.turns[0].input.runtime_policy.clone()
+            s.outside.push(.Form { rpc: id.clone(), asked: said.clone(), policy })
+            s.still_here()
+        },
+        "fs/read_text_file" => {
+            let .Some(policy) = s.policy.clone() else { s.refuse(id, BAD_PARAMS, "Path '${text_in(said, "path") ?? ""}' is outside the session workspace."); return }
+            s.outside.push(.Read { rpc: id.clone(), asked: said.clone(), policy })
+        },
+        name if name == PLAN_PROPOSED => {
+            if !s.turns.is_empty() { s.worked(); s.reply_goes_on(); s.plan_proposed(0, said) }
+            s.answer(id, in_it(said, "answer").encode())
+        },
+        _ => s.refuse(id, NO_METHOD, "Method not found: $method"),
+    }
+}

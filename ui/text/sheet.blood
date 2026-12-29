@@ -1,0 +1,315 @@
+/// A file, or a file's changes, as rows of code: plain data. `lay_sheet` measures it.
+namespace text
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Change { Same, Added, Removed }
+
+/// One row: a line of the text after, or before when it was removed.
+@derive(Copy)
+pub struct SheetRow {
+    pub change: Change
+    /// Its place in its side's text, from 0, and its numbers in the file, from 1: 0 is none.
+    line: u32
+    pub old: u32
+    pub new: u32
+    /// The first line of a block that moved: where to, or where from.
+    pub moved: u32 = 0
+    /// To be pointed at.
+    flag: bool = false
+}
+
+/// One line of code by itself, with its numbers in the file, from 1: 0 is none.
+@derive(Eq, Hash)
+pub struct Loose { pub change: Change = .Same, pub old: u32 = 0, pub new: u32 = 0, pub words: str, pub flag: bool = false }
+
+/// Letters of a row, in bytes.
+@derive(Copy, Eq)
+pub struct Stretched { pub row: u64, pub from: u64, pub to: u64 }
+
+pub struct Sheet {
+    /// The same for the same text and changes.
+    pub rev: u64 = 0
+    pub rows: Vec<SheetRow> = []
+    /// False when the patch is not one of this text: then no change is shown.
+    pub fits: bool = true
+    old: changes.Text = changes.Text { words: "", starts: [] }
+    new: changes.Text = changes.Text { words: "", starts: [] }
+    /// The letters that changed in changed rows, in order.
+    changed: Vec<Stretched> = []
+    lang: Option<lexers.Lang> = .None
+    /// Its lines do not follow each other in the file, so each is coloured by itself.
+    apart: bool = false
+    pick: Pick = Pick {}
+    /// The sheet before this one, when its selection is not in this one: see `Sheet.keep`.
+    before: Vec<Sheet> = []
+}
+
+/// A whole file. Its name says its language.
+pub fn Sheet.file(source: str, name: str) -> Sheet {
+    let s = Sheet { rev: rev_of(source, "", name), new: changes.Text.of(source), lang: lexers.Lang.of_file(name) }
+    s.same(s.new.count())
+    s
+}
+
+/// The lines of a patch of one file, each by itself.
+pub fn loose_of(patch: str) -> Vec<Loose> {
+    let out: Vec<Loose> = []
+    for p in patch_lines(patch) {
+        out.push(Loose { change: p.change, old: if p.change == .Added { 0 } else { p.old }, new: if p.change == .Removed { 0 } else { p.new }, words: patch[p.from..p.to].clone() })
+    }
+    out
+}
+
+/// Lines of a file, with no more of it at hand. `apart`: they do not follow each other in it. `rev` is the same for the same lines.
+pub fn Sheet.loose(all: Vec<Loose>, name: str, apart: bool, rev: u64) -> Sheet {
+    let s = Sheet { rev, lang: lexers.Lang.of_file(name), apart }
+    let (old, new) = ("", "")
+    let (olds, news) = (0u32, 0u32)
+    for l in all {
+        let gone = l.change == .Removed
+        s.rows.push(SheetRow { change: l.change, line: if gone { olds } else { news }, old: l.old, new: l.new, flag: l.flag })
+        if gone { old.push(l.words); old.push("\n"); olds += 1 } else { new.push(l.words); new.push("\n"); news += 1 }
+    }
+    s.old = changes.Text.of(old)
+    s.new = changes.Text.of(new)
+    s
+}
+
+/// What a patch of one file changed. With the `whole` file after it, every line is there and the
+/// changed letters and moved blocks are found; without, only the lines the patch holds.
+pub fn Sheet.diff(patch: str, whole: Option<str>, name: str) -> Sheet {
+    let lines = patch_lines(patch)
+    let s = Sheet { lang: lexers.Lang.of_file(name) }
+    match whole {
+        .None => { s.rev = rev_of("", patch, name); s.only(patch, lines) }
+        .Some(source) => {
+            s.rev = rev_of(source, patch, name)
+            s.new = changes.Text.of(source)
+            match undone(patch, lines, s.new) {
+                .Some(before) => { s.old = changes.Text.of(before); s.compare() }
+                .None => { s.fits = false; s.same(s.new.count()) }
+            }
+        }
+    }
+    s
+}
+
+fn rev_of(source: str, patch: str, name: str) -> u64 { std.hash.xxh64(source, std.hash.xxh64(patch, std.hash.xxh64(name, 1))) }
+
+/// A row's words.
+@budget(max_heap_allocs: 0)
+pub fn Sheet.words(s: Sheet, ix: u64) -> view str {
+    let row = s.rows[ix]
+    if row.change == .Removed {
+        let (a, b) = s.old.line(row.line.to_u64())
+        return s.old.words[a..b]
+    }
+    let (a, b) = s.new.line(row.line.to_u64())
+    s.new.words[a..b]
+}
+
+/// The row that shows line `no` of the file as it is now, or the row of a removed line of it as it was (`old`).
+@budget(max_heap_allocs: 0)
+pub fn Sheet.row_of(s: Sheet, no: u32, old: bool = false) -> Option<u64> {
+    for ix in 0..s.rows.len() { if (s.rows[ix].change == .Removed) == old && (if old { s.rows[ix].old } else { s.rows[ix].new }) == no { return .Some(ix) } }
+    .None
+}
+
+/// Rows for the next `n` lines, which did not change.
+fn Sheet.same(mut s: Sheet, n: u64) {
+    let (old, new) = if s.rows.is_empty() { (0u32, 0u32) } else { (s.old_seen(), s.new_seen()) }
+    for i in 0..n.to_u32() { s.rows.push(SheetRow { change: .Same, line: new + i, old: old + i + 1, new: new + i + 1 }) }
+}
+
+/// The last line number of each side so far.
+@budget(max_heap_allocs: 0)
+fn Sheet.old_seen(s: Sheet) -> u32 {
+    let ix = s.rows.len()
+    while ix > 0 && s.rows[ix - 1].old == 0 { ix -= 1 }
+    if ix > 0 { s.rows[ix - 1].old } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+fn Sheet.new_seen(s: Sheet) -> u32 {
+    let ix = s.rows.len()
+    while ix > 0 && s.rows[ix - 1].new == 0 { ix -= 1 }
+    if ix > 0 { s.rows[ix - 1].new } else { 0 }
+}
+
+/// Rows for both whole texts, from what changed between them.
+fn Sheet.compare(mut s: Sheet) {
+    let c = changes.between(s.old, s.new)
+    let (seen_old, seen_new) = (0u64, 0u64)
+    let (old_mark, new_mark) = (0u64, 0u64)
+    for k in c.blocks {
+        s.same(k.new - seen_new)
+        for line in k.old..k.old_end {
+            let moved: u32 = 0
+            for m in c.moves { if m.old == line { moved = m.new.to_u32() + 1 } }
+            while old_mark < c.old_marks.len() && c.old_marks[old_mark].line <= line {
+                let m = c.old_marks[old_mark]
+                if m.line == line { s.changed.push(Stretched { row: s.rows.len(), from: m.from, to: m.to }) }
+                old_mark += 1
+            }
+            s.rows.push(SheetRow { change: .Removed, line: line.to_u32(), old: line.to_u32() + 1, new: 0, moved })
+        }
+        for line in k.new..k.new_end {
+            let moved: u32 = 0
+            for m in c.moves { if m.new == line { moved = m.old.to_u32() + 1 } }
+            while new_mark < c.new_marks.len() && c.new_marks[new_mark].line <= line {
+                let m = c.new_marks[new_mark]
+                if m.line == line { s.changed.push(Stretched { row: s.rows.len(), from: m.from, to: m.to }) }
+                new_mark += 1
+            }
+            s.rows.push(SheetRow { change: .Added, line: line.to_u32(), old: 0, new: line.to_u32() + 1, moved })
+        }
+        seen_old = k.old_end
+        seen_new = k.new_end
+    }
+    s.same(s.new.count() - seen_new)
+}
+
+/// One line of a patch: its words in the patch, and its number on each side. A removed line's `new`
+/// is that of the line it stood before.
+@derive(Copy)
+priv struct PatchLine { change: Change, old: u32, new: u32, from: u64, to: u64 }
+
+/// The lines of a patch's hunks. A patch cut short ends where it was cut.
+priv fn patch_lines(patch: str) -> Vec<PatchLine> {
+    let s: [u8] = patch
+    let out: Vec<PatchLine> = []
+    let (old, new) = (0u32, 0u32)
+    let (old_left, new_left) = (0u32, 0u32)
+    let at: u64 = 0
+    while at < s.len {
+        let stop = line_end(s, at)
+        let mark = if at < stop { s[at] } else { ' ' }
+        let end = if stop > at + 1 && s[stop - 1] == '\r' { stop - 1 } else { stop }
+        let from = std.num.min(at + 1, end)
+        if old_left > 0 || new_left > 0 {
+            if mark == ' ' { out.push(PatchLine { change: .Same, old, new, from, to: end }) }
+            else if mark == '-' { out.push(PatchLine { change: .Removed, old, new, from, to: end }) }
+            else if mark == '+' { out.push(PatchLine { change: .Added, old, new, from, to: end }) }
+            if mark == ' ' || mark == '-' { old += 1; if old_left > 0 { old_left -= 1 } }
+            if mark == ' ' || mark == '+' { new += 1; if new_left > 0 { new_left -= 1 } }
+        } else if std.text.starts_with(patch[at..stop], "@@ -") {
+            let (a, a_len, past) = span_of(s, at + 4, stop)
+            let (b, b_len, _) = span_of(s, past + 2, stop)
+            old = if a_len == 0 { a + 1 } else { a }
+            new = if b_len == 0 { b + 1 } else { b }
+            old_left = a_len
+            new_left = b_len
+        }
+        at = stop + 1
+    }
+    out
+}
+
+/// `12,3` or `12`, and where it ends.
+@budget(max_heap_allocs: 0)
+priv fn span_of(s: [u8], at: u64, stop: u64) -> (u32, u32, u64) {
+    let (start, i) = number_at(s, at, stop)
+    if i >= stop || s[i] != ',' { return (start, 1, i) }
+    let (n, end) = number_at(s, i + 1, stop)
+    (start, n, end)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn number_at(s: [u8], at: u64, stop: u64) -> (u32, u64) {
+    let i = at
+    let n: u32 = 0
+    // No file has more lines than this.
+    while i < stop && s[i] >= '0' && s[i] <= '9' { if n < 100000000 { n = n * 10 + (s[i] - '0').to_u32() }; i += 1 }
+    (n, i)
+}
+
+/// The text before the patch, from the one after it; none when the patch goes on past its end. A line whose words
+/// are others by now is one more change.
+priv fn undone(patch: str, lines: Vec<PatchLine>, now: changes.Text) -> Option<str> {
+    let out = ""
+    let next: u64 = 0
+    for p in lines {
+        let at = if p.new > 0 { p.new.to_u64() - 1 } else { 0 }
+        if at < next || at > now.count() { return .None }
+        if at > next {
+            out.push(now.words[now.line(next).0..now.line(at - 1).1])
+            out.push("\n")
+            next = at
+        }
+        if p.change != .Removed {
+            if at == now.count() { return .None }
+            next = at + 1
+        }
+        if p.change != .Added { out.push(patch[p.from..p.to]); out.push("\n") }
+    }
+    if next < now.count() { out.push(now.words[now.line(next).0..now.words.len()]); out.push("\n") }
+    .Some(out)
+}
+
+/// Rows for the patch's own lines alone.
+fn Sheet.only(mut s: Sheet, patch: str, lines: Vec<PatchLine>) {
+    let old = ""
+    let new = ""
+    let (olds, news) = (0u32, 0u32)
+    for p in lines {
+        let words = patch[p.from..p.to]
+        if p.change == .Removed {
+            old.push(words)
+            old.push("\n")
+            s.rows.push(SheetRow { change: .Removed, line: olds, old: p.old, new: 0 })
+            olds += 1
+        } else {
+            new.push(words)
+            new.push("\n")
+            s.rows.push(SheetRow { change: p.change, line: news, old: if p.change == .Same { p.old } else { 0 }, new: p.new })
+            news += 1
+        }
+    }
+    s.old = changes.Text.of(old)
+    s.new = changes.Text.of(new)
+}
+
+/// As many matches as anyone steps through.
+const MOST_FOUND: u64 = 2000
+
+/// Where `words` stand in the rows, in any case, one after the other.
+pub fn Sheet.find(s: Sheet, words: str) -> Vec<Stretched> {
+    let out: Vec<Stretched> = []
+    let want: Vec<u32> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let (c, n) = ui.utf8_scalar(words, i, words.len())
+        want.push(folded(c))
+        i += n
+    }
+    if want.is_empty() { return out }
+    for ix in 0..s.rows.len() {
+        let text = s.words(ix)
+        let at: u64 = 0
+        while at < text.len() {
+            let end = same_words(text, at, want)
+            if end > at {
+                out.push(Stretched { row: ix, from: at, to: end })
+                if out.len() == MOST_FOUND { return out }
+                at = end
+            } else { at += 1 }
+        }
+    }
+    out
+}
+
+/// Where `want` ends when it stands at byte `at`, in any case; else `at`.
+@budget(max_heap_allocs: 0)
+priv fn same_words(text: [u8], at: u64, want: Vec<u32>) -> u64 {
+    let i = at
+    for w in want {
+        if i >= text.len { return at }
+        let (c, n) = ui.utf8_scalar(text, i, text.len)
+        if c != w && folded(c) != w { return at }
+        i += n
+    }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn folded(c: u32) -> u32 { let f: u32 = std.text.fold_char(std.text.Char(c)); f }

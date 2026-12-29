@@ -1,0 +1,172 @@
+/// What the driver does to a session, one step at a time.
+namespace codex
+
+enum Step {
+    Respond { input: contracts.AdapterRuntimeRequestResponseInput },
+    /// Finds the turn a message goes into, and marks the message as on its way.
+    Steer { input: contracts.AdapterSteerInput },
+    /// Codex took it, with these notes, or didn't.
+    Steered { input: contracts.AdapterSteerInput, native_thread: str, taken: bool },
+    Interrupt { input: contracts.AdapterInterruptInput },
+    StopAgent { input: contracts.AdapterStopSubagentInput },
+    /// Ends a turn Codex no longer knows, or what is left of one.
+    Cut { turn: str },
+    /// What is known of a thread.
+    Look { native: str },
+    Belongs { native: str, app: str },
+    /// It is loaded, with these MCP servers of the CLI's own.
+    Loaded { native: str, servers: Vec<str>, model: Option<str> },
+    Named { native: str, name: Option<str> },
+    Noted { native: str, notes: Vec<Note> },
+    Unloading { native: str },
+    Unloaded { native: str, archived: bool },
+    /// Its turns were taken back, so its count begins again.
+    Reverted { native: str },
+    /// Which instance it is of; whether it confirms a message sent before a restart.
+    Instance,
+    Receipts,
+    Speaks { keeps_context: bool, takes_receipts: bool },
+    /// Whether anything runs after its turn, in one thread or in all.
+    Background { native: Option<str>, agents: bool },
+}
+
+enum Stepped {
+    Done,
+    Refused { reason: str },
+    Turn { native: str },
+    /// The turns to stop, the one asked for first.
+    Stopping { turns: Vec<Stopping> },
+    Thread { thread: Thread },
+    Flag { on: bool },
+    /// Not until what this key names is over.
+    Later { key: str },
+    Name { name: str },
+}
+
+fn Session.step(mut s: Session, step: Step) -> Stepped {
+    match step {
+        .Respond { input } => match s.respond(input) { .Some(reason) => .Refused { reason }, .None => .Done },
+        .Steer { input } => s.steer(input),
+        .Steered { input, native_thread, taken } => {
+            if taken { s.note_more(native_thread, notes_of(input.app_context)) } else { let _ = s.steer_read(input.message.message_id, .None) }
+            .Done
+        },
+        .Interrupt { input } => s.interrupt(input),
+        .StopAgent { input } => s.stop_agent(input),
+        .Cut { turn } => {
+            if s.turn_at(turn) is .Some(t) {
+                if s.turns[t].settled { s.end_left(t) } else { let now = s.now.clone(); s.end_turn(t, .Interrupted, now, .Null, false, []) }
+            }
+            .Done
+        },
+        .Look { native } => { let at = s.thread_at(native); .Thread { thread: s.threads[at].clone() } },
+        .Belongs { native, app } => { s.belongs(native, app); .Done },
+        .Loaded { native, servers, model } => {
+            let at = s.thread_at(native)
+            s.threads[at].servers = servers.clone()
+            s.threads[at].archived = false
+            s.threads[at].unloading = false
+            if model is .Some(_) { s.threads[at].model = model.clone() }
+            .Done
+        },
+        .Named { native, name } => { let at = s.thread_at(native); s.threads[at].name = name.clone(); .Done },
+        .Noted { native, notes } => { let at = s.thread_at(native); s.threads[at].notes = notes.clone(); .Done },
+        .Unloading { native } => {
+            let at = s.thread_at(native)
+            s.threads[at].unloading = true
+            s.threads[at].allowed = []
+            .Done
+        },
+        .Unloaded { native, archived } => {
+            let at = s.thread_at(native)
+            s.threads[at].unloading = false
+            s.threads[at].servers = []
+            s.threads[at].allowed = []
+            if archived { s.threads[at].archived = true }
+            s.over.push("closed:$native")
+            // No end comes for the turns of a thread that is unloaded.
+            let t: u64 = 0
+            while t < s.turns.len() {
+                if s.turns[t].thread != native || !s.turns[t].interrupting || s.turns[t].settled { t += 1; continue }
+                let now = s.now.clone()
+                s.end_turn(t, .Interrupted, now, .Null, false, [])
+            }
+            .Done
+        },
+        .Reverted { native } => { let at = s.thread_at(native); s.threads[at].counted = .None; .Done },
+        .Instance => .Name { name: s.instance_id.clone() },
+        .Receipts => .Flag { on: s.takes_receipts },
+        .Speaks { keeps_context, takes_receipts } => { s.keeps_context = keeps_context; s.takes_receipts = takes_receipts; .Done },
+        .Background { native, agents } => {
+            for turn in s.turns {
+                let here = match native { .Some(id) => turn.thread == id, .None => true }
+                if here && turn.settled && !(turn.commands.is_empty() && turn.tools.is_empty() && turn.drawing.is_empty()) { return .Flag { on: true } }
+            }
+            // An agent belongs to every thread above it.
+            if agents {
+                for agent in s.agents {
+                    if !is_working(agent.row.status) { continue }
+                    let above: Option<Owner> = .Some(agent.owner.clone())
+                    while above is .Some(owner) {
+                        if native is .None || native == .Some(owner.thread.clone()) { return .Flag { on: true } }
+                        above = match owner.agent { .Some(id) => match s.agent_at(id) { .Some(a) => .Some(s.agents[a].owner.clone()), .None => .None }, .None => .None }
+                    }
+                }
+            }
+            .Flag { on: false }
+        },
+    }
+}
+
+fn Session.turn_named(s: Session, id: str) -> Option<u64> {
+    for i in 0..s.turns.len() { if (s.turns[i].id == id || s.turns[i].names.contains(id)) && !s.turns[i].settled { return .Some(i) } }
+    .None
+}
+
+fn Session.interrupt(mut s: Session, input: contracts.AdapterInterruptInput) -> Stepped {
+    // One about to begin again has nothing running: it ends here, or as soon as it began.
+    for i in 0..s.starts.len() {
+        if s.starts[i].after is .Some(before) && (before.id == input.provider_turn_id || before.names.contains(input.provider_turn_id)) { s.starts[i].stop = true; return .Done }
+    }
+    let found = s.turn_named(input.provider_turn_id)
+    if found is .None && input.request_runtime_restart == .Some(true) {
+        for i in 0..s.turns.len() { if s.turns[i].provider_thread_id == input.provider_thread.id { found = .Some(i); break } }
+        if found is .None { return .Done }
+    }
+    let .Some(t) = found else { return .Refused { reason: "Provider turn ${input.provider_turn_id} is not active and cannot be interrupted." } }
+    if s.turns[t].again_at is .Some(_) {
+        let now = s.now.clone()
+        s.end_turn(t, .Interrupted, now, .Null, false, [])
+        s.over.push("again:${input.provider_turn_id}")
+        return .Done
+    }
+    s.stop_turns(t)
+}
+
+fn notes_of(said: Option<Vec<contracts.AdapterAppContextNote>>) -> Vec<Note> {
+    let notes: Vec<Note> = []
+    if said is .Some(all) { for one in all { notes.push(Note { key: one.key.clone(), ours: false, text: one.text.clone() }) } }
+    notes
+}
+
+/// The notes a thread's model has now too.
+fn Session.note_more(mut s: Session, native: str, notes: Vec<Note>) {
+    let at = s.thread_at(native)
+    for note in notes {
+        let kept: Vec<Note> = []
+        for old in s.threads[at].notes { if old.key != note.key { kept.push(old.clone()) } }
+        kept.push(note.clone())
+        s.threads[at].notes = kept
+    }
+}
+
+/// The notes a thread's model hasn't seen as they are now.
+fn unseen(notes: Vec<Note>, seen: Vec<Note>) -> Vec<Note> {
+    let left: Vec<Note> = []
+    for note in notes {
+        let known = false
+        for old in seen { if old.key == note.key && old.text == note.text { known = true } }
+        if !known { left.push(note.clone()) }
+    }
+    left
+}

@@ -1,0 +1,366 @@
+/// What is done to tab groups, and how they are saved and found again.
+namespace browser
+
+const GROUPS: str = "tab-groups/"
+const PLACES_MS: u64 = 500
+const CLOSED_KEPT: u64 = 200
+
+pub enum GroupAct {
+    /// A new group of these tabs. None: of those picked, or the shown one.
+    New(Vec<str>)
+    Toggle(str, bool)
+    Color(str, u64)
+    Icon(str, str)
+    Ungroup(str)
+    CloseAll(str)
+    /// Tabs into a group, at a place.
+    Put(Vec<str>, str, u64)
+    TakeOut(Vec<str>)
+    Order(str, str, u64)
+    Move(str, u64)
+    /// The second press on its title, whose first folded it.
+    Rename(str)
+    /// Its panel: where the pointer is, or under its head.
+    Menu(str)
+    MenuDone
+}
+
+/// A member that was closed, so that reopening its page puts it back in its group.
+struct ClosedMember { tab: str, at: Anchor, group: Group, profile: str, asked: bool = false }
+
+/// The toast of a group that was taken apart.
+const UNGROUPED: str = "tab-ungrouped"
+
+/// A group that was taken apart: what it was, its place among the others, and whose it is.
+struct Apart { group: Group, index: u64, profile: str }
+
+/// What the groups are waiting for.
+pub struct GroupWork {
+    known: bool = false
+    /// The tabs that are being closed here, which closing was the last one, and those of them that have no row meanwhile.
+    leavers: Vec<Leaver> = []
+    leaves: u64 = 0
+    held: Vec<hub.Tab> = []
+    /// These members are gone, and the browser was asked whether they were closed.
+    unsure: Set<str> = Set.new<str>()
+    closed: Vec<ClosedMember> = []
+    apart: Option<Apart> = .None
+    /// Places changed that are not saved yet.
+    dirty: bool = false
+    /// The group the next new tab goes in.
+    next: str = ""
+    /// The tab it goes under there; without one it goes last.
+    under: str = ""
+    /// The tabs a copy was asked of and has not come yet.
+    copied: Vec<Copied> = []
+    /// The bookmarks dropped on the tiles: the tile of each stands there until the browser has pinned its page.
+    pinning: Vec<str> = []
+    /// The rows that were let go where they could not be seen land, lit for a moment, and which time that was.
+    landed: Vec<str> = []
+    landings: u64 = 0
+    /// Kept pages that slept and were let go among the tabs: the tab each has now, and its place among the loose ones.
+    placing: Vec<(str, u64)> = []
+    /// Kept from the box before their page was read: `title_new` names them.
+    untitled: Vec<str> = []
+    /// Tabs that came back together, and the place of each in the strip before they were closed.
+    returned: Vec<Due> = []
+    /// They are not all back in their places yet, and the tabs there were before: the sidebar has the others once all are back.
+    returning: bool = false
+    /// They were told to go there.
+    put: bool = false
+    before: Vec<str> = []
+    returns: u64 = 0
+    /// What was asked back meanwhile: it comes once these are in their places, as each place counts those before it.
+    then: Vec<Vec<str>> = []
+    /// Tabs that were found for kept pages, whose site the browser is still to be told to keep.
+    keeping: Vec<str> = []
+    saving: Saving = Saving {}
+}
+
+/// A tab whose copy is to come, and how many places after it in the strip: a split is copied whole, right after itself.
+struct Copied { tab: str, after: u64 }
+
+@derive(std.Json)
+struct Left { tab: str, window: str }
+
+fn list_read(prefix: str) -> kit.Route { hub.data_list(hub.DataListInput { plugin: .Some("browser"), prefix: .Some(prefix.clone()) }) }
+fn Browser.hear_groups(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    if hub.take(mut s.groups_heard, a) == .None || s.work.saving.waiting > 0 { return }
+    s.work.known = true
+    // The private window's own groups are kept nowhere but here.
+    if s.profile == PRIVATE { return }
+    s.read_groups()
+    s.find_again()
+    s.gather(mut out)
+}
+
+/// Takes the shown profile's groups from what the hub keeps.
+fn Browser.read_groups(mut s: Browser) {
+    s.groups = Groups {}
+    let .Some(all) = s.groups_heard.value else { return }
+    for e in all.entries {
+        if e.key != "$GROUPS${s.profile}" { continue }
+        if (try std.json.decode<SavedGroups>(e.value)).ok() is .Some(kept) { s.groups = Groups.of(kept) }
+    }
+    s.list_again()
+}
+
+/// Saves the groups. Until the window knows whose it is they only wait, and a private window's are
+/// never written down.
+fn Browser.save_groups(mut s: Browser, mut out: kit.Out<Msg>) {
+    let _ = s.groups.note_places(s.tabs)
+    s.list_again()
+    s.work.dirty = s.own.is_empty()
+    if s.own.is_empty() || s.profile == PRIVATE { return }
+    s.work.saving.save(mut s.groups_heard, "$GROUPS${s.profile}", std.json.encode(s.groups.saved()), mut out, Msg.GroupsSaved)
+}
+
+fn Browser.on_group(mut s: Browser, act: GroupAct, mut out: kit.Out<Msg>) {
+    let changed = match act {
+        .New(tabs) => {
+            let id = s.new_group(tabs)
+            if id.is_empty() { return }
+            out.unpick()
+            s.save_groups(mut out)
+            return s.start_naming(.Group, id, mut out)
+        }
+        .Rename(id) => {
+            let changed = s.with_group(id, |mut g: Group| -> () { g.open = !g.open })
+            if changed { s.save_groups(mut out) }
+            return s.start_naming(.Group, id, mut out)
+        }
+        .Menu(id) => {
+            out.open(GROUP_MENU, id)
+            return s.start_naming(.Head, id, mut out)
+        }
+        .MenuDone => {
+            out.close(GROUP_MENU)
+            return s.name_it(mut out)
+        }
+        .Toggle(id, open) => s.with_group(id, |mut g: Group| -> () { g.open = open })
+        .Color(id, color) => s.with_group(id, |mut g: Group| -> () { g.color = color % 6 })
+        .Icon(id, icon) => s.with_group(id, |mut g: Group| -> () { g.icon = icon.clone() })
+        .Ungroup(id) => {
+            out.close(GROUP_MENU)
+            let .Some(i) = s.groups.at(id) else { return }
+            let group = s.groups.list[i].clone()
+            s.way.fresh = false
+            s.toasts.say(.{ id: UNGROUPED.clone(), title: "Ungrouped “${kit.short(group.title(), NAMED)}”", undo: true }, mut out, Msg.Toasts)
+            s.work.apart = .Some(Apart { group, index: i, profile: s.profile.clone() })
+            s.forget_group(id)
+        }
+        .CloseAll(id) => {
+            let .Some(i) = s.groups.at(id) else { return }
+            // Its tabs are closed as any others (`wants`): each knows the group it comes back to. Those of another window stay, in it.
+            for m in s.groups.list[i].tabs.clone() { if s.here(m.tab) || tab_at(s.tabs, m.tab) is .None { let _ = s.drop_member(m.tab) } }
+            s.groups.list.retain(|g: Group| -> bool { g.id != id || !g.tabs.is_empty() })
+            if s.names(.Group, id) || s.names(.Head, id) { s.naming = .None }
+            out.close(GROUP_MENU)
+            return s.save_groups(mut out)
+        }
+        .Put(tabs, id, index) => { out.unpick(); s.groups.put_in(tabs, id, index) }
+        .TakeOut(tabs) => { out.unpick(); s.groups.take_out(tabs, "") }
+        .Order(id, tab, index) => s.groups.reorder(id, tab, index)
+        .Move(id, index) => s.groups.move_group(id, index)
+    }
+    if changed { s.save_groups(mut out) }
+}
+
+/// Puts the group that was taken apart together again, with those of its tabs that are open and in no other group since.
+fn Browser.regroup(mut s: Browser, mut out: kit.Out<Msg>) {
+    let .Some(was) = s.work.apart.take() else { return }
+    if was.profile != s.profile || s.groups.at(was.group.id) is .Some(_) { return }
+    let group = was.group.clone()
+    group.tabs.retain(|m: Member| -> bool { tab_at(s.tabs, m.tab) is .Some(_) && s.groups.holding(m.tab) is .None && !s.marks.has_tab(m.tab) })
+    if group.tabs.is_empty() { return }
+    s.groups.list.insert(std.num.min(was.index, s.groups.list.len()), move group) ?? ()
+    s.save_groups(mut out)
+}
+
+/// Whether all the tabs it has stand in another window: it is listed there alone.
+fn Browser.elsewhere(s: Browser, g: Group) -> bool {
+    let there = g.tabs.filter(|m: Member| -> bool { tab_at(s.tabs, m.tab) is .Some(_) })
+    !there.is_empty() && !there.any(|m: Member| -> bool { s.here(m.tab) })
+}
+
+fn Browser.with_group(mut s: Browser, id: str, change: |mut Group| -> ()) -> bool {
+    let .Some(i) = s.groups.at(id) else { return false }
+    let g = s.groups.list[i].clone()
+    change(mut g)
+    s.groups.list[i] = move g
+    true
+}
+
+/// The tabs a new group takes: those named, else those picked, else the shown one. None: there is no group to make.
+fn Browser.to_group(s: Browser, tabs: Vec<str>) -> Vec<str> {
+    let from = if !tabs.is_empty() { tabs.clone() } else if s.picks.kind == shell.TAB { s.picks.rows.clone() } else { [] }
+    if from.is_empty() && s.shown() is .Some(t) && !t.pinned && !is_agents(t) { from.push(t.id.clone()) }
+    from
+}
+
+/// The new group's id, or "" when there is no tab for it.
+fn Browser.new_group(mut s: Browser, tabs: Vec<str>) -> str {
+    let from = s.to_group(tabs)
+    if from.is_empty() { return "" }
+    s.groups.create(from)
+}
+
+fn Browser.forget_group(mut s: Browser, id: str) -> bool {
+    let .Some(i) = s.groups.at(id) else { return false }
+    let _ = s.groups.list.try_remove(i)
+    if s.names(.Group, id) || s.names(.Head, id) { s.naming = .None }
+    if s.work.next == id { s.work.next = "" }
+    let profile = s.profile.clone()
+    s.work.closed.retain(|c: ClosedMember| -> bool { c.group.id != id || c.profile != profile })
+    true
+}
+
+/// Follows the tabs that came and went since `before`.
+fn Browser.follow_groups(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    s.take_new_tab(before, mut out)
+    s.take_copies(before, mut out)
+    s.drop_leavers(before, mut out)
+    s.take_back(before, mut out)
+    s.gather(mut out)
+}
+
+/// A tab opened from inside a group goes in that group.
+fn Browser.take_new_tab(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    if s.work.next.is_empty() { return }
+    let .Some(i) = s.tabs.find_index(|t: hub.Tab| -> bool { t.active && holds(s.own, t) && tab_at(before, t.id) is .None }) else { return }
+    let id = std.mem.replace(mut s.work.next, "")
+    let under = std.mem.replace(mut s.work.under, "")
+    let .Some(g) = s.groups.at(id) else { return }
+    let last = s.groups.list[g].tabs.len()
+    let at = if s.groups.list[g].tabs.find_index(|m: Member| -> bool { m.tab == under }) is .Some(n) { n + 1 } else { last }
+    if s.groups.put_in([s.tabs[i].id.clone()], id, at) { s.save_groups(mut out) }
+}
+
+/// A copy goes in the group of the tab it was made of, and there where it stands in the strip.
+fn Browser.take_copies(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    let changed = false
+    for one in std.mem.replace(mut s.work.copied, []) {
+        let .Some(from) = tab_of(s.tabs, one.tab) else { continue }
+        let at = from.index + one.after
+        let .Some(copy) = s.tabs.find_index(|t: hub.Tab| -> bool { t.window == from.window && t.index == at && tab_at(before, t.id) is .None }) else {
+            s.work.copied.push(one.clone())
+            continue
+        }
+        if s.groups.holding(one.tab) is .Some(g) { changed = s.put_by_strip(s.tabs[copy].clone(), s.groups.list[g].id.clone()) || changed }
+    }
+    if changed { s.save_groups(mut out) }
+}
+
+/// Puts a tab in a group, among the others as in the browser's strip, which has the sidebar's order.
+fn Browser.put_by_strip(mut s: Browser, t: hub.Tab, group: str) -> bool {
+    let .Some(g) = s.groups.at(group) else { return false }
+    let place: u64 = 0
+    for m in s.groups.list[g].tabs { if tab_of(s.tabs, m.tab) is .Some(x) && x.index < t.index { place += 1 } }
+    s.groups.put_in([t.id.clone()], group, place)
+}
+
+/// A member closed here leaves its group. One gone by itself may be asleep or in another window, so
+/// the browser is asked whether it was closed.
+fn Browser.drop_leavers(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    let changed = false
+    for l in s.work.leavers.clone() {
+        if s.still(l.tab) { continue }
+        s.work.leavers.retain({ x => x.tab != l.tab })
+        changed = s.drop_member(l.tab) || changed
+    }
+    let left: Vec<Left> = []
+    let any = false
+    for t in before {
+        if s.still(t.id) { continue }
+        any = true
+        if s.groups.holding(t.id) is .None || !s.tabs.any(|x: hub.Tab| -> bool { x.window == t.window }) { continue }
+        let _ = s.work.unsure.insert(t.id.clone())
+        left.push(Left { tab: t.id.clone(), window: t.window.clone() })
+    }
+    if !left.is_empty() {
+        // The browser keeps none of a private window's.
+        if s.profile == PRIVATE { s.see_closed(left, [], mut out) } else { out.ask_for(std.json.encode(left), hub.browser_native_closed_tabs(hub.BrowserNativeClosedTabsInput { private: OWN }), Msg.WereClosed) }
+    }
+    if changed || (any && s.work.dirty) { s.save_groups(mut out) }
+}
+
+fn Browser.drop_member(mut s: Browser, tab: str) -> bool {
+    let .Some(g) = s.groups.holding(tab) else { return false }
+    let group = s.groups.list[g].clone()
+    if group.tabs.find_index(|m: Member| -> bool { m.tab == tab }) is .Some(i) && group.tabs[i].at is .Some(at) {
+        if s.work.closed.len() >= CLOSED_KEPT { let _ = s.work.closed.try_remove(0) }
+        let was = group.clone()
+        was.tabs = []
+        s.work.closed.push(ClosedMember { tab: tab.clone(), at: at.clone(), group: was, profile: s.profile.clone() })
+    }
+    let gone = s.groups.take_out([tab.clone()], "")
+    if s.groups.at(group.id) is .None && s.work.next == group.id { s.work.next = "" }
+    gone
+}
+
+fn Browser.were_closed(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let left = std.json.decode<Vec<Left>>(asked) catch { _ => return }
+    s.see_closed(left, (a.read<hub.BrowserNativeClosedTabsOutput>() catch { _ => hub.BrowserNativeClosedTabsOutput { entries: [] } }).entries, mut out)
+}
+
+fn Browser.see_closed(mut s: Browser, left: Vec<Left>, known: Vec<hub.ClosedTab>, mut out: kit.Out<Msg>) {
+    let changed = false
+    for l in left {
+        let _ = s.work.unsure.remove(l.tab)
+        if tab_at(s.tabs, l.tab) is .Some(_) || !s.tabs.any(|t: hub.Tab| -> bool { t.window == l.window }) { continue }
+        let .Some(g) = s.groups.holding(l.tab) else { continue }
+        let .Some(i) = s.groups.list[g].tabs.find_index(|m: Member| -> bool { m.tab == l.tab }) else { continue }
+        let .Some(at) = s.groups.list[g].tabs[i].at.clone() else { continue }
+        if known.any(|e: hub.ClosedTab| -> bool { e.url == at.url }) { changed = s.drop_member(l.tab) || changed }
+    }
+    if changed { s.save_groups(mut out) }
+    s.gather(mut out)
+}
+
+/// A closed member's page that is back goes in its group again, which comes back with it.
+fn Browser.take_back(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    let changed = false
+    for i in 0..s.tabs.len() {
+        if s.work.closed.is_empty() { break }
+        let t = s.tabs[i].clone()
+        if !holds(s.own, t) || tab_at(before, t.id) is .Some(_) { continue }
+        let hit: Option<u64> = .None
+        for k in 0..s.work.closed.len() {
+            let c = s.work.closed[k].clone()
+            if c.profile != s.profile { continue }
+            if c.tab == t.id {
+                hit = .Some(k)
+                break
+            }
+            // One that is asked for comes at a place counted without those closed with it.
+            if c.at.url == t.url && (c.at.index == t.index || (c.asked && hit is .None)) { hit = .Some(k) }
+        }
+        let .Some(k) = hit else { continue }
+        let c = s.work.closed[k].clone()
+        let _ = s.work.closed.try_remove(k)
+        if s.groups.at(c.group.id) is .None { s.groups.list.push(c.group.clone()) }
+        changed = s.put_by_strip(t, c.group.id) || changed
+    }
+    if changed { s.save_groups(mut out) }
+}
+
+/// Gives members their tabs under the new ids a restart brings, and notes where every one is.
+fn Browser.gather(mut s: Browser, mut out: kit.Out<Msg>) {
+    if s.heard.value is .None { return }
+    let moved = s.groups.note_places(s.tabs)
+    let pool: Vec<hub.Tab> = []
+    for i in strip(s.tabs, s.profile) {
+        let t = s.tabs[i].clone()
+        if !t.pinned && !is_agents(t) && !s.marks.has_tab(t.id) && !is_blank(t.url) { pool.push(move t) }
+    }
+    if s.groups.find_again(s.tabs, pool, s.work.unsure) { return s.save_groups(mut out) }
+    if moved && !s.work.dirty {
+        s.work.dirty = true
+        out.after(PLACES_MS, .PlacesRested)
+    }
+    s.list_again()
+}
+
+fn Browser.groups_saved(mut s: Browser, said: str, a: kit.Answer) {
+    if s.work.saving.answered(mut s.groups_heard, said, a) && s.profile != PRIVATE { s.read_groups() }
+}

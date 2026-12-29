@@ -1,0 +1,182 @@
+/// HTTP/1.1 as bytes: heads, and bodies as they come in. No sockets here.
+namespace door
+
+/// The largest message, either way.
+const LONGEST: u64 = 16_777_216
+const LONGEST_HEAD: u64 = 1_048_576
+
+/// How a body ends, and how much of it is still to come.
+enum Body { Length { left: u64 }, Chunks { left: u64, first: bool }, UntilClose, Done }
+
+struct Head {
+    /// The request line or the status line.
+    line: str,
+    headers: Vec<contracts.Header>,
+}
+
+enum HeadRead { More, Bad, Whole { head: Head } }
+
+/// Takes a whole head off the front of `rx`.
+fn read_head(mut rx: std.bytes.Bytes) -> HeadRead {
+    let end = std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n")
+    if end == rx.len() { return if rx.len() > LONGEST_HEAD { .Bad } else { .More } }
+    let text = rx.to_str_range(0, end) catch { _ => return .Bad }
+    rx.consume(end + 4)
+    let headers: Vec<contracts.Header> = []
+    let line = ""
+    for one in text.lines() {
+        if line.is_empty() {
+            line = one.clone()
+            continue
+        }
+        let colon = one.find(":") catch { _ => return .Bad }
+        headers.push(contracts.Header { name: std.text.lower(one[0..colon]), value: one[colon + 1..one.len()].trim() })
+    }
+    .Whole { head: Head { line, headers } }
+}
+
+/// A header by its name in small letters; empty when it isn't there.
+fn header(headers: Vec<contracts.Header>, name: str) -> str {
+    for one in headers { if one.name == name { return one.value.clone() } }
+    ""
+}
+
+/// Whether a request asks for this Mac by its own name. A page whose public name was led here says that name in `Host`, and one with
+/// no origin (a frame cut off from its site) says `Origin: null`: neither gets an answer, whatever it knows. Only what is no
+/// browser leaves `Host` out.
+fn is_asked_as_ours(headers: Vec<contracts.Header>) -> bool {
+    let hosts: u64 = 0
+    for one in headers {
+        if one.name == "origin" && std.text.eq_ignore_ascii_case(one.value, "null") { return false }
+        if one.name != "host" { continue }
+        hosts += 1
+        if hosts > 1 || !is_loopback(one.value) { return false }
+    }
+    true
+}
+
+/// `127.0.0.1`, `localhost` or `[::1]`, with a port or without.
+priv fn is_loopback(host: str) -> bool {
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if host.len() < name.len() || !std.text.eq_ignore_ascii_case(host[0..name.len()], name) { continue }
+        let rest = host[name.len()..host.len()].clone()
+        if rest.is_empty() { return true }
+        if !rest.starts_with(":") { return false }
+        for i in 1..rest.len() { if rest.byte(i) < '0' || rest.byte(i) > '9' { return false } }
+        return true
+    }
+    false
+}
+
+/// What is before and after the first `mark`; all of it and nothing with none.
+fn cut(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) catch { _ => return (text.clone(), "") }
+    (text[0..at].clone(), text[at + mark.len()..text.len()].clone())
+}
+
+fn has_token(value: str, token: str) -> bool {
+    for one in value.split(",") { if std.text.eq_ignore_ascii_case(one.trim(), token) { return true } }
+    false
+}
+
+/// `without`: a body that says no length. A request then has none; an answer goes on until the close.
+fn body_of(headers: Vec<contracts.Header>, without: Body) -> Option<Body> {
+    if has_token(header(headers, "transfer-encoding"), "chunked") { return .Some(.Chunks { left: 0, first: true }) }
+    let length = header(headers, "content-length")
+    if length.is_empty() { return .Some(without.clone()) }
+    let left = std.num.parse_u64(length) catch { _ => return .None }
+    .Some(if left == 0 { Body.Done } else { Body.Length { left } })
+}
+
+/// Moves what `rx` holds of the body to `out`. False: it isn't one.
+fn take_body(mut body: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    loop {
+        match body {
+            .Done => return true,
+            .UntilClose => {
+                out.push_bytes(rx.view_of())
+                rx.clear()
+                return true
+            },
+            .Length { left } => {
+                let n = std.num.min(left, rx.len())
+                out.push_bytes(rx.view_range(0, n))
+                rx.consume(n)
+                body = if n == left { Body.Done } else { Body.Length { left: left - n } }
+                if n < left { return true }
+            },
+            .Chunks { left, first } => {
+                if left > 0 {
+                    let n = std.num.min(left, rx.len())
+                    out.push_bytes(rx.view_range(0, n))
+                    rx.consume(n)
+                    body = .Chunks { left: left - n, first: false }
+                    if n < left { return true }
+                    continue
+                }
+                // Between chunks: the end of the one before, then the next one's size.
+                let from: u64 = if first { 0 } else { 2 }
+                if rx.len() < from { return true }
+                let end = std.bytes.find(rx.view_of(), from, rx.len(), "\r\n")
+                if end == rx.len() { return rx.len() < 256 }
+                let size = chunk_size(rx.view_range(from, end)) ?? return false
+                if size > 0 {
+                    rx.consume(end + 2)
+                    body = .Chunks { left: size, first: false }
+                    continue
+                }
+                // The last one: any trailers, then an empty line.
+                let over = std.bytes.find(rx.view_of(), end, rx.len(), "\r\n\r\n")
+                if over == rx.len() { return rx.len() < LONGEST_HEAD }
+                rx.consume(over + 4)
+                body = .Done
+            },
+        }
+    }
+}
+
+fn chunk_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for b in line {
+        let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { break }
+        digits += 1
+        if digits > 8 { return .None }
+        size = size * 16 + digit
+    }
+    if digits == 0 { .None } else { .Some(size) }
+}
+
+fn reason(status: u16) -> str {
+    match status {
+        101 => "Switching Protocols",
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
+        426 => "Upgrade Required",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "Status",
+    }
+}
+
+/// `last`: the connection ends with it, and says so, or a client would send its next request into it.
+fn put_answer(mut tx: std.bytes.Bytes, status: u16, kind: str, body: str, last: bool = false) {
+    tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n${if last { "Connection: close\r\n" } else { "" }}\r\n$body")
+}
+
+fn put_chunk(mut tx: std.bytes.Bytes, bytes: [u8]) {
+    if bytes.len == 0 { return }
+    tx.push_hex(bytes.len, 1, .Lower)
+    tx.push_str("\r\n")
+    tx.push_bytes(bytes)
+    tx.push_str("\r\n")
+}

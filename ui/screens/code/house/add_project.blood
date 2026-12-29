@@ -1,0 +1,258 @@
+/// Add a project: this Mac, then a folder in it, a typed path or a Git address to clone.
+/// Ported from plugins/code/house/h-project-palette.ts, h-project-palette-fx.ts and ui/project-palette.tsx.
+namespace house
+
+const ADD_PROJECT: str = "project-palette"
+/// The hub answers a search of home before its index is whole; asked again after this long.
+const INDEXING_MS: u64 = 500
+const RECENT: u64 = 5
+/// The letters a search of home starts from.
+const HOME_LEAST: u64 = 2
+
+/// What an answer is of comes with it: the number of the ask, or the path.
+@derive(kit.Takes)
+pub enum AddMsg {
+    Open
+    Find(kit.CommandDo)
+    Pasted(kit.Answer)
+    Listed(str, kit.Answer)
+    Probed(str, kit.Answer)
+    Resolved(str, kit.Answer)
+    Home(str, kit.Answer)
+    HomeAgain(u64)
+    Cloned(kit.Answer)
+    /// A folder to add, and the name it has.
+    Chosen(str, str)
+    Repos(kit.Ev<ReposMsg>)
+}
+
+/// A folder being looked through. `path` is "" for home; `home` when the words also search all of home.
+struct Folder { path: str, home: bool, listing: Option<hub.CodeFoldersOutput> = .None }
+
+enum Page { Root, Places, In(Folder) }
+
+struct AddProject {
+    find: kit.Command
+    priv repos: kit.Slot<Repos, ReposMsg>
+    pages: Vec<Page> = []
+    /// The number of the last ask for a folder, and of the last search of home: an older answer is dropped.
+    seq: u64 = 0
+    home_seq: u64 = 0
+    loading: bool = false
+    wrong: str = ""
+    /// A typed path that is not there, and why.
+    missing: Option<(str, str)> = .None
+    found: Vec<hub.FilesHomeMatch> = []
+}
+
+fn AddProject.new() -> AddProject { AddProject { find: kit.Command.new(ADD_PROJECT), repos: kit.Slot.of("code-repos", Repos.new()) } }
+
+impl kit.Pane<code.Shared, AddMsg> for AddProject {
+    fn draw(c: AddProject, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<AddMsg>>) { () }
+
+    fn over(c: AddProject, s: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<AddMsg>>) {
+        kit.show_over_with(mut v, cx, "repos", c.repos, s, AddMsg.Repos)
+        if cx.open(ADD_PROJECT) is .None || c.pages.is_empty() { return }
+        let rows = c.rows(s)
+        kit.palette(mut v, cx, "Add a project", c.find, rows, c.look(), AddMsg.Find)
+    }
+
+    fn on(mut c: AddProject, mut s: code.Shared, msg: AddMsg, mut out: kit.Out<AddMsg>) {
+        match msg {
+            .Open => {
+                c.pages = [.Root]
+                c.forget()
+                c.missing = .None
+                c.find.open(mut out)
+            }
+            .Find(e) => {
+                let rows = c.rows(s)
+                match c.find.on(e, rows, mut out, AddMsg.Pasted) {
+                    .Typed => c.typed(mut out)
+                    .Pick(id) => c.pick(id, mut out)
+                    .PickOther(id) => c.pick_other(id, mut out)
+                    .Tab(id) => c.tab(id, mut out)
+                    .Back => c.back(mut out)
+                    .Escape => if !c.words().is_empty() { c.write("", mut out) } else if c.pages.len() > 1 { c.back(mut out) } else { c.close(mut out) }
+                    .Left => c.pages = []
+                    .Nothing => ()
+                }
+            }
+            .Pasted(a) => { kit.paste(mut c.find.field, a); c.typed(mut out) }
+            .Listed(seq, a) => {
+                if seq != "${c.seq}" || c.pages.is_empty() { return }
+                c.loading = false
+                let got = a.read<hub.CodeFoldersOutput>() catch { kit.Refused { message, .. } => { c.wrong = message; return } }
+                c.wrong = ""
+                let at = c.pages.len() - 1
+                if c.pages[at] is .In(f) { c.pages[at] = .In(Folder { path: f.path.clone(), home: f.home, listing: .Some(move got) }) }
+                c.jump(mut out)
+                c.search_home(mut out)
+            }
+            .Probed(path, a) => {
+                if typed_folder(c.words()) != .Some(path.clone()) { return }
+                c.missing = if a is .Failed { message, .. } { .Some((path.clone(), message.clone())) } else { .None }
+            }
+            .Resolved(key, a) => {
+                let cut = key.find(" ") catch { NotFound => { return } }
+                if key[0..cut].clone() != "${c.seq}" || c.pages.is_empty() { return }
+                c.loading = false
+                let got = a.read<hub.CodeFoldersOutput>() catch { kit.Refused { message, .. } => { c.missing = .Some((key[cut + 1..key.len()].clone(), message)); return } }
+                c.add(got.path, "", mut out)
+            }
+            .Home(seq, a) => {
+                if seq != "${c.home_seq}" || c.pages.is_empty() { return }
+                // The list shows what was found so far; a search that failed found nothing.
+                let got = a.read<hub.FilesHomeSearch>() catch { kit.Refused { .. } => hub.FilesHomeSearch { matches: [], indexing: false } }
+                if got.indexing { out.after(INDEXING_MS, .HomeAgain(c.home_seq)) }
+                c.found = got.matches.clone()
+            }
+            .HomeAgain(seq) => if seq == c.home_seq && !c.pages.is_empty() { c.search_home(mut out) }
+            .Cloned(a) => {
+                let got = a.read<hub.CodeCloneOutput>() catch { kit.Refused { .. } => { s.trouble = .Some("Couldn't copy that repository. Check its address and that you may read it, then try again."); return } }
+                c.close(mut out)
+                c.repos.on_with(.Say(.Copied(got.path.clone(), got.name.clone())), mut s, mut out, AddMsg.Repos)
+            }
+            .Chosen(path, name) => c.repos.on_with(.Say(.Add(path.clone(), name.clone())), mut s, mut out, AddMsg.Repos)
+            .Repos(ev) => c.repos.on_with(ev, mut s, mut out, AddMsg.Repos)
+        }
+    }
+
+    fn children(mut c: AddProject, mut s: code.Shared, mut all: kit.Children<AddMsg>) {
+        all.command(mut c.find)
+        all.with(mut c.repos, mut s, AddMsg.Repos)
+    }
+}
+
+fn AddProject.words(c: AddProject) -> str { c.find.field.text.clone() }
+
+/// Drops what the last folder and the last words had found.
+fn AddProject.forget(mut c: AddProject) {
+    c.seq += 1
+    c.home_seq += 1
+    c.loading = false
+    c.wrong = ""
+    c.found = []
+}
+
+fn AddProject.close(mut c: AddProject, mut out: kit.Out<AddMsg>) {
+    c.pages = []
+    c.forget()
+    c.find.close(mut out)
+}
+
+fn AddProject.write(mut c: AddProject, words: str, mut out: kit.Out<AddMsg>) {
+    c.find.write(words)
+    c.typed(mut out)
+}
+
+/// The words changed: a slash after a folder's name goes into it, a path is looked for, and home is searched.
+fn AddProject.typed(mut c: AddProject, mut out: kit.Out<AddMsg>) {
+    c.jump(mut out)
+    if typed_folder(c.words()) is .Some(path) { out.ask_for(path, hub.code_folders(hub.CodeFoldersInput { path: .Some(path.clone()) }), AddMsg.Probed) }
+    c.search_home(mut out)
+}
+
+fn AddProject.folder(c: AddProject) -> Option<Folder> {
+    if c.pages.is_empty() { return .None }
+    if c.pages[c.pages.len() - 1] is .In(f) { .Some(f.clone()) } else { .None }
+}
+
+fn AddProject.go(mut c: AddProject, path: str, home: bool, mut out: kit.Out<AddMsg>) {
+    c.pages.push(.In(Folder { path: path.clone(), home }))
+    c.find.write("")
+    c.list(path, mut out)
+}
+
+/// Into a folder from the one shown, which says whether home is searched.
+fn AddProject.enter(mut c: AddProject, path: str, mut out: kit.Out<AddMsg>) { c.go(path, if c.folder() is .Some(f) { f.home } else { false }, mut out) }
+
+fn AddProject.list(mut c: AddProject, path: str, mut out: kit.Out<AddMsg>) {
+    c.forget()
+    c.loading = true
+    out.ask_for("${c.seq}", hub.code_folders(hub.CodeFoldersInput { path: if path.is_empty() { .None } else { .Some(path.clone()) } }), AddMsg.Listed)
+}
+
+fn AddProject.back(mut c: AddProject, mut out: kit.Out<AddMsg>) {
+    if c.pages.len() < 2 { return }
+    let _ = c.pages.pop() catch { NotFound => Page.Root }
+    c.find.write("")
+    c.forget()
+    if c.folder() is .Some(f) && f.listing is .None { c.list(f.path, mut out) }
+}
+
+fn AddProject.jump(mut c: AddProject, mut out: kit.Out<AddMsg>) {
+    let words = c.words()
+    if !words.ends_with("/") { return }
+    let .Some(f) = c.folder() else { return }
+    if words == "../" && f.listing is .Some(l) && l.parent is .Some(up) { c.enter(up, mut out); return }
+    if typed_folder(words) is .Some(path) {
+        if f.listing is .Some(l) && l.path == path { c.find.write("") } else { c.go(path, words.starts_with("~"), mut out) }
+        return
+    }
+    let .Some(l) = f.listing else { return }
+    let parts: Vec<str> = []
+    for p in words.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    if parts.is_empty() { return }
+    let .Some(hit) = named_folder(l.entries, parts[0]) else { return }
+    c.enter(hit.path, mut out)
+    // The rest goes on when that folder is listed.
+    if parts.len() > 1 { c.find.write("${std.text.join(parts.slice(1, parts.len()), "/")}/") }
+}
+
+fn AddProject.search_home(mut c: AddProject, mut out: kit.Out<AddMsg>) {
+    let .Some(f) = c.folder() else { return }
+    if !f.home { return }
+    c.home_seq += 1
+    let query = c.words().trim().clone()
+    if letters(query) < HOME_LEAST || typed_path(query) { c.found = []; return }
+    out.ask_for("${c.home_seq}", hub.files_search_home(hub.FilesSearchHomeInput { query }), AddMsg.Home)
+}
+
+fn AddProject.add(mut c: AddProject, path: str, name: str, mut out: kit.Out<AddMsg>) {
+    c.close(mut out)
+    out.send(.Chosen(path.clone(), name.clone()))
+}
+
+/// What follows `kind:` in a row's id.
+fn after(id: str, kind: str) -> Option<str> { if id.starts_with(kind) { .Some(id[kind.len()..id.len()].clone()) } else { .None } }
+
+/// Whether the row goes to another page.
+fn goes(id: str) -> bool { !(id == "add-here" || id.starts_with("recent:") || id.starts_with("clone:")) }
+
+fn AddProject.pick(mut c: AddProject, id: str, mut out: kit.Out<AddMsg>) {
+    if id == "here" { c.pages.push(.Places); c.find.write(""); return }
+    if id == "home" { c.go("", true, mut out); return }
+    if id == "root" { c.go("/", false, mut out); return }
+    if after(id, "home:") is .Some(path) { c.go(path, true, mut out); return }
+    if after(id, "in:") is .Some(path) { c.enter(path, mut out); return }
+    if after(id, "goto:") is .Some(path) { c.enter(path, mut out); return }
+    if after(id, "recent:") is .Some(path) { c.add(path, "", mut out); return }
+    let here = if c.folder() is .Some(f) && f.listing is .Some(l) { l.path.clone() } else { "" }
+    if id == "add-here" && !here.is_empty() { c.add(here, "", mut out); return }
+    if after(id, "clone:") is .Some(url) {
+        c.close(mut out)
+        out.ask(hub.code_clone(hub.CodeCloneInput { url, parent: if here.is_empty() { .None } else { .Some(here) } }), AddMsg.Cloned)
+    }
+}
+
+/// With Command or Option held a folder is added as it is, not looked into.
+fn AddProject.pick_other(mut c: AddProject, id: str, mut out: kit.Out<AddMsg>) {
+    if after(id, "home:") is .Some(path) { c.add(path, "", mut out); return }
+    if after(id, "goto:") is .Some(path) {
+        c.forget()
+        c.loading = true
+        out.ask_for("${c.seq} $path", hub.code_folders(hub.CodeFoldersInput { path: .Some(path) }), AddMsg.Resolved)
+        return
+    }
+    if after(id, "in:") is .Some(path) {
+        let up = if c.folder() is .Some(f) && f.listing is .Some(l) && l.parent is .Some(up) { up == path } else { false }
+        if !up { c.add(path, "", mut out); return }
+    }
+    c.pick(id, mut out)
+}
+
+fn AddProject.tab(mut c: AddProject, id: str, mut out: kit.Out<AddMsg>) {
+    if c.folder() is .Some(f) && f.listing is .Some(l) && completed(l.path, l.entries, c.words()) is .Some(words) && words != c.words() { c.write(words, mut out); return }
+    if !id.is_empty() && goes(id) { c.pick(id, mut out) }
+}

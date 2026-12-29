@@ -1,0 +1,126 @@
+/// A chat that goes on from another's last finished reply.
+namespace core
+
+fn fork_command(command_id: str, from: str, to: str, title: str, point: contracts.ThreadForkSourcePoint) -> contracts.Command {
+    .ThreadFork(contracts.ThreadForkCommand {
+        created_by: .User, creation_source: .Web, command_id: command_id.clone(), source_thread_id: from.clone(), target_thread_id: to.clone(),
+        source_point: point.clone(), title: .Some(title.clone()), side_chat: .None, created_at: .None,
+    })
+}
+
+test "a fork is copied by its provider at its first message, once, up to the run it goes on from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let first = once("t1", { p => over(p, 0) })?
+        // Right at the reply's end: the fork waits for the checkpoint.
+        let made = contracts.Orchestrator.dispatch(fork_command("f1", "t1", "t2", " Another ", .LatestStable), .None)?
+        assert [e.event.event.name() for e in made.events] == ["thread.created", "context-transfer.created"]
+        let source = thread_now("t1")? ?? fail Missing { what: "no source" }
+        let p = thread_now("t2")? ?? fail Missing { what: "no fork" }
+        assert p.thread.title == "Another" && p.thread.active_provider_thread_id is .None && p.runs.is_empty()
+        assert p.thread.lineage.parent_thread_id == Option.Some("t1") && p.thread.lineage.relationship_to_parent is .Some(.Fork) && p.thread.lineage.root_thread_id == "t1"
+        assert p.thread.model_selection == source.thread.model_selection && p.thread.worktree_path == source.thread.worktree_path
+        assert p.context_transfers.len() == 1 && p.context_transfers[0].status is .Pending && p.context_transfers[0].error is .None
+        assert p.context_transfers[0].source_point.checkpoint_id == source.runs[0].checkpoint_id && source.runs[0].checkpoint_id is .Some(_)
+
+        // The source goes on first; the fork still starts where it was made.
+        let _ = contracts.Orchestrator.dispatch(message("c2", "t1", "hello"), .None)?
+        let _ = once("t1", { p => over(p, 1) })?
+        let _ = contracts.Orchestrator.dispatch(message("c3", "t2", "hello"), .None)?
+        let went = once("t2", { p => over(p, 0) })?
+        assert went.runs[0].status is .Completed
+        assert went.provider_threads.len() == 1 && went.provider_threads[0].native_thread_ref == Option.Some(native_ref("native-t2"))
+        assert went.provider_threads[0].forked_from is .Some(from) && from.provider_thread_id == first.provider_threads[0].id && from.provider_turn_id == Option.Some(first.provider_turns[0].id.clone())
+        assert went.context_transfers[0].status is .Consumed && went.context_transfers[0].target_run_id == Option.Some(went.runs[0].id.clone())
+        assert went.context_transfers[0].resolution is .Some(.NativeFork { .. })
+        let _ = contracts.Orchestrator.dispatch(message("c4", "t2", "hello"), .None)?
+        let _ = once("t2", { p => over(p, 1) })?
+        assert [c.clone() for c in Script.calls() if c.starts_with("fork ")] == ["fork ${first.provider_threads[0].id} ${first.provider_turns[0].id} 2 hello"]
+        assert thread_now("t1")?.map({ move t => t.runs.len() }) == Option.Some(2)
+    } } }
+}
+
+test "a fork is refused where there is nothing to go on from, or more than its caller may do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let p = once("t1", { p => has_command(p) })?
+        assert refusal(fork_command("f1", "t1", "t2", "", .LatestStable), .None) == "No stable source run was found to fork from."
+        assert refusal(fork_command("f2", "t1", "t2", "", .Run { run_id: p.runs[0].id.clone() }), .None).contains("has not finished")
+        assert refusal(fork_command("f3", "none", "t2", "", .LatestStable), .None) == "Thread none was not found."
+        finish_turn(session_of(p), turn_of("t1")?)
+        let _ = once("t1", { p => over(p, 0) })?
+        assert refusal(fork_command("f4", "t1", "t1", "", .LatestStable), .None).contains("already exists")
+        assert refusal(fork_command("f5", "t1", "t2", "", .LatestStable), .Some(HOLD)) == "above the limit"
+        let _ = contracts.Orchestrator.dispatch(fork_command("f6", "t1", "t2", " ", .LatestStable), .None)?
+        assert thread_now("t2")?.map({ move t => t.thread.title }) == Option.Some("Mine fork")
+    } } }
+}
+
+/// The fork's first message, told what was said before it.
+fn told_first(p: contracts.ThreadProjection) -> bool { over(p, 0) && p.context_handoffs.any({ h => h.delivery is .Some(d) && !(d.status is .Pending) }) }
+
+test "a fork that can't be copied is told the conversation: elsewhere, after a stop, and when the copy fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(fork_command("f1", "t1", "t2", "", .LatestStable), .None)?
+        let _ = contracts.Orchestrator.dispatch(on_instance(message("c2", "t2", "hello"), "claude"), .None)?
+        let other = once("t2", { p => told_first(p) })?
+        let prompt = prompt_of(other.runs[0], other)
+        assert prompt.starts_with("Context handoff (full_thread_summary):\n") && prompt.contains("\nHello!") && prompt.ends_with("\n\nUser message:\nhello")
+        assert other.context_transfers.len() == 1 && other.context_transfers[0].status is .ResolvedPortable && other.context_transfers[0].resolution is .Some(.PortableContext { .. })
+        assert other.provider_threads.len() == 1 && other.provider_threads[0].forked_from is .None
+        assert other.turn_items.any({ i => i.kind is .Handoff(_) && i.base.title == Option.Some("Fork context") })
+        // The next message has nothing more to be told.
+        let _ = contracts.Orchestrator.dispatch(message("c3", "t2", "hello"), .None)?
+        let more = once("t2", { p => over(p, 1) })?
+        assert prompt_of(more.runs[1], more) == "hello" && more.context_handoffs.len() == 1
+
+        // A run that was stopped, though its provider is the same.
+        let _ = contracts.Orchestrator.dispatch(message("c4", "t1", "work"), .None)?
+        let busy = once("t1", { p => p.runs.len() == 2 && has_command(p) })?
+        let _ = contracts.Orchestrator.dispatch(stop_run("c5", "t1", busy.runs[1].id), .None)?
+        let _ = once("t1", { p => over(p, 1) })?
+        let _ = contracts.Orchestrator.dispatch(fork_command("f2", "t1", "t3", "", .Run { run_id: busy.runs[1].id.clone() }), .None)?
+        let _ = contracts.Orchestrator.dispatch(message("c6", "t3", "hello"), .None)?
+        let stopped = once("t3", { p => told_first(p) })?
+        assert prompt_of(stopped.runs[0], stopped).contains("Command: sleep 100")
+
+        // One whose provider has lost the conversation.
+        let _ = contracts.Orchestrator.dispatch(create("c7", "lost", "hello", "fake"), .None)?
+        let _ = once("lost", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(fork_command("f3", "lost", "t4", "", .LatestStable), .None)?
+        let _ = contracts.Orchestrator.dispatch(message("c8", "t4", "hello"), .None)?
+        let lost = once("t4", { p => told_first(p) })?
+        assert lost.runs[0].status is .Completed && prompt_of(lost.runs[0], lost).contains("\nHello!")
+        assert lost.turn_items.any({ i => i.kind is .SystemNotice(n) && n.message.starts_with("Could not fork the source conversation natively (") })
+        assert Script.calls().filter({ c => c.starts_with("fork ") }).len() == 5
+    } } }
+}

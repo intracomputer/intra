@@ -1,0 +1,204 @@
+/// Codex's own agents: what is told of them, and what stops them.
+namespace codex
+
+/// What is told of agents in words, until this line was told: each chat made, each change of an agent,
+/// its turns, what is said in a chat of its own, what is asked, and the end of the main turn.
+fn agents_told(until: str) -> Vec<str> needs { contracts.AdapterEvents } {
+    let lines: Vec<str> = []
+    let names: Map<str, str> = Map.new()
+    let last: Map<str, str> = Map.new()
+    while !lines.contains(until) {
+        let .Some(next) = contracts.AdapterEvents.next() else { lines.push("nothing more"); return lines }
+        let .Event { event } = next.said else { lines.push("over"); return lines }
+        match event {
+            .AppThreadCreated { app_thread, .. } => {
+                names.insert(app_thread.id.clone(), app_thread.title.clone())
+                lines.push("chat ${app_thread.title} under ${app_thread.lineage.parent_thread_id ?? ""}")
+            },
+            .SubagentUpdated { subagent, .. } => {
+                let line = "${subagent.title ?? ""} ${std.json.encode(subagent.status)}${match subagent.result { .Some(result) => ": $result", .None => "" }}"
+                if last.lookup(subagent.id) != .Some(line.clone()) { lines.push(line.clone()) }
+                last.insert(subagent.id.clone(), line)
+            },
+            .MessageUpdated { message, .. } => if !message.streaming { lines.push("in ${names.lookup(message.thread_id) ?? "main"}: ${message.text}") },
+            .RuntimeRequestUpdated { runtime_request, thread_id, .. } => {
+                lines.push("${if runtime_request.status is .Pending { "asked" } else { "withdrawn" }} in ${names.lookup(thread_id ?? "") ?? "main"}")
+                lines.push(runtime_request.id.clone())
+            },
+            .ProviderTurnUpdated { provider_turn, .. } => if provider_turn.run_attempt_id is .None && provider_turn.status == .Running && provider_turn.token_usage is .None && names.lookup(provider_turn.id) is .None {
+                names.insert(provider_turn.id.clone(), "turn")
+                lines.push("turn ${provider_turn.ordinal}")
+            },
+            .TurnTerminalCompleted { status, retained_runtime_request_ids, .. } => lines.push("over ${std.json.encode(status)}${if retained_runtime_request_ids is .Some(ids) { ", still asking: ${ids.len()}" } else { "" }}"),
+            .TurnTerminalFailed { child_turns_continue, .. } => lines.push("failed, agents go on: ${child_turns_continue == .Some(true)}"),
+            _ => {},
+        }
+    }
+    lines
+}
+
+test "an agent answers in its own chat, and one at work is stopped alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        provide { contracts.Environment.At(recorded("codex_agents")?), Told, Servers, Files, NoNews, contracts.Folders.At("/tmp") } {
+            provide { contracts.Homes.Kept([(DRIVER, "Codex")]), AppServers.Kept, Catalog.Kept, SignIn.One } {
+                provide { CodexDriver } {
+                    scope {
+                        let work = fork { run() }
+                        let told = try {
+                            let thread = begin(.ApprovalRequired)?
+                            let _ = contracts.CodexDriver.call("s", .StartTurn { input: turn(thread, 1, .ApprovalRequired)? })?
+                            let before = agents_told("asked in main")
+                            let _ = contracts.CodexDriver.call("s", .Respond { input: contracts.AdapterRuntimeRequestResponseInput { request_id: before[before.len() - 1].clone(), decision: .Some(.Accept), feedback: .None, answers: .None } })?
+                            let _ = contracts.CodexDriver.call("s", .StopSubagent { input: contracts.AdapterStopSubagentInput { provider_thread: thread.clone(), native_task_id: "call_0009:00000000-0000-4000-8000-000000000010", requested_at: .None } })?
+                            [before, agents_told("/root/sleep_agent \"interrupted\"")]
+                        }
+                        stop()
+                        std.tasks.Task.join_ok(move work)
+                        let both = told?
+                        assert both[0][0..both[0].len() - 1].to_vec() == [
+                            "chat /root/word_three under thread:1", "/root/word_three \"running\"", "turn 1",
+                            "in /root/word_three: three", "/root/word_three \"running\": three",
+                            "chat /root/sleep_agent under thread:1", "/root/sleep_agent \"running\"", "turn 1",
+                            "/root/word_three \"completed\": three", "asked in main",
+                        ]
+                        // Answered, so its end withdraws nothing.
+                        assert both[1] == ["/root/sleep_agent \"interrupted\""]
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn frame(method: str, thread: str, rest: str) -> str { "{\"method\":\"$method\",\"params\":{\"threadId\":\"$thread\",$rest}}" }
+
+fn began(thread: str, turn: str) -> str { frame("turn/started", thread, "\"turn\":{\"id\":\"$turn\",\"startedAt\":1}") }
+
+fn finished(thread: str, turn: str, status: str) -> str { frame("turn/completed", thread, "\"turn\":{\"id\":\"$turn\",\"status\":\"$status\",\"completedAt\":2,\"error\":{\"message\":\"No.\"}}") }
+
+fn said(thread: str, turn: str, item: str) -> str { frame("item/completed", thread, "\"turnId\":\"$turn\",\"item\":$item") }
+
+const SPAWNED: str = "{\"method\":\"item/started\",\"params\":{\"threadId\":\"T\",\"turnId\":\"U\",\"item\":{\"type\":\"subAgentActivity\",\"id\":\"c\",\"kind\":\"started\",\"agentThreadId\":\"A\",\"agentPath\":\"helper\"}}}"
+
+/// One turn of this conversation, until this line was told. Once `stop_at` was, the agent named is
+/// stopped, then the turn if `stop_turn`.
+fn told_of(environment: Vec<(str, str)>, until: str, stop_at: Option<str>, agent: Option<str>, known: Vec<contracts.AgentTurns>, stop_turn: bool = true) -> Vec<str> needs { std.sys.Host, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, intra.Processes } fails { contracts.AdapterError } {
+    provide { contracts.Environment.At(environment.clone()), Told, Servers, Files, NoNews, contracts.Folders.At("/tmp") } {
+        provide { contracts.Homes.Kept([(DRIVER, "Codex")]), AppServers.Kept, Catalog.Kept, SignIn.One } {
+            provide { CodexDriver } {
+                scope {
+                    let work = fork { run() }
+                    let told = try {
+                        let thread = begin(.FullAccess)?
+                        let input = turn(thread, 1, .FullAccess)?
+                        input.agent_turns = known.clone()
+                        let _ = contracts.CodexDriver.call("s", .StartTurn { input })?
+                        let lines: Vec<str> = []
+                        if stop_at is .Some(line) {
+                            lines = agents_told(line)
+                            if agent is .Some(task) {
+                                let _ = contracts.CodexDriver.call("s", .StopSubagent { input: contracts.AdapterStopSubagentInput { provider_thread: thread.clone(), native_task_id: task.clone(), requested_at: .None } })?
+                            }
+                            if stop_turn { let _ = contracts.CodexDriver.call("s", .InterruptTurn { input: contracts.AdapterInterruptInput { provider_thread: thread.clone(), provider_turn_id: contracts.provider_turn_id(DRIVER, "U"), request_runtime_restart: .None } })? }
+                        }
+                        for line in agents_told(until) { lines.push(line.clone()) }
+                        lines
+                    }
+                    stop()
+                    std.tasks.Task.join_ok(move work)
+                    told?
+                }
+            }
+        }
+    }
+}
+
+test "an agent spoken to again works again, and a turn that fails leaves it at work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let folder = std.r#test.TempDir.with_prefix("codex")?
+        defer drop_folder(move folder)
+        let told = told_of(heard_in(folder.path(), conversation([
+            // Codex can tell of the turn before it names whose it is.
+            began("A", "A1"), SPAWNED, said("A", "A1", "{\"type\":\"agentMessage\",\"id\":\"m1\",\"text\":\"One\"}"), finished("A", "A1", "completed"),
+            began("A", "A2"), said("A", "A2", "{\"type\":\"userMessage\",\"id\":\"p2\",\"content\":[{\"type\":\"text\",\"text\":\"More\"}]}"),
+            finished("T", "U", "failed"),
+            said("A", "A2", "{\"type\":\"agentMessage\",\"id\":\"m2\",\"text\":\"Two\"}"), finished("A", "A2", "completed"),
+        ]))?, "helper \"completed\": Two", .None, .None, [])?
+        assert told == [
+            "chat helper under thread:1", "helper \"running\"", "turn 1", "in helper: One", "helper \"running\": One", "helper \"completed\": One",
+            "helper \"running\"", "turn 2", "in helper: More", "failed, agents go on: true", "in helper: Two", "helper \"running\": Two", "helper \"completed\": Two",
+        ]
+    }
+}
+
+test "what an agent asks outlives the turn that started it, and is over with the agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let folder = std.r#test.TempDir.with_prefix("codex")?
+        defer drop_folder(move folder)
+        let asks = "{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"A\",\"turnId\":\"A1\",\"itemId\":\"x\",\"command\":\"curl example.com\",\"networkApprovalContext\":{\"host\":\"example.com\"}}}"
+        let told = told_of(heard_in(folder.path(), conversation([SPAWNED, began("A", "A1"), asks, finished("T", "U", "completed"), finished("A", "A1", "completed")]))?, "withdrawn in main", .None, .None, [])?
+        assert [line.clone() for line in told if !line.starts_with("runtime-request")] == [
+            "chat helper under thread:1", "helper \"running\"", "turn 1", "asked in main", "over \"completed\", still asking: 1", "helper \"completed\"", "withdrawn in main",
+        ]
+    }
+}
+
+test "a turn that is stopped stops its agents, and is over once they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let folder = std.r#test.TempDir.with_prefix("codex")?
+        defer drop_folder(move folder)
+        // The main turn is told to stop first, and ends first.
+        let stopping: Vec<str> = [
+            from_app("turn/interrupt"), from_codex("{\"id\":1,\"result\":{}}"), from_codex(finished("T", "U", "interrupted")),
+            from_app("turn/interrupt"), from_codex("{\"id\":1,\"result\":{}}"), from_codex(finished("A", "A1", "interrupted")),
+        ]
+        let before = conversation([SPAWNED, began("A", "A1"), said("A", "A1", "{\"type\":\"agentMessage\",\"id\":\"m\",\"phase\":\"commentary\",\"text\":\"On it\"}")])
+        let told = told_of(heard_in(folder.path(), "$before${std.text.join(stopping, "\n")}\n")?, "over \"interrupted\"", .Some("in helper: On it"), .None, [])?
+        assert told == ["chat helper under thread:1", "helper \"running\"", "turn 1", "in helper: On it", "helper \"interrupted\"", "over \"interrupted\""]
+    }
+}
+
+test "a turn waiting for an agent that was stopped alone can be stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let folder = std.r#test.TempDir.with_prefix("codex")?
+        defer drop_folder(move folder)
+        // Codex tells the waiting turn nothing of an agent that was stopped, so its wait goes on.
+        let waiting = frame("item/started", "T", "\"turnId\":\"U\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"w\",\"tool\":\"wait\",\"status\":\"inProgress\",\"senderThreadId\":\"T\",\"receiverThreadIds\":[\"A\"],\"agentsStates\":{}}")
+        let stopping: Vec<str> = [
+            from_app("turn/interrupt"), from_codex("{\"id\":1,\"result\":{}}"), from_codex(finished("A", "A1", "interrupted")),
+            from_app("turn/interrupt"), from_codex("{\"id\":1,\"result\":{}}"), from_codex(finished("T", "U", "interrupted")),
+        ]
+        let before = conversation([SPAWNED, began("A", "A1"), waiting, said("A", "A1", "{\"type\":\"agentMessage\",\"id\":\"m\",\"phase\":\"commentary\",\"text\":\"On it\"}")])
+        let told = told_of(heard_in(folder.path(), "$before${std.text.join(stopping, "\n")}\n")?, "over \"interrupted\"", .Some("in helper: On it"), .Some("c:A"), [])?
+        assert told == ["chat helper under thread:1", "helper \"running\"", "turn 1", "in helper: On it", "helper \"interrupted\"", "over \"interrupted\""]
+    }
+}
+
+test "a turn that waits for an agent the person stopped is told, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let folder = std.r#test.TempDir.with_prefix("codex")?
+        defer drop_folder(move folder)
+        let waiting = frame("item/started", "T", "\"turnId\":\"U\",\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"w\",\"tool\":\"wait\",\"status\":\"inProgress\",\"senderThreadId\":\"T\",\"receiverThreadIds\":[],\"agentsStates\":{}}")
+        let after: Vec<str> = [
+            from_app("turn/interrupt"), from_codex("{\"id\":1,\"result\":{}}"), from_codex(finished("A", "A1", "interrupted")), from_codex(waiting),
+            // The recorded turn ends only once it was told.
+            from_app("thread/inject_items"), from_codex("{\"id\":1,\"result\":{}}"), from_codex(finished("T", "U", "completed")),
+        ]
+        let before = conversation([SPAWNED, began("A", "A1"), said("A", "A1", "{\"type\":\"agentMessage\",\"id\":\"m\",\"phase\":\"commentary\",\"text\":\"On it\"}")])
+        let told = told_of(heard_in(folder.path(), "$before${std.text.join(after, "\n")}\n")?, "over \"completed\"", .Some("in helper: On it"), .Some("c:A"), [], false)?
+        assert told == ["chat helper under thread:1", "helper \"running\"", "turn 1", "in helper: On it", "helper \"interrupted\"", "over \"completed\""]
+    }
+}
+
+test "an agent from before a restart goes on counting its turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Children } {
+        let folder = std.r#test.TempDir.with_prefix("codex")?
+        defer drop_folder(move folder)
+        let known = contracts.AgentTurns { provider_thread_id: contracts.provider_thread_id(DRIVER, "A", .None), last_ordinal: 4 }
+        let told = told_of(heard_in(folder.path(), conversation([
+            SPAWNED.replace("started\",\"agent", "interacted\",\"agent"), began("A", "A5"),
+            said("A", "A5", "{\"type\":\"userMessage\",\"id\":\"p5\",\"content\":[{\"type\":\"text\",\"text\":\"More\"}]}"), finished("A", "A5", "completed"),
+        ]))?, "helper \"completed\"", .None, .None, [known])?
+        assert told == ["chat helper under thread:1", "helper \"running\"", "turn 5", "in helper: More", "helper \"completed\""]
+    }
+}

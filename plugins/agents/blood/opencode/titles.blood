@@ -1,0 +1,74 @@
+/// Naming a chat: on a session of its own, removed after. The direct route for a text is refused on
+/// OpenCode's free models.
+namespace opencode
+
+const TITLE_MS: u64 = 180_000
+/// Free, where OpenCode's own provider is connected.
+const SMALL_MODEL: str = "opencode/big-pickle"
+
+fn name_chat(request: contracts.TitleRequest) -> str needs { Server, Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let at = Server.connect()?
+    defer Server.release(at)
+    let asked = request.model_selection
+    let model = if asked.instance_id == ID { asked.model.clone() } else {
+        unasked_model(at, request.cwd) ?? { fail Trouble { detail: "OpenCode has no model to name a chat with." } }
+    }
+    let .Some(chosen) = parse_slug(model) else { fail Trouble { detail: "OpenCode model selection must use the 'provider/model' format." } }
+    let said = scope { title_from(at, request, chosen, std.tasks.scope_token())? }
+    title_in(said)?
+}
+
+fn title_from(at: Connection, request: contracts.TitleRequest, model: ModelRef, cancel: std.tasks.CancelToken) -> str needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let feed = try { Feed.open(at, cancel, TITLE_MS)? } catch { Refused { .. } => fail Trouble { detail: LOST.clone() } }
+    defer Feed.close(move feed)
+    // Free models refuse to run with their tools denied; each is asked for, and refused, as it comes.
+    let made = try {
+        Wire.ask(at, .Post, "/api/session", "{\"title\":\"Intra thread title\",\"location\":{\"directory\":${quote(request.cwd)}},\"model\":${model.json()},\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"ask\"}]}", REPLY_MS)?
+    } catch { Refused { .. } => fail Trouble { detail: NO_TEXT.clone() } }
+    let session = text_at(made, "id") ?? { fail Trouble { detail: NO_TEXT.clone() } }
+    defer forget(at, session)
+    let _ = try { Wire.ask(at, .Post, "/api/session/$session/prompt", "{\"text\":${quote(contracts.title_prompt(request))}}", REPLY_MS)? } catch { Refused { .. } => fail Trouble { detail: NO_TEXT.clone() } }
+    let texts: Vec<str> = []
+    while feed.next(cancel) is .Some(event) {
+        if event.session != session { continue }
+        match event.kind {
+            "session.execution.succeeded" => return std.text.join(texts, "\n").trim(),
+            "session.execution.failed" | "session.execution.interrupted" => fail Trouble { detail: "OpenCode could not generate the text." },
+            "session.text.ended" => texts.push(text(event.data, "text")),
+            "permission.asked" => {
+                let _ = try Wire.ask(at, .Post, "/api/session/$session/permission/${encoded(text(event.data, "id"))}/reply", "{\"decision\":\"reject\",\"message\":\"Tools are not available while generating text.\"}", REPLY_MS)
+            },
+            _ => {},
+        }
+    }
+    fail Trouble { detail: LOST.clone() }
+}
+
+const LOST: str = "The OpenCode event stream was lost."
+const NO_TEXT: str = "OpenCode text generation failed."
+
+fn forget(at: Connection, session: str) needs { Wire } { let _ = try Wire.ask(at, .Delete, "/api/session/$session", "", REPLY_MS) }
+
+fn unasked_model(at: Connection, directory: str) -> Option<str> needs { Wire } {
+    try {
+        for one in items(Wire.ask(at, .Get, in_folder("/api/model", directory), "", LIST_MS)?) {
+            if "${text(one, "providerID")}/${text(one, "id")}" == SMALL_MODEL { return .Some(SMALL_MODEL.clone()) }
+        }
+        let default = Wire.ask(at, .Get, in_folder("/api/model/default", directory), "", LIST_MS)?
+        let .Some(provider) = text_at(default, "providerID") else { return .None }
+        let .Some(id) = text_at(default, "id") else { return .None }
+        .Some("$provider/$id")
+    } catch { Refused { .. } => .None }
+}
+
+/// The model wrote the object among whatever else it said.
+fn title_in(said: str) -> str fails { Trouble } {
+    let title = try {
+        let object = said[said.find("{")?..std.text.rfind(said, "}")? + 1]
+        text_at(std.json.Value.parse(object)?, "title") ?? { fail NotFound {} }
+    } catch { _ => fail Trouble { detail: "OpenCode returned invalid structured output." } }
+    let name = contracts.sanitize_title(title)
+    // Some models give back the name of the field.
+    if std.text.ascii_lower_str(name) == "title" { fail Trouble { detail: "The model returned the placeholder title \"title\"." } }
+    name
+}

@@ -1,0 +1,218 @@
+/// "Open pull request": the open pull requests of a checkout, each of which opens as a chat in a copy of its own.
+/// "Link pull request" is the same sheet, and the one picked joins the open chat.
+/// Ported from plugins/code/house/ui/pr-sheet.tsx and h-pr.ts.
+namespace composer
+
+const PULLS: str = "pr-sheet"
+const PULLS_W: f32 = 340.0
+
+/// What a checkout answered: its pull requests, or why they could not be read.
+enum PullsRead { Ready(Vec<hub.PullRequest>), Refused(str) }
+
+pub enum PullDo {
+    /// Opens the sheet at the button with this key, for this folder; "" for the box's own.
+    Open(str, str)
+    /// The same at this key, for one to join this chat.
+    Link(str, str)
+    Shut
+    Retry
+    /// Another checkout.
+    From(str)
+    Pick(u64)
+}
+
+/// What opening one answers, with the chat as the list has it.
+@derive(std.Json)
+struct PullChat { thread: hub.Thread, pr: hub.PrThread }
+
+/// The chat's links with the one that joined.
+@derive(std.Json)
+struct PullJoined { links: code.Links }
+
+struct PullSheet {
+    open: bool = false
+    /// The chat the one picked joins; "" when it opens as a chat.
+    joins: str = ""
+    /// The checkout that was picked, and one the sheet was opened for.
+    cwd: str = ""
+    from: str = ""
+    read: Option<(str, PullsRead)> = .None
+    /// The one on its way.
+    opening: Option<u64> = .None
+    error: str = ""
+}
+
+/// The folders to choose from: no chat's own copy, but for the one it was opened for.
+fn PullSheet.places(p: PullSheet, w: code.Shared) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in w.folders { if !w.threads().any({ t => t.worktree == .Some(f.clone()) }) { out.push(f.clone()) } }
+    if !p.from.is_empty() && !out.contains(p.from) { out.push(p.from.clone()) }
+    out
+}
+
+/// The checkout whose pull requests show; "" when there is none.
+fn Composer.pulls_of(s: Composer, w: code.Shared) -> str {
+    let all = s.pulls.places(w)
+    if all.contains(s.pulls.cwd) { return s.pulls.cwd.clone() }
+    if s.thread(w) is .Some(t) && t.cwd is .Some(cwd) && all.contains(cwd) { return cwd.clone() }
+    if all.contains(s.folder) { return s.folder.clone() }
+    all.get_cloned(0) ?? ""
+}
+
+fn PullSheet.show(mut p: PullSheet, at: str, mut out: kit.Out<Msg>) {
+    p.error = ""
+    p.open = true
+    out.open(PULLS, at)
+    out.refresh("code.prs")
+}
+
+fn PullSheet.shut(mut p: PullSheet, mut out: kit.Out<Msg>) {
+    p.open = false
+    p.error = ""
+    out.close(PULLS)
+}
+
+fn Composer.on_pulls(mut s: Composer, mut w: code.Shared, d: PullDo, mut out: kit.Out<Msg>) {
+    match d {
+        .Open(at, from) => {
+            s.pulls.from = from.clone()
+            if !from.is_empty() { s.pulls.cwd = from.clone() }
+            s.pulls.joins = ""
+            s.pulls.show(at, mut out)
+        }
+        .Link(at, thread) => {
+            s.pulls.from = ""
+            s.pulls.joins = thread.clone()
+            s.pulls.show(at, mut out)
+        }
+        .Shut => s.pulls.shut(mut out)
+        .Retry => { s.pulls.read = .None; out.refresh("code.prs") }
+        .From(cwd) => { s.pulls.cwd = cwd.clone(); s.pulls.error = "" }
+        .Pick(number) => {
+            if s.pulls.opening is .Some(_) { return }
+            let cwd = s.pulls_of(w)
+            if !s.pulls.joins.is_empty() {
+                if cwd.is_empty() { s.pulls.error = "Pick a checkout first."; return }
+                s.pulls.opening = .Some(number)
+                s.pulls.error = ""
+                out.ask(hub.code_pr_link(hub.CodePrLinkInput { thread_id: s.pulls.joins.clone(), number, cwd }), Msg.PullJoined)
+                return
+            }
+            let with = choice_of(w)
+            if cwd.is_empty() || with is .None { s.pulls.error = "Pick a checkout and a model first."; return }
+            let .Some(c) = with else { return }
+            s.pulls.opening = .Some(number)
+            s.pulls.error = ""
+            out.ask_for("$number", hub.code_pr_open(hub.CodePrOpenInput { cwd, number, provider: c.provider.clone(), model: if c.model.is_empty() { .None } else { .Some(c.model.clone()) } }), Msg.PullOpened)
+        }
+    }
+}
+
+fn Composer.pull_opened(mut s: Composer, mut w: code.Shared, number: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.pulls.opening = .None
+    if a is .Failed { message, .. } {
+        s.pulls.error = if message.is_empty() { "Couldn't open #$number. Try again." } else { "Couldn't open #$number: $message" }
+        return
+    }
+    let got = a.read<PullChat>() catch { kit.Refused { .. } => {
+        s.pulls.error = "Couldn't open #$number. Try again."
+        return
+    } }
+    s.pulls.shut(mut out)
+    s.pulls.cwd = ""
+    w.pulls.insert(got.thread.id.clone(), got.pr.clone())
+    w.put_thread(got.thread)
+    let id = got.thread.id.clone()
+    w.open(id)
+    if s.fresh { out.send(.Began); out.send(.Made) }
+}
+
+fn Composer.pull_joined(mut s: Composer, mut w: code.Shared, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.pulls.opening = .None
+    let got = a.read<PullJoined>() catch { kit.Refused { message, .. } => {
+        s.pulls.error = if message.is_empty() { "Couldn't link the pull request. Try again." } else { "Couldn't link the pull request: $message" }
+        return
+    } }
+    s.pulls.shut(mut out)
+    let PullJoined { links } = move got
+    w.links.insert(links.thread_id.clone(), move links)
+}
+
+fn Composer.pulls_read(mut s: Composer, cwd: str, a: kit.Answer) {
+    let got = a.read<hub.CodePrsOutput>() catch { kit.Refused { .. } => {
+        let why = if a is .Failed { message, .. } && !message.is_empty() { message.clone() } else { "Couldn't read them." }
+        s.pulls.read = .Some((cwd.clone(), .Refused(why)))
+        return
+    } }
+    let hub.CodePrsOutput { prs } = move got
+    s.pulls.read = .Some((cwd.clone(), .Ready(move prs)))
+}
+
+fn Composer.pull_reads(s: Composer, w: code.Shared, mut r: kit.Reads<Msg>) {
+    let cwd = if s.pulls.open { s.pulls_of(w) } else { "" }
+    if !cwd.is_empty() { r.query_for(cwd, hub.code_prs(.{ cwd: cwd.clone() }), Msg.PullsRead) }
+}
+
+fn Composer.pull_sheet(s: Composer, w: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let .Some(at) = cx.open(PULLS) else { return }
+    let cwd = s.pulls_of(w)
+    let places = s.pulls.places(w)
+    let joins = !s.pulls.joins.is_empty()
+    let title = if joins { "Link pull request" } else { "Open pull request" }
+    kit.float_until(mut v, cx, PULLS, title, .{ at: .Key(at.clone()), place: .TopEnd, offset: .S1_5, w: .Pt(PULLS_W), gap: .S2 }, .Pulls(.Shut)) { mut v =>
+        kit.row(mut v, cx, "pr-sheet-head", .{ gap: .S1, align: .Center }) { mut v =>
+            kit.text(mut v, cx, "pr-sheet-title", title, .{ type: .Title, w: .Fill })
+            kit.icon_button(mut v, cx, "pr-sheet-close", .X, "Close", .{ ink: .Some(.MutedForeground), size: .Xs }, .Pulls(.Shut))
+        }
+        if places.len() > 1 {
+            kit.col(mut v, cx, "pr-sheet-checkouts", .{ gap: .S0_5 }) { mut v =>
+                kit.text(mut v, cx, "pr-sheet-checkouts-title", "Checkout", .{ type: .Small, ink: .MutedForeground })
+                // As tall as its rows alone, as today: the room between them goes under it.
+                kit.col(mut v, cx, "pr-sheet-checkouts-list", .{ h: .Pt(cx.theme.sizes.s_control * places.len().to_f32()), gap: .S0_5 }) { mut v =>
+                    for p in places { kit.item(mut v, cx, "pr-sheet-cwd-$p", w.project_name(p), .{ lead: .Icon(.Folder), selected: p == cwd }, .Pulls(.From(p.clone()))) }
+                }
+            }
+        }
+        kit.col(mut v, cx, "pr-sheet-list", .{ gap: .S1 }) { mut v =>
+            kit.row(mut v, cx, "pr-sheet-list-head", .{ gap: .S1, align: .Center }) { mut v =>
+                kit.text(mut v, cx, "pr-sheet-list-title", if cwd.is_empty() { "Pull requests" } else { w.project_name(cwd) }, .{ type: .Small, w: .Fill })
+                kit.text(mut v, cx, "pr-sheet-list-meta", if joins { "Joins this thread" } else { "Opens in a CoW worktree" }, .{ type: .Small, ink: .MutedForeground })
+            }
+            kit.col(mut v, cx, "pr-sheet-rows", .{ gap: .S0_5 }) { mut v => s.pull_rows(w, cwd, cx, mut v) }
+        }
+        if !s.pulls.error.is_empty() { pull_trouble(mut v, cx, "pr-sheet-open-error", if joins { "Not linked" } else { "Not opened" }, s.pulls.error, false) }
+    }
+}
+
+fn Composer.pull_rows(s: Composer, w: code.Shared, cwd: str, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if cwd.is_empty() { kit.empty_in_popup(mut v, cx, "pr-sheet-empty", .Some(.Folder), "No checkout yet", "Start a thread in a project folder, then open its pull requests here."); return }
+    if s.pulls.read is .Some(r) && r.0 == cwd {
+        match r.1 {
+            .Refused(why) => pull_trouble(mut v, cx, "pr-sheet-error", "Pull requests", why, true)
+            .Ready(all) => {
+                if all.is_empty() { kit.empty_in_popup(mut v, cx, "pr-sheet-none", .Some(.GitBranch), "No open pull requests", "${w.project_name(cwd)} has none open on its forge.") }
+                for p in all { s.pull_row(p, cx, mut v) }
+            }
+        }
+        return
+    }
+    kit.quiet_line(mut v, cx, "pr-sheet-loading", "Reading pull requests…")
+}
+
+fn Composer.pull_row(s: Composer, p: hub.PullRequest, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let key = "pr-sheet-pr-${p.number}"
+    let words = "#${p.number} · ${p.title}"
+    let by = if p.author.is_empty() { "" } else { "${p.author} · " }
+    let meta = "$by${p.head} → ${p.base}"
+    let lead: kit.Lead = if s.pulls.opening == .Some(p.number) { .State(.Working, "") } else { .Icon(.GitBranch) }
+    let row = kit.Item { lead: move lead, meta, stacked: true }
+    // While one opens, no other can be picked.
+    if s.pulls.opening is .Some(_) { kit.item_still(mut v, cx, key, words, row) { mut v => () } } else { kit.item(mut v, cx, key, words, row, .Pulls(.Pick(p.number))) }
+}
+
+fn pull_trouble(mut v: ui.View<kit.Ev<Msg>>, cx: kit.Cx, key: str, title: str, words: str, again: bool) {
+    let alert = kit.Alert { variant: .Destructive, icon: .Some(.XCircle), text: words.clone() }
+    kit.col(mut v, cx, "$key-fold", .{ px: .Some(.S2), py: .Some(.S0_5) }) { mut v =>
+        if again { kit.alert_with(mut v, cx, key, title, alert) { mut v => kit.button(mut v, cx, "$key-retry", "Retry", .{ variant: .Outline, size: .Sm }, .Pulls(.Retry)) } } else { kit.alert(mut v, cx, key, title, alert) }
+    }
+}

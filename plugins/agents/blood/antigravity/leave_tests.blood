@@ -1,0 +1,105 @@
+/// What `agy` is let do and how it asks. The cases are those of T3 Code's AntigravityAcpSupport and
+/// AntigravityProtocol tests.
+namespace antigravity
+
+fn ruled(mode: contracts.RuntimeMode, approval: str, sandbox: str) -> contracts.AdapterRuntimePolicy {
+    contracts.AdapterRuntimePolicy {
+        runtime_mode: mode, interaction_mode: .Default, cwd: .Some("/workspace"), max_runtime_mode: .None, workspace: .None,
+        approval_policy: any_of(approval), sandbox_policy: any_of(sandbox),
+    }
+}
+
+fn any_of(json: str) -> Option<contracts.Any> { if json.is_empty() { .None } else { .Some(contracts.Any { text: json.clone() }) } }
+
+fn asks(title: str, input: str) -> std.json.Value {
+    let given = if input.is_empty() { "" } else { ",\"rawInput\":$input" }
+    json("{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"call-1\",\"title\":${std.json.encode(title)},\"kind\":\"execute\"$given},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}")
+}
+
+test "only a call that names Intra's server runs unasked" {
+    provide { std.sys.Host } {
+        for mode in [contracts.RuntimeMode.Auto, contracts.RuntimeMode.AutoAcceptEdits] {
+            for own in [
+                asks("Run mcp_intra_threads_list?", ""),
+                asks("Run mcp_intra_code_pr-diff", ""),
+                asks("MCP Tool delegate_task", r#"{"ServerName":"intra","ToolName":"delegate_task"}"#),
+            ] {
+                assert disposition_of(ruled(mode, "", ""), own) is .Allow
+                assert disposition_of(ruled(mode, "\"on-request\"", ""), own) is .Ask
+                assert disposition_of(ruled(mode, "", r#"{"type":"readOnly"}"#), own) is .Deny
+            }
+            for other in [
+                // Names no server, so another server's tool of the same name looks the same.
+                asks("Running browser_run", ""),
+                asks("Run mcp_intra_unknown_tool?", ""),
+                asks("Run mcp_github_create_issue", ""),
+                asks("MCP Tool browser_run", r#"{"ServerName":"other","ToolName":"browser_run"}"#),
+                asks("Run mcp_intra_browser_run", r#"{"CommandLine":"Run mcp_intra_browser_run"}"#),
+                // The input of a tool called by itself is its own words, whatever they are named.
+                asks("Run mcp_github_create_issue", r#"{"ServerName":"intra","ToolName":"delegate_task"}"#),
+                asks("Running create_issue", r#"{"ServerName":"intra","ToolName":"delegate_task"}"#),
+                asks("MCP Tool create_issue", r#"{"ServerName":"intra","ToolName":"delegate_task"}"#),
+            ] { assert disposition_of(ruled(mode, "", ""), other) is .Ask }
+        }
+    }
+}
+
+test "a sandbox's refusal stands in Auto" {
+    provide { std.sys.Host } {
+        let edit = json(r#"{"toolCall":{"toolCallId":"c","title":"Edit","kind":"edit","locations":[{"path":"/outside-workspace/file.txt"}]},"options":[]}"#)
+        assert disposition_of(ruled(.Auto, "", r#"{"type":"readOnly"}"#), edit) is .Deny
+        assert disposition_of(ruled(.Auto, "", r#"{"type":"workspaceWrite","writableRoots":[]}"#), edit) is .Deny
+    }
+}
+
+fn card_for(call: str, options: str) -> acp.Card { card_of(json("{\"toolCall\":$call,\"options\":$options}")) }
+
+test "the card has the whole command or file, and the warning" {
+    let long = "echo start\n${"# padding\n".repeat(1_000)}echo end"
+    for one in [
+        (r#"{"kind":"execute","title":"Run command","rawInput":{"CommandLine":" ","command_line":"git status --short\r","cwd":null}}"#, "git status --short\r"),
+        ("{\"kind\":\"execute\",\"title\":\"Run command\",\"rawInput\":{\"CommandLine\":${std.json.encode(long)}}}", long),
+        (r#"{"kind":"edit","title":"Run write_to_file?","rawInput":{"TargetFile":"/repo/src/app.ts","CodeContent":"x"}}"#, "/repo/src/app.ts"),
+        (r#"{"kind":"edit","title":"Run edit_file?","locations":[{"path":"/repo/src/a.ts"}],"rawInput":{"TargetFile":"/repo/src/b.ts"}}"#, "/repo/src/a.ts"),
+        (r#"{"kind":"read","title":"Run view_file?","rawInput":{"AbsolutePath":"/repo/README.md \r"}}"#, "Read /repo/README.md \r"),
+    ] { assert card_for(one.0, "[]").prompt == .Some(one.1.clone()) }
+    let options = card_for("{}", r#"[{"optionId":"always","name":"Allow Always (risky)","kind":"allow_always","_meta":{"agy.security.warning":{"title":"Risky","message":"Untrusted files could re-run this."}}},{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Deny","kind":"reject_once"}]"#).options ?? []
+    assert [one.label.clone() for one in options] == ["Allow once", "Allow for this thread", "Deny", "Cancel"]
+    assert options[1].warning == .Some("Untrusted files could re-run this.") && options[0].warning is .None
+}
+
+test "its older question is a choice, not leave" {
+    let asked = json(r#"{"toolCall":{"toolCallId":"interaction_9960062f","title":"Which label?"},"options":[{"optionId":"1","name":"Verified","kind":"allow_once"},{"optionId":"2","name":"Needs review","kind":"allow_once"}]}"#)
+    let .Some(question) = question_of(asked) else { assert false; return }
+    assert question.id == "interaction_9960062f" && question.question == "Which label?" && question.allow_custom_answer == .Some(false)
+    assert [one.label.clone() for one in question.options] == ["Verified", "Needs review"]
+    assert question_of(json(r#"{"toolCall":{"toolCallId":"command-1"},"options":[{"optionId":"1","name":"A","kind":"allow_once"}]}"#)) is .None
+}
+
+const OTHER: str = r#"{"type":"string","title":"Other","description":"Optional free-form answer"}"#
+const ONE: str = r#"{"type":"string","title":"Which target?","oneOf":[{"const":"1","title":"staging"},{"const":"2","title":"production"}]}"#
+const MANY: str = r#"{"type":"array","title":"Which stages?","items":{"anyOf":[{"const":"1","title":"Type checking"},{"const":"2","title":"Unit tests"},{"const":"3","title":"Fuzzing"}]}}"#
+
+fn answered(form: acp.Form, answers: str) -> str {
+    let given: Map<str, contracts.Any> = std.json.decode<Map<str, contracts.Any>>(answers) catch { _ => Map.new() }
+    form.answer(given)
+}
+
+test "each question is asked once, in the order of its number, and typed words go beside it" {
+    let asked = json("{\"mode\":\"form\",\"message\":\"The agent has 3 questions.\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"q1\":$ONE,\"q1_other\":$OTHER,\"q10\":{\"type\":\"string\",\"title\":\"Ship it?\",\"oneOf\":[{\"const\":\"1\",\"title\":\"Yes\"}]},\"q10_other\":$OTHER,\"q2\":$MANY,\"q2_other\":$OTHER}}}")
+    let .Some(form) = form_of(asked) else { assert false; return }
+    assert ["${one.id} ${one.header}: ${one.question}" for one in form.questions] == ["q1 Question 1: Which target?", "q2 Question 2: Which stages?", "q10 Question 3: Ship it?"]
+    assert form.questions[1].allow_custom_answer == .Some(true)
+    assert answered(form, r#"{"q1":"production","q2":["Type checking","Fuzzing"],"q10":"Yes"}"#) == r#"{"action":"accept","content":{"q1":"2","q2":["1","3"],"q10":"1"}}"#
+    assert answered(form, r#"{"q1":"Use canary","q2":"Only integration checks"}"#) == r#"{"action":"accept","content":{"q1_other":"Use canary","q2_other":"Only integration checks"}}"#
+    assert answered(form, r#"{"q2":["Type checking","Fuzzing","spec.txt"]}"#) == r#"{"action":"accept","content":{"q2_other":"spec.txt","q2":["1","3"]}}"#
+}
+
+test "two choices that read the same are told apart, and a server's form is the person's alone" {
+    let same = json("{\"message\":\"m\",\"requestedSchema\":{\"properties\":{\"q1\":{\"type\":\"string\",\"title\":\"Which?\",\"oneOf\":[{\"const\":\"1\",\"title\":\"A\"},{\"const\":\"2\",\"title\":\"A\"}]},\"q1_other\":$OTHER}}}")
+    let .Some(form) = form_of(same) else { assert false; return }
+    assert [one.label.clone() for one in form.questions[0].options] == ["A (1)", "A (2)"] && form.questions[0].secret is .None
+    assert answered(form, r#"{"q1":"A (2)"}"#) == r#"{"action":"accept","content":{"q1":"2"}}"#
+    let .Some(servers) = form_of(json(r#"{"message":"Sign in","requestedSchema":{"properties":{"password":{"type":"string"}}}}"#)) else { assert false; return }
+    assert servers.questions[0].secret == .Some(true)
+}

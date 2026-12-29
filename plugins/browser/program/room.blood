@@ -1,0 +1,187 @@
+/// The room a chat's scripts run in: this same program started again as a child, which shuts itself in
+/// before it reads a word of any script. It has no files, no network, no other process and nothing
+/// from its parent but one pipe. It only asks: every step is taken, or refused, by the parent
+/// (rooms.blood). The Mac's own JavaScriptCore runs the script.
+namespace program
+
+/// What `main` is started with to be a room.
+const ROOM: str = "script-room"
+/// Everything is denied: the engine is warm and has all it needs by then. Who else runs, and with what
+/// environment, is not part of the default and is denied by name.
+const SHUT: str = "(version 1)(deny default)(deny process-info*)\u{0}"
+/// All a room may compute in its whole life. The Mac ends it then; only code that broke out of the engine
+/// could ignore that, and it would still be shut in.
+const LIFE_S: u64 = 600
+/// A script whose parent is gone still ends: the Mac ends the child after this many seconds of one slice.
+const ALARM_S: u32 = 3
+
+shareable extern service JavaScript {
+    fn context(class: u64) -> u64 = "JSGlobalContextCreate";
+    fn text(@ptr utf8: [u8]) -> u64 = "JSStringCreateWithUTF8CString";
+    fn drop_text(text: u64) = "JSStringRelease";
+    fn text_size(text: u64) -> u64 = "JSStringGetMaximumUTF8CStringSize";
+    fn text_bytes(text: u64, mut out: [u8]) -> u64 = "JSStringGetUTF8CString";
+    fn run(context: u64, script: u64, this: u64, from: u64, line: i32, @ptr mut thrown: [u64]) -> u64 = "JSEvaluateScript";
+    fn text_of(context: u64, value: u64, thrown: u64) -> u64 = "JSValueToStringCopy";
+    fn value_of(context: u64, text: u64) -> u64 = "JSValueMakeString";
+    fn keep(context: u64, value: u64) = "JSValueProtect";
+    fn function(context: u64, name: u64, call: std.ffi.CFn<fn(u64, u64, u64, u64, std.ffi.Ptr<u64>, u64) -> u64>) -> u64 = "JSObjectMakeFunctionWithCallback";
+    fn call(context: u64, function: u64, this: u64, count: u64, @ptr values: [u64], @ptr mut thrown: [u64]) -> u64 = "JSObjectCallAsFunction";
+}
+
+shareable extern service Shutter {
+    fn shut_in(@ptr profile: [u8], flags: u64, @ptr mut error: [u64]) -> i32 = "sandbox_init";
+    fn read(io: i32, mut out: [u8]) -> i64 = "read";
+    fn write(io: i32, bytes: [u8]) -> i64 = "write";
+    fn close(io: i32) -> i32 = "close";
+    fn descriptor(io: i32, what: i32) -> i32 = "fcntl";
+    fn create(@ptr path: [u8], mode: u16) -> i32 = "creat";
+    fn remove(@ptr path: [u8]) -> i32 = "unlink";
+    fn list(@ptr path: [u8]) -> u64 = "opendir";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn connect(io: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn spawn(@ptr mut pid: [i32], @ptr path: [u8], actions: u64, attrs: u64, @ptr args: [u64], @ptr env: [u64]) -> i32 = "posix_spawn";
+    fn unset(@ptr name: [u8]) -> i32 = "unsetenv";
+    fn parent() -> i32 = "getppid";
+    fn ask_kernel(@ptr name: [i32], count: u32, @ptr mut out: [u8], @ptr mut len: [u64], new: u64, new_len: u64) -> i32 = "sysctl";
+    fn limit(what: i32, @ptr most: [u64]) -> i32 = "setrlimit";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+    fn leave(code: i32) = "_exit";
+    @c_symbol("intra_script_ask")
+    fn ask() -> std.ffi.CFn<fn(u64, u64, u64, u64, std.ffi.Ptr<u64>, u64) -> u64>
+}
+
+/// The room's whole life. `false`: it could not be shut, and no script was read.
+fn keep_room() -> bool needs { JavaScript, Shutter, std.sys.Env } {
+    // Fixed words of ours, run while files can still be read: languages and time zones come from them.
+    let context = JavaScript.context(0)
+    let api = evaluate(context, SCRIPT_API)
+    let function = named_function(context, "ask")
+    let thrown: Vec<u64> = [0]
+    let run = JavaScript.call(context, api, 0, 1, [function], mut thrown)
+    JavaScript.keep(context, run)
+    // The Mac's own libraries put this one in as they load.
+    let _ = Shutter.unset(c_text("__CF_USER_TEXT_ENCODING"))
+    let _ = Shutter.close(1)
+    let _ = Shutter.close(2)
+    // RLIMIT_CPU, soft and hard.
+    let held = Shutter.limit(0, [LIFE_S, LIFE_S]) == 0
+    let error: Vec<u64> = [0]
+    let shut = Shutter.shut_in(std.bytes.of_str(SHUT).view_of(), 0, mut error) == 0
+    let open = ways_out()
+    if !shut { open.push("sandbox") }
+    if !held { open.push("computing") }
+    if thrown[0] != 0 || api == 0 { open.push("engine") }
+    say_line(object([("ready", jb(open.is_empty())), ("open", texts(open))]).encode())
+    if !open.is_empty() { return false }
+    while true {
+        let line = hear_line()
+        let _ = Shutter.alarm(ALARM_S)
+        thrown[0] = 0
+        let _ = JavaScript.call(context, run, 0, 1, [value_of(context, line)], mut thrown)
+        // What the script promised is done by now, or never will be: the second call says how it ended.
+        let end = JavaScript.call(context, run, 0, 0, [0], mut thrown)
+        let _ = Shutter.alarm(0)
+        say_line(if thrown[0] != 0 { "{\"end\":{\"waits\":true}}" } else { text_from(context, end) })
+    }
+    true
+}
+
+/// Every way out that is still open, each found by trying it.
+fn ways_out() -> Vec<str> needs { Shutter, std.sys.Env } {
+    let open: Vec<str> = []
+    if Shutter.list(c_text("/")) != 0 { open.push("reading files") }
+    let made = c_text("/private/tmp/.intra-script-room")
+    if Shutter.create(made, 384) >= 0 {
+        open.push("writing files")
+        let _ = Shutter.remove(made)
+    }
+    // 127.0.0.1, port 9. Refused by whoever is there is still a network; not permitted is none.
+    let io = Shutter.socket(2, 1, 0)
+    if io >= 0 {
+        let reached = try Shutter.connect(io, [16, 2, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], 16)
+        if !(reached is .Err(why) && why.code == 1) { open.push("network") }
+        let _ = Shutter.close(io)
+    }
+    let pid: Vec<i32> = [0]
+    if Shutter.spawn(mut pid, c_text("/usr/bin/true"), 0, 0, [0], [0]) == 0 { open.push("processes") }
+    // KERN_PROCARGS2: the words and the environment its parent was started with.
+    let told = std.Vec.filled<u8>(1_048_576, 0)
+    let len: Vec<u64> = [1_048_576]
+    if Shutter.ask_kernel([1, 49, Shutter.parent()], 3, mut told, mut len, 0, 0) == 0 { open.push("other processes") }
+    if !std.sys.Env.vars().is_empty() { open.push("environment") }
+    for one in 1i32..256 { if Shutter.descriptor(one, 1) >= 0 { open.push("descriptor $one") } }
+    open
+}
+
+fn c_text(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    out.push_byte(0)
+    out
+}
+
+fn evaluate(context: u64, script: str) -> u64 needs { JavaScript } {
+    let source = JavaScript.text(c_text(script))
+    let thrown: Vec<u64> = [0]
+    let value = JavaScript.run(context, source, 0, 0, 1, mut thrown)
+    JavaScript.drop_text(source)
+    if thrown[0] == 0 { value } else { 0 }
+}
+
+fn named_function(context: u64, name: str) -> u64 needs { JavaScript, Shutter } {
+    let text = JavaScript.text(c_text(name))
+    let function = JavaScript.function(context, text, Shutter.ask())
+    JavaScript.drop_text(text)
+    function
+}
+
+fn value_of(context: u64, line: str) -> u64 needs { JavaScript } {
+    let text = JavaScript.text(c_text(line))
+    let value = JavaScript.value_of(context, text)
+    JavaScript.drop_text(text)
+    value
+}
+
+fn text_from(context: u64, value: u64) -> str needs { JavaScript } {
+    let text = JavaScript.text_of(context, value, 0)
+    if text == 0 { return "" }
+    let bytes = std.Vec.filled<u8>(JavaScript.text_size(text), 0)
+    let len = JavaScript.text_bytes(text, mut bytes[..])
+    JavaScript.drop_text(text)
+    if len == 0 { "" } else { std.text.from_utf8_lossy(bytes[0..len - 1]) }
+}
+
+/// One line of JSON each way. With the parent gone there is nothing left to do.
+fn say_line(line: str) needs { Shutter } {
+    let bytes = std.bytes.of_str("$line\n")
+    let from: u64 = 0
+    while from < bytes.len() {
+        let sent = Shutter.write(0, bytes.view_range(from, bytes.len()))
+        if sent <= 0 { Shutter.leave(0) }
+        from += sent.to_u64()
+    }
+}
+
+fn hear_line() -> str needs { Shutter } {
+    let line = std.bytes.Bytes.new()
+    let part = std.Vec.filled<u8>(65_536, 0)
+    while true {
+        let got = Shutter.read(0, mut part[..])
+        if got <= 0 { Shutter.leave(0) }
+        line.push_bytes(part[0..got.to_u64()])
+        if line.byte(line.len() - 1) == '\n' { break }
+    }
+    line.into_str_lossy()
+}
+
+/// The one thing a script reaches: its line goes to the parent, and the parent's comes back.
+@c_fn("intra_script_ask")
+pub fn script_ask(context: u64, _function: u64, _this: u64, count: u64, values: std.ffi.Ptr<u64>, _thrown: u64) -> u64 {
+    provide { JavaScript, Shutter, std.Unsafe } {
+        let _ = Shutter.alarm(0)
+        say_line(if count == 0 { "{}" } else { text_from(context, values.read()) })
+        let answer = hear_line()
+        let _ = Shutter.alarm(ALARM_S)
+        value_of(context, answer)
+    }
+}

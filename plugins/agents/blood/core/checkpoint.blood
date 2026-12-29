@@ -1,0 +1,141 @@
+/// `checkpoint.capture`: what the folder looks like after a run, kept as a hidden ref, and the rows
+/// that say so. T3's `CheckpointCaptureService` and `CheckpointService`.
+namespace core
+
+/// The ref that keeps a scope's folder as of a run. The digest only shortens the name.
+fn checkpoint_ref(scope_id: str, ordinal: u64) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(scope_id))
+    let hex = std.bytes.Bytes.new()
+    for i in 0..16 { hex.push_hex(digest[i].to_u64(), 2, .Lower) }
+    "refs/t3/orchestration-v2/checkpoints/${std.enc.base64_str(hex.view_of(), .UrlNoPad)}/ordinal/$ordinal"
+}
+
+fn checkpoint_id(scope_id: str, ordinal: u64) -> str { contracts.join_id("checkpoint", ["scope", scope_id.clone(), "name", "$ordinal"]) }
+
+/// A folder's captures, one at a time: threads may share it.
+fn enter_folder(cwd: str) needs { ThreadLocks } { ThreadLocks.enter("folder:$cwd") }
+fn leave_folder(cwd: str) needs { ThreadLocks } { ThreadLocks.leave("folder:$cwd") }
+
+/// Keeps the folder as it is before the run, unless the run before it did. A turn starts without it
+/// when that fails: it only loses the list of files.
+fn keep_baseline(at: Starting) needs { contracts.Threads, git.Git, ThreadLocks, std.sys.Stdio } {
+    // A side chat shares its parent's folder; a snapshot would hold the parent's edits.
+    if at.thread.lineage.side_chat ?? false { return }
+    let .Some(scope_id) = at.root_node.checkpoint_scope_id else { return }
+    try {
+        let seen = contracts.Threads.records(at.thread.id, [.CheckpointScopes], contracts.RecordFilter {})?
+        let .Some(scope) = seen.checkpoint_scopes.find({ s => s.id == scope_id }) else { return }
+        enter_folder(scope.cwd)
+        defer { leave_folder(scope.cwd) }
+        if !git.Git.is_repository(scope.cwd) { return }
+        let reference = checkpoint_ref(scope_id, at.run.ordinal - 1)
+        if git.Git.has_ref(scope.cwd, reference)? { return }
+        let _ = git.Git.capture(scope.cwd, reference, .None, [])?
+    } catch {
+        git.GitError { stderr, .. } => std.sys.Stdio.eprintln("agents: a turn starts without a checkpoint before it: $stderr"),
+        contracts.StoreError.Failed { operation, cause } => std.sys.Stdio.eprintln("agents: a turn starts without a checkpoint before it: could not $operation: $cause"),
+        contracts.StoreError.ThreadNotFound { .. } => {},
+    }
+}
+
+/// A run's own checkpoint stays, whatever came of it; a baseline only when it was kept.
+fn is_final(c: contracts.Checkpoint) -> bool { c.status is .Ready || (c.status is .Missing | .Error && c.run_id is .Some(_)) }
+
+fn is_run_over(status: contracts.RunStatus) -> bool { status is .Completed | .Interrupted | .Cancelled | .Failed }
+
+fn capture_checkpoint(thread_id: str, run_id: str, scope_id: str) needs { contracts.Threads, contracts.Events, git.Git, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno } {
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Nodes, .ProviderThreads, .CheckpointScopes, .Checkpoints], contracts.RecordFilter { run_ids: .Some([run_id.clone()]), node_run_id: .Some(run_id.clone()) })?
+    let gone = refused("The persisted checkpoint capture target is incomplete or was discarded.")
+    let .Some(run) = seen.runs.find({ r => r.id == run_id }) else { fail gone }
+    // Done before the program could say so, or the files were put back meanwhile.
+    if run.status is .RolledBack || (run.checkpoint_id is .Some(_) && is_run_over(run.status)) { return }
+    if !is_run_over(run.status) { fail gone }
+    let .Some(root) = seen.nodes.find({ n => Option.Some(n.id.clone()) == run.root_node_id }) else { fail gone }
+    let .Some(scope) = seen.checkpoint_scopes.find({ s => s.id == scope_id }) else { fail gone }
+    let .Some(owner) = seen.provider_threads.find({ t => Option.Some(t.id.clone()) == run.provider_thread_id }) else { fail gone }
+    if root.checkpoint_scope_id != Option.Some(scope.id.clone()) { fail gone }
+
+    let now = contracts.now()
+    let side_chat = seen.thread.lineage.side_chat ?? false
+    let made: Vec<contracts.Checkpoint> = []
+    enter_folder(scope.cwd)
+    {
+        defer { leave_folder(scope.cwd) }
+        let is_repository = !side_chat && git.Git.is_repository(scope.cwd)
+        // The folder at the thread's start, and just before this run.
+        let before: Vec<u64> = if run.ordinal > 1 { [0, run.ordinal - 1] } else { [0] }
+        for ordinal in before {
+            if seen.checkpoints.any({ c => c.scope_id == scope_id && c.ordinal_within_scope == ordinal && is_final(c) }) { continue }
+            made.push(contracts.Checkpoint { run_id: .None, app_run_ordinal: .None, parent_checkpoint_id: .None, captured_at: run.requested_at.clone(), ..new_checkpoint(run, root, scope, ordinal, baseline_status(scope, ordinal, is_repository), now) })
+        }
+        let own = new_checkpoint(run, root, scope, run.ordinal, .Missing, now)
+        if is_repository { keep_folder(scope, run.ordinal, mut own) }
+        made.push(own)
+    }
+
+    // A Stop or a deletion may have been stored while git worked.
+    ThreadLocks.enter(thread_id)
+    defer { ThreadLocks.leave(thread_id) }
+    let .Some(current) = contracts.Threads.run(thread_id, run_id)? else { return }
+    if current.active_attempt_id != run.active_attempt_id || !is_run_over(current.status) { return }
+    store_checkpoints(current, root, owner, made, now)?
+}
+
+fn new_checkpoint(run: contracts.Run, root: contracts.ExecutionNode, scope: contracts.CheckpointScope, ordinal: u64, status: contracts.CheckpointStatus, now: str) -> contracts.Checkpoint {
+    contracts.Checkpoint {
+        id: checkpoint_id(scope.id, ordinal), thread_id: run.thread_id.clone(), scope_id: scope.id.clone(), run_id: .Some(run.id.clone()), node_id: root.id.clone(),
+        parent_checkpoint_id: if ordinal > 0 { .Some(checkpoint_id(scope.id, ordinal - 1)) } else { .None }, ordinal_within_scope: ordinal, app_run_ordinal: .Some(ordinal),
+        ref: checkpoint_ref(scope.id, ordinal), conversation_only: .None, status, files: [], files_total: .None, captured_at: now.clone(),
+    }
+}
+
+fn baseline_status(scope: contracts.CheckpointScope, ordinal: u64, is_repository: bool) -> contracts.CheckpointStatus needs { git.Git } {
+    if !is_repository { return .Missing }
+    try { if git.Git.has_ref(scope.cwd, checkpoint_ref(scope.id, ordinal))? { .Ready } else { .Missing } } catch { _ => .Error }
+}
+
+/// Keeps the folder as the run left it, and says which files are not as they were before it.
+fn keep_folder(scope: contracts.CheckpointScope, ordinal: u64, mut own: contracts.Checkpoint) needs { git.Git, std.sys.Random, std.sys.Stdio } {
+    own.status = .Error
+    try {
+        let range = git.Git.capture(scope.cwd, checkpoint_ref(scope.id, ordinal), .Some(checkpoint_ref(scope.id, ordinal - 1)), [])?
+        own.status = .Ready
+        // Nothing was kept before the run to compare with.
+        let .Some(kept) = range else { return }
+        own.files = [contracts.CheckpointFileSummary { path: f.path.clone(), kind: "modified", additions: f.additions, deletions: f.deletions } for f in git.own_changes(scope.cwd, kept.from, kept.to)?]
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("agents: a checkpoint has no list of its files: no randomness"),
+        git.GitError { stderr, .. } => std.sys.Stdio.eprintln("agents: a checkpoint ${if own.status is .Ready { "has no list of its files" } else { "could not be kept" }}: $stderr"),
+    }
+}
+
+/// Every row of a capture in one write; the last checkpoint is the run's own.
+fn store_checkpoints(run: contracts.Run, root: contracts.ExecutionNode, owner: contracts.ProviderThread, made: Vec<contracts.Checkpoint>, now: str) needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let plan = Plan.new()
+    let about = About { driver: .Some(owner.driver.clone()), ..about_run(run) }
+    for c in made { plan.add(run.thread_id, About { run_id: c.run_id.clone(), ..about.clone() }, now, .CheckpointCaptured(c.clone()))? }
+    let own = made[made.len() - 1].clone()
+    let item = run_item(run, contracts.provider_item_id("turn-item", owner.driver, "checkpoint:${own.id}"), run.ordinal * 100 + 99, .Completed, .None, now, .Checkpoint(contracts.CheckpointItem { checkpoint_id: own.id.clone(), scope_id: own.scope_id.clone(), files: own.files.clone(), files_total: .None, files_omitted: .None }))
+    item.base.provider_thread_id = .Some(owner.id.clone())
+    item.base.provider_turn_id = root.provider_turn_id.clone()
+    plan.add(run.thread_id, about, now, .TurnItemUpdated(item))?
+    // The stored delegated completion may be newer than this one.
+    let after = contracts.Run { checkpoint_id: .Some(own.id.clone()), delegated_completion: .None, ..run.clone() }
+    // A Stop taken once the provider's turn had ended stored only that it was asked. It still wins.
+    let stop: Option<str> = if run.status is .Completed { unanswered_stop(run)? } else { .None }
+    if stop is .Some(reason) {
+        after.status = .Interrupted
+        after.completed_at = .Some(now.clone())
+        plan.add(run.thread_id, about_run(run), now, .TurnItemUpdated(interrupt_result(run, reason, now)))?
+    }
+    plan.add(run.thread_id, about_run(run), now, .RunUpdated(after))?
+    if stop is .Some(_) { plan.add(run.thread_id, about_run(run), now, .NodeUpdated(contracts.ExecutionNode { status: .Interrupted, completed_at: .Some(now.clone()), ..root.clone() }))? }
+    let _ = contracts.Events.commit(run.thread_id, "checkpoint.capture", now, contracts.Write { events: plan.events, command_id: .Some("command:effect:checkpoint.capture:${run.id}") })?
+}
+
+/// Why the run was asked to stop, when nothing has said that it did.
+fn unanswered_stop(run: contracts.Run) -> Option<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    let signals = contracts.Threads.records(run.thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(run.id.clone()), turn_item_types: .Some(["run_interrupt_request", "run_interrupt_result"]) })?.turn_items
+    if signals.any({ i => i.kind is .RunInterruptResult(_) }) { return .None }
+    stop_reason(run.thread_id, run.id)?
+}

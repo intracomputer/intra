@@ -1,0 +1,189 @@
+/// One wake for each result a thread is owed. The run that gave the tasks keeps the wake it has open,
+/// so results that come together are told together, and none twice. T3's delegated completion cohort.
+namespace core
+
+/// How much of the results goes in the wake itself; the rest is read with task_status.
+priv const RESULTS_BYTES: u64 = 16_000
+
+fn delivery(state: contracts.DelegatedCompletionTaskDeliveryState) -> Option<contracts.DelegatedCompletionTaskDelivery> { .Some(contracts.DelegatedCompletionTaskDelivery { state, observed_by_run_id: .None }) }
+
+fn is_owed(task: contracts.Subagent) -> bool { !(task.completion_delivery is .Some(d) && d.state is .Acknowledged | .Delivered | .Disposed) }
+
+fn has_delivery(task: contracts.Subagent, state: contracts.DelegatedCompletionTaskDeliveryState) -> bool { task.completion_delivery is .Some(d) && d.state == state }
+
+fn about_task(task: contracts.Subagent) -> About { About { run_id: task.run_id.clone(), node_id: .Some(task.id.clone()), driver: .Some(task.driver.clone()), instance_id: .Some(task.provider_instance_id.clone()) } }
+
+/// What the thread is told of the tasks that ended.
+fn wake_text(ids: Vec<str>, tasks: Vec<contracts.Subagent>) -> str {
+    let left = RESULTS_BYTES
+    let parts: Vec<str> = []
+    for id in ids {
+        let label = "Delegated task $id"
+        let result: Option<str> = .None
+        if tasks.find({ t => t.id == id }) is .Some(t) {
+            if t.title is .Some(title) { label.push(" ($title)") }
+            if t.child_thread_id is .Some(child) { label.push(" in child thread $child") }
+            label.push(" [${status_word(t.status)}]")
+            result = t.result.clone()
+        } else { label.push(" reached a terminal state") }
+        let whole = if result is .Some(words) { "$label:\n$words" } else { "" }
+        if !whole.is_empty() && whole.len() <= left {
+            left -= whole.len()
+            parts.push(whole)
+        } else { parts.push("$label. Use task_status with taskId $id to read the result.") }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// The notice the chat shows for a wake.
+fn wake_notice(done: contracts.ConversationMessageDelegatedCompletion, tasks: Vec<contracts.Subagent>) -> contracts.Notification {
+    let told = tasks.filter({ t => done.task_ids.contains(t.id) })
+    let outcomes: Vec<contracts.NotificationOutcome> = []
+    for t in told { outcomes.push(match t.status { .Failed => .Failed, .Cancelled | .Interrupted => .Cancelled, .Completed => .Completed, _ => .Unknown }) }
+    let outcome = contracts.outcome_of_all(outcomes)
+    let verb = match outcome { .Failed => "failed", .Cancelled => "stopped", _ => "finished" }
+    let labels: Vec<str> = []
+    for t in told { let label = task_label(t); if !label.is_empty() { labels.push(label) } }
+    let child: Option<str> = .None
+    let count = done.task_ids.len()
+    let summary = if count == 1 {
+        if told.len() == 1 { child = told[0].child_thread_id.clone() }
+        if labels.is_empty() { "Delegated task $verb" } else { "Delegated task \"${labels[0]}\" $verb" }
+    } else {
+        let all = tasks.filter({ t => t.origin is .AppOwned && t.run_id is .Some(id) && id == done.parent_run_id }).len()
+        let named = if labels.is_empty() { "" } else { ": ${std.text.join(labels, ", ")}" }
+        "${if all > count { "$count of $all" } else { "$count" }} delegated tasks $verb$named"
+    }
+    contracts.Notification { source: contracts.NotificationSource { kind: "delegated_task", work: .None, task_ids: .Some(done.task_ids.clone()), child_thread_id: child, pull_request: .None, other_pull_requests: .None }, source_run_id: .None, outcome, summary, detail: .None }
+}
+
+fn task_label(task: contracts.Subagent) -> str {
+    let given = (task.title ?? "").trim()
+    contracts.first_line(if given.is_empty() { task.prompt } else { given })
+}
+
+/// Decides how the thread hears of an ended task, and sets that on the task. `parent` has the runs
+/// and messages of the wake, and the tasks.
+fn plan_wake(parent: contracts.ThreadProjection, mut task: contracts.Subagent, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    if !is_owed(task) || has_delivery(task, .Claimed) { return }
+    let run = parent.runs.find({ r => task.run_id is .Some(id) && id == r.id })
+    let is_gone = parent.thread.archived_at is .Some(_) || parent.thread.deleted_at is .Some(_)
+    let is_shut = run is .Some(r) && r.delegated_completion is .Some(c) && !(c.disposition is .Open)
+    let .Some(run) = run else { task.completion_delivery = delivery(.Disposed); return }
+    if is_gone || is_shut { task.completion_delivery = delivery(.Disposed); return }
+    // Whoever waits for it in the run that gave it reads it there.
+    if !(task.completion_wake is .Some(.Always)) && is_active(run.status) { return }
+    let cohort = run.delegated_completion ?? contracts.DelegatedCompletionCohort { disposition: .Open, reopened_after_stop: .None, next_generation: 1, delivery: .None }
+    if cohort.delivery is .Some(open) {
+        let message = parent.messages.find({ m => m.id == open.message_id })
+        let waits = message is .Some(m) && parent.runs.any({ r => r.status is .Queued && r.user_message_id == m.id })
+        // That wake is with the provider already: the next one tells this.
+        if message is .Some(_) && !waits { task.completion_delivery = delivery(.Pending); return }
+        let ids = open.task_ids.clone()
+        if !ids.contains(task.id) { ids.push(task.id.clone()) }
+        if message is .Some(m) {
+            let tasks = parent.subagents.filter({ t => t.id != task.id })
+            tasks.push(task.clone())
+            let done = contracts.ConversationMessageDelegatedCompletion { parent_run_id: run.id.clone(), generation: open.generation, task_ids: ids.clone() }
+            let about = About { run_id: m.run_id.clone(), node_id: m.node_id.clone(), instance_id: .Some(run.provider_instance_id.clone()) }
+            plan.add(run.thread_id, about, now, .MessageUpdated(contracts.ConversationMessage { text: wake_text(ids, tasks), delegated_completion: .Some(done), updated_at: now.clone(), ..m.clone() }))?
+        }
+        task.completion_delivery = delivery(.Claimed)
+        plan.keep_cohort(run, contracts.DelegatedCompletionCohort { delivery: .Some(contracts.DelegatedCompletionDelivery { task_ids: ids, ..open.clone() }), ..cohort.clone() }, now)?
+        return
+    }
+    task.completion_delivery = delivery(.Claimed)
+    plan.keep_cohort(run, next_wake(run.thread_id, cohort, [task.id.clone()])?, now)?
+}
+
+/// The cohort with a new wake for those tasks.
+fn next_wake(thread_id: str, cohort: contracts.DelegatedCompletionCohort, ids: Vec<str>) -> contracts.DelegatedCompletionCohort needs { std.sys.Random } fails { std.os.Errno } {
+    let message_id = contracts.new_id("message", ["thread", thread_id.clone()])?
+    contracts.DelegatedCompletionCohort { next_generation: cohort.next_generation + 1, delivery: .Some(contracts.DelegatedCompletionDelivery { generation: cohort.next_generation, message_id, task_ids: ids.clone() }), ..cohort.clone() }
+}
+
+fn Plan.keep_cohort(mut plan: Plan, run: contracts.Run, move cohort: contracts.DelegatedCompletionCohort, now: str) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    plan.add(run.thread_id, about_run(run), now, .RunUpdated(contracts.Run { delegated_completion: .Some(cohort), ..run.clone() }))?
+}
+
+/// Writes what was decided about wakes. The runs in it change nothing but their cohort: their own
+/// status may move meanwhile.
+fn write_wakes(move plan: Plan) needs { contracts.Events } fails { contracts.StoreError } {
+    if plan.events.is_empty() { return }
+    let _ = contracts.Events.write(contracts.Write { events: plan.events, delegated_completion_only: true })?
+}
+
+/// A wake reached its provider, or its run ended without one. Its tasks are told, and those that ended
+/// meanwhile get the next. The caller holds the thread's lock.
+fn close_wake(thread_id: str, message_id: str, was_told: bool) needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Subagents], contracts.RecordFilter {})?
+    for run in seen.runs {
+        let .Some(cohort) = run.delegated_completion else { continue }
+        let .Some(open) = cohort.delivery else { continue }
+        if open.message_id != message_id { continue }
+        let now = contracts.now()
+        let plan = Plan.new()
+        let next: Vec<str> = []
+        let is_open = cohort.disposition is .Open && seen.thread.archived_at is .None && seen.thread.deleted_at is .None
+        for t in seen.subagents {
+            if !(t.origin is .AppOwned) || !(t.run_id is .Some(id) && id == run.id) { continue }
+            let was_in = has_delivery(t, .Claimed) && open.task_ids.contains(t.id)
+            let is_next = is_task_over(t.status) && (has_delivery(t, .Pending) || (was_in && !was_told)) && (!is_active(run.status) || t.completion_wake is .Some(.Always))
+            if !was_in && !is_next { continue }
+            if is_next && is_open { next.push(t.id.clone()) }
+            let state: contracts.DelegatedCompletionTaskDeliveryState = if is_next { if is_open { .Claimed } else { .Pending } } else { .Delivered }
+            plan.add(thread_id, about_task(t), now, .SubagentUpdated(contracts.Subagent { completion_delivery: delivery(state), updated_at: now.clone(), ..t.clone() }))?
+        }
+        let after = if next.is_empty() { contracts.DelegatedCompletionCohort { delivery: .None, ..cohort.clone() } } else { next_wake(thread_id, cohort, next)? }
+        plan.keep_cohort(run, after, now)?
+        return write_wakes(move plan)?
+    }
+}
+
+/// Sends the wakes that are decided and not yet in the chat. What a crash or a refusal leaves is sent
+/// after the thread's next turn, or at the next start of the program.
+fn send_wakes(thread_id: str) needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, contracts.CommandError, std.os.Errno } {
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Messages], contracts.RecordFilter { message_roles: .Some([.User]) })?
+    if seen.thread.archived_at is .Some(_) || seen.thread.deleted_at is .Some(_) { return }
+    for run in seen.runs {
+        let .Some(cohort) = run.delegated_completion else { continue }
+        let .Some(open) = cohort.delivery else { continue }
+        if !(cohort.disposition is .Open) || open.task_ids.is_empty() || seen.messages.any({ m => m.id == open.message_id }) { continue }
+        try { let _ = dispatch_alone(.MessageDispatch(wake_command(thread_id, run.id, open)?), .None)? } catch {
+            // Two tasks that end at once both send it, and a cancel may take it back: the first one did it.
+            contracts.CommandError.Refused { reason } => { if reason != WAKE_IS_OVER { fail refused(reason) } },
+            _ => ?,
+        }
+    }
+}
+
+fn wake_command(thread_id: str, parent_run_id: str, open: contracts.DelegatedCompletionDelivery) -> contracts.MessageDispatchCommand needs { std.sys.Random } fails { std.os.Errno } {
+    contracts.MessageDispatchCommand {
+        notification: .None, guest_message_id: .None, created_by: .Agent, creation_source: .Server, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None,
+        idle_compaction: .None, fresh_context: .None, output_schema: .None,
+        // Its own each time: a refusal on record would keep the wake from ever going out.
+        command_id: contracts.new_id("command", ["delegated-completion", open.message_id.clone()])?, thread_id: thread_id.clone(), message_id: open.message_id.clone(),
+        text: "A delegated task ended.", context: .None, attachments: [], title_seed: .None, model_selection: .None, source_plan_ref: .None, restart_continuation_of_run_id: .None,
+        usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None,
+        usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None,
+        delegated_completion: .Some(contracts.ConversationMessageDelegatedCompletion { parent_run_id: parent_run_id.clone(), generation: open.generation, task_ids: open.task_ids.clone() }),
+        dispatch_mode: .QueueAfterActive,
+    }
+}
+
+const WAKE_IS_OVER: str = "Delegated completion delivery is no longer dispatchable."
+
+/// The wake as it is to be told now: what its tasks ended with since it was decided belongs in it.
+/// Answers whether it may join a turn that goes on.
+fn fill_wake(mut c: contracts.MessageDispatchCommand, wanted: contracts.ConversationMessageDelegatedCompletion) -> bool needs { contracts.Threads } fails { contracts.CommandError, contracts.StoreError } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .Subagents], contracts.RecordFilter {})?
+    let open: Option<contracts.DelegatedCompletionDelivery> = .None
+    if seen.runs.find({ r => r.id == wanted.parent_run_id }) is .Some(r) && r.delegated_completion is .Some(cohort) && cohort.disposition is .Open { open = cohort.delivery.clone() }
+    let is_sent = c.steer_follow_up_of_run_id is .None && contracts.Threads.records(c.thread_id, [.Messages], contracts.RecordFilter { message_ids: .Some([c.message_id.clone()]) })?.messages.any({ m => m.id == c.message_id })
+    if open is .Some(d) && d.message_id == c.message_id && d.generation == wanted.generation && !is_sent {
+        c.text = wake_text(d.task_ids, seen.subagents)
+        c.delegated_completion = .Some(contracts.ConversationMessageDelegatedCompletion { task_ids: d.task_ids.clone(), ..wanted.clone() })
+        return d.task_ids.all({ id => seen.subagents.any({ t => t.id == id && t.completion_wake is .Some(.Always) }) })
+    }
+    fail refused(WAKE_IS_OVER)
+}

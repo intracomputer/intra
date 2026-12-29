@@ -1,0 +1,270 @@
+/// "Clear browsing data": the one dialog for what the browser kept of the person's own profile. Which kinds, and how far back.
+/// The browser clears by itself once it is told, for as long as it takes, also with the dialog closed: nothing is called done
+/// before the browser says so.
+namespace browser
+
+const CLEAR: str = "clear-data-dialog"
+const CLEAR_RANGES: str = "clear-data-ranges"
+/// The note of how it ended, or that it goes on.
+const CLEARED: str = "clear-data-told"
+/// How often the open dialog looks whether something is being cleared, by whichever window.
+const CLEAR_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum ClearKind { History, Cookies, Cache }
+@derive(Copy, Eq, Show)
+pub enum ClearRange { Hour, Day, Week, Month, All }
+
+const CLEAR_KINDS: [ClearKind; 3] = [.History, .Cookies, .Cache]
+const CLEAR_SPANS: [(ClearRange, str); 5] = [(.Hour, "The last hour"), (.Day, "The last 24 hours"), (.Week, "The last 7 days"), (.Month, "The last 4 weeks"), (.All, "All time")]
+
+/// `Late`: the call got no answer in the time a call has, and how it ended is asked for.
+@derive(Copy, Eq)
+enum ClearStep { Asks, Runs, Late }
+
+pub enum ClearAct { Open, Leave, Ranges, Range(ClearRange), Kind(ClearKind), Go }
+
+pub struct Clear {
+    open: bool = false
+    range: ClearRange = .Hour
+    kinds: Vec<ClearKind> = [.History]
+    step: ClearStep = .Asks
+    /// What the last press asked for, and how many clearings had ended before it.
+    asked: Vec<ClearKind> = []
+    before: u64 = 0
+    /// Whether the browser was seen at it since the press.
+    seen: bool = false
+    /// How it stands in the browser, as it last said, and whether it doesn't answer now.
+    state: Option<hub.BrowserNativeClearStateOutput> = .None
+    silent: bool = false
+    /// Whether something went, or may have, since the dialog opened: there is nothing to cancel then.
+    went: bool = false
+    /// Why it isn't done, or not all of it.
+    wrong: str = ""
+}
+
+fn Clear.running(c: Clear) -> bool { c.step != .Asks || (c.state is .Some(s) && s.running) }
+fn Clear.ready(c: Clear) -> bool { !c.running() && !c.kinds.is_empty() && c.state is .Some(_) }
+
+/// In a sentence, and on a button beside others.
+fn clear_named(k: ClearKind) -> str { match k { .History => "visited pages", .Cookies => "cookies", .Cache => "the cache" } }
+fn clear_short(k: ClearKind) -> str { match k { .History => "pages", .Cookies => "cookies", .Cache => "cache" } }
+
+/// "a", "a and b", "a, b and c".
+fn listed(words: Vec<str>) -> str {
+    let n = words.len()
+    if n < 2 { return std.text.join(words, "") }
+    "${std.text.join(words.slice(0, n - 1), ", ")} and ${words[n - 1]}"
+}
+
+fn capital(words: str) -> str { if words.is_empty() { "" } else { "${words[0..1].upper()}${words[1..words.len()]}" } }
+
+/// The button says what goes.
+fn clear_says(kinds: Vec<ClearKind>) -> str {
+    if kinds.is_empty() { return "Clear" }
+    "Clear ${if kinds.len() == 1 { clear_named(kinds[0]) } else { listed(kinds.map(|k: ClearKind| -> str { clear_short(k) })) }}"
+}
+
+/// "Not all cookies could be cleared. Visited pages and the cache are gone."
+fn stayed_says(asked: Vec<ClearKind>, stayed: Vec<ClearKind>) -> str {
+    let left = listed(stayed.map(|k: ClearKind| -> str { if k == .Cache { "of the cache" } else { clear_named(k) } }))
+    let gone = asked.filter(|k: ClearKind| -> bool { !stayed.any(|x: ClearKind| -> bool { x == k }) })
+    let rest = if gone.is_empty() { "" } else { " ${capital(listed(gone.map(|k: ClearKind| -> str { clear_named(k) })))} ${if gone.len() == 1 && gone[0] == .Cache { "is" } else { "are" }} gone." }
+    "Not all $left could be cleared.$rest"
+}
+
+fn clear_state() -> kit.Route { hub.browser_native_clear_state() }
+
+fn Browser.on_clear(mut s: Browser, act: ClearAct, mut out: kit.Out<Msg>) {
+    match act {
+        .Open => {
+            // The browser keeps nothing of a private window.
+            if s.profile == PRIVATE {
+                return s.toasts.say(.{ id: CLEARED.clone(), title: "A private window keeps nothing to clear", text: "What it has is forgotten when it closes. Your browsing data is cleared from your other windows." }, mut out, Msg.Toasts)
+            }
+            s.toasts.unsay(CLEARED)
+            // One that still runs is come back to.
+            // An open History follows the browser's count, which is told only when it changes: what it knows stays.
+            if s.clear.step == .Asks { s.clear = Clear { state: if s.on_past() { s.clear.state.clone() } else { .None } } }
+            s.clear.open = true
+            out.open(CLEAR, "")
+        }
+        .Leave => {
+            s.clear.open = false
+            if s.clear.step != .Asks { s.toasts.say(.{ id: CLEARED.clone(), title: "Still clearing", text: "Open Clear browsing data again to see how it ends." }, mut out, Msg.Toasts) }
+        }
+        .Ranges => out.open(CLEAR_RANGES, "")
+        .Range(r) => { s.clear.range = r }
+        .Kind(k) => {
+            if s.clear.running() { return }
+            let on = !s.clear.kinds.any(|x: ClearKind| -> bool { x == k })
+            let had = s.clear.kinds.clone()
+            s.clear.kinds = [x for x in CLEAR_KINDS if if x == k { on } else { had.any(|y: ClearKind| -> bool { y == x }) }]
+        }
+        .Go => {
+            if !s.clear.ready() { return }
+            s.clear.step = .Runs
+            s.clear.wrong = ""
+            s.clear.asked = s.clear.kinds.clone()
+            s.clear.seen = false
+            s.clear.before = if s.clear.state is .Some(now) { now.ended } else { 0 }
+            // What we remember of those pages goes first: else an Undo could bring one back.
+            if s.clear.asked.any(|k: ClearKind| -> bool { k == .History }) {
+                out.ask(hub.browser_history_forget(hub.BrowserHistoryForgetInput { range: s.clear.range.forgets(), private: OWN }), Msg.ClearForgot)
+            } else { s.clear_now(mut out) }
+        }
+    }
+}
+
+fn ClearKind.asked(k: ClearKind) -> hub.BrowserNativeClearDataInputKinds { match k { .History => .History, .Cookies => .Cookies, .Cache => .Cache } }
+fn ClearRange.asked(r: ClearRange) -> hub.BrowserNativeClearDataInputRange { match r { .Hour => .Hour, .Day => .Day, .Week => .Week, .Month => .Month, .All => .All } }
+fn ClearRange.forgets(r: ClearRange) -> hub.BrowserHistoryForgetInputRange { match r { .Hour => .Hour, .Day => .Day, .Week => .Week, .Month => .Month, .All => .All } }
+
+fn Browser.clear_now(mut s: Browser, mut out: kit.Out<Msg>) {
+    out.ask(hub.browser_native_clear_data(hub.BrowserNativeClearDataInput { confirmed: true, range: s.clear.range.asked(), kinds: s.clear.asked.map(|k: ClearKind| -> hub.BrowserNativeClearDataInputKinds { k.asked() }) }), Msg.Cleared)
+}
+
+fn Browser.clear_forgot(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    if a is .Failed { message, .. } { return s.not_cleared("Nothing was cleared. $message", mut out) }
+    s.past_gone = []
+    s.toasts.unsay(PAST_DELETED)
+    s.clear_now(mut out)
+}
+
+/// It is over, and not all is gone: the dialog says why and offers it again, or the note does when the dialog was closed.
+fn Browser.not_cleared(mut s: Browser, why: str, mut out: kit.Out<Msg>) {
+    s.clear.step = .Asks
+    s.clear.wrong = why.clone()
+    out.refresh("browser-native.clear-state")
+    if s.clear.open { s.toasts.unsay(CLEARED) } else { s.toasts.say(.{ id: CLEARED.clone(), note: .Warning, title: "Clearing did not finish", text: why.clone() }, mut out, Msg.Toasts) }
+    s.read_cleared(mut out)
+}
+
+fn Browser.hear_cleared(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    match a {
+        .Failed { code: "-32005", .. } => out.ask(clear_state(), Msg.ClearWhy)
+        .Failed { code: "-32602" | "-32003", message, .. } => s.not_cleared("Nothing was cleared. $message", mut out)
+        .Failed { .. } => {
+            // The time a call has is over, or the way to the browser was cut: only the browser knows how it stands.
+            s.clear.step = .Late
+            out.refresh("browser-native.clear-state")
+        }
+        _ => {
+            let got = a.read<hub.BrowserNativeClearDataOutput>() catch { _ => return s.not_known(mut out) }
+            s.clear_ended(got.stayed.map(|k: hub.BrowserNativeClearDataOutputStayed| -> Option<ClearKind> { match k { .History => .Some(.History), .Cookies => .Some(.Cookies), .Cache => .Some(.Cache), .Unknown => .None } }), mut out)
+        }
+    }
+}
+
+/// Refused as things stand: another window's clearing runs, or a private window came to the front.
+fn Browser.clear_why(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let runs = (a.read<hub.BrowserNativeClearStateOutput>() catch { _ => return s.not_cleared("Nothing was cleared. Try again.", mut out) }).running
+    s.not_cleared(if runs { "Something is being cleared already, from another window. Nothing more was cleared." } else { "Nothing was cleared: a private window was in front. Try again from this one." }, mut out)
+}
+
+fn Browser.not_known(mut s: Browser, mut out: kit.Out<Msg>) {
+    s.clear.went = true
+    s.not_cleared("It isn't known whether all of it went. Clear it again to be sure.", mut out)
+}
+
+fn Browser.hear_clear_state(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let now = a.read<hub.BrowserNativeClearStateOutput>() catch {
+        _ => {
+            s.clear.silent = true
+            return
+        }
+    }
+    s.clear.silent = false
+    // Another window's clearing ended: an open History lists none of what went.
+    let others = s.clear.step == .Asks && s.on_past() && s.clear.state is .Some(was) && was.ended != now.ended
+    s.clear.state = .Some(now.clone())
+    if others { s.read_lists_again(mut out) }
+    if s.clear.step != .Asks && now.running { s.clear.seen = true }
+    if s.clear.step != .Late || (now.running && now.ended == s.clear.before) { return }
+    // Counted from the browser's start, so it is back at none after a new one, and `stayed` is of the last that ended, whoever
+    // began it: only the next one after the press is this one, and only when it was seen to run.
+    if !s.clear.seen || now.ended != s.clear.before + 1 { return s.not_known(mut out) }
+    s.clear_ended(now.stayed.map(|k: hub.BrowserNativeClearStateOutputStayed| -> Option<ClearKind> { match k { .History => .Some(.History), .Cookies => .Some(.Cookies), .Cache => .Some(.Cache), .Unknown => .None } }), mut out)
+}
+
+fn Browser.clear_ended(mut s: Browser, left: Vec<Option<ClearKind>>, mut out: kit.Out<Msg>) {
+    if left.any(|k: Option<ClearKind>| -> bool { k is .None }) { return s.not_known(mut out) }
+    let stayed: Vec<ClearKind> = [k for k in CLEAR_KINDS if left.any(|x: Option<ClearKind>| -> bool { x == .Some(k) })]
+    if !stayed.is_empty() {
+        s.not_cleared(stayed_says(s.clear.asked, stayed), mut out)
+        s.clear.went = true
+        // What went needs no second press.
+        s.clear.kinds = move stayed
+        return
+    }
+    let span = [r.1.clone() for r in CLEAR_SPANS if r.0 == s.clear.range]
+    s.toasts.say(.{ id: CLEARED.clone(), title: "Cleared ${listed(s.clear.asked.map(|k: ClearKind| -> str { clear_named(k) }))}", text: "From ${std.text.join(span, "").lower()}" }, mut out, Msg.Toasts)
+    s.clear.step = .Asks
+    if s.clear.open { out.close(CLEAR) }
+    s.clear.open = false
+    s.read_cleared(mut out)
+}
+
+/// Every list that holds visited pages is read again.
+fn Browser.read_cleared(mut s: Browser, mut out: kit.Out<Msg>) {
+    if s.clear.asked.any(|k: ClearKind| -> bool { k == .History }) { s.read_lists_again(mut out) }
+}
+
+fn Browser.read_lists_again(mut s: Browser, mut out: kit.Out<Msg>) {
+    s.past.lit = ""
+    s.known = []
+    s.read_past_again(mut out)
+    out.refresh("browser.top-sites")
+}
+
+fn clear_words(k: ClearKind) -> (str, str) {
+    match k {
+        .History => ("Visited pages", "And the list of downloads; the files stay. Closed tabs of that time can't be brought back.")
+        .Cookies => ("Cookies and site data", "Sites will sign you out.")
+        .Cache => ("Cache", "Pictures and files kept from sites. They load again when you need them.")
+    }
+}
+
+fn Browser.draw_clear(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let c = s.clear
+    if cx.open(CLEAR) is .Some(_) {
+        let busy = c.running()
+        kit.dialog_told(mut v, cx, CLEAR, "Clear browsing data", .{ words: "This can't be undone. Passwords, bookmarks, permissions and extensions stay." }, Msg.Clear(.Leave), { mut v =>
+            let span = [r.1.clone() for r in CLEAR_SPANS if r.0 == c.range]
+            kit.select(mut v, cx, "clear-range", std.text.join(span, ""), .{ label: "How far back", w: .Fill, open: cx.open(CLEAR_RANGES) is .Some(_), disabled: busy }, .Clear(.Ranges))
+            kit.checkbox_group(mut v, cx, "clear-kinds", "What goes") { mut v =>
+                for k in CLEAR_KINDS {
+                    let (name, about) = clear_words(k)
+                    let on = c.kinds.any(|x: ClearKind| -> bool { x == k })
+                    kit.row(mut v, cx, "clear-line-$name", .{ gap: .S2 }) { mut v =>
+                        // Its words tick it too.
+                        if !busy { v.on_click(.Say(.Clear(.Kind(k)))) }
+                        // On the middle of its name's line.
+                        kit.col(mut v, cx, "clear-box-$name", .{ w: .Hug, pt: .Some(.S0_5) }) { mut v => kit.checkbox(mut v, cx, "clear-kind-$name", name, if on { .On } else { .Off }, busy, .Clear(.Kind(k))) }
+                        kit.field_content(mut v, cx, "clear-words-$name") { mut v =>
+                            kit.label(mut v, cx, "clear-label-$name", name, .{ disabled: busy })
+                            kit.field_description(mut v, cx, "clear-about-$name", about)
+                        }
+                    }
+                }
+            }
+            if !c.wrong.is_empty() && !busy { kit.field_error(mut v, cx, "clear-wrong", c.wrong) } else {
+                let line = if c.silent { "The browser doesn't answer. How it stands is not known yet." }
+                    else if c.step == .Late { "Still clearing. It goes on if you close this." }
+                    else if c.step == .Runs { "It goes on if you close this." }
+                    else if busy { "Something is being cleared already, from another window." }
+                    else if c.range != .All && c.kinds.any(|k: ClearKind| -> bool { k == .History }) { "A page counts by when you opened it: one still open from earlier stays." }
+                    else { "" }
+                if !line.is_empty() { kit.field_description(mut v, cx, "clear-line", line) }
+            }
+        }) { mut v =>
+            kit.answer(mut v, cx, "clear-cancel", if busy || c.went { "Close" } else { "Cancel" }, .{ variant: .Outline }, .Clear(.Leave))
+            kit.button(mut v, cx, "clear-go", if busy { "Clearing…" } else { clear_says(c.kinds) }, .{ variant: .Destructive, loading: if busy { .Leads } else { .No }, disabled: !c.ready() }, .Clear(.Go))
+        }
+    }
+    if cx.open(CLEAR_RANGES) is .Some(_) {
+        kit.select_list(mut v, cx, CLEAR_RANGES, "How far back", "clear-range", true) { mut v =>
+            for r in CLEAR_SPANS { kit.select_item(mut v, cx, r.1, r.1, .{ on: r.0 == c.range }, .Clear(.Range(r.0))) }
+        }
+    }
+}

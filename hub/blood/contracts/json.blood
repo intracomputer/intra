@@ -1,0 +1,280 @@
+/// JSON as Go's encoding/json writes it, byte for byte, so a file reads the same whichever hub wrote it.
+namespace contracts
+
+/// As deep as Go reads.
+const DEEPEST: u64 = 10_000
+
+priv const HEX: str = "0123456789abcdef"
+
+priv fn push_escape(mut out: std.bytes.Bytes, c: u32) {
+    out.push_str("\\u")
+    for shift in [12u32, 8u32, 4u32, 0u32] { out.push_byte(std.bytes.of_str(HEX)[((c >> shift) & 15).to_u64()]) }
+}
+
+/// `text` quoted. Go escapes `<`, `>` and `&` too, and the two line ends JavaScript once refused.
+pub fn put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if c >= 32 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' && !line_end(bytes, i) {
+            i += 1
+            continue
+        }
+        out.push_bytes(bytes[from..i])
+        if c == 0xE2 {
+            push_escape(mut out, 0x2028 + (bytes[i + 2] - 0xA8).to_u32())
+            i += 2
+        } else if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else { push_escape(mut out, c.to_u32()) }
+        i += 1
+        from = i
+    }
+    out.push_bytes(bytes[from..bytes.len])
+    out.push_byte('"')
+}
+
+/// U+2028 or U+2029 at `i`.
+priv fn line_end(bytes: [u8], i: u64) -> bool {
+    bytes[i] == 0xE2 && i + 2 < bytes.len && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9)
+}
+
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    put_text(mut out, text)
+    out.to_str() ?? "\"\""
+}
+
+priv fn digits(raw: [u8], from: u64) -> u64 {
+    let i = from
+    while i < raw.len && raw[i] >= '0' && raw[i] <= '9' { i += 1 }
+    i
+}
+
+/// Where the number at `from` ends; `from` itself when there is none.
+priv fn after_number(raw: [u8], from: u64) -> u64 {
+    let i = from
+    if i < raw.len && raw[i] == '-' { i += 1 }
+    let whole = digits(raw, i)
+    if whole == i || (raw[i] == '0' && whole > i + 1) { return from }
+    i = whole
+    if i < raw.len && raw[i] == '.' {
+        let end = digits(raw, i + 1)
+        if end == i + 1 { return from }
+        i = end
+    }
+    if i < raw.len && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1
+        if i < raw.len && (raw[i] == '+' || raw[i] == '-') { i += 1 }
+        let end = digits(raw, i)
+        if end == i { return from }
+        i = end
+    }
+    i
+}
+
+/// Copies the string at `from`, with Go's `escapes` or as it is: where it ends, or `from` when it isn't one.
+priv fn copy_string(raw: [u8], from: u64, escapes: bool, mut out: std.bytes.Bytes) -> u64 {
+    let kept = from
+    let i = from + 1
+    while i < raw.len {
+        let c = raw[i]
+        if c == '"' {
+            out.push_bytes(raw[kept..i + 1])
+            return i + 1
+        }
+        if c < 32 { return from }
+        if c == '\\' {
+            if i + 1 >= raw.len { return from }
+            let e = raw[i + 1]
+            if e == 'u' {
+                if i + 6 > raw.len { return from }
+                for at in i + 2..i + 6 { if !is_hex(raw[at]) { return from } }
+                i += 6
+            } else if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' { i += 2 }
+            else { return from }
+            continue
+        }
+        if escapes && (c == '<' || c == '>' || c == '&') {
+            out.push_bytes(raw[kept..i])
+            push_escape(mut out, c.to_u32())
+            i += 1
+            kept = i
+            continue
+        }
+        if escapes && line_end(raw, i) {
+            out.push_bytes(raw[kept..i])
+            push_escape(mut out, 0x2028 + (raw[i + 2] - 0xA8).to_u32())
+            i += 3
+            kept = i
+            continue
+        }
+        i += 1
+    }
+    from
+}
+
+pub fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn word_at(raw: [u8], from: u64) -> u64 {
+    for word in ["true", "false", "null"] {
+        let end = from + word.len()
+        if end <= raw.len && std.slice.eq(raw[from..end], word) { return end }
+    }
+    from
+}
+
+@derive(Copy, Eq)
+priv enum Want { Value, ValueOrEnd, Key, KeyOrEnd, More }
+
+/// `raw` without spaces and with Go's escapes; numbers, key order and doubled keys stay as written.
+/// None: it isn't one JSON value.
+pub fn compact(raw: [u8]) -> Option<str> { without_spaces(raw, true) }
+
+/// The same with every text as it is written, for whoever reads the JSON itself.
+pub fn tight(raw: [u8]) -> Option<str> { without_spaces(raw, false) }
+
+priv fn without_spaces(raw: [u8], escapes: bool) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let open: Vec<u8> = []
+    let want = Want.Value
+    let i: u64 = 0
+    while i < raw.len {
+        let c = raw[i]
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            i += 1
+            continue
+        }
+        if want == Want.More {
+            if open.len() == 0 { return .None }
+            let inside = open[open.len() - 1]
+            if c == ',' {
+                out.push_byte(c)
+                want = if inside == '{' { Want.Key } else { Want.Value }
+            } else if (inside == '{' && c == '}') || (inside == '[' && c == ']') {
+                out.push_byte(c)
+                open.truncate(open.len() - 1)
+            } else { return .None }
+            i += 1
+            continue
+        }
+        if want == Want.Key || want == Want.KeyOrEnd {
+            if c == '}' && want == Want.KeyOrEnd {
+                out.push_byte(c)
+                open.truncate(open.len() - 1)
+                want = Want.More
+                i += 1
+                continue
+            }
+            if c != '"' { return .None }
+            let end = copy_string(raw, i, escapes, mut out)
+            if end == i { return .None }
+            i = end
+            while i < raw.len && (raw[i] == ' ' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == '\t') { i += 1 }
+            if i >= raw.len || raw[i] != ':' { return .None }
+            out.push_byte(':')
+            want = Want.Value
+            i += 1
+            continue
+        }
+        if c == ']' && want == Want.ValueOrEnd {
+            out.push_byte(c)
+            open.truncate(open.len() - 1)
+            want = Want.More
+            i += 1
+            continue
+        }
+        if c == '{' || c == '[' {
+            if open.len() >= DEEPEST { return .None }
+            open.push(c)
+            out.push_byte(c)
+            want = if c == '{' { Want.KeyOrEnd } else { Want.ValueOrEnd }
+            i += 1
+            continue
+        }
+        let end = i
+        if c == '"' { end = copy_string(raw, i, escapes, mut out) }
+        else {
+            end = if c == '-' || (c >= '0' && c <= '9') { after_number(raw, i) } else { word_at(raw, i) }
+            out.push_bytes(raw[i..end])
+        }
+        if end == i { return .None }
+        i = end
+        want = Want.More
+    }
+    if want != Want.More || open.len() > 0 { return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// One member of an object: its name, and its value as JSON text.
+pub struct Member { pub name: str, pub value: str }
+
+/// The members of an object, a doubled name twice. `clean` is what `compact` answered, so this has no limit on
+/// depth, where std.json's has one of 128. None: it isn't an object.
+pub fn members(clean: str) -> Option<Vec<Member>> {
+    let raw: [u8] = clean
+    if raw.len < 2 || raw[0] != '{' { return .None }
+    let all: Vec<Member> = []
+    let i: u64 = 1
+    while i < raw.len && raw[i] == '"' {
+        let end = after_string(raw, i)
+        let name = std.json.decode<str>(clean[i..end]) catch { _ => return .None }
+        let from = end + 1
+        i = after_value(raw, from)
+        all.push(Member { name, value: clean[from..i].clone() })
+        i += 1
+    }
+    .Some(all)
+}
+
+priv fn after_string(raw: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < raw.len && raw[i] != '"' { i += if raw[i] == '\\' { 2 } else { 1 } }
+    i + 1
+}
+
+priv fn after_value(raw: [u8], from: u64) -> u64 {
+    let deep: u64 = 0
+    let i = from
+    while i < raw.len {
+        let c = raw[i]
+        if c == '"' {
+            i = after_string(raw, i)
+            continue
+        }
+        if c == '{' || c == '[' { deep += 1 }
+        else if deep == 0 && (c == ',' || c == '}' || c == ']') { return i }
+        else if c == '}' || c == ']' { deep -= 1 }
+        i += 1
+    }
+    i
+}
+
+/// The last member of that name, as Go takes it.
+pub fn member(all: Vec<Member>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for it in all { if it.name == name { found = .Some(it.value.clone()) } }
+    found
+}
+
+/// The items of a list, each as JSON text; none when `clean` isn't one.
+pub fn items(clean: str) -> Vec<str> {
+    let raw: [u8] = clean
+    let all: Vec<str> = []
+    if raw.len < 3 || raw[0] != '[' { return all }
+    let i: u64 = 1
+    while i < raw.len {
+        let end = after_value(raw, i)
+        all.push(clean[i..end].clone())
+        i = end + 1
+    }
+    all
+}

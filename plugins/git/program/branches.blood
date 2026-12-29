@@ -1,0 +1,141 @@
+/// git.branches: local branches, then the remote ones with no local branch of their name. git.switch:
+/// git itself refuses a switch that would overwrite uncommitted work.
+namespace program
+
+@derive(std.Json)
+struct BranchesInput { cwd: str = "", project: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Branch {
+    name: str,
+    remote: bool,
+    default: bool,
+    @std.Json(omit_empty: true)
+    worktree: Option<str>,
+    @std.Json(omit_empty: true)
+    local_name: Option<str>,
+    at: i64,
+    upstream: Option<str>,
+    ahead: u64,
+    behind: u64,
+    current: bool,
+    subject: str,
+}
+
+@derive(std.Json)
+struct Branches { branches: Vec<Branch>, root: str }
+
+const FORMAT: str = "--format=%(refname)%1f%(committerdate:unix)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(HEAD)%1f%(worktreepath)%1f%(contents:subject)"
+
+fn branches(input: BranchesInput) -> Branches needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(input.cwd)?
+    let root = if input.project is .Some(project) { open_repo(project)?.root.clone() } else { repo.root.clone() }
+    let listed = read(repo.root, ["for-each-ref", "--sort=-committerdate", FORMAT, "refs/heads", "refs/remotes"])?
+    let rows: Vec<Vec<str>> = []
+    let locals: Vec<str> = []
+    for line in listed.lines() {
+        let row = line.splitn("\u{1f}", 7)
+        if row.len() != 7 || row[0].ends_with("/HEAD") { continue }
+        if (try row[0].strip_prefix("refs/heads/")).ok() is .Some(name) { locals.push(name.clone()) }
+        rows.push(row)
+    }
+    locals.sort()
+    let default = default_branch(repo.root, locals)?
+    let branches: Vec<Branch> = []
+    for row in rows { if branch_of(row, locals, default) is .Some(one) { branches.push(one.clone()) } }
+    // The current one, the default one, then the newest first, as git listed them.
+    branches.sort_by { a, b => b.rank().cmp(a.rank()) }
+    Branches { branches, root }
+}
+
+fn Branch.rank(one: Branch) -> u64 { (if one.current { 2 } else { 0 }) + (if one.default { 1 } else { 0 }) }
+
+fn is_among(sorted: Vec<str>, name: str) -> bool { (try sorted.binary_search(name)).is_ok() }
+
+fn branch_of(row: Vec<str>, locals: Vec<str>, default: str) -> Option<Branch> {
+    let remote = !row[0].starts_with("refs/heads/")
+    let name = (try row[0].strip_prefix(if remote { "refs/remotes/" } else { "refs/heads/" })).ok()?
+    let local_name: Option<str> = if remote { local_of(name) } else { .None }
+    if local_name is .Some(local) && is_among(locals, local) { return .None }
+    let short = local_name.clone() ?? name.clone()
+    .Some(Branch {
+        remote,
+        default: !default.is_empty() && default == short,
+        worktree: if row[5].is_empty() { .None } else { .Some(row[5].clone()) },
+        local_name,
+        at: std.num.parse_i64(row[1]) ?? 0,
+        upstream: if row[2].is_empty() { .None } else { .Some(row[2].clone()) },
+        ahead: tracked_by(row[3], "ahead "),
+        behind: tracked_by(row[3], "behind "),
+        current: row[4] == "*",
+        subject: row[6].trim(),
+        name,
+    })
+}
+
+/// A remote branch's name without its remote.
+fn local_of(name: str) -> Option<str> { if (try name.split_once("/")).ok() is .Some(pair) { .Some(pair.after.clone()) } else { .None } }
+
+/// The count after `lead` in `ahead 1, behind 2`.
+fn tracked_by(track: str, lead: str) -> u64 {
+    for part in track.split(", ") { if part.starts_with(lead) { return std.num.parse_u64(part[lead.len()..]) ?? 0 } }
+    0
+}
+
+/// origin's HEAD names the default branch; without one, main, then master. Empty: none is.
+fn default_branch(root: str, locals: Vec<str>) -> str needs { Tools } fails { intra.Refusal } {
+    if named_default(root)? is .Some(name) { return name.clone() }
+    for name in ["main", "master"] { if is_among(locals, name) { return name.clone() } }
+    ""
+}
+
+fn named_default(root: str) -> Option<str> needs { Tools } fails { intra.Refusal } {
+    let .Some(head) = probe(root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])? else { return .None }
+    (try head.strip_prefix("refs/remotes/origin/")).ok()
+}
+
+@derive(std.Json)
+struct SwitchInput { cwd: str = "", branch: str = "", create: bool = false }
+
+@derive(std.Json)
+struct OnBranch { branch: str }
+
+fn switch(input: SwitchInput) -> OnBranch needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(input.cwd)?
+    let root = repo.root
+    let asked = input.branch.trim()
+    if asked.is_empty() { fail intra.bad_input("bad_name: Name the branch") }
+    if asked.starts_with("-") || !is_ok(root, ["check-ref-format", "--branch", asked.clone()])? { fail intra.bad_input("bad_name: \"$asked\" can't be a branch's name") }
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    // A remote branch is switched to by its local name, which is made if it isn't there.
+    let local: Option<str> = if !input.create && is_remote_only(root, asked)? { local_of(asked) } else { .None }
+    let name = local.clone() ?? asked.clone()
+    let args: Vec<str> = ["switch"]
+    if input.create { args.push("-c") }
+    if local.is_some() && !has_ref(root, "refs/heads/$name")? {
+        args.push("--track")
+        args.push(asked.clone())
+    } else { args.push(name.clone()) }
+    let ran = run(root, args)?
+    if !ran.ok() { fail not_switched(ran, name) }
+    OnBranch { branch: name }
+}
+
+fn has_ref(root: str, reference: str) -> bool needs { Tools } fails { intra.Refusal } { is_ok(root, ["rev-parse", "--verify", "--quiet", reference.clone()])? }
+
+fn is_remote_only(root: str, name: str) -> bool needs { Tools } fails { intra.Refusal } {
+    !has_ref(root, "refs/heads/$name")? && has_ref(root, "refs/remotes/$name")?
+}
+
+fn not_switched(ran: git.Ran, name: str) -> intra.Refusal {
+    let said = ran.all_words()
+    if said.contains("would be overwritten") { return broke("dirty: $said") }
+    for open in ["already used by worktree at '", "already checked out at '"] {
+        if between(said, open, "'") is .Some(held) { return broke("in_worktree: $held") }
+    }
+    if said.contains("a branch named") && said.contains("already exists") { return broke("exists: There's a branch $name already") }
+    if said.contains("invalid reference: ") { return broke("no_ref: $name") }
+    whole_of(ran)
+}

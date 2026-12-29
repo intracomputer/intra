@@ -1,0 +1,144 @@
+/// Taking turns back, and a thread that begins as a copy of another.
+namespace codex
+
+fn is_over_there(turn: contracts.ProviderTurn) -> bool {
+    turn.native_turn_ref is .Some(_) && (turn.status == .Completed || turn.status == .Interrupted || turn.status == .Failed || turn.status == .Cancelled)
+}
+
+/// The finished turns after one of them. None: that one is not there.
+fn turns_after(turns: Vec<contracts.ProviderTurn>, id: str) -> Option<Vec<contracts.ProviderTurn>> {
+    let edge: Option<u64> = .None
+    for turn in turns { if turn.id == id && edge is .None { edge = .Some(turn.ordinal) } }
+    let .Some(ordinal) = edge else { return .None }
+    .Some([turn.clone() for turn in turns if turn.ordinal > ordinal && is_over_there(turn)])
+}
+
+fn native_turn(turn: contracts.ProviderTurn) -> Option<str> {
+    match turn.native_turn_ref { .Some(known) => known.native_id.clone(), .None => .None }
+}
+
+/// The oldest turn to take back, looked for in what Codex itself has: from the newest until `keep`,
+/// `count` of them, or as long as one of `these` is there.
+struct Taken { keep: Option<str> = .None, count: Option<u64> = .None, these: Vec<str> = [] }
+
+fn revert(session: str, native: str, taken: Taken) -> std.json.Value needs { AppServers } fails { Trouble } {
+    let oldest: Option<str> = .None
+    let cursor: Option<str> = .None
+    let seen: Vec<str> = []
+    let left = taken.count ?? 100
+    let these = taken.these.clone()
+    let found = false
+    while !found {
+        let params = Obj {}
+        params.put("threadId", native)
+        params.raw("cursor", std.json.encode(cursor))
+        params.raw("limit", "${std.num.min(left, 100)}")
+        params.put("sortDirection", "desc")
+        params.put("itemsView", "summary")
+        let page = ask(session, "thread/turns/list", params.done())?
+        for turn in items_in(page, "data") {
+            let id = text_in(turn, "id") ?? ""
+            if taken.keep is .Some(kept) {
+                if id == kept { found = true; break }
+                oldest = .Some(id)
+            } else if taken.count is .Some(_) {
+                oldest = .Some(id)
+                left -= 1
+                if left == 0 { found = true; break }
+            } else if these.contains(id) {
+                oldest = .Some(id.clone())
+                these = [one.clone() for one in these if one != id]
+                if these.is_empty() { found = true; break }
+            }
+        }
+        if found { break }
+        let .Some(next) = text_in(page, "nextCursor") else {
+            if taken.keep is .Some(kept) { fail Trouble { words: "Codex thread $native no longer has the turn $kept." } }
+            break
+        }
+        if seen.contains(next) { fail Trouble { words: "Thread history pagination repeated a cursor." } }
+        seen.push(next.clone())
+        cursor = .Some(next)
+    }
+    let .Some(before) = oldest else { return ask(session, "thread/read", "{\"threadId\":${std.json.encode(native)},\"includeTurns\":false}")? }
+    ask(session, "thread/revert", "{\"threadId\":${std.json.encode(native)},\"beforeTurnId\":${std.json.encode(before)}}")?
+}
+
+fn rollback(session: str, input: contracts.AdapterRollbackThreadInput) -> contracts.AdapterThreadSnapshot needs { AppServers, Catalog, contracts.AgentTools, std.sys.Clock } fails { Trouble } {
+    let thread = input.provider_thread.clone()
+    let native = native_of(thread)?
+    let head: Option<contracts.ProviderRef> = .None
+    let gone = match input.target {
+        .ThreadStart { .. } => [turn.clone() for turn in input.provider_thread_turns if is_over_there(turn)],
+        .ProviderTurn { provider_turn, .. } => {
+            let words = "Cannot roll back Codex thread ${thread.id} to provider turn ${provider_turn.id}: target turn"
+            if provider_turn.provider_thread_id != thread.id { fail Trouble { words: "$words belongs to provider thread ${provider_turn.provider_thread_id}." } }
+            head = provider_turn.native_turn_ref.clone()
+            let .Some(after) = turns_after(input.provider_thread_turns, provider_turn.id) else { fail Trouble { words: "$words was not found in durable provider turn history." } }
+            after
+        },
+    }
+    thread.status = .Idle
+    thread.native_conversation_head_ref = head.clone()
+    let payload: Option<contracts.Any> = .None
+    if !gone.is_empty() {
+        let these: Vec<str> = []
+        for turn in gone { if native_turn(turn) is .Some(id) { these.push(id) } }
+        let keep: Option<str> = match head { .Some(known) => known.native_id.clone(), .None => .None }
+        if keep is .None && these.is_empty() { fail Trouble { words: "Cannot roll back Codex thread $native: no recorded native turn IDs are available for the turns being removed." } }
+        let known = in_it(ask(session, "thread/read", "{\"threadId\":${std.json.encode(native)},\"includeTurns\":false}")?, "thread")
+        if text_in(known, "historyMode") != .Some("paginated") { fail Trouble { words: "Cannot roll back Codex thread $native: the thread uses legacy history, which Codex 0.156 cannot revert." } }
+        // Only a loaded thread can be taken back. It is loaded as it was, not as the session is.
+        if text_in(in_it(known, "status"), "type") == .Some("notLoaded") {
+            let own = own_servers(settings_at(session, text_in(known, "cwd"))?)
+            let _ = load(session, native, own, thread_params(thread.app_thread_id.clone(), own, .None, .None))?
+        }
+        let taken = if keep is .Some(_) { Taken { keep } } else { Taken { these } }
+        let said = in_it(revert(session, native, taken)?, "thread")
+        note(session, .Reverted { native: native.clone() })
+        thread.native_thread_ref = .Some(native_ref(text_in(said, "id") ?? native))
+        thread.updated_at = seconds_in(said, "updatedAt") ?? contracts.now()
+        payload = .Some(contracts.Any { text: said.encode() })
+    }
+    contracts.AdapterThreadSnapshot { provider_thread: thread, messages: [], reasoning_message_ids: .None, runtime_requests: [], provider_payload: payload }
+}
+
+fn fork_thread(session: str, instance_id: str, input: contracts.AdapterForkThreadInput) -> contracts.ProviderThread needs { AppServers, Catalog, contracts.AgentTools, std.sys.Clock } fails { Trouble } {
+    let source = input.source_provider_thread
+    let native = native_of(source)?
+    // Codex's own cut takes the turn it names and leaves the later ones; one we can't name is cut after.
+    let last: Option<str> = .None
+    let later: u64 = 0
+    if input.provider_turn_id is .Some(id) && input.source_provider_turns is .Some(all) {
+        let turns = [turn.clone() for turn in all if turn.provider_thread_id == source.id]
+        let .Some(after) = turns_after(turns, id) else { fail Trouble { words: "Cannot fork Codex thread from provider turn $id: source turn was not found in provider thread ${source.id}." } }
+        for turn in turns { if turn.id == id && last is .None { last = native_turn(turn) } }
+        if last is .None { later = after.len() }
+    }
+    let cwd: Option<str> = match input.runtime_policy { .Some(policy) => policy.cwd.clone(), .None => .None }
+    let own = own_servers(settings_at(session, cwd)?)
+    let params = thread_params(.Some(input.target_thread_id.clone()), own, input.model_selection.clone(), cwd)
+    params.put("threadId", native)
+    params.raw("excludeTurns", "true")
+    params.put_some("lastTurnId", last)
+    let answer = try { ask(session, "thread/fork", params.done())? } catch {
+        trouble => {
+            if !is_archived(trouble.words) { fail trouble.clone() }
+            let _ = ask(session, "thread/unarchive", thread_only(native))?
+            ask(session, "thread/fork", params.done())?
+        },
+    }
+    let said = in_it(answer, "thread")
+    let copy = text_in(said, "id") ?? ""
+    note(session, .Loaded { native: copy.clone(), servers: own.all.clone(), model: text_in(answer, "model") })
+    note(session, .Belongs { native: copy.clone(), app: input.target_thread_id.clone() })
+    if later > 0 {
+        let known = in_it(ask(session, "thread/read", "{\"threadId\":${std.json.encode(copy)},\"includeTurns\":false}")?, "thread")
+        if text_in(known, "historyMode") != .Some("paginated") {
+            fail Trouble { words: "Cannot fork Codex thread $native at provider turn ${input.provider_turn_id ?? ""}: the source turn has no native Codex turn reference, and the forked thread uses legacy history which Codex 0.156 cannot revert." }
+        }
+        said = in_it(revert(session, copy, Taken { count: .Some(later) })?, "thread")
+    }
+    let from = contracts.ProviderThreadForkedFrom { provider_thread_id: source.id.clone(), provider_turn_id: input.provider_turn_id.clone(), checkpoint_id: .None }
+    thread_of(session, instance_id, said, input.target_thread_id, input.owner_node_id.clone(), .Some(from))?
+}

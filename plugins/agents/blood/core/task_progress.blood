@@ -1,0 +1,92 @@
+/// How far a task given to another thread is, and what came of it, read from that thread alone.
+/// T3's `subagentProjection`.
+namespace core
+
+struct Progress {
+    state: contracts.TaskWorkState,
+    /// The run whose words are the result; before there is one, the last that ended.
+    last: Option<contracts.Run>,
+}
+
+/// What reading a task's thread takes.
+fn child_records(thread_id: str) -> contracts.ThreadProjection needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.records(thread_id, [.Runs, .Messages, .Subagents, .ProviderThreads, .RuntimeRequests, .Nodes], contracts.RecordFilter { message_roles: .Some([.User]) })?
+}
+
+fn is_task_over(status: contracts.SubagentStatus) -> bool { status is .Completed | .Failed | .Cancelled | .Interrupted }
+
+/// Whether a thread still owes something for a task it was given or gave: its work, or telling of it.
+fn holds_completion(task: contracts.Subagent) -> bool {
+    if task.status is .Pending | .Running | .Waiting { return true }
+    !(task.status is .Idle) && task.completion_delivery is .Some(d) && d.state is .Pending | .Claimed
+}
+
+fn progress_of(child: contracts.ThreadProjection) -> Progress {
+    let last: Option<contracts.Run> = .None
+    let is_working = false
+    for run in child.runs {
+        if run.status is .RolledBack { continue }
+        if is_run_over(run.status) {
+            // One taken back before it began is nobody's result, unless it was the task itself.
+            let counts = run.started_at is .Some(_) || run.ordinal == 1
+            if counts && (last is .None || (last is .Some(l) && run.ordinal > l.ordinal)) { last = .Some(run.clone()) }
+            continue
+        }
+        // A held message waits for a person; what the person wrote is the thread's next work all the same, but not in the archive.
+        let is_held = run.status is .Queued && (run.queue_held ?? false)
+        if !is_held || child.thread.archived_at is .None && child.messages.any({ m => m.id == run.user_message_id && m.created_by is .User && m.notification is .None }) { is_working = true }
+    }
+    let waits = child.subagents.any({ t => holds_completion(t) }) || child.provider_threads.any({ t => !t.pending_background_tasks.is_empty() })
+    Progress { state: if is_working || last is .None { .Working } else if waits { .WaitingForChildren } else { .ResultAvailable }, last }
+}
+
+fn ended_as(status: contracts.RunStatus) -> contracts.SubagentStatus {
+    match status { .Completed => .Completed, .Failed => .Failed, .Interrupted => .Interrupted, _ => .Cancelled }
+}
+
+/// What the thread answered in that run; one that ended well and said nothing answered in a run before.
+fn task_result(thread_id: str, runs: Vec<contracts.Run>, last: contracts.Run) -> str needs { contracts.Threads } fails { contracts.StoreError } {
+    let items = contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter { turn_item_types: .Some(["assistant_message", "error", "system_notice"]) })?.turn_items
+    let said = said_in(items, last.id)
+    if last.status is .Failed && failure_in(items, last.id) is .Some(failure) {
+        return if said is .Some(words) { "$failure\n\nLast assistant message before the run failed:\n\n$words" } else { failure }
+    }
+    let notice = contracts.run_signal_turn_item_id(last.id, "provider-stop-reason")
+    // A blocked call's notice is a warning once the run ends on it.
+    let stopped = items.find({ i => i.base.id == notice || (last.permission_denied == .Some(true) && i.base.run_id == .Some(last.id.clone()) && i.kind is .SystemNotice(n) && n.level is .Some(.Warning)) })
+    if said is .None && last.status is .Completed && stopped is .None {
+        let at = last.ordinal
+        while at > 1 && said is .None {
+            at -= 1
+            if runs.find({ r => r.ordinal == at && r.status is .Completed }) is .Some(earlier) { said = said_in(items, earlier.id) }
+        }
+    }
+    let words = match said {
+        .Some(words) => words,
+        .None => if last.status is .Completed { "Child task completed without an assistant result." } else { "Child task ended with status ${status_word(ended_as(last.status))}." },
+    }
+    if stopped is .Some(i) && i.kind is .SystemNotice(n) { "$words\n\n${n.message}" } else { words }
+}
+
+fn said_in(items: Vec<contracts.TurnItem>, run_id: str) -> Option<str> {
+    let last: Option<str> = .None
+    let at: u64 = 0
+    for i in items {
+        if !(i.base.run_id is .Some(id) && id == run_id) { continue }
+        if i.kind is .AssistantMessage(m) && !m.text.trim().is_empty() && i.base.ordinal >= at {
+            at = i.base.ordinal
+            last = .Some(m.text.clone())
+        }
+    }
+    last
+}
+
+fn failure_in(items: Vec<contracts.TurnItem>, run_id: str) -> Option<str> {
+    let last: Option<str> = .None
+    for i in items { if i.base.run_id is .Some(id) && id == run_id && i.kind is .Error(e) { last = .Some(e.failure.message.clone()) } }
+    last
+}
+
+fn status_word(status: contracts.SubagentStatus) -> str {
+    match status { .Idle => "idle", .Pending => "pending", .Running => "running", .Waiting => "waiting", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled", .Interrupted => "interrupted" }
+}

@@ -1,0 +1,150 @@
+/// `thread-title.generate`: a small model names a new chat after its first message, or any chat anew after
+/// what was said in it, and the thread is told how that went. T3's `ThreadTitleRegenerationService`.
+namespace core
+
+/// All tries of a first name together; the list shows the chat as being named meanwhile.
+priv const NAMING_MS: u64 = 45_000
+
+/// The first wait before another try; the next is twice as long.
+priv const NAMING_RETRY_MS: u64 = 2_000
+
+priv const NAMING_TRIES: u64 = 3
+
+/// Claude's small model names the chats.
+priv const NAMING_INSTANCE: str = "claudeAgent"
+priv const NAMING_MODEL: str = "claude-haiku-5-5"
+
+fn name_thread(effect: contracts.Effect, message_id: str) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, contracts.Titles, LiveRuns, ThreadLocks, Lifetime, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, StartFailed } {
+    let seen = contracts.Threads.records(effect.thread_id, [.Messages], contracts.RecordFilter { message_ids: .Some([message_id.clone()]) })?
+    // Somebody named it, or asked again.
+    if !((seen.thread.title_regeneration ?? .None) is .Some(asked) && asked.request_id == effect.command_id) { return }
+    // None: there is nothing to name it after.
+    let title: Option<str> = .None
+    if contracts.Projects.project(seen.thread.project_id, false)? is .Some(project) && seen.messages.find({ m => m.id == message_id && !m.streaming }) is .Some(m) && !(m.text.is_empty() && m.attachments.is_empty()) {
+        title = ask_title(title_request(project, seen.thread, m.text, m.attachments, .None))?
+    }
+    let _ = dispatch(.ThreadTitleRegenerationComplete(contracts.ThreadTitleRegenerationCompleteCommand {
+        command_id: "${effect.command_id}:title-complete", thread_id: effect.thread_id.clone(), request_id: effect.command_id.clone(), title, outcome: .None,
+    }), .None)?
+}
+
+/// Names a chat again. A person asked and waits for the answer, so it is tried once and says why not.
+fn rename_thread(effect: contracts.Effect) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, contracts.Titles, LiveRuns, ThreadLocks, Lifetime, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, StartFailed } {
+    let seen = contracts.Threads.records(effect.thread_id, [.Messages], contracts.RecordFilter { message_roles: .Some([.User, .Assistant]) })?
+    if !((seen.thread.title_regeneration ?? .None) is .Some(asked) && asked.request_id == effect.command_id) { return }
+    let title: Option<str> = .None
+    let failure: Option<str> = .None
+    let context = title_context(seen.messages)
+    let is_empty = context.message.is_empty() && context.attachments.is_empty()
+    if contracts.Projects.project(seen.thread.project_id, false)? is .Some(project) && !is_empty {
+        try { title = .Some(contracts.Titles.title(title_request(project, seen.thread, context.message, context.attachments, .Some(seen.thread.title.clone())))?) } catch { contracts.ProviderError { reason } => {
+            // The next start of the program asks again.
+            if Lifetime.is_stopping() { fail StartFailed { words: reason } }
+            failure = .Some(last_line(contracts.without_secrets(reason)))
+        } }
+    } else { failure = .Some(if is_empty { "This thread has no messages to title yet." } else { "This thread's project no longer exists." }) }
+    if title is .Some(named) && (named.trim() == "New thread" || named.trim() == seen.thread.title.trim()) { title = .None }
+    let status: contracts.ThreadTitleRegenerationStatus = if failure is .Some(_) { .Failed } else if title is .Some(_) { .Renamed } else { .Unchanged }
+    let _ = dispatch(.ThreadTitleRegenerationComplete(contracts.ThreadTitleRegenerationCompleteCommand {
+        command_id: "${effect.command_id}:title-complete", thread_id: effect.thread_id.clone(), request_id: effect.command_id.clone(), title,
+        outcome: .Some(contracts.ThreadTitleRegenerationOutcome { status, message: failure }),
+    }), .None)?
+}
+
+/// The last thing a failed program said, short enough for a notice.
+fn last_line(words: str) -> str {
+    let last = "Title generation failed."
+    for line in words.lines() { if !line.trim().is_empty() { last = line.trim() } }
+    if contracts.utf16_len(last) <= 300 { last } else { "${contracts.first_units(last, 299)}…" }
+}
+
+fn title_request(project: contracts.Project, thread: contracts.AppThread, message: str, attachments: Vec<contracts.Attachment>, previous: Option<str>) -> contracts.TitleRequest needs { std.sys.Fs } {
+    // Clearing storage takes a worktree away and keeps its path; nothing can run there.
+    let cwd = project.workspace_root.clone()
+    if thread.worktree_path is .Some(path) && (std.sys.Fs.exists(path) ?? false) { cwd = path.clone() }
+    contracts.TitleRequest {
+        cwd, message: message.clone(), project_title: .Some(project.title.clone()), previous_title: previous.clone(), attachments: attachments.clone(),
+        model_selection: contracts.ModelSelection { instance_id: NAMING_INSTANCE, model: NAMING_MODEL, options: .None },
+    }
+}
+
+/// None: it keeps the name it has.
+fn ask_title(request: contracts.TitleRequest) -> Option<str> needs { contracts.Titles, Lifetime, std.sys.Clock, std.sys.Stdio } fails { StartFailed } {
+    let end = std.sys.Clock.now() + NAMING_MS * 1_000_000
+    loop (tried: u64 = 1, wait_ms: u64 = NAMING_RETRY_MS) {
+        let words = try {
+            let title = contracts.Titles.title(request)?
+            return if title.trim() == "New thread" { .None } else { .Some(title) }
+        } catch { contracts.ProviderError { reason } => reason }
+        // The next start of the program asks again.
+        if Lifetime.is_stopping() { fail StartFailed { words } }
+        if tried == NAMING_TRIES || is_refusal(words) || std.sys.Clock.now() + wait_ms * 1_000_000 >= end {
+            std.sys.Stdio.eprintln("agents: a chat could not be named: ${contracts.without_secrets(words)}")
+            return .None
+        }
+        if Lifetime.wait_stop(wait_ms) { fail StartFailed { words } }
+        continue(tried + 1, wait_ms * 2)
+    }
+}
+
+/// A sign-in, a permission or a used-up quota fails the same way every time.
+fn is_refusal(words: str) -> bool {
+    let plain = std.bytes.Bytes.new()
+    plain.push_byte(' ')
+    let lower = std.text.lower(words)
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        plain.push_byte(if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 { b } else { ' ' })
+    }
+    plain.push_byte(' ')
+    let text = plain.to_str() ?? ""
+    for sign in [" 401 ", " 403 ", " forbidden ", " unauthorized ", " unauthorised ", " quota ", " usage limit "] { if text.contains(sign) { return true } }
+    false
+}
+
+/// `thread.metadata.update`: a name somebody gave, or the wish for a new one.
+fn plan_metadata(c: contracts.ThreadMetadataUpdateCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    // The app changes nothing else this way.
+    if c.branch is .Some(_) || c.worktree_path is .Some(_) || c.expected_worktree_path is .Some(_) || c.expected_branch is .Some(_) || c.continuation is .Some(_) || c.expected_empty is .Some(_) || c.limit_recovery is .Some(_) || c.linked_pull_request is .Some(_) { fail refused(contracts.NOT_YET) }
+    let .Some(thread) = contracts.Threads.thread(c.thread_id)? else { fail contracts.StoreError.ThreadNotFound { thread_id: c.thread_id.clone() } }
+    let now = contracts.now()
+    let was = thread.title.clone()
+    let asks = c.regenerate_title ?? false
+    if c.title is .Some(title) {
+        thread.title = title.clone()
+        thread.title_renamed = .Some(true)
+    }
+    if asks { thread.title_regeneration = .Some(.Some(contracts.AppThreadTitleRegeneration { request_id: c.command_id.clone(), started_at: now.clone() })) }
+    else if c.regenerate_title is .Some(_) || c.title is .Some(_) { thread.title_regeneration = .Some(.None) }
+    thread.updated_at = now.clone()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadMetadataUpdated(thread.clone()))?
+    if thread.title != was { plan.leave(c.command_id, c.thread_id, "", .ProviderSessionApplyThreadTitle { title: thread.title.clone() }) }
+    if asks { plan.leave(c.command_id, c.thread_id, "", .ThreadTitleGenerate { kind: .Regenerate }) }
+}
+
+/// `thread.title.regeneration.complete`.
+fn plan_title_complete(c: contracts.ThreadTitleRegenerationCompleteCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let .Some(thread) = contracts.Threads.thread(c.thread_id)? else { fail contracts.StoreError.ThreadNotFound { thread_id: c.thread_id.clone() } }
+    // Another request took its place, or a person named it: this answer is late.
+    if !((thread.title_regeneration ?? .None) is .Some(asked) && asked.request_id == c.request_id) { return }
+    let now = contracts.now()
+    let was = thread.title.clone()
+    if c.title is .Some(title) { thread.title = title.clone() }
+    if c.title is .Some(_) || !(thread.title_renamed ?? false) { thread.title_renamed = .Some(false) }
+    if c.outcome is .Some(o) { thread.last_title_regeneration = .Some(.Some(contracts.LastTitleRegeneration { status: o.status, message: o.message.clone(), request_id: c.request_id.clone(), completed_at: now.clone() })) }
+    thread.title_regeneration = .Some(.None)
+    thread.updated_at = now.clone()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadMetadataUpdated(thread.clone()))?
+    if thread.title != was { plan.leave(c.command_id, c.thread_id, "", .ProviderSessionApplyThreadTitle { title: thread.title.clone() }) }
+}
+
+/// `provider-session.apply-thread-title`: the provider's own list shows the name too.
+fn apply_title(thread_id: str, title: str) needs { contracts.Threads, contracts.Adapters, LiveRuns } fails { contracts.StoreError, StartFailed } {
+    let seen = contracts.Threads.records(thread_id, [.ProviderThreads], contracts.RecordFilter {})?
+    let .Some(provider_thread) = seen.provider_threads.find({ t => Option.Some(t.id.clone()) == seen.thread.active_provider_thread_id }) else { return }
+    let .Some(session_id) = provider_thread.provider_session_id else { return }
+    if LiveRuns.session(session_id) is .None { return }
+    try { let _ = contracts.Adapters.call(session_id, .ApplyThreadTitle { provider_thread: provider_thread.clone(), title: title.clone() })? } catch {
+        contracts.AdapterError { driver, fault, cause } => fail StartFailed { words: contracts.AdapterError { driver, fault, cause }.message() },
+    }
+}

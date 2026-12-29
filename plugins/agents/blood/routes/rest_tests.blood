@@ -1,0 +1,214 @@
+/// The queue, the lists, putting a chat away, and an image, called over a socket as the hub calls them.
+namespace routes
+
+fn queued(id: str, message: str, at: u64) -> contracts.Run {
+    let run = reply_run("queued")
+    run.id = id.clone()
+    run.user_message_id = message.clone()
+    run.ordinal = at + 2
+    run.queue_position = .Some(.Some(at))
+    run
+}
+
+/// Chat t1 replying, with three messages behind it.
+fn put_queue() needs { World } {
+    World.put(shell("t1", "running", "\"r1\""), records("t1", "running", [queued("r4", "third", 2), reply_run("running"), queued("r2", "first", 0), queued("r3", "second", 1)], []))
+}
+
+fn moved(run: str, to: u64) -> str { "{\"threadId\":\"t1\",\"runId\":\"$run\",\"toIndex\":$to}" }
+
+fn last_command() -> contracts.Command needs { World } {
+    let did = World.commands()
+    did[did.len() - 1].clone()
+}
+
+test "a waiting message moves to the place it is dropped on" {
+    provide { Outside, FakeProviders(true) } {
+        put_queue()
+        assert ask("threads.steer-move", moved("first", 0), PERSON)?.contains("{\"moved\":false}")
+        assert ask("threads.steer-move", moved("third", 9), PERSON)?.contains("{\"moved\":false}")
+        assert ask("threads.steer-move", moved("gone", 1), PERSON)?.contains("{\"moved\":false}")
+        assert World.commands().is_empty()
+        assert ask("threads.steer-move", moved("first", 1), PERSON)?.contains("{\"moved\":true}")
+        let .QueuedRunReorder(down) = last_command() else { return broken("no move") }
+        assert down.run_id == "r2" && down.before_run_id == Option<str>.Some("r4")
+        let _ = ask("threads.steer-move", moved("first", 2), PERSON)?
+        let .QueuedRunReorder(end) = last_command() else { return broken("no move") }
+        assert end.before_run_id.is_none()
+        let _ = ask("threads.steer-move", moved("third", 0), PERSON)?
+        let .QueuedRunReorder(up) = last_command() else { return broken("no move") }
+        assert up.run_id == "r4" && up.before_run_id == Option<str>.Some("r2")
+    }
+}
+
+test "a waiting message is edited, sent now or taken back while it waits" {
+    provide { Outside, FakeProviders(true) } {
+        put_queue()
+        assert ask("threads.steer-edit", "{\"threadId\":\"t1\",\"runId\":\"second\",\"text\":\"New\"}", PERSON)?.contains("{\"taken\":false}")
+        let .QueuedRunEdit(edit) = last_command() else { return broken("no edit") }
+        assert edit.run_id == "r3" && edit.text == "New"
+        assert ask("threads.steer-send-now", "{\"threadId\":\"t1\",\"runId\":\"second\"}", PERSON)?.contains("{\"sent\":true}")
+        let .QueuedMessagePromoteToSteer(now) = last_command() else { return broken("not sent") }
+        assert now.queued_run_id == "r3" && now.target_run_id == "r1"
+        assert ask("threads.steer-cancel", "{\"threadId\":\"t1\",\"runId\":\"gone\"}", PERSON)?.contains("{\"taken\":true}")
+        assert World.commands().len() == 2
+    }
+}
+
+test "steering goes into the running reply and answers its name" {
+    provide { Outside, FakeProviders(true) } {
+        put_queue()
+        let answer = ask("threads.steer", "{\"threadId\":\"t1\",\"text\":\"Also\"}", PERSON)?
+        let .MessageDispatch(sent) = last_command() else { return broken("no message") }
+        assert answer.contains("{\"runId\":\"m1\",\"messageId\":\"${sent.message_id}\",\"steered\":true}")
+        let .SteerActive { target_run_id } = sent.dispatch_mode else { return broken("not steered") }
+        assert target_run_id == "r1"
+    }
+}
+
+fn put_child(id: str, parent: str, mode: str, more: str) needs { World } {
+    let json = thread_json(id, "idle", "null", mode).replace("\"parentThreadId\":null", "\"parentThreadId\":${text_of(parent)}").replace("\"forkedFrom\":null", "\"forkedFrom\":$more")
+    World.put(decoded<contracts.ThreadShell>(json), records(id, "idle", [], []))
+}
+
+const FORKED: str = "{\"type\":\"run\",\"threadId\":\"t1\",\"runId\":\"r1\"}"
+
+fn deleted() -> Vec<str> needs { World } {
+    let ids: Vec<str> = []
+    for command in World.commands() { if command is .ThreadDelete(one) { ids.push(one.thread_id.clone()) } }
+    ids
+}
+
+test "a chat is deleted with all it started, the deepest first, and its fork stays" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        put_child("child", "t1", "full-access", "null")
+        put_child("grandchild", "child", "full-access", "null")
+        put_child("fork", "t1", "full-access", FORKED)
+        assert ask("threads.delete", "{\"threadId\":\"t1\"}", PERSON)?.contains("{\"deleted\":true,\"threadIds\":[\"grandchild\",\"child\",\"t1\"]}")
+        assert deleted() == ["grandchild", "child", "t1"]
+        assert ask("threads.delete", "{\"threadId\":\"nobody\"}", PERSON)?.contains("{\"deleted\":false,\"threadIds\":[]}")
+    }
+}
+
+test "an agent deletes nothing of a family with one that may do more than it" {
+    provide { Outside, FakeProviders(true) } {
+        put_asker("approval-required")
+        put_child("t1", "nobody", "approval-required", "null")
+        put_child("child", "t1", "full-access", "null")
+        assert ask("threads.delete", "{\"threadId\":\"t1\"}", AGENT)?.contains("-32003")
+        assert deleted().is_empty()
+        assert ask("threads.archive", "{\"threadId\":\"child\",\"archived\":true}", AGENT)?.contains("-32003")
+        assert World.commands().is_empty()
+    }
+}
+
+test "the list tells a chat that changed once, and one that is gone" {
+    provide { Outside, FakeProviders(true) } {
+        put_running([])
+        let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+        defer shut(move door)
+        let ours = connect(door)?
+        scope {
+            let serving = fork { served(door) }
+            send_call(ours, "threads.list", "{\"watch\":true}", PERSON)
+            let heard = Heard.new()
+            assert event_of(heard.line(ours)).starts_with("snapshot ")
+            // What a reply writes changes no list; how it ends does.
+            write("Hello")
+            put_idle([])
+            World.tell("t1", .RunUpdated(reply_run("completed")))
+            let told = event_of(heard.line(ours))
+            assert told.starts_with("thread.updated ") && told.contains("\"status\":\"idle\"")
+            let gone = decoded<contracts.AppThread>(thread_json("t1", "idle", "null", "full-access"))
+            World.forget("t1")
+            World.tell("t1", .ThreadDeleted(gone))
+            assert event_of(heard.line(ours)).starts_with("thread.removed ")
+            contracts.Events.close()
+            assert heard.line(ours).is_none()
+            let _ = try std.sys.Net.close(move ours)
+            std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+const SUBAGENT: str = "{\"id\":\"s1\",\"threadId\":\"t1\",\"runId\":\"r1\",\"parentNodeId\":\"n1\",\"origin\":\"provider_native\",\"createdBy\":\"agent\",\"driver\":\"claudeAgent\",\"providerInstanceId\":\"claudeAgent\",\"providerThreadId\":null,\"childThreadId\":null,\"nativeTaskRef\":null,\"prompt\":\"Look\\naround\",\"title\":null,\"model\":null,\"status\":\"STATUS\",\"result\":null,\"startedAt\":null,\"completedAt\":null,\"updatedAt\":\"2026-01-02T03:04:05.000Z\"}"
+
+fn put_subagent(status: str) needs { World } {
+    let kept = records("t1", "running", [reply_run("running")], [])
+    kept.subagents.push(decoded<contracts.Subagent>(SUBAGENT.replace("STATUS", status)))
+    World.put(shell("t1", "running", "\"r1\""), kept)
+}
+
+test "a sub-agent is listed by its first line, and stopped while it works" {
+    provide { Outside, FakeProviders(true) } {
+        put_subagent("running")
+        let listed = ask("threads.subagents", "{\"threadId\":\"t1\"}", PERSON)?
+        assert listed.contains("\"agent\":\"claude-code\"") && listed.contains("\"title\":\"Look\"") && listed.contains("\"state\":\"working\"")
+        let words = "{\"threadId\":\"t1\",\"subagentId\":\"s1\"}"
+        assert ask("threads.stop-subagent", words, PERSON)?.contains("{\"stopped\":true}")
+        let .SubagentStop(stopped) = last_command() else { return broken("no stop") }
+        assert stopped.subagent_id == "s1" && stopped.run_id == "r1"
+        put_subagent("completed")
+        assert ask("threads.stop-subagent", words, PERSON)?.contains("{\"stopped\":false}")
+        assert World.commands().len() == 1
+    }
+}
+
+test "only a file the chat names is read as its image" {
+    provide { Outside, FakeProviders(true) } {
+        put_idle([])
+        // It is there, and no message of the chat has it.
+        assert ask("threads.image", "{\"threadId\":\"t1\",\"path\":\"/etc/hosts\"}", PERSON)?.contains("is not an image this thread references")
+    }
+}
+
+/// Chat t1, snoozed at three, its last reply over at `run`.
+fn put_snoozed(status: str, run: str) needs { World } {
+    let json = thread_json("t1", status, "\"r1\"", "full-access").replace("\"updatedAt\":", "\"snoozedUntil\":\"2199-01-01T09:00:00.000Z\",\"snoozedAt\":\"2026-01-02T03:00:00.000Z\",\"updatedAt\":")
+    let ended = reply_run(if status == "idle" { "completed" } else { status })
+    ended.completed_at = .Some(run.clone())
+    World.put(decoded<contracts.ThreadShell>(json), records("t1", status, [ended], []))
+}
+
+test "a chat is snoozed until a time and woken, and what needs the person wakes it before" {
+    provide { Outside, FakeProviders(true) } {
+        put_snoozed("idle", AT)
+        assert ask("threads.snooze", "{\"threadId\":\"t1\",\"until\":\"2199-01-01T09:00:00Z\"}", PERSON)?.contains("\"snoozedUntil\":\"2199-01-01T09:00:00.000Z\"")
+        let .ThreadSnooze(put) = last_command() else { return broken("no snooze") }
+        assert put.thread_id == "t1" && put.snoozed_until == "2199-01-01T09:00:00Z"
+        let _ = ask("threads.snooze", "{\"threadId\":\"t1\"}", PERSON)?
+        let .ThreadUnsnooze(woken) = last_command() else { return broken("not woken") }
+        assert woken.thread_id == "t1"
+        // A failure it had already is no news; one since is.
+        put_snoozed("failed", "2026-01-02T02:59:00.000Z")
+        assert ask("threads.list", "{}", PERSON)?.contains("snoozedUntil")
+        put_snoozed("failed", "2026-01-02T03:01:00.000Z")
+        assert !ask("threads.list", "{}", PERSON)?.contains("snoozedUntil")
+    }
+}
+
+/// Chat t1, closed at three, its last reply over at `run`.
+fn put_closed(status: str, run: str) needs { World } {
+    let json = thread_json("t1", status, "\"r1\"", "full-access").replace("\"settledOverride\":null,\"settledAt\":null", "\"settledOverride\":\"settled\",\"settledAt\":\"2026-01-02T03:00:00.000Z\"")
+    let ended = reply_run(if status == "idle" { "completed" } else { status })
+    ended.completed_at = .Some(run.clone())
+    World.put(decoded<contracts.ThreadShell>(json), records("t1", status, [ended], []))
+}
+
+test "a chat is closed and opened, and a new failure opens it" {
+    provide { Outside, FakeProviders(true) } {
+        put_closed("idle", AT)
+        assert ask("threads.close", "{\"threadId\":\"t1\",\"closed\":true}", PERSON)?.contains("\"closed\":true")
+        let .ThreadSettle(put) = last_command() else { return broken("not closed") }
+        assert put.thread_id == "t1"
+        let _ = ask("threads.close", "{\"threadId\":\"t1\",\"closed\":false}", PERSON)?
+        let .ThreadUnsettle(opened) = last_command() else { return broken("not opened") }
+        assert opened.thread_id == "t1"
+        // A failure it had already is no news; one since is.
+        put_closed("failed", "2026-01-02T02:59:00.000Z")
+        assert ask("threads.list", "{}", PERSON)?.contains("\"closed\":true")
+        put_closed("failed", "2026-01-02T03:01:00.000Z")
+        assert !ask("threads.list", "{}", PERSON)?.contains("\"closed\":true")
+    }
+}

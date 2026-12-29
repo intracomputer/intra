@@ -1,0 +1,267 @@
+/// A T3 thread as the app's Thread.
+namespace routes
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+struct Thread {
+    id: str,
+    title: str,
+    provider: str,
+    model: str,
+    cwd: Option<str>,
+    status: str,
+    latest_run_id: Option<str>,
+    created_at: str,
+    updated_at: str,
+    archived: bool,
+    @std.Json(omit_empty: true)
+    project_path: Option<str>,
+    @std.Json(omit_empty: true)
+    reasoning: Option<str>,
+    @std.Json(omit_empty: true)
+    fast: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    permission: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    running_permission: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pending_request: Option<str>,
+    @std.Json(omit_empty: true)
+    waits: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    parent_id: Option<str>,
+    @std.Json(omit_empty: true)
+    child_kind: Option<str>,
+    @std.Json(omit_empty: true)
+    snoozed_until: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    closed: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    ended_at: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    result_at: Option<str> = .None,
+    // What only an open chat shows of it (view.blood).
+    @std.Json(omit_empty: true)
+    tasks: Option<Vec<Step>> = .None,
+    @std.Json(omit_empty: true)
+    context: Option<Fill> = .None,
+    @std.Json(omit_empty: true)
+    queue_held: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    queue: Option<Vec<Queued>> = .None,
+    @std.Json(omit_empty: true)
+    background: Option<Vec<Background>> = .None,
+}
+
+@derive(std.Json, std.Eq)
+struct Step { text: str, status: contracts.PlanStepStatus }
+
+/// How full the provider's context is.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+struct Fill { used_tokens: u64, max_tokens: u64 }
+
+/// A message waiting behind the running reply.
+@derive(std.Json, std.Eq)
+struct Queued {
+    id: str,
+    text: str,
+    @std.Json(omit_empty: true)
+    attachments: Option<Vec<File>>,
+}
+
+fn Thread.works(thread: Thread) -> bool { thread.status == "running" || thread.status == "waiting" }
+
+fn find_shell(id: str) -> Option<contracts.ThreadShell> needs { contracts.Threads } fails { intra.Refusal } {
+    try { contracts.Threads.shell(id)? } catch { error => fail no_store(error) }
+}
+
+fn shell_of(id: str) -> contracts.ThreadShell needs { contracts.Threads } fails { intra.Refusal } {
+    let .Some(shell) = find_shell(id)? else { fail invalid("no thread $id") }
+    shell.clone()
+}
+
+fn runs_of(id: str) -> Vec<contracts.Run> needs { contracts.Threads } fails { intra.Refusal } {
+    try { contracts.Threads.records(id, [.Runs], contracts.RecordFilter {})?.runs.clone() } catch { error => fail no_store(error) }
+}
+
+fn provider_at(id: str) -> contracts.Provider needs { contracts.Providers } fails { intra.Refusal } {
+    for one in contracts.Providers.all() { if one.id == id { return one.clone() } }
+    fail invalid("no provider $id")
+}
+
+/// The id the app knows the provider of a T3 instance by.
+fn provider_id(all: Vec<contracts.Provider>, instance_id: str) -> str {
+    for one in all { if one.instance_id == instance_id { return one.id.clone() } }
+    instance_id.clone()
+}
+
+/// Whether a reply is on its way, by the thread's row alone. The row's status follows its newest run,
+/// which a moved or cancelled message need not be.
+fn answers(shell: contracts.ThreadShell) -> bool {
+    shell.active_run_id.is_some() || shell.status is .Preparing | .Starting | .Running | .Waiting
+}
+
+/// Whether a reply is on its way, the message about to become one counted.
+fn works(shell: contracts.ThreadShell) -> bool needs { contracts.Threads } fails { intra.Refusal } {
+    if answers(shell) { return true }
+    if shell.archived_at.is_some() { return false }
+    let waits = false
+    let held = false
+    for run in runs_of(shell.id)? {
+        match run.status {
+            // Since the thread was read, a waiting message became the running reply.
+            .Preparing | .Starting | .Running | .Waiting => return true,
+            .Queued => {
+                waits = true
+                if run.queue_held ?? false { held = true }
+            },
+            _ => {},
+        }
+    }
+    waits && !held
+}
+
+/// The running reply's id, else the latest one's: its message's.
+fn reply_of(shell: contracts.ThreadShell) -> Option<str> needs { Replies } fails { intra.Refusal } {
+    let run = if shell.active_run_id.is_some() { shell.active_run_id.clone() } else { shell.latest_run_id.clone() }
+    let .Some(id) = run else { return .None }
+    try { Replies.of(shell.id, id)? } catch { error => fail no_store(error) }
+}
+
+fn effort_of(selection: contracts.ModelSelection) -> Option<str> {
+    let .Some(options) = selection.options else { return .None }
+    for option in options {
+        if option.id == "effort" || option.id == "reasoningEffort" { if option.value is .Text(level) { return .Some(level.clone()) } }
+    }
+    .None
+}
+
+/// The chat this one belongs to. One that an agent started names no parent: its first message, which has the thread's own id,
+/// names the chat that sent it.
+fn parent_of(shell: contracts.ThreadShell) -> Option<str> needs { contracts.Threads } fails { intra.Refusal } {
+    if shell.lineage.parent_thread_id.is_some() || !(shell.created_by is .Agent && shell.creation_source is .Mcp || was_a_worker(shell)) { return shell.lineage.parent_thread_id.clone() }
+    let first = try { contracts.Threads.records(shell.id, [.Messages], contracts.RecordFilter { message_ids: .Some([shell.id.clone()]) })?.messages } catch { error => fail no_store(error) }
+    for message in first { return message.sender_thread_id.clone() }
+    .None
+}
+
+/// A worker a Lead started before 23 December: it has a group.
+fn was_a_worker(shell: contracts.ThreadShell) -> bool { shell.group is .Some(.Some(_)) }
+
+fn child_kind(shell: contracts.ThreadShell) -> Option<str> {
+    if shell.lineage.parent_thread_id.is_none() { return .None }
+    if shell.lineage.side_chat ?? false { return .Some("side") }
+    match shell.lineage.relationship_to_parent {
+        .Some(.Subagent) => .Some("subagent"),
+        .Some(.Fork) => if shell.lineage.side_chat == .Some(false) { .Some("fork") } else { .None },
+        _ => .None,
+    }
+}
+
+fn status_of(shell: contracts.ThreadShell, on_its_way: bool) -> str {
+    if shell.status is .Waiting { return "waiting" }
+    // A run stays running while it asks the person something: the open request says it waits.
+    if on_its_way && shell.pending_runtime_request.is_some() { return "waiting" }
+    if shell.status is .Failed { return "failed" }
+    if on_its_way { "running" } else { "idle" }
+}
+
+/// Whether its agent only waits, T3's "Waiting" (threadStatus.ts, `shellRuntime`): the reply is over and work it counts on
+/// goes on, or the reply waits for another chat. A command or a watcher counts only when the agent awaits it: a server it left
+/// running holds nothing.
+fn only_waits(shell: contracts.ThreadShell, on_its_way: bool) -> bool {
+    if shell.status is .Failed || shell.pending_runtime_request.is_some() { return false }
+    if on_its_way { return shell.blocked_on_thread_wait ?? false }
+    shell.pending_background_tasks.any { task => (task.awaited ?? false) || !(task.kind == "command" || task.kind == "monitor") }
+}
+
+/// When a snoozed chat wakes, also once that time has passed. None too for one that needs the person since:
+/// an approval, a new question, a new failure. A reply that ends is none of these.
+fn asleep_until(shell: contracts.ThreadShell) -> Option<str> needs { contracts.Threads } fails { intra.Refusal } {
+    let .Some(until) = shell.snoozed_until ?? .None else { return .None }
+    let .Some(since) = shell.snoozed_at ?? .None else { return .Some(until.clone()) }
+    if shell.pending_runtime_request is .Some(ask) && !(ask.kind is .UserInput) { return .None }
+    if needs_since(shell, since)? { .None } else { .Some(until.clone()) }
+}
+
+/// Closed by the person, and nothing has needed them since.
+fn is_closed(shell: contracts.ThreadShell) -> bool needs { contracts.Threads } fails { intra.Refusal } {
+    shell.settled_override is .Some(.Settled) && !needs_since(shell, shell.settled_at ?? shell.updated_at)?
+}
+
+/// Whether it asked something, or failed, after that time.
+fn needs_since(shell: contracts.ThreadShell, since: str) -> bool needs { contracts.Threads } fails { intra.Refusal } {
+    if shell.pending_runtime_request is .Some(ask) && ask.created_at > since { return true }
+    if !(shell.status is .Failed) { return false }
+    for run in runs_of(shell.id)? { if shell.latest_run_id == Option<str>.Some(run.id.clone()) && (run.completed_at ?? "") > since { return true } }
+    false
+}
+
+/// `root`: the folder of the project it is listed under.
+fn draw(shell: contracts.ThreadShell, provider: str, root: Option<str>, on_its_way: bool) -> Thread needs { contracts.Threads, Replies, contracts.Folders } fails { intra.Refusal } {
+    let pending: Option<str> = .None
+    if shell.pending_runtime_request is .Some(request) { pending = .Some(if request.kind is .UserInput { "input" } else { "approval" }) }
+    let parent = parent_of(shell)?
+    let project = root.clone()
+    if root == Option<str>.Some(contracts.Folders.scratch()) { project = .None }
+    let running = permission_word(shell.runtime_mode, shell.interaction_mode)
+    let permission = if shell.next_modes is .Some(next) { permission_word(next.runtime_mode, next.interaction_mode) } else { running.clone() }
+    Thread {
+        id: shell.id.clone(),
+        title: shell.title.clone(),
+        provider: provider.clone(),
+        model: next_selection(shell).model.clone(),
+        cwd: if shell.worktree_path.is_some() { shell.worktree_path.clone() } else { root.clone() },
+        status: status_of(shell, on_its_way),
+        latest_run_id: reply_of(shell)?,
+        created_at: shell.created_at.clone(),
+        updated_at: shell.updated_at.clone(),
+        archived: shell.archived_at.is_some(),
+        project_path: project,
+        reasoning: effort_of(next_selection(shell)),
+        fast: if is_fast(next_selection(shell)) { .Some(true) } else { .None },
+        permission: .Some(permission.clone()),
+        running_permission: if on_its_way && running != permission { .Some(running) } else { .None },
+        pending_request: pending,
+        waits: if only_waits(shell, on_its_way) { .Some(true) } else { .None },
+        parent_id: parent.clone(),
+        snoozed_until: asleep_until(shell)?,
+        ended_at: if on_its_way { .None } else { shell.latest_run_completed_at.clone() },
+        // One the person stopped has no result to read, as in T3 Code.
+        result_at: if shell.status is .Completed | .Failed { shell.latest_run_completed_at.clone() } else { .None },
+        closed: if is_closed(shell)? { .Some(true) } else { .None },
+        child_kind: if parent.is_none() || shell.lineage.parent_thread_id.is_some() { child_kind(shell) } else if was_a_worker(shell) { .Some("subagent") } else { .Some("started") },
+    }
+}
+
+/// The thread as the app draws it.
+fn thread_of(shell: contracts.ThreadShell) -> Thread needs { contracts.Threads, contracts.Projects, contracts.Providers, Replies, contracts.Folders } fails { intra.Refusal } {
+    let project = try { contracts.Projects.project(shell.project_id, true)? } catch { error => fail no_store(error) }
+    let root: Option<str> = if project is .Some(one) { .Some(one.workspace_root.clone()) } else { .None }
+    draw(shell, provider_id(contracts.Providers.all(), next_selection(shell).instance_id), root, works(shell)?)?
+}
+
+fn thread_at(id: str) -> Thread needs { contracts.Threads, contracts.Projects, contracts.Providers, Replies, contracts.Folders } fails { intra.Refusal } {
+    thread_of(shell_of(id)?)?
+}
+
+/// Every thread as the app draws it, the one that changed last first. What they share is read once.
+fn all_threads() -> Vec<Thread> needs { contracts.Threads, contracts.Projects, contracts.Providers, Replies, contracts.Folders } fails { intra.Refusal } {
+    let roots: Map<str, str> = Map.new()
+    let waiting: Set<str> = Set.new()
+    let shells: Vec<contracts.ThreadShell> = []
+    try {
+        for project in contracts.Projects.list()? { roots.insert(project.id.clone(), project.workspace_root.clone()) }
+        for id in contracts.Threads.to_recover(.QueuedRuns)? { let _ = waiting.insert(id.clone()) }
+        shells = contracts.Threads.shells()?
+    } catch { error => fail no_store(error) }
+    let providers = contracts.Providers.all()
+    let threads: Vec<Thread> = []
+    for shell in shells {
+        let on_its_way = if waiting.contains(shell.id) { works(shell)? } else { answers(shell) }
+        threads.push(draw(shell, provider_id(providers, next_selection(shell).instance_id), roots.lookup(shell.project_id), on_its_way)?)
+    }
+    threads.sort_by({ a, b => std.text.cmp(b.updated_at, a.updated_at) })
+    threads
+}

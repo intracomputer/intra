@@ -1,0 +1,159 @@
+namespace trust
+
+priv fn tool(name: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let command = std.sys.Command { program: name.clone(), args: args.clone(), cwd: "/", stdout: .Capture, stderr: .Null, timeout_ns: 60_000_000_000 }
+    let out = std.sys.run_bytes(command, 100_000) catch { _ => return "not run" }
+    if out.status is .Code { code } && code == 0 { std.text.from_utf8_slice(out.stdout) ?? "" } else { "failed" }
+}
+
+/// A plug-in's folder as it comes: an ad-hoc signed program with an exec bit, a library without, and what is only
+/// read, all in quarantine. The Mac writes this program's own signature as it links it.
+priv fn plugin_at(dir: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/deep/er")?
+    std.sys.write_text("$dir.c", "int main(void) { return 0; }")?
+    std.sys.write_text("$dir/plugin.json", "{}")?
+    tool("/usr/bin/clang", ["-o", "$dir/tool", "$dir.c"]).is_empty()
+        && tool("/usr/bin/clang", ["-dynamiclib", "-o", "$dir/deep/er/lib.dylib", "$dir.c"]).is_empty()
+        && tool("/bin/chmod", ["644", "$dir/deep/er/lib.dylib"]).is_empty()
+        && tool("/usr/bin/xattr", ["-w", "com.apple.quarantine", "0081;00000000;Intra;", "$dir/tool", "$dir/deep/er/lib.dylib", "$dir/plugin.json"]).is_empty()
+}
+priv fn quarantined(path: str) -> bool needs { std.sys.Process } { tool("/usr/bin/xattr", [path.clone()]).contains("quarantine") }
+priv fn unsign(path: str) -> bool needs { std.sys.Process } { tool("/usr/bin/codesign", ["--remove-signature", path.clone()]).is_empty() }
+
+/// "" when it may start, or why not.
+priv fn admitted(dir: str, by: Signer) -> str needs { Checks } {
+    try {
+        admit_program(dir, "$dir/tool", by)?
+        ""
+    } catch { contracts.Refusal { message, .. } => message.clone() }
+}
+priv fn starting(text: str, mark: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() { if line.starts_with(mark) { n += 1 } }
+    n
+}
+priv fn anybody() -> Signer { Signer { name: "-", walk: false } }
+
+test "a program starts only when all of its folder verifies, and only then loses its quarantine" {
+    provide { std.sys.Host, Kernel, Security, Signatures } {
+        let made = std.r#test.TempDir.with_prefix("admission")?
+        defer std.r#test.TempDir.close(move made)?
+        let root = std.sys.Fs.resolve(made.path())?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Passed.Live } {
+            let good = "$root/good"
+            assert plugin_at(good)? && quarantined("$good/tool") && quarantined("$good/deep/er/lib.dylib")
+            assert admitted(good, anybody()) == ""
+            assert !quarantined("$good/tool") && !quarantined("$good/deep/er/lib.dylib") && quarantined("$good/plugin.json")
+            let kept = std.sys.Fs.read_text("$root/trusted")?
+            assert starting(kept, "h ") == 2 && starting(kept, "f ") == 2
+            assert admitted(good, anybody()) == "" && std.sys.Fs.read_text("$root/trusted")? == kept
+            // The library deeper down is another: the folder's own times are as they were.
+            let before = std.sys.Fs.stat(good)?
+            assert unsign("$good/deep/er/lib.dylib")
+            assert std.sys.Fs.stat(good)? == before
+            assert admitted(good, anybody()) == "deep/er/lib.dylib is not signed by the hub's signer"
+            let bad = "$root/bad"
+            assert plugin_at(bad)? && unsign("$bad/tool")
+            assert admitted(bad, anybody()) == "tool is not signed by the hub's signer" && quarantined("$bad/tool")
+            // Bytes changed in place under a signature that is still there.
+            let bytes = std.sys.Fs.read("$good/tool")?
+            bytes[bytes.len() / 3] = bytes[bytes.len() / 3] ^ 1
+            std.sys.Fs.write("$good/tool", bytes)?
+            assert !signature_holds("$good/tool", "-")
+        } }
+    }
+}
+
+test "a signed hub lets in its own signer, a test's hub ad-hoc code too, and neither a node" {
+    provide { std.sys.Host, Kernel, Security, Signatures } {
+        let made = std.r#test.TempDir.with_prefix("admission")?
+        defer std.r#test.TempDir.close(move made)?
+        let root = std.sys.Fs.resolve(made.path())?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Passed.Live } {
+            let dir = "$root/plugin"
+            assert plugin_at(dir)?
+            // What a build of one's own let in is not let in for a signed hub.
+            assert admitted(dir, anybody()) == ""
+            let shipped = Signer { name: "72699B7TNQ", walk: false }
+            assert admitted(dir, shipped).ends_with("is not signed by the hub's signer")
+            assert admitted(dir, Signer { name: "72699B7TNQ", walk: true }) == ""
+            assert admitted(dir, shipped).ends_with("is not signed by the hub's signer")
+            assert admitted(dir, Signer { name: "", walk: false }) != ""
+            std.sys.Fs.rename("$dir/tool", "$dir/node")?
+            for by in [shipped, Signer { name: "72699B7TNQ", walk: true }, anybody()] {
+                let said = try admit_program(dir, "$dir/node", by)
+                assert said.is_err()
+            }
+            // One named outside the folder is checked as well; with none named, the folder is.
+            std.sys.Fs.make_dir_all("$root/empty")?
+            for named in ["$dir/node", "$root/nothing"] {
+                let said = try admit_program("$root/empty", named, anybody())
+                assert said.is_err()
+            }
+            admit_program("$root/empty", "", Signer { name: "72699B7TNQ", walk: false })?
+        } }
+    }
+}
+
+test "who signed the hub is the kernel's word, and a Mach-O is known by its first bytes" {
+    provide { Kernel, Security, Signatures } { assert hub_signer().is_some() }
+    assert is_mach_o([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]) && is_mach_o([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2])
+    assert !is_mach_o([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52]) && !is_mach_o([0xcf, 0xfa, 0xed, 0xfe]) && !is_mach_o([35, 33, 47, 98, 105, 110, 47, 115])
+}
+
+/// The same bytes in the same file, whose times alone change.
+priv fn rewrite(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let file = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+/// Writes the file again while it is being checked.
+layer Passed.Meddling(path: str): Passed needs { std.sys.Fs } {
+    fn value(key: str) -> Option<str> {
+        if key.starts_with("h ") { let _ = try rewrite(path) }
+        .None
+    }
+    fn add(key: str, value: str) {}
+    fn save() {}
+}
+
+test "a file written while it is checked is refused, and another team's is, though Apple vouches for it" {
+    provide { std.sys.Host, Kernel, Security, Signatures } {
+        let made = std.r#test.TempDir.with_prefix("admission")?
+        defer std.r#test.TempDir.close(move made)?
+        let root = std.sys.Fs.resolve(made.path())?
+        let dir = "$root/plugin"
+        assert plugin_at(dir)?
+        provide { Passed.Meddling("$dir/tool") } {
+            assert admitted(dir, anybody()).ends_with("changed while it was checked")
+            assert quarantined("$dir/tool")
+        }
+        // The Mac's own: Apple's chain, and nobody's team.
+        let made_by_apple = "/usr/bin/true"
+        assert signature_holds(made_by_apple, "-")
+        assert !signature_holds(made_by_apple, "72699B7TNQ")
+    }
+}
+
+test "two that check one folder at once both let it in, though the first to end takes its quarantine off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mac.Live, Kernel, Security, Signatures } {
+        let made = std.r#test.TempDir.with_prefix("admission")?
+        defer std.r#test.TempDir.close(move made)?
+        let root = std.sys.Fs.resolve(made.path())?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Tokens.Live, Passed.Live } { provide { Admission.Live } {
+            for round in 0..6 {
+                let dir = "$root/plugin$round"
+                assert plugin_at(dir)?
+                scope {
+                    let other = fork { try contracts.Admission.program(dir, "") }
+                    let own = try contracts.Admission.program(dir, "$dir/tool")
+                    let others = std.tasks.Task.join_ok(move other)
+                    assert own.is_ok() && others.is_ok()
+                }
+                assert !quarantined("$dir/tool")
+            }
+        } } }
+    }
+}

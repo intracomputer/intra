@@ -1,0 +1,52 @@
+/// Putting a thread out of the way until a time. Only the time is kept: whoever lists the thread compares
+/// it with the clock, so it wakes after a restart too. T3's `thread.snooze`.
+namespace core
+
+/// A time that never comes: snoozed until somebody wakes it.
+const INDEFINITELY: str = "9999-12-31T23:59:59.000Z"
+
+fn plan_snooze(c: contracts.ThreadSnoozeCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .RuntimeRequests, .Messages], contracts.RecordFilter { runtime_request_statuses: .Some([.Pending]) })?
+    if seen.thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is deleted.") }
+    if seen.thread.archived_at is .Some(_) { fail refused("Thread ${c.thread_id} is archived.") }
+    let now = contracts.now()
+    let until = wake_time(c.snoozed_until.trim())?
+    if until <= now { fail refused("The time to wake, ${c.snoozed_until}, is not in the future.") }
+    if snooze_blocker(seen)? is .Some(why) { fail refused("This chat $why, so it can't be snoozed.") }
+    let thread = seen.thread.clone()
+    thread.snoozed_until = .Some(.Some(until))
+    thread.snoozed_at = .Some(.Some(now.clone()))
+    thread.updated_at = now.clone()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadSnoozed(thread.clone()))?
+}
+
+/// The time in the one form that is kept, so that two compare as words.
+fn wake_time(given: str) -> str fails { contracts.CommandError } {
+    // Later than a time can be read here.
+    if given == INDEFINITELY { return INDEFINITELY }
+    contracts.stored_time(std.time.parse_rfc3339(given) catch { _ => fail refused("The time to wake must be an ISO date and time with an offset, such as 2026-01-31T09:30:00-03:00.") })
+}
+
+/// Waking one that is awake changes nothing.
+fn plan_unsnooze(c: contracts.ThreadUnsnoozeCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let .Some(thread) = contracts.Threads.thread(c.thread_id)? else { fail contracts.StoreError.ThreadNotFound { thread_id: c.thread_id.clone() } }
+    if thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is deleted.") }
+    if (thread.snoozed_until ?? .None) is .None { return }
+    let now = contracts.now()
+    plan.add(c.thread_id, about_instance(thread.provider_instance_id), now, .ThreadUnsnoozed(contracts.AppThread {
+        snoozed_until: .Some(.None), snoozed_at: .Some(.None), last_snooze_wake_at: .Some(.Some(now.clone())), updated_at: now.clone(), ..thread.clone()
+    }))?
+}
+
+/// What needs the person now. A question may wait until later; what somebody queued may not, unless a
+/// usage limit holds it anyway.
+fn snooze_blocker(seen: contracts.ThreadProjection) -> Option<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    if seen.runtime_requests.any({ r => r.status is .Pending && !(r.kind is .UserInput) }) { return .Some("waits for an approval") }
+    let queued = seen.runs.filter({ r => r.status is .Queued && !(message_of(seen, r) is .Some(m) && (m.is_automatic() || m.scheduled_task_id is .Some(_))) })
+    if queued.is_empty() { return .None }
+    if last_executed(seen.runs) is .Some(latest) && latest.status is .Failed {
+        let ended = contracts.Threads.records(seen.thread.id, [.Runs, .TurnItems], contracts.RecordFilter { turn_item_types: .Some(["error"]), turn_item_run_id: .Some(latest.id.clone()) })?
+        if !queued.any({ r => !limit_holds(ended, r.provider_instance_id, .None) }) { return .None }
+    }
+    .Some("has a message waiting to go out")
+}

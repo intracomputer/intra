@@ -1,0 +1,185 @@
+/// A thread's session at OpenCode: made, found again, let go, and kept under the rules of the moment.
+namespace opencode
+
+/// How long making or loading a session may take: OpenCode reads the folder's plugins first.
+const LOAD_MS: u64 = 60_000
+
+fn ensure_thread(desk: Desk, id: str, input: contracts.AdapterEnsureThreadInput) -> contracts.ProviderThread needs { Wire, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock } fails { contracts.AdapterError } {
+    let known = input.existing_provider_thread.clone()
+    if known is .Some(thread) && thread.native_thread_ref is .Some(_) {
+        return resume_thread(desk, id, contracts.AdapterResumeThreadInput {
+            provider_thread: thread.clone(), thread_id: .Some(input.thread_id.clone()), model_selection: .Some(input.model_selection.clone()),
+            runtime_policy: .Some(input.runtime_policy.clone()), imported_native_session: .None, restart_continuation_run_id: .None,
+        })?
+    }
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    let directory = folder_of(desk, id, input.runtime_policy)
+    learn_models(desk, id, directory)
+    let chosen = desk.on(id) { mut open => open.model_of(input.model_selection, directory) } ?? Option<ModelRef>.None
+    let .Some(model) = chosen else { fail protocol(malformed_model(input.model_selection.model)) }
+    let rules = session_rules(input.runtime_policy, own_paths(desk, id, directory, "build", input.runtime_policy), [], ServerNames { mine: [], stale: [] }, contracts.AgentTools.skills_off(input.thread_id))
+    let body = "{\"location\":{\"directory\":${quote(directory)}},\"model\":${model.json()},\"permissions\":${rules_json(rules)}}"
+    let made = try { Wire.ask(at, .Post, "/api/session", body, LOAD_MS)? } catch {
+        Refused { detail, .. } => fail contracts.AdapterError { driver: ID.clone(), fault: .EnsureThread { thread_id: input.thread_id.clone() }, cause: .Some(detail.clone()) },
+    }
+    let native = text(made, "id")
+    let now = contracts.now()
+    let thread = known ?? contracts.ProviderThread {
+        id: contracts.provider_thread_id(ID, native, .None),
+        driver: ID.clone(), provider_instance_id: ID.clone(), provider_session_id: .None, app_thread_id: .None, owner_node_id: .None,
+        native_thread_ref: .None, native_conversation_head_ref: .None, status: .Idle, first_run_ordinal: .None, last_run_ordinal: .None,
+        handoff_ids: [], forked_from: .None, pending_background_tasks: [], context_usage: .None, native_metadata: .None, goal: .None,
+        created_at: now.clone(), updated_at: now.clone(),
+    }
+    thread.driver = ID.clone()
+    thread.provider_instance_id = ID.clone()
+    thread.provider_session_id = .Some(id.clone())
+    thread.app_thread_id = .Some(input.thread_id.clone())
+    thread.native_thread_ref = .Some(ref_to(native, .Strong))
+    thread.native_conversation_head_ref = .None
+    thread.status = .Idle
+    thread.updated_at = now
+    desk.on(id) { mut open => open.register(thread, made, directory, input.runtime_policy) } ?? { fail not_open() }
+}
+
+fn resume_thread(desk: Desk, id: str, input: contracts.AdapterResumeThreadInput) -> contracts.ProviderThread needs { Wire, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock } fails { contracts.AdapterError } {
+    try { load_thread(desk, id, input)? } catch {
+        Refused { detail, .. } => fail contracts.AdapterError { driver: ID.clone(), fault: .ResumeThread { provider_thread_id: input.provider_thread.id.clone() }, cause: .Some(detail.clone()) },
+        _ => ?,
+    }
+}
+
+fn load_thread(desk: Desk, id: str, input: contracts.AdapterResumeThreadInput) -> contracts.ProviderThread needs { Wire, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock } fails { Refused, contracts.AdapterError } {
+    let session = session_of(input.provider_thread)?
+    let .Some(at) = desk.at(id) else { fail not_open() }
+    if input.runtime_policy is .Some(policy) { learn_models(desk, id, folder_of(desk, id, policy)) }
+    let native = Wire.ask(at, .Get, "/api/session/$session", "", LOAD_MS)?
+    let was_at = text(native, "location.directory")
+    let wanted: Option<str> = match input.runtime_policy { .Some(policy) => policy.cwd.clone(), .None => .None }
+    let (loaded, policy, directory) = desk.on(id) { mut open =>
+        let place = open.chat(session)
+        let policy = input.runtime_policy.clone() ?? { match place { .Some(chat) => open.chats[chat].policy.clone(), .None => open.policy.clone() } }
+        let directory = wanted.clone() ?? { if was_at.is_empty() { open.row.cwd.clone() } else { was_at.clone() } }
+        let thread = input.provider_thread.clone()
+        thread.provider_session_id = .Some(id.clone())
+        thread.status = .Idle
+        thread.updated_at = contracts.now()
+        let _ = open.register(thread, native, directory, policy)
+        (place is .Some(_), policy, directory)
+    } ?? { fail not_open() }
+    if !loaded { refuse_leftovers(desk, id, at, session) }
+    write_rules(desk, id, session, policy, desk.given_names(id, session))?
+    if !was_at.is_empty() && was_at != directory { let _ = try Wire.ask(at, .Post, "/api/session/$session/move", "{\"directory\":${quote(directory)}}", REPLY_MS) }
+    let row = desk.on(id) { mut open => match open.chat(session) { .Some(chat) => Option<contracts.ProviderThread>.Some(open.chats[chat].thread.clone()), .None => Option<contracts.ProviderThread>.None } } ?? Option<contracts.ProviderThread>.None
+    row ?? { fail not_open() }
+}
+
+/// Keeps what OpenCode says of one of its sessions. One that is known keeps its turn and its grants.
+fn Open.register(mut open: Open, thread: contracts.ProviderThread, native: std.json.Value, directory: str, policy: contracts.AdapterRuntimePolicy) -> contracts.ProviderThread needs { std.sys.Clock } {
+    let session = text(native, "id")
+    let row = thread.clone()
+    let model = model_in(native, "model")
+    if report_model(mut row, open.row.provider_instance_id, model) { row.updated_at = contracts.now() }
+    let rules = rules_in(list_at(native, "permissions"))
+    if open.chat(session) is .Some(at) {
+        open.chats[at].thread = row.clone()
+        open.chats[at].model = model
+        open.chats[at].directory = directory.clone()
+        if text_at(native, "agent") is .Some(agent) { open.chats[at].agent = agent }
+        open.chats[at].title = text_at(native, "title")
+        open.chats[at].rules = rules
+        return row
+    }
+    open.chats.push(Chat { directory: directory.clone(), agent: text_at(native, "agent") ?? "build", title: text_at(native, "title"), rules, model, ..Chat.new(session, row, policy) })
+    row
+}
+
+/// What a session still asked when we last left it, no one can answer now.
+fn refuse_leftovers(desk: Desk, id: str, at: Connection, session: str) needs { Wire, contracts.AdapterEvents } {
+    let asks = asked_now(at, session) ?? { return }
+    if asks.len() == 0 { return }
+    let _ = desk.on(id) { mut open => open.unsettle(session) }
+    for ask in asks { let _ = refuse(at, session, ask) }
+}
+
+const CHECK_MS: u64 = 5_000
+
+/// Everything a session waits for the person to answer.
+fn asked_now(at: Connection, session: str) -> Vec<Ask> needs { Wire } fails { Refused } {
+    let all: Vec<Ask> = []
+    for one in items(Wire.ask(at, .Get, "/api/session/$session/permission", "", CHECK_MS)?) { all.push(permission_in(one)) }
+    for one in items(Wire.ask(at, .Get, "/api/session/$session/form", "", CHECK_MS)?) { all.push(form_in(one)) }
+    all
+}
+
+fn folder_of(desk: Desk, id: str, policy: contracts.AdapterRuntimePolicy) -> str needs { contracts.AdapterEvents } {
+    desk.on(id) { mut open => open.folder(policy) } ?? (policy.cwd.clone() ?? "/")
+}
+
+fn learn_models(desk: Desk, id: str, directory: str) needs { Wire, contracts.AdapterEvents } {
+    let known = desk.on(id) { mut open => open.offers(directory).len() > 0 } ?? true
+    if !known { read_models(desk, id, directory) }
+}
+
+fn Desk.given_names(desk: Desk, id: str, session: str) -> Vec<str> needs { contracts.AdapterEvents } {
+    desk.on(id) { mut open => match open.chat(session) { .Some(at) => open.chats[at].given.map({ one => one.name.clone() }), .None => [] } } ?? []
+}
+
+/// The paths the agent may touch by itself. A plan's agent has its own folder for plans.
+fn own_paths(desk: Desk, id: str, directory: str, agent: str, policy: contracts.AdapterRuntimePolicy) -> Vec<Rule> needs { Wire, contracts.AdapterEvents, std.sys.Clock } {
+    let plan = policy.interaction_mode == .Plan
+    if policy.runtime_mode == .FullAccess && !plan { return [] }
+    let names: Vec<str> = if plan { [agent.clone(), "plan"] } else { [agent.clone()] }
+    let key = folder_key(directory)
+    let known = desk.on(id) { mut open => match open.agents.find_index({ one => one.directory == key }) { .Some(at) => Option<Vec<Agent>>.Some(open.agents[at].agents.clone()), .None => Option<Vec<Agent>>.None } } ?? Option<Vec<Agent>>.None
+    if known is .Some(agents) { return merged_paths(agents, names) }
+    let .Some(at) = desk.at(id) else { return [] }
+    let agents = read_agents(at, directory)
+    if agents.len() > 0 { let _ = desk.on(id) { mut open => open.agents.push(KnownAgents { directory: key.clone(), agents: agents.clone() }) } }
+    merged_paths(agents, names)
+}
+
+/// Gives OpenCode the rules of the moment, when they are not the ones it has. `mine` are the MCP servers
+/// the chat may use. An agent has those of the chat it works for, and no skill that one has off.
+fn write_rules(desk: Desk, id: str, session: str, policy: contracts.AdapterRuntimePolicy, mine: Vec<str>) needs { Wire, contracts.AgentTools, contracts.AdapterEvents, std.sys.Clock } fails { Refused } {
+    let found = desk.on(id) { mut open =>
+        match open.chat(session) {
+            .Some(at) => Option<(Chat, Chat, Connection)>.Some((open.chats[at].clone(), open.chats[open.chat(open.owner(session)) ?? at].clone(), open.at.clone())),
+            .None => Option<(Chat, Chat, Connection)>.None,
+        }
+    } ?? Option<(Chat, Chat, Connection)>.None
+    let .Some((chat, root, at)) = found else { return }
+    let skills_off = match root.thread.app_thread_id { .Some(thread) => contracts.AgentTools.skills_off(thread), .None => [] }
+    let stale = root.given.map({ one => one.name.clone() }).filter({ name => !mine.contains(name) })
+    let rules = session_rules(policy, own_paths(desk, id, chat.directory, chat.agent, policy), chat.grants, ServerNames { mine: mine.clone(), stale }, skills_off)
+    if rules != chat.rules { let _ = Wire.ask(at, .Patch, "/api/session/$session", "{\"permissions\":${rules_json(rules)}}", REPLY_MS)? }
+    let _ = desk.on(id) { mut open =>
+        if open.chat(session) is .Some(place) {
+            open.chats[place].policy = policy.clone()
+            open.chats[place].rules = rules.clone()
+        }
+    }
+}
+
+/// Lets a thread go: OpenCode keeps the session, and loses the MCP servers it was given for it.
+fn unload_thread(desk: Desk, id: str, thread: contracts.ProviderThread) needs { Wire, contracts.AdapterEvents } {
+    let session = session_of(thread) catch { _ => return }
+    let .Some(at) = desk.at(id) else { return }
+    let given = desk.on(id) { mut open =>
+        let place = open.chat(session)
+        if open.turn(session) is .Some(_) || open.has_background(session) { place = .None }
+        match place {
+            .Some(chat) => {
+                let gone = open.chats[chat].given.clone()
+                let family = open.tree(session)
+                for child in open.children { if open.owner(child.session) == session { family.push(child.session.clone()) } }
+                open.chats.retain({ one => !family.contains(one.session) })
+                open.children.retain({ one => !family.contains(one.session) })
+                open.calls.retain({ one => !family.contains(one.session) })
+                gone
+            },
+            .None => [],
+        }
+    } ?? []
+    for one in given { let _ = take_server(at, one) }
+}

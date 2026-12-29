@@ -1,0 +1,128 @@
+/// A chat that is followed: its newest rows live, and the older ones a person asked to see.
+namespace code
+
+pub const PAGE: u64 = 100
+
+pub struct Follow {
+    pub id: str
+    pub live: kit.Data<hub.RowsSnapshot> = kit.Data.new<hub.RowsSnapshot>()
+    /// The pages before the live one, oldest first.
+    pub older: Vec<hub.Row> = []
+    /// Where the page before begins, while there is one.
+    pub before: Option<u64> = .None
+    /// The page before is on its way.
+    pub asking: bool = false
+    /// Counts what came, so that what is worked out from the rows knows when to look again.
+    pub rev: u64 = 0
+    /// What the last of it changed.
+    pub last: hub.Change = .None
+}
+
+pub fn Follow.new(id: str) -> Follow { Follow { id: id.clone() } }
+
+/// The stream to follow.
+pub fn Follow.route(f: Follow) -> kit.Route { hub.threads_follow(.{ thread_id: f.id.clone(), limit: .Some(PAGE) }) }
+
+/// Takes an answer of the stream, and says what it changed.
+pub fn Follow.take(mut f: Follow, a: kit.Answer) -> hub.Change {
+    let whole = a is .Event { name, .. } && name == "snapshot"
+    let was: Option<hub.RowsSnapshot> = if whole { f.live.value.take() } else { .None }
+    let change = hub.take(mut f.live, a)
+    if change == .None {
+        if was is .Some(_) { f.live.value = move was }
+        return .None
+    }
+    if whole { f.join(move was) }
+    f.rev += 1
+    f.last = change.clone()
+    change
+}
+
+/// The stream began again, after a sleep or a lost line. The rows from before stay above its new ones, unless
+/// so many came meanwhile that some are missing between the two.
+fn Follow.join(mut f: Follow, move was: Option<hub.RowsSnapshot>) {
+    let .Some(s) = f.live.value else { return }
+    let ids = Set.new<str>()
+    for r in s.rows { let _ = ids.insert(r.id.clone()) }
+    let from = if s.rows.len() > 0 { s.rows[0].ordinal } else { 0 }
+    let above = std.mem.replace(mut f.older, [])
+    let meets = false
+    if was is .Some(w) {
+        for r in w.rows {
+            if ids.contains(r.id) { meets = true } else if r.ordinal < from { above.push(r.clone()) }
+        }
+    }
+    if !meets || s.before_ordinal is .None {
+        f.before = s.before_ordinal
+        return
+    }
+    above.retain(|r: hub.Row| -> bool { !ids.contains(r.id) })
+    if above.is_empty() { f.before = s.before_ordinal }
+    f.older = move above
+}
+
+/// Asks for the page before the oldest row, unless there is none or it is already on its way.
+pub fn Follow.ask_older(mut f: Follow) -> Option<kit.Route> {
+    if f.asking || f.before is .None { return .None }
+    f.asking = true
+    .Some(hub.threads_follow(.{ thread_id: f.id.clone(), before: f.before, limit: .Some(PAGE) }))
+}
+
+/// Takes that page. False when it did not come.
+pub fn Follow.take_older(mut f: Follow, a: kit.Answer) -> bool {
+    f.asking = false
+    let page = a.read<hub.RowsSnapshot>() catch { kit.Refused { .. } => { return false } }
+    let ids = Set.new<str>()
+    for r in f.older { let _ = ids.insert(r.id.clone()) }
+    if f.live.value is .Some(s) { for r in s.rows { let _ = ids.insert(r.id.clone()) } }
+    let hub.RowsSnapshot { rows, before_ordinal, .. } = move page
+    let joined: Vec<hub.Row> = []
+    for r in move rows { if !ids.contains(r.id) { joined.push(move r) } }
+    joined.append_move(std.mem.replace(mut f.older, []))
+    f.older = move joined
+    f.before = before_ordinal
+    f.rev += 1
+    f.last = .Whole
+    true
+}
+
+/// How many rows are here, and each of them, oldest first.
+pub fn Follow.len(f: Follow) -> u64 { f.older.len() + (if f.live.value is .Some(s) { s.rows.len() } else { 0 }) }
+
+pub fn Follow.row(f: Follow, i: u64) -> Option<view hub.Row> {
+    if i < f.older.len() { return f.older.get_view(i) }
+    let .Some(s) = f.live.value else { return .None }
+    s.rows.get_view(i - f.older.len())
+}
+
+/// Shows the live row `was` as `now`, before the hub says so. False when the hub has changed it meanwhile.
+fn Follow.put(mut f: Follow, was: hub.Row, now: hub.Row) -> bool {
+    let .Some(s) = f.live.value.take() else { return false }
+    let at = s.rows.find_index(|x: hub.Row| -> bool { x == was })
+    if at is .Some(i) {
+        s.rows[i] = now.clone()
+        f.rev += 1
+        f.last = .Put(now.id.clone())
+    }
+    f.live.value = .Some(move s)
+    at is .Some(_)
+}
+
+/// Where in the live rows is the question or approval the chat waits on, the newest when there are several.
+fn Follow.waiting_at(f: Follow) -> Option<u64> {
+    let .Some(s) = f.live.value else { return .None }
+    loop (i = s.rows.len()) {
+        if i == 0 { break .None }
+        let r = s.rows[i - 1]
+        if r.kind == .Request && r.status == .Waiting && r.request is .Some(_) { break .Some(i - 1) }
+        continue(i - 1)
+    }
+}
+
+/// The question of the open chat that handed the person this tab.
+pub fn Shared.asks_in(s: Shared, tab: str) -> Option<hub.Row> {
+    let .Some(f) = s.follow else { return .None }
+    let .Some(rows) = f.live.value else { return .None }
+    for r in rows.rows { if r.kind == .Request && r.status == .Waiting && r.request is .Some(q) && q.tab is .Some(at) && at == tab { return .Some(r.clone()) } }
+    .None
+}

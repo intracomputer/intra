@@ -1,0 +1,202 @@
+/// The helpers a subagent extension starts. Each has a card in the chat, beside the call that asked for it, with what it
+/// said; as T3 Code, none has a chat of its own. Read, after T3 Code and Paseo's readers (see NOTICE): Pi's own example and
+/// pi-subagents (`subagent`, `details.results`), @tintinweb/pi-subagents (`Agent`), @gotgenes and edxeth (`subagent`).
+namespace pi
+
+struct Helper {
+    item: str,
+    /// What the extension may call it later: the call, its own ids, the folder of a run in the background.
+    names: Vec<str>,
+    row: contracts.Subagent,
+}
+
+/// What a call asks a helper for, by its name and arguments: what it is called and what it was told. None for any other
+/// call, such as one that only takes up an earlier helper.
+fn asked_of_helper(name: str, args: std.json.Value) -> Option<(str, str)> {
+    if name != "subagent" && name != "Agent" { return .None }
+    if said_in(args, "action") is .Some(_) || said_in(args, "resume") is .Some(_) { return .None }
+    if said_in(args, "subagent_type") is .Some(kind) && said_in(args, "prompt") is .Some(prompt) { return .Some((said_in(args, "description") ?? kind, prompt)) }
+    if said_in(args, "agent") is .Some(agent) && said_in(args, "task") is .Some(task) { return .Some((said_in(args, "title") ?? agent, task)) }
+    .None
+}
+
+/// Where an extension says a helper stands. None for a word we don't know.
+fn standing(word: str) -> Option<contracts.SubagentStatus> {
+    .Some(match word {
+        "completed" | "steered" => .Completed,
+        "error" | "failed" => .Failed,
+        "aborted" | "stopped" => .Cancelled,
+        "background" | "started" | "running" | "queued" => .Running,
+        _ => return .None,
+    })
+}
+
+/// Takes in what a call says of helpers. Its tool row stays.
+fn Session.helpers_told(mut s: Session, call: str, name: str, args: std.json.Value, result: std.json.Value, ended: bool, failed: bool, output: str) {
+    let details = in_it(result, "details")
+    // Runs left in the background end where their caller waits for them or asks.
+    if name == "bg_wait" {
+        for one in items_in(details, "completions") {
+            if text_in(one, "runId") is .Some(run) { s.helper_settled(run, if is_true(one, "success") { .Completed } else { .Failed }, .None) }
+        }
+        return
+    }
+    if name == "get_subagent_result" {
+        if ended && !failed && text_in(details, "agentId") is .Some(agent) && standing(text_in(details, "status") ?? "") is .Some(status) && !output.is_empty() { s.helper_settled(agent, status, .Some(output.clone())) }
+        return
+    }
+    if name != "subagent" && name != "Agent" { return }
+    let asked = asked_of_helper(name, args)
+    let results = items_in(details, "results")
+    let names: Vec<str> = [call.clone()]
+    for key in ["id", "agentId", "runId", "asyncDir"] { if said_in(details, key) is .Some(known) { names.push(known) } }
+    let told = false
+    for i in 0..results.len() {
+        let one = results[i].clone()
+        let .Some(agent) = said_in(one, "agent") else { continue }
+        told = true
+        let finished = ended || is_true(one, "finished")
+        let stop = text_in(one, "stopReason") ?? ""
+        let exit = count_in(one, "exitCode") ?? 0
+        let status: contracts.SubagentStatus = if !finished { .Running } else if stop == "aborted" { .Interrupted } else if exit != 0 || stop == "error" { .Failed } else { .Completed }
+        let said = answer_of(one, status)
+        let alone = results.len() == 1
+        let words = if !said.is_empty() { said } else if alone && ended { output.clone() } else { "" }
+        let (title, prompt) = match asked { .Some(known) if alone => (known.0.clone(), known.1.clone()), _ => (agent.clone(), said_in(one, "task") ?? "") }
+        s.helper(call, "${count_in(one, "step") ?? count_in(one, "index") ?? i}", title, prompt, status, if words.is_empty() { .None } else { .Some(words) }, said_in(one, "model"), names)
+    }
+    if told { return }
+    let .Some(wanted) = asked else { return }
+    let status: contracts.SubagentStatus = if !ended {
+        .Running
+    } else if failed {
+        .Failed
+    } else {
+        standing(text_in(details, "status") ?? "") ?? if said_in(details, "asyncId") is .Some(_) { .Running } else { .Completed }
+    }
+    // One that goes on in the background has said nothing yet.
+    let words = if status == .Running { "" } else { said_in(details, "summary") ?? output }
+    s.helper(call, "0", wanted.0.clone(), wanted.1.clone(), status, if words.is_empty() { .None } else { .Some(words) }, .None, names)
+}
+
+/// The last thing a result's own messages say, or why it failed.
+fn answer_of(result: std.json.Value, status: contracts.SubagentStatus) -> str {
+    if status == .Failed || status == .Interrupted {
+        if said_in(result, "errorMessage") is .Some(why) { return why }
+        if said_in(result, "stderr") is .Some(why) { return why }
+    }
+    let messages = items_in(result, "messages")
+    for i in 0..messages.len() {
+        let message = messages[messages.len() - 1 - i].clone()
+        if text_in(message, "role") != .Some("assistant") { continue }
+        let text = content_text(in_it(message, "content"))
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+/// Tells a helper's card, new or changed.
+fn Session.helper(mut s: Session, call: str, key: str, title: str, prompt: str, status: contracts.SubagentStatus, result: Option<str>, model: Option<str>, names: Vec<str>) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let item = "$call:helper:$key"
+    let at = turn.helpers.find_index({ one => one.item == item })
+    if at is .None {
+        turn.helpers.push(Helper { item: item.clone(), names: [], row: contracts.Subagent {
+            id: item_id("node", item), thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()), parent_node_id: item_id("node", call),
+            origin: .ProviderNative, created_by: .Agent, driver: DRIVER, provider_instance_id: turn.input.model_selection.instance_id.clone(), provider_thread_id: .Some(turn.input.provider_thread.id.clone()),
+            child_thread_id: .None, remote_child: .None, native_task_ref: .Some(provider_ref(item, .Strong)), prompt: "", title: .None, model: .None, model_selection: .None, executed_model: .None,
+            completion_wake: .None, completion_delivery: .None, cancelled_run_id: .None, status: .Pending, parked: .None, progress: .None, workflow: .None, result: .None,
+            started_at: .Some(s.now.clone()), completed_at: .None, updated_at: s.now.clone(), prompt_omitted: .None, result_omitted: .None,
+        } })
+    }
+    let i = at ?? turn.helpers.len() - 1
+    let row = turn.helpers[i].row.clone()
+    turn.helpers[i].names = names.clone()
+    row.title = .Some(title.clone())
+    row.prompt = prompt.clone()
+    row.status = status
+    if result is .Some(words) { row.result = .Some(words.clone()) }
+    if model is .Some(known) { row.model = .Some(known.clone()) }
+    if row == turn.helpers[i].row { s.turn = .Some(turn); return }
+    turn.helpers[i].row = row
+    s.turn = .Some(turn)
+    s.tell_helper(i)
+}
+
+fn Session.tell_helper(mut s: Session, i: u64) {
+    let .Some(turn) = s.turn.clone() else { return }
+    let item = turn.helpers[i].item.clone()
+    let row = turn.helpers[i].row.clone()
+    row.completed_at = if row.status == .Running { .None } else { .Some(s.now.clone()) }
+    row.updated_at = s.now.clone()
+    turn.helpers[i].row = row.clone()
+    s.turn = .Some(turn)
+    s.tell(.SubagentUpdated { driver: DRIVER, subagent: row.clone(), session_scoped: .None })
+    s.row(item, .Subagent, contracts.agent_item_status(row.status), row.title, .Subagent(contracts.SubagentItem {
+        subagent_id: row.id.clone(), origin: .ProviderNative, driver: DRIVER, provider_instance_id: row.provider_instance_id.clone(), child_thread_id: .None,
+        remote_child: .None, prompt: row.prompt.clone(), progress: .None, result: row.result.clone(), prompt_omitted: .None, result_omitted: .None,
+    }))
+}
+
+/// Ends a helper still at work, by any name the extension has for it. One ended with no words yet takes them.
+fn Session.helper_settled(mut s: Session, name: str, status: contracts.SubagentStatus, result: Option<str>) {
+    if status == .Running { return }
+    let count = match s.turn { .Some(turn) => turn.helpers.len(), .None => 0 }
+    for i in 0..count {
+        let .Some(turn) = s.turn.clone() else { return }
+        let row = turn.helpers[i].row.clone()
+        if !turn.helpers[i].names.contains(name) || (row.status != .Running && (row.result is .Some(_) || result is .None)) { continue }
+        turn.helpers[i].row.status = status
+        if result is .Some(words) { turn.helpers[i].row.result = .Some(words.clone()) }
+        s.turn = .Some(turn)
+        s.tell_helper(i)
+    }
+}
+
+/// What an extension's own message says of helpers it left in the background.
+fn Session.helpers_noticed(mut s: Session, message: std.json.Value) {
+    let kind = text_in(message, "customType") ?? ""
+    let text = content_text(in_it(message, "content"))
+    let details = in_it(message, "details")
+    // @tintinweb and @gotgenes: a block for each, naming the call.
+    if text.contains("<task-notification>") {
+        for block in text.split("<task-notification>") {
+            let .Some(call) = tagged(block, "tool-use-id") else { continue }
+            let label = tagged(block, "status") ?? ""
+            let status: contracts.SubagentStatus = if label.starts_with("Error:") { .Failed } else if label.starts_with("Aborted") || label == "Stopped" { .Cancelled } else { .Completed }
+            s.helper_settled(call, status, tagged(block, "result"))
+        }
+        return
+    }
+    if kind == "subagent_result" {
+        if said_in(details, "id") is .Some(id) && standing(text_in(details, "status") ?? "") is .Some(status) { s.helper_settled(id, status, .Some(said_in(details, "summary") ?? text)) }
+        return
+    }
+    if kind != "subagent-notify" { return }
+    let first = if text.lines().len() > 0 { text.lines()[0].clone() } else { "" }
+    let status: contracts.SubagentStatus = if first.starts_with("Background task completed:") || first.starts_with("Background tasks completed (") { .Completed } else if first.starts_with("Background task failed:") { .Failed } else if first.starts_with("Background task stopped:") { .Cancelled } else { return }
+    for line in text.lines() {
+        let line = line.trim()
+        if line.starts_with("Retention-managed async directory: ") { s.helper_settled(line[35..line.len()].clone(), status, .Some(text.clone())) }
+    }
+}
+
+/// What stands between `<name>` and `</name>`.
+fn tagged(block: str, name: str) -> Option<str> {
+    let open = "<$name>"
+    let from = (block.find(open) catch { _ => return .None }) + open.len()
+    let to = block.find_from("</$name>", from) catch { _ => return .None }
+    .Some(block[from..to].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+/// The turn is over: no more is heard of one still at work.
+fn Session.helpers_over(mut s: Session, cut: bool) {
+    let count = match s.turn { .Some(turn) => turn.helpers.len(), .None => 0 }
+    for i in 0..count {
+        let .Some(turn) = s.turn.clone() else { return }
+        if turn.helpers[i].row.status != .Running { continue }
+        turn.helpers[i].row.status = if cut { .Interrupted } else { .Idle }
+        s.turn = .Some(turn)
+        s.tell_helper(i)
+    }
+}

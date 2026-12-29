@@ -1,0 +1,470 @@
+/// The lines a chat shows: messages, tool calls in groups, turns folded, and the one that says what happens now.
+namespace timeline
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A message of the person's; whether another one of theirs is right after it, or before.
+    Ask { next: bool, prev: bool }
+    /// `meta`: the time and the copy button are under it.
+    Reply { meta: bool, streaming: bool }
+    /// The time and the copy button of a reply whose turn worked on after it.
+    Meta
+    Step
+    /// The steps of an open group.
+    Nest
+    /// What the chat is doing. `active`: it is still at it.
+    Now { active: bool }
+    Group { mark: Mark, failed: bool }
+    Thinking
+    Working { since: Option<i64> }
+    /// A turn that ended, as one line.
+    Fold
+    Squeezed { failed: bool, live: bool }
+    /// The chat goes on with another agent.
+    Handoff
+    Agents
+    Stop
+    Page
+    /// The small app of an MCP server.
+    App
+    Plan
+}
+
+/// One call as its own line shows it.
+@derive(Eq)
+pub struct Call { pub row: u64, pub label: str, pub mark: Mark, pub life: Life, pub failed: bool }
+
+@derive(Eq)
+pub struct Line {
+    pub key: str
+    pub kind: Kind
+    /// The row it is about, and all the rows it holds, by their place in `Rows`.
+    pub row: u64
+    pub rows: Vec<u64> = []
+    pub label: str = ""
+    /// What a press on it opens, and whether that is open.
+    pub opens: str = ""
+    pub open: bool = false
+    /// The calls it draws one by one.
+    pub steps: Vec<Call> = []
+    /// The agents of its turn that stand back, or would.
+    pub more: u64 = 0
+    /// The space under it, a step of the kit's scale.
+    pub gap: u64 = 0
+}
+
+/// What is worked out before the walk over the entries.
+struct Walk {
+    t: Read
+    out: Vec<Line> = []
+    working: bool
+    /// The run at work, and since when.
+    on: Option<u64>
+    since: Option<i64>
+    /// Where the answer at work begins.
+    head: u64
+    /// By run: it is part of the answer at work; it failed.
+    active: Vec<bool>
+    broke: Vec<bool>
+    /// By entry: folded away; alone on its line; held by the line of what happens now.
+    gone: Vec<bool>
+    alone: Vec<bool>
+    busy: Vec<bool>
+    last: Vec<bool>
+    folds: Map<u64, Folded>
+    /// An approval waits for the person.
+    asked: bool
+    /// The calls at the end of the chat, the first of them, and what the line of now is about.
+    calls: Vec<u64> = []
+    first: u64 = 0
+    said: Option<u64> = .None
+    place: Option<u64> = .None
+    lively: bool = false
+    /// The last call failed, and nothing runs.
+    fell: bool = false
+    /// A line already says what happens now.
+    told: bool = false
+    squeeze: Squeeze
+    /// By run: how many of its agents stand back.
+    fewer: Vec<u64>
+}
+
+/// A press on group `opens`, which was `shown` open: what the person chose stands, also over the group at work.
+pub fn press_group(mut open: Set<str>, opens: str, shown: bool) {
+    let shut = "shut:$opens"
+    if shown { let _ = open.remove(opens); let _ = open.insert(move shut) } else { let _ = open.remove(shut); let _ = open.insert(opens.clone()) }
+}
+
+/// Whether the group at work shows its steps as they come: it does by itself from its second one, until the person folds it.
+fn lists(open: Set<str>, group: str, calls: Vec<u64>) -> bool { calls.len() > 1 && !open.contains("shut:$group") }
+
+/// The group at work, open: what it did so far over the steps.
+fn say_live(mut w: Walk, rows: Rows, open: Set<str>, root: str, at: u64, calls: Vec<u64>) {
+    let group = group_id(w, rows, at)
+    let tools: Vec<u64> = [k for k in calls if w.t.entries[k].is_tool()]
+    let failed = tools.len() > 0 && w.t.entries[tools[tools.len() - 1]].failed()
+    // The key is the one the group has once it is folded: the line stays the same line.
+    w.out.push(Line { key: "work-toggle:${rows.at(w.t.entries[at].row).id}", kind: .Group { mark: group_mark(w.t, rows, calls), failed }, row: w.t.entries[calls[0]].row, rows: rows_of(w, calls), label: sum_up(w.t, rows, calls), opens: group.clone(), open: true })
+    say_steps(mut w, rows, root, calls, "$group:details")
+}
+
+fn say_steps(mut w: Walk, rows: Rows, root: str, calls: Vec<u64>, key: str) {
+    let held = rows_of(w, calls)
+    w.out.push(Line { key: key.clone(), kind: .Nest, row: held[0], rows: held.clone(), steps: calls_of(w, rows, calls, root) })
+}
+
+/// `open` holds the folds and the groups a person opened, by `Line.opens`, and those they folded at work.
+pub fn lines(rows: Rows, status: hub.ThreadStatus, open: Set<str>, root: str) -> Vec<Line> {
+    let w = walk_of(rows, status, open)
+    find_now(mut w, rows)
+    let i: u64 = 0
+    while i < w.t.entries.len() {
+        if w.working && i == w.head { say_working(mut w) }
+        if w.place == .Some(i) { say_now(mut w, rows, open, root) }
+        i = say_entry(mut w, rows, open, root, i)
+    }
+    if w.working && w.head == w.t.entries.len() { say_working(mut w) }
+    say_thinking(mut w, rows, open, root)
+    let out = std.mem.replace(mut w.out, [])
+    move_meta(mut out, rows)
+    say_more_agents(w, rows, open, mut out)
+    space(mut out)
+    out
+}
+
+fn walk_of(rows: Rows, status: hub.ThreadStatus, open: Set<str>) -> Walk {
+    let working = status == .Running || status == .Waiting
+    let t = read(rows, working)
+    let latest = latest_of(mut t, rows, status)
+    let stay = kept_replies(mut t, rows)
+    let turns = turns_of(mut t, rows, false)
+    let last = last_replies(t)
+    let (on, since): (Option<u64>, Option<i64>) = if working && latest is .Some(l) { (.Some(l.run), .Some(l.began)) } else { (.None, .None) }
+    let n = t.entries.len()
+    let head = n
+    if working {
+        while head > 0 && t.entries[head - 1].what != .Ask { head -= 1 }
+    }
+    let active = Vec.filled(t.runs.len(), false)
+    if on is .Some(r) {
+        active[r] = true
+        for i in head..n { if t.entries[i].run is .Some(x) && t.entries[i].what != .Agent && t.entries[i].what != .Stop { active[x] = true } }
+    }
+    let broke = Vec.filled(t.runs.len(), false)
+    if status == .Failed && latest is .Some(l) { broke[l.run] = true }
+    let asked = false
+    for e in t.entries {
+        if e.what == .Error && e.life == .Failed && e.run is .Some(x) { broke[x] = true }
+        if e.what == .Approval && e.life == .Live { asked = true }
+    }
+    let still = live_agents(t)
+    for i in 0..n { if still[i] { stay[i] = true } }
+    let folds = folds_of(t, rows, turns, latest, active, last, stay)
+    let gone = Vec.filled(n, false)
+    for at in 0..n { if folds.get_view(at) is .Some(f) && !open.contains(f.key) { for i in f.hides { gone[i] = true } } }
+    let alone = Vec.filled(n, false)
+    let fewer: Vec<u64> = Vec.filled(t.runs.len(), 0)
+    for g in turns {
+        if !active[g.run] && !g.streams(t) { stand_apart(t, g, last, mut alone) }
+        fewer[g.run] = few_agents(t, rows, g, open.contains(agents_key(t, g.run)), mut gone)
+    }
+    for i in 0..n { if t.entries[i].what == .Approval && t.entries[i].life == .Live { gone[i] = false } }
+    let squeeze = squeeze_of(t, rows, on)
+    Walk { t: move t, working, on, since, head, active: move active, broke: move broke, gone: move gone, alone: move alone, busy: Vec.filled(n, false), last: move last, folds: move folds, asked, squeeze, fewer: move fewer }
+}
+
+/// Work that failed or never ended after a turn's last reply is not put in a group.
+fn stand_apart(t: Read, g: Turn, last: Vec<bool>, mut alone: Vec<bool>) {
+    let k = g.has.len()
+    while k > 0 && !last[g.has[k - 1]] { k -= 1 }
+    if k == 0 { return }
+    for i in k..g.has.len() {
+        let e = t.entries[g.has[i]]
+        if e.is_work() && e.what != .Compaction && (e.life == .Live || e.failed()) { alone[g.has[i]] = true }
+    }
+}
+
+const AGENTS: u64 = 3
+
+fn agents_key(t: Read, run: u64) -> str { "agents:${t.runs[run]}" }
+
+/// The last line of a turn's agents says how many stand back, and brings them.
+fn say_more_agents(w: Walk, rows: Rows, open: Set<str>, mut out: Vec<Line>) {
+    for run in 0..w.fewer.len() {
+        if w.fewer[run] == 0 { continue }
+        let i = out.len()
+        while i > 0 {
+            i -= 1
+            if out[i].kind != .Agents || rows.at(out[i].row).run_id != .Some(w.t.runs[run].clone()) { continue }
+            out[i].more = w.fewer[run]
+            out[i].opens = agents_key(w.t, run)
+            out[i].open = open.contains(out[i].opens)
+            break
+        }
+    }
+}
+
+/// Of a turn's agents three show, those at work first, and every one that failed or waits; all of them once `whole`. Says how many
+/// are over that.
+fn few_agents(t: Read, rows: Rows, g: Turn, whole: bool, mut gone: Vec<bool>) -> u64 {
+    let running: Vec<u64> = []
+    let over: Vec<u64> = []
+    for i in g.has {
+        let e = t.entries[i]
+        if e.what != .Agent { continue }
+        if e.life == .Failed || rows.at(e.row).status == .Waiting { gone[i] = false; continue }
+        if gone[i] { continue }
+        if e.life == .Live { running.push(i) } else { over.push(i) }
+    }
+    running.append_move(move over)
+    for k in AGENTS..std.num.max(running.len(), AGENTS) { gone[running[k]] = !whole }
+    std.num.max(running.len(), AGENTS) - AGENTS
+}
+
+/// Whether a row shows in a group. `wide`: also while it is still running.
+fn shows(t: Read, rows: Rows, i: u64, wide: bool) -> bool {
+    let e = t.entries[i]
+    if e.what == .Thought { return !rows.at(e.row).text.trim_view().is_empty() }
+    e.life == .Stopped || (wide && e.life == .Live) || !e.is_tool() || e.failed() || e.asks_failed || e.succeeded()
+}
+
+/// The calls at the end of the answer at work, which are one line.
+fn find_now(mut w: Walk, rows: Rows) {
+    if w.on is .None { return }
+    let from = w.t.entries.len()
+    while from > w.head {
+        let e = w.t.entries[from - 1]
+        let mine = e.run is .Some(r) && w.active[r]
+        if !e.is_work() || e.what == .Error || e.what == .Compaction || e.stands_alone() || !mine || w.gone[from - 1] || w.folds.contains(from - 1) { break }
+        from -= 1
+    }
+    let n = w.t.entries.len()
+    if from == n { return }
+    let calls: Vec<u64> = [i for i in from..n if shows(w.t, rows, i, true)]
+    if calls.is_empty() { return }
+    let newest = calls[calls.len() - 1]
+    let running: Option<u64> = .None
+    for i in calls { if w.t.entries[i].life == .Live { running = .Some(i) } }
+    let end = w.t.entries[newest]
+    w.first = from
+    w.lively = running is .Some(_) || (end.succeeded() && !w.asked)
+    w.fell = running is .None && end.life != .Declined && end.failed()
+    w.said = .Some(running ?? newest)
+    w.place = if w.fell { .None } else { .Some(newest) }
+    w.calls = move calls
+    for i in from..n { w.busy[i] = true }
+}
+
+fn say_working(mut w: Walk) {
+    if w.squeeze.quiet { return }
+    w.out.push(Line { key: "working-indicator-row", kind: .Working { since: w.since }, row: 0 })
+}
+
+fn group_id(w: Walk, rows: Rows, i: u64) -> str { "work-group:${rows.at(w.t.entries[i].row).id}" }
+
+fn say_now(mut w: Walk, rows: Rows, open: Set<str>, root: str) {
+    let i = w.said ?? 0
+    let e = w.t.entries[i]
+    let r = rows.at(e.row)
+    let group = group_id(w, rows, w.first)
+    let key = if w.lively { "live-activity-row" } else { "work-live:${rows.at(w.t.entries[w.first].row).id}" }
+    let calls = w.calls.clone()
+    if lists(open, group, calls) {
+        // With nothing running, the line under the list says that the chat is still at it.
+        w.told = w.told || e.life == .Live
+        say_live(mut w, rows, open, root, w.first, calls)
+        return
+    }
+    w.told = w.told || w.lively
+    w.out.push(Line { key, kind: .Now { active: w.lively }, row: e.row, rows: rows_of(w, calls), label: live_label(r, e, root, w.lively), open: open.contains(group), opens: group.clone() })
+    say_inside(mut w, rows, open, root, group, calls)
+}
+
+fn call_of(e: Entry, rows: Rows, move label: str) -> Call { Call { row: e.row, label: move label, mark: mark_of(rows.at(e.row)), life: e.life, failed: e.failed() } }
+
+fn calls_of(w: Walk, rows: Rows, all: Vec<u64>, root: str) -> Vec<Call> {
+    [call_of(w.t.entries[i], rows, listed_label(rows.at(w.t.entries[i].row), w.t.entries[i], root)) for i in all]
+}
+
+/// One of a list: a command that runs says so, and keeps all of its words.
+fn listed_label(r: hub.Row, e: Entry, root: str) -> str {
+    if e.life != .Live { return label_of(r, e, root) }
+    let said = if e.what == .Command { command_text(detail_of(r)) } else { "" }
+    if said.is_empty() { live_label(r, e, root, true) } else { "Running $said" }
+}
+
+fn rows_of(w: Walk, all: Vec<u64>) -> Vec<u64> { [w.t.entries[i].row for i in all] }
+
+/// What an open group holds.
+fn say_inside(mut w: Walk, rows: Rows, open: Set<str>, root: str, group: str, calls: Vec<u64>) {
+    if open.contains(group) { say_steps(mut w, rows, root, calls, "$group:details") }
+}
+
+/// The lines of entry `i`, and where to go on.
+fn say_entry(mut w: Walk, rows: Rows, open: Set<str>, root: str, i: u64) -> u64 {
+    let e = w.t.entries[i]
+    let r = rows.at(e.row)
+    if w.folds.get_view(i) is .Some(f) {
+        w.out.push(Line { key: "turn-fold:${f.key}", kind: .Fold, row: e.row, label: f.label.clone(), opens: f.key.clone(), open: open.contains(f.key) })
+    }
+    if w.gone[i] || w.busy[i] || w.squeeze.swallows(e) { return i + 1 }
+    match e.what {
+        .Compaction => { w.out.push(squeezed(r, e, w.in_run(e))) }
+        .Ask | .Steer => {
+            if !is_squeeze(r) { w.out.push(Line { key: r.id.clone(), kind: .Ask { next: false, prev: false }, row: e.row }) }
+            else if e.run is .Some(run) && !w.squeeze.has(run) {
+                let live = w.working && w.on == e.run
+                w.out.push(Line { key: "compaction:${w.t.runs[run]}", kind: .Squeezed { failed: false, live }, row: e.row, label: if live { "Compacting context" } else { "Context compaction" } })
+            } else if e.run is .None { w.out.push(Line { key: r.id.clone(), kind: .Ask { next: false, prev: false }, row: e.row }) }
+        }
+        .Reply => {
+            let meta = w.last[i] && !(e.run is .Some(run) && w.active[run])
+            w.out.push(Line { key: r.id.clone(), kind: .Reply { meta, streaming: e.streaming }, row: e.row })
+        }
+        .Plan => { w.out.push(Line { key: r.id.clone(), kind: .Plan, row: e.row }) }
+        .Page => { w.out.push(Line { key: r.id.clone(), kind: .Page, row: e.row }) }
+        .App => { w.out.push(Line { key: r.id.clone(), kind: .App, row: e.row, label: label_of(r, e, root) }) }
+        .Handoff => { w.out.push(Line { key: r.id.clone(), kind: .Handoff, row: e.row }) }
+        .Stop => { w.out.push(Line { key: r.id.clone(), kind: .Stop, row: e.row }) }
+        .Agent => {
+            let n = w.out.len()
+            if n > 0 && w.out[n - 1].kind == .Agents && rows.at(w.out[n - 1].row).run_id == r.run_id { w.out[n - 1].rows.push(e.row) }
+            else { w.out.push(Line { key: r.id.clone(), kind: .Agents, row: e.row, rows: [e.row] }) }
+        }
+        _ => { return say_work(mut w, rows, open, root, i) }
+    }
+    i + 1
+}
+
+/// Whether a call runs in the run at work.
+fn Walk.in_run(w: Walk, e: Entry) -> bool { w.working && e.life == .Live && w.on is .Some(_) && e.run == w.on }
+
+fn say_work(mut w: Walk, rows: Rows, open: Set<str>, root: str, i: u64) -> u64 {
+    let e = w.t.entries[i]
+    let r = rows.at(e.row)
+    if e.stands_alone() {
+        if e.named && w.in_run(e) { w.told = true }
+        w.out.push(Line { key: r.id.clone(), kind: .Step, row: e.row, steps: [call_of(e, rows, label_of(r, e, root))] })
+        return i + 1
+    }
+    let end = i + 1
+    while !w.alone[i] && end < w.t.entries.len() && end != w.head {
+        let x = w.t.entries[end]
+        if !x.is_work() || w.alone[end] || x.what == .Compaction || x.stands_alone() || w.busy[end] || w.gone[end] || w.folds.contains(end) || x.run != e.run { break }
+        end += 1
+    }
+    let calls: Vec<u64> = []
+    let running: Option<u64> = .None
+    for k in i..end {
+        let x = w.t.entries[k]
+        let mine = w.in_run(x)
+        let left = x.life == .Live && x.run is .Some(run) && x.run != w.on && w.broke[run]
+        if !shows(w.t, rows, k, mine || left) { continue }
+        calls.push(k)
+        if mine { running = .Some(k) }
+    }
+    if calls.is_empty() { return end }
+    let group = group_id(w, rows, i)
+    let opened = open.contains(group)
+    if running is .Some(k) {
+        let x = w.t.entries[k]
+        w.told = true
+        if lists(open, group, calls) {
+            say_live(mut w, rows, open, root, i, calls)
+            return end
+        }
+        w.out.push(Line { key: "work-live:${r.id}", kind: .Now { active: true }, row: x.row, rows: rows_of(w, calls), label: live_label(rows.at(x.row), x, root, true), opens: group.clone(), open: opened })
+    } else if calls.len() == 1 {
+        let x = w.t.entries[calls[0]]
+        let own = rows.at(x.row)
+        w.out.push(Line { key: r.id.clone(), kind: .Step, row: x.row, steps: [call_of(x, rows, lone_label(own, x) ?? label_of(own, x, root))] })
+        return end
+    } else {
+        let tools: Vec<u64> = [k for k in calls if w.t.entries[k].is_tool()]
+        let failed = tools.len() > 0 && w.t.entries[tools[tools.len() - 1]].failed()
+        w.out.push(Line { key: "work-toggle:${r.id}", kind: .Group { mark: group_mark(w.t, rows, calls), failed }, row: w.t.entries[calls[0]].row, rows: rows_of(w, calls), label: sum_up(w.t, rows, calls), opens: group.clone(), open: opened })
+    }
+    say_inside(mut w, rows, open, root, group, calls)
+    end
+}
+
+/// The last line while the chat works and no other says at what.
+fn say_thinking(mut w: Walk, rows: Rows, open: Set<str>, root: str) {
+    let n = w.t.entries.len()
+    let writes = n > 0 && w.t.entries[n - 1].streaming
+    if !w.working || writes || w.squeeze.live || w.squeeze.only || !(w.fell || (!w.told && !w.asked)) { return }
+    if !w.fell {
+        let waits = agents_at_end(w.t, w.on)
+        let label = match waits { 0 => "Thinking", 1 => "Waiting on a subagent", _ => "Waiting on $waits subagents" }
+        w.out.push(Line { key: "live-activity-row", kind: .Thinking, row: 0, label })
+        return
+    }
+    let group = group_id(w, rows, w.first)
+    let calls = w.calls.clone()
+    if lists(open, group, calls) {
+        say_live(mut w, rows, open, root, w.first, calls)
+        w.out.push(Line { key: "live-activity-row", kind: .Thinking, row: 0, label: "Thinking" })
+        return
+    }
+    w.out.push(Line { key: "live-activity-row", kind: .Thinking, row: w.t.entries[calls[0]].row, rows: rows_of(w, calls), label: "Thinking", opens: group.clone(), open: open.contains(group) })
+    say_inside(mut w, rows, open, root, group, calls)
+}
+
+/// The agents still at work after all else the run did.
+fn agents_at_end(t: Read, on: Option<u64>) -> u64 {
+    let live: u64 = 0
+    if on is .None { return 0 }
+    let i = t.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = t.entries[i]
+        if e.run != on { break }
+        if e.what == .Reply && !e.streaming { continue }
+        if e.what != .Agent { break }
+        if e.life == .Live { live += 1 }
+    }
+    live
+}
+
+/// A turn that worked on after its last reply has the reply's time and copy button under that work.
+fn move_meta(mut all: Vec<Line>, rows: Rows) {
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].kind is .Reply { meta: true, streaming } && rows.at(all[i].row).run_id is .Some(run) {
+            let under: Option<u64> = .None
+            for k in i + 1..all.len() {
+                let l = all[k]
+                if l.kind is .Ask { .. } || l.kind is .Reply { .. } { break }
+                if rows.at(l.row).run_id != .Some(run.clone()) { continue }
+                let counts = match l.kind { .Group { .. } | .Stop => true, .Step => rows.at(l.row).kind != .Notice || rows.at(l.row).status == .Failed, _ => false }
+                if counts || (under is .Some(_) && (l.kind == .Nest || l.kind == .Step)) { under = .Some(k) }
+            }
+            if under is .Some(k) {
+                all[i].kind = .Reply { meta: false, streaming }
+                all.insert(k + 1, Line { key: "assistant-meta:${all[i].key}", kind: .Meta, row: all[i].row }) catch { NotFound => () }
+            }
+        }
+        i += 1
+    }
+}
+
+/// The space under each line, and which of the person's messages stand together.
+fn space(mut all: Vec<Line>) {
+    for i in 0..all.len() {
+        let before = i > 0 && all[i - 1].kind is .Ask { .. }
+        let after = i + 1 < all.len() && all[i + 1].kind is .Ask { .. }
+        let own: u64 = match all[i].kind {
+            .Ask { .. } => if after { 2 } else { 6 }
+            .App | .Handoff => 6
+            .Reply { .. } | .Fold | .Working { .. } | .Meta | .Plan => 4
+            _ => 1
+        }
+        match all[i].kind {
+            .Ask { .. } => { all[i].kind = .Ask { next: after, prev: before } }
+            .Meta | .Handoff | .Reply { meta: true, .. } => ()
+            .Step | .Nest | .Group { .. } | .Thinking => { if after { own = 8 } else if i + 1 < all.len() && all[i + 1].kind is .Reply { .. } { own = 4 } }
+            _ => { if after { own = 8 } }
+        }
+        all[i].gap = own
+    }
+}

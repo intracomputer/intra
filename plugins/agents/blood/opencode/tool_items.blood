@@ -1,0 +1,206 @@
+/// One call of a tool as the row that shows it.
+namespace opencode
+
+enum ToolLook { Command, FileChange, WebSearch, FileSearch, Other }
+
+fn look_of(name: str) -> ToolLook {
+    let low = std.text.ascii_lower_str(name)
+    if name.starts_with("mcp__") || low.starts_with("t3u-") || low == "todowrite" { return .Other }
+    if low.contains("bash") || low.contains("shell") { return .Command }
+    if low.contains("edit") || low.contains("write") || low.contains("patch") { return .FileChange }
+    if low.contains("web") || low == "codesearch" || low == "code_search" { return .WebSearch }
+    if low == "read" { return .Other }
+    if low.contains("glob") || low.contains("grep") || low.contains("search") || low.contains("lsp") { return .FileSearch }
+    .Other
+}
+
+/// OpenCode's shell succeeds even when the command did not.
+fn command_failed(name: str, metadata: std.json.Value) -> bool { look_of(name) is .Command && (exit_of(metadata) ?? 0) != 0 || name == "execute" && is_on(metadata, "error") }
+
+fn exit_of(metadata: std.json.Value) -> Option<i64> { match int_at(metadata, "exit") { .Some(code) => .Some(code), .None => int_at(metadata, "exitCode") } }
+
+/// The first of these that has words, as it was written.
+fn said_in(value: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for key in keys { if contracts.unless_blank(text_at(value, key)) is .Some(said) { return .Some(said) } }
+    .None
+}
+
+/// The same, where nothing written counts too.
+fn any_in(value: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for key in keys { if text_at(value, key) is .Some(said) { return .Some(said) } }
+    .None
+}
+
+fn json_of(value: std.json.Value) -> str { if value.is_null() { "{}" } else { value.encode() } }
+
+fn tool_title(name: str, input: std.json.Value) -> Option<str> {
+    match look_of(name) {
+        .FileSearch => search_label(input, std.text.ascii_lower_str(name).contains("glob")),
+        .Other => {
+            let .Some(path) = said_in(input, ["filePath", "path", "file"]) else { return .None }
+            if std.text.ascii_lower_str(name) == "read" { .Some("Read ${path.trim()}") } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// `facts` is what the tool said of itself once it succeeded.
+fn tool_kind(name: str, input: std.json.Value, given: Given, facts: std.json.Value, status: contracts.TurnItemStatus) -> contracts.TurnItemKind {
+    match look_of(name) {
+        .Command => .CommandExecution(contracts.CommandExecutionItem {
+            input: said_in(input, ["command", "cmd"]) ?? pretty(input),
+            description: said_in(input, ["description"]),
+            output: given.output.clone(), output_omitted: .None, output_indicates_failure: .None,
+            exit_code: exit_of(facts), monitor: .None, completion_wake: .None,
+        }),
+        .FileChange => .FileChange(file_change(name, input, given.output, facts, status)),
+        .FileSearch => .FileSearch(file_search(name, input, given.output ?? "")),
+        .WebSearch => {
+            let found = given.output ?? ""
+            let query = said_in(input, ["query", "url", "pattern"])
+            .WebSearch(contracts.WebSearchItem {
+                patterns: match query { .Some(one) => .Some([one]), .None => .None },
+                results: if found.trim().is_empty() { .None } else {
+                    .Some([contracts.WebSearchResult { title: .None, url: words_at(input, "url"), snippet: .Some(preview(found)) }])
+                },
+            })
+        },
+        .Other => .DynamicTool(contracts.DynamicToolItem {
+            tool_name: contracts.unless_blank(.Some(name.clone())), viewed_image_path: .None,
+            input: contracts.Any { text: json_of(input) },
+            output: tool_output(if std.text.ascii_lower_str(name) == "read" { match given.output { .Some(said) => .Some(file_text(said)), .None => .None } } else { given.output.clone() }, given.files),
+            output_omitted: .None,
+        }),
+    }
+}
+
+fn pretty(input: std.json.Value) -> str { std.json.format_pretty(json_of(input)) ?? json_of(input) }
+
+fn file_change(name: str, input: std.json.Value, output: Option<str>, facts: std.json.Value, status: contracts.TurnItemStatus) -> contracts.FileChangeItem {
+    let files = list_at(facts, "files")
+    let changes: Vec<contracts.FileChangeDetail> = if name == "apply_patch" || name == "patch" { changes_in(files) } else { [] }
+    let diff = said_in(facts, ["diff", "patch"])
+    if diff is .None { diff = patches_in(files) }
+    if diff is .None && status == .Failed && output is .Some(said) && !said.trim().is_empty() { diff = .Some(said.clone()) }
+    let operation: Option<contracts.FileOperation> = if files.len() == 1 { operation_of(text(files[0], "status")) } else { .None }
+    let path = said_in(input, ["filePath", "path", "file"])
+    if path is .None && changes.len() > 0 { path = .Some(changes[0].path.clone()) }
+    if path is .None && files.len() == 1 { path = said_in(files[0], ["file"]) }
+    // A patch that only adds or only deletes one file is that, not a list of one.
+    if changes.len() == 1 && (changes[0].operation == "add" || changes[0].operation == "delete") {
+        operation = .Some(if changes[0].operation == "add" { .Create } else { .Delete })
+        changes = []
+    }
+    contracts.FileChangeItem {
+        file_name: path ?? name.clone(),
+        additions: lines_in(files, "additions"),
+        deletions: lines_in(files, "deletions"),
+        diff_str: diff,
+        old_str: any_in(input, ["oldString", "oldText"]),
+        new_str: any_in(input, ["newString", "content", "newText"]),
+        operation: if changes.len() <= 1 { operation } else { .None },
+        changes: if changes.len() > 0 { .Some(changes) } else { .None },
+    }
+}
+
+fn operation_of(status: str) -> Option<contracts.FileOperation> {
+    match status { "added" => .Some(.Create), "modified" => .Some(.Edit), "deleted" => .Some(.Delete), _ => .None }
+}
+
+fn changes_in(files: Vec<std.json.Value>) -> Vec<contracts.FileChangeDetail> {
+    let all: Vec<contracts.FileChangeDetail> = []
+    for file in files {
+        if said_in(file, ["type", "status"]) is .Some(operation) && said_in(file, ["filePath", "file"]) is .Some(path) {
+            let moved = words_at(file, "movePath")
+            all.push(contracts.FileChangeDetail {
+                operation: operation.trim(),
+                old_path: if moved is .Some(_) { .Some(path.trim()) } else { .None },
+                path: moved ?? path.trim(),
+                file_type: .None, mime_type: .None,
+            })
+        }
+    }
+    all
+}
+
+fn patches_in(files: Vec<std.json.Value>) -> Option<str> {
+    let all = ""
+    for file in files {
+        if said_in(file, ["patch"]) is .Some(patch) {
+            all.push(patch)
+            if !patch.ends_with("\n") { all.push("\n") }
+        }
+    }
+    if all.is_empty() { .None } else { .Some(all) }
+}
+
+fn lines_in(files: Vec<std.json.Value>, key: str) -> Option<u64> {
+    let total: Option<u64> = .None
+    for file in files { if count_at(file, key) is .Some(lines) { total = .Some((total ?? 0) + lines) } }
+    total
+}
+
+const PREVIEW_CHARS: u64 = 8_000
+const MOST_RESULTS: u64 = 100
+
+fn preview(said: str) -> str {
+    let at: u64 = 0
+    for _ in 0..PREVIEW_CHARS {
+        if at >= said.len() { return said.clone() }
+        at += std.text.decode_char(said, at).len
+    }
+    said[..at].clone()
+}
+
+fn file_search(name: str, input: std.json.Value, output: str) -> contracts.FileSearchItem {
+    let query = said_in(input, ["pattern", "query"])
+    let path = said_in(input, ["path", "filePath"])
+    let pattern = if query is .Some(_) { query.clone() } else { path.clone() }
+    let from = if path is .Some(_) { path } else { query }
+    let results: Option<Vec<contracts.FileSearchResult>> = .None
+    if from is .Some(folder) && !output.trim().is_empty() {
+        let root = folder.trim()
+        results = .Some(if std.text.ascii_lower_str(name).contains("glob") { [whole_result(root, output)] } else { lines_found(output, root) })
+    }
+    contracts.FileSearchItem { pattern, results }
+}
+
+fn whole_result(root: str, said: str) -> contracts.FileSearchResult {
+    contracts.FileSearchResult { file_name: root.clone(), line: .None, column: .None, preview: .Some(preview(said)) }
+}
+
+/// `path:line:text`; any other line is told as it is.
+fn lines_found(output: str, root: str) -> Vec<contracts.FileSearchResult> {
+    let all: Vec<contracts.FileSearchResult> = []
+    for line in output.lines() {
+        let parts = std.text.splitn(line, ":", 3)
+        let number = if parts.len() == 3 && !parts[0].is_empty() { std.num.parse_u64(parts[1].trim()) ?? 0 } else { 0 }
+        all.push(if number == 0 { whole_result(root, line) } else {
+            contracts.FileSearchResult { file_name: parts[0].clone(), line: .Some(number), column: .None, preview: .Some(parts[2].clone()) }
+        })
+        if all.len() >= MOST_RESULTS { break }
+    }
+    all
+}
+
+/// A listing's own pattern names files; any other search has words to look for.
+fn search_label(input: std.json.Value, listing: bool) -> Option<str> {
+    let query = first_words(input, if listing { ["pattern", "query"] } else { ["pattern", "query", "searchTerm", "regex", "grep", "needle"] })
+    let files = first_words(input, ["glob", "globPattern", "glob_pattern", "include", "filePattern", "file_pattern"])
+    let target = last_part(first_words(input, ["path", "target_directory", "targetDirectory", "directory", "cwd", "root"]) ?? "")
+    let place = if target.is_empty() { "" } else { " in $target" }
+    if query is .Some(words) && (!place.is_empty() || files is .None) { return .Some("Searched $words$place") }
+    if files is .Some(names) { return .Some("Searched files $names$place") }
+    if place.is_empty() { .None } else { .Some("Searched$place") }
+}
+
+fn first_words(value: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for key in keys { if words_at(value, key) is .Some(said) { return .Some(said) } }
+    .None
+}
+
+fn last_part(path: str) -> str {
+    let last = ""
+    for part in path.replace("\\", "/").split("/") { if !part.is_empty() && part != "." { last = part.clone() } }
+    last
+}

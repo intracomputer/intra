@@ -1,0 +1,232 @@
+/// The grid a shell shows, drawn cell by cell (rune/kit/jsx/organisms/terminal.jsx). One row is one
+/// part, so output on one line draws one line.
+namespace panel
+
+/// A line of the grid, and the room around it. How wide a cell is, the font says (`cell_of`).
+const LINE_H: f32 = 18.0
+const PAD_X: f32 = 8.0
+const PAD_Y: f32 = 6.0
+
+/// What holds the keyboard in a shell.
+const GRID: str = "grid"
+
+/// How wide a letter of the code font is: each is as wide as any other.
+fn cell_of(cx: kit.Cx, mut v: ui.View<kit.Ev<ShellMsg>>) -> f32 { std.f32.max(v.measure_text("0", cx.theme.font(.Code, .Role)), 1.0) }
+
+/// How many columns and rows fit in a box, with cells `cell` wide.
+@budget(max_heap_allocs: 0)
+fn cells(w: f32, h: f32, cell: f32) -> (u64, u64) {
+    let cols = std.f32.floor((w - PAD_X * 2.0) / cell)
+    let rows = std.f32.floor((h - PAD_Y * 2.0) / LINE_H)
+    (if cols > 2.0 { cols.to_u64() } else { 2 }, if rows > 1.0 { rows.to_u64() } else { 1 })
+}
+
+/// The sixteen named colours. What a theme makes hard to read of them, `legible` mends.
+priv const ANSI: [u32; 16] = [
+    0x15171c, 0xe05561, 0x4fb96b, 0xe5c07b, 0x54a6ff, 0xc678dd, 0x39c5cf, 0xc9d1d9
+    0x676e7d, 0xff6b7a, 0x6fd98a, 0xffd580, 0x74b8ff, 0xdf91f3, 0x5fd8e0, 0xf0f3f6
+]
+
+/// `#rrggbb`, or `i0` to `i255` for a colour of the shell's palette; none for the default.
+fn ink(said: str) -> Option<ui.Color> {
+    if said.len() < 2 { return .None }
+    let rest = said[1..]
+    if said.starts_with("#") { return .Some(ui.Color.from_rgb(hex(rest), 1.0)) }
+    if !said.starts_with("i") { return .None }
+    let n = std.num.parse_u64(rest) catch { _ => { return .None } }
+    if n > 255 { return .None }
+    .Some(ui.Color.from_rgb(indexed(n), 1.0))
+}
+
+/// A program picks its colours for a ground it can't see: white or yellow letters are gone in light, black ones in dark.
+/// One too close to its ground keeps its hue and goes as far from it as it takes to be read, as in VS Code.
+const LEAST: f64 = 4.5
+fn legible(c: ui.Color, ground: ui.Color) -> ui.Color {
+    let (ink, under) = (kit.oklab.Rgb.of_color(c), kit.oklab.Rgb.of_color(ground))
+    if kit.oklab.contrast(ink, under) >= LEAST { return c }
+    // On the side of the ground that has room for it, and a little past, for the rounding to bytes.
+    let up = kit.oklab.contrast(kit.oklab.WHITE, under) > kit.oklab.contrast(kit.oklab.BLACK, under)
+    kit.oklab.fit(ink, under, LEAST + 0.05, up).ink(1.0)
+}
+
+priv fn hex(digits: str) -> u32 {
+    let out: u32 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return 0 }
+        if i >= 6 { return 0 }
+        out = out * 16 + d.to_u32()
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn indexed(n: u64) -> u32 {
+    if n < 16 { return ANSI[n] }
+    if n >= 232 {
+        let v = (8 + (n - 232) * 10).to_u32()
+        return v * 0x10101
+    }
+    let steps: [u32; 6] = [0, 95, 135, 175, 215, 255]
+    let i = n - 16
+    steps[i / 36] * 0x10000 + steps[(i / 6) % 6] * 0x100 + steps[i % 6]
+}
+
+/// Letters that take two cells: East Asian ones and pictures.
+@budget(max_heap_allocs: 0)
+priv fn wide(c: u32) -> bool {
+    c >= 0x1100 && (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xff00 && c <= 0xff60) || (c >= 0x1f300 && c <= 0x1faff))
+}
+
+/// One line of the grid, how wide its cells are, and the cursor when it is on it: its column and its shape.
+@derive(Hash)
+struct Line { runs: Vec<Run>, cell: f32, cursor: Option<(u64, str)>, picked: Option<(u64, u64)> }
+
+/// A stretch of a line in one style.
+@derive(Hash)
+struct Run { t: str, fg: str, bg: str, bold: bool, under: bool }
+
+fn Line.of(runs: Vec<hub.TerminalRun>, row: u64, cell: f32, c: hub.TerminalCursor, picked: Option<(u64, u64)>) -> Line {
+    let own = [Run { t: r.t.clone(), fg: r.fg.clone(), bg: r.bg.clone(), bold: r.a.contains("b"), under: r.a.contains("u") } for r in runs]
+    Line { runs: own, cell, cursor: if c.visible && c.row == row { .Some((c.col, c.shape.clone())) } else { .None }, picked }
+}
+
+/// Where a stretch of letters is painted: its first cell and how many it covers.
+@derive(Copy)
+struct Stretch { col: u64, cells: u64 }
+
+fn Stretch.rect(s: Stretch, cell: f32) -> ui.Rect { ui.Rect.new(PAD_X + s.col.to_f32() * cell, 0.0, s.cells.to_f32() * cell, LINE_H) }
+
+impl kit.Part<ShellMsg> for Line {
+    fn draw(l: Line, cx: kit.Cx, key: str, mut v: ui.View<kit.Ev<ShellMsg>>) {
+        let text = l.words()
+        v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: LINE_H } }) { mut v =>
+            v.name(key, .Label, text, 0)
+            let col: u64 = 0
+            for run in l.runs {
+                let from = col
+                for c in run.t.chars() { col += if wide(c) { 2 } else { 1 } }
+                if ink(run.bg) is .Some(fill) { let _ = v.paint_rect(ui.PaintRect { at: Stretch { col: from, cells: col - from }.rect(l.cell), fill }) }
+            }
+            if l.picked is .Some((from, to)) { let _ = v.paint_rect(ui.PaintRect { at: Stretch { col: from, cells: to - from }.rect(l.cell), fill: cx.theme.color(.IrisWash) }) }
+            if l.cursor is .Some((at, shape)) { paint_cursor(at, shape, l.cell, cx, mut v) }
+            l.paint(cx, mut v)
+        }
+    }
+}
+
+fn Line.words(l: Line) -> str {
+    let out = ""
+    for run in l.runs { out.push(run.t) }
+    out.trim_end()
+}
+
+fn paint_cursor(col: u64, shape: str, cell: f32, cx: kit.Cx, mut v: ui.View<kit.Ev<ShellMsg>>) {
+    let at = Stretch { col, cells: 1 }.rect(cell)
+    let bar = if shape == "beam" { ui.Rect.new(at.x, 0.0, 1.5, LINE_H) } else if shape == "underline" { ui.Rect.new(at.x, LINE_H - 2.0, cell, 2.0) } else { at }
+    let _ = v.paint_rect(ui.PaintRect { at: bar, fill: cx.theme.color(.Foreground) })
+}
+
+/// The letters. A run is cut where a wide letter or the cursor stands, so each keeps its cell.
+fn Line.paint(l: Line, cx: kit.Cx, mut v: ui.View<kit.Ev<ShellMsg>>) {
+    let under: Option<u64> = if l.cursor is .Some((at, shape)) && shape != "beam" && shape != "underline" { .Some(at) } else { .None }
+    let col: u64 = 0
+    for run in l.runs {
+        let color = legible(ink(run.fg) ?? cx.theme.color(.Foreground), ink(run.bg) ?? cx.theme.color(.SurfaceContainerLowest))
+        let font = cx.theme.font(.Code, if run.bold { .Medium } else { .Role })
+        let first = col
+        let held = ""
+        let from = col
+        for c in run.t.chars() {
+            let two = wide(c)
+            let lit = under == .Some(col)
+            if (two || lit) && held.len() > 0 {
+                put(mut v, held, Stretch { col: from, cells: col - from }.rect(l.cell), color, font)
+                held = ""
+            }
+            if held.is_empty() { from = col }
+            std.text.push_char(mut held, c)
+            col += if two { 2 } else { 1 }
+            if two || lit {
+                put(mut v, held, Stretch { col: from, cells: col - from }.rect(l.cell), if lit { cx.theme.color(.SurfaceContainerLowest) } else { color }, font)
+                held = ""
+            }
+        }
+        if held.len() > 0 { put(mut v, held, Stretch { col: from, cells: col - from }.rect(l.cell), color, font) }
+        if run.under {
+            let at = Stretch { col: first, cells: col - first }.rect(l.cell)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, LINE_H - 3.0, at.w, 1.0), fill: color })
+        }
+    }
+}
+
+priv fn put(mut v: ui.View<kit.Ev<ShellMsg>>, words: str, at: ui.Rect, color: ui.Color, font: ui.Font) {
+    if words.trim().is_empty() { return }
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(at.x, 0.0, at.w + 2.0, LINE_H), color, font })
+}
+
+fn Shell.show(s: Shell, cx: kit.Cx, mut v: ui.View<kit.Ev<ShellMsg>>) {
+    if s.life == .Failed {
+        s.show_failed(cx, mut v)
+        return
+    }
+    kit.col(mut v, cx, "shell", .{ h: .Fill, fill: .SurfaceContainerLowest, clip: true }) { mut v =>
+        kit.col(mut v, cx, GRID, .{ h: .Fill, py: .Some(.S1_5), clip: true, role: .TextField }) { mut v =>
+            v.name(GRID, .TextField, "Terminal", ui.engine.NAME_FOCUSABLE)
+            if s.grid is .Some(g) {
+                let cell = cell_of(cx, mut v)
+                for i in 0..g.lines.len() {
+                    kit.part(mut v, cx, "line-$i", Line.of(g.lines[i], i, cell, g.cursor, if s.picked is .Some(p) { p.in_row(i, g.cols) } else { .None }))
+                }
+            }
+        }
+        let cell = cell_of(cx, mut v)
+        kit.tell_room(mut v, cx, GRID) { w, h =>
+            let (cols, rows) = cells(w, h, cell)
+            if (cols, rows) == (s.cols, s.rows) { .None } else { .Some(ShellMsg.Sized { cols, rows }) }
+        }
+        let app_cursor = if s.grid is .Some(g) { g.app_cursor } else { false }
+        v.on_input(.{ press: true, moves: false, leave: false, keys: .Typed, lifts: false, focus: true }) { move e => heard(e, app_cursor, cell) }
+        v.on_wheel(.Every, { move e: ui.InputEvent => .Say(.Scrolled(move e)) })
+        if s.grid is .Some(g) { v.text_caret(ui.Rect.new(PAD_X + g.cursor.col.to_f32() * cell, PAD_Y + g.cursor.row.to_f32() * LINE_H, cell, LINE_H), 0, 0) }
+        if s.trouble.len() > 0 {
+            kit.row(mut v, cx, "trouble", .{ px: .Some(.S3), pb: .Some(.S1) }) { mut v => kit.text(mut v, cx, "trouble-text", s.trouble, .{ type: .Small, ink: .DestructiveInk, w: .Fill, wrap: true }) }
+        }
+        if s.life == .Ended {
+            kit.row(mut v, cx, "foot", .{ h: .Bar, px: .Some(.S1_5), gap: .S1, align: .Center }) { mut v =>
+                kit.text(mut v, cx, "ended", "Shell ended", .{ type: .Small, ink: .MutedForeground, w: .Fill })
+                kit.button(mut v, cx, "restart", "Restart", .{ variant: .Ghost, size: .Sm }, .Restart)
+            }
+        }
+    }
+}
+
+/// A shell takes every key the app does not: Tab, Escape and the arrows too. Of the keys held with Command it takes
+/// those that copy, paste and select all.
+fn heard(e: ui.InputEvent, app_cursor: bool, cell: f32) -> ui.Reply<kit.Ev<ShellMsg>> {
+    match e.kind {
+        .Down { button, clicks } => if button == .Left { .Send(.Say(.Pressed { at: cell_at(e.x, e.y, cell), clicks })) } else { .Pass }
+        .Move => .Send(.Say(.Dragged(cell_at(e.x, e.y, cell))))
+        .Blur => .Send(.Say(.Left))
+        .Text { text } => .Send(.Say(.Typed(text.clone())))
+        .Key { key, .. } => {
+            match ui.edit_key(key, e.mods) {
+                .Copy => return .Send(.Say(.Copy))
+                .Paste => return .Send(.Say(.Paste))
+                .SelectAll => return .Send(.Say(.PickAll))
+                _ => ()
+            }
+            let bytes = key_bytes(key, e.mods, app_cursor)
+            if bytes.is_empty() { .Pass } else { .Send(.Say(.Typed(bytes))) }
+        }
+        _ => .Pass
+    }
+}
+
+fn Shell.show_failed(s: Shell, cx: kit.Cx, mut v: ui.View<kit.Ev<ShellMsg>>) {
+    let why = if s.trouble.is_empty() { "The shell went away." } else { s.trouble.clone() }
+    kit.col(mut v, cx, "failed-pad", .{ pad: .S2 }) { mut v => kit.empty(mut v, cx, "failed", .Terminal, "Couldn't start the shell", why) { mut v =>
+        kit.button(mut v, cx, "restart", "Restart", .{ variant: .Outline, size: .Sm }, .Restart)
+    } }
+}

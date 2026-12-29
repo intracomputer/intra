@@ -1,0 +1,72 @@
+/// What Claude Code itself did not let the agent do, and an Auto it would not start. Ported from T3 Code's
+/// ClaudeAdapter.ts.
+namespace claude
+
+/// A call it blocked, by the words that say so: a retry shares its row.
+struct Blocked {
+    words: str,
+    item: str,
+    /// The message that asked for it: a call beside it was sent before the block came.
+    message: str,
+    /// Nothing got past it yet.
+    stands: bool = true,
+}
+
+/// Calls that only plan or report: that one works doesn't show that the agent got past a block.
+fn is_bookkeeping(tool: str) -> bool { match tool { "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TodoWrite" | "ToolSearch" | "SendUserMessage" => true, _ => false } }
+
+const AUTO_IS_OFF: str = "Asking about each action: Claude's auto mode is off here. A Claude setting or the model can be why. Switch this chat to Ask first or Auto-accept edits, or try another model."
+
+/// Whether it blocked a call of one of the turn's agents, not of the turn.
+fn is_agents_block(v: std.json.Value) -> bool { text_or(v, "subtype") == "permission_denied" && text_at(v, "agent_id").is_some() }
+
+fn blocked_words(v: std.json.Value, by: str) -> str {
+    // Without a reason, its message can quote the whole command.
+    let why = contracts.unless_blank(text_at(v, "decision_reason")) ?? text_or(v, "message")
+    "Claude Code blocked ${text_or(v, "tool_name")}$by: ${cut(why.trim(), 400)}"
+}
+
+fn on_blocked(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if text_at(v, "agent_id") is .Some(agent) {
+        let title = if agent_by_task(s, agent) is .Some(at) { s.agents[at].row.title.clone() } else { Option<str>.None }
+        let words = blocked_words(v, if title is .Some(name) { " in subagent \"$name\"" } else { " in a subagent" })
+        let digest = ""
+        for byte in std.crypto.sha256(std.bytes.of_str(words)) { digest.push(hex_byte(byte)) }
+        tell_notice(s, mut t, "permission-denied:${t.id}:$agent:$digest", words, words, .Weak, .Some(.Info))
+        return
+    }
+    let words = blocked_words(v, "")
+    let tool = text_or(v, "tool_use_id")
+    let message = t.asked.get_cloned(tool) ?? ""
+    let at = t.blocked.find_index { one => one.words == words }
+    if at is .Some(known) {
+        t.blocked[known].message = message
+        t.blocked[known].stands = true
+    } else { t.blocked.push(Blocked { words: words.clone(), item: "permission-denied:$tool", message }) }
+    // Quiet until the turn ends on it.
+    let last = at ?? t.blocked.len() - 1
+    tell_notice(s, mut t, t.blocked[last].item.clone(), words, words, .Weak, .Some(.Info))
+}
+
+/// A call of the turn's own was answered: when it worked, the agent went on past what was blocked before it.
+fn note_past(mut t: Turn, tool: str, name: str, failed: bool) {
+    let .Some(message) = t.asked.remove(tool) else { return }
+    // A plan is declined to end the turn, but it is what the turn was for.
+    if (failed && name != "ExitPlanMode") || is_bookkeeping(name) { return }
+    for one in mut t.blocked { if one.message != message { one.stands = false } }
+}
+
+/// The turn is over: what still stands is said louder. Answers whether anything does.
+fn ends_blocked(s: Session, mut t: Turn) -> bool needs { contracts.AdapterEvents, std.sys.Clock } {
+    let standing = t.blocked.filter { one => one.stands }
+    for one in standing { tell_notice(s, mut t, one.item, one.words, one.words, .Weak, .Some(.Warning)) }
+    !standing.is_empty()
+}
+
+/// The CLI says as it starts how it runs: asked for Auto it may still ask for everything.
+fn note_auto(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let wants = if s.live is .Some(live) { live.mode == "auto" } else { false }
+    if !wants || t.woke || text_at(v, "permissionMode") is .None | .Some("auto") || s.auto_off.contains(t.native_thread) { return }
+    let _ = s.auto_off.insert(t.native_thread.clone())
+    tell_notice(s, mut t, "auto-mode-unavailable:${t.id}", AUTO_IS_OFF, AUTO_IS_OFF, .Weak)
+}

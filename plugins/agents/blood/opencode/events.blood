@@ -1,0 +1,281 @@
+/// What OpenCode says as it works, one event at a time.
+namespace opencode
+
+/// Takes one event in, with the lock held. What needs OpenCode asked comes back.
+fn Open.hear(mut open: Open, event: Happened) -> After needs { std.sys.Clock, std.sys.Random } {
+    if event.kind == "model.updated" {
+        open.models.retain({ one => !event.directory.is_empty() && one.directory != folder_key(event.directory) })
+        return if event.directory.is_empty() { .Nothing } else { .Models(event.directory.clone()) }
+    }
+    if event.kind.starts_with("shell.") { return .Nothing }
+    let ends = is_end(event.kind)
+    if event.kind == "session.execution.started" { open.started(event.session) }
+    if ends { open.busy.retain({ one => one != event.session }) }
+    if event.kind == "session.created" {
+            let parent = text(event.data, "parentID")
+            if open.chat(open.owner(parent)) is .Some(_) && parent != event.session && !open.children.any({ one => one.session == event.session }) {
+                open.children.push(child_in(event.data, event.session))
+                if open.waking(parent) is .Some(at) { open.chats[at].wakes[open.chats[at].wakes.len() - 1].children.push(event.session.clone()) }
+            }
+            return .Nothing
+        }
+    if open.keep_for_wake(event, ends) { return .Nothing }
+    open.route(event, false)
+}
+
+fn is_end(kind: str) -> bool { kind == "session.execution.succeeded" || kind == "session.execution.failed" || kind == "session.execution.interrupted" }
+
+/// Shows the event where it belongs. `held`: it waited in a wake, whose end is this turn's.
+fn Open.route(mut open: Open, event: Happened, held: bool) -> After needs { std.sys.Clock, std.sys.Random } {
+    let ends = is_end(event.kind)
+    match event.kind {
+        "permission.asked" => return open.ask(event.session, permission_in(event.data)),
+        "form.created" => return open.ask(event.session, form_in(piece(event.data, "form"))),
+        "permission.replied" => { open.settle_native(text(event.data, "requestID"), text(event.data, "reply") != "reject"); return .Nothing },
+        "form.replied" => { open.settle_native(text(event.data, "id"), true); return .Nothing },
+        "form.cancelled" => { open.settle_native(text(event.data, "id"), false); return .Nothing },
+        _ => {},
+    }
+    let .Some(chat) = open.chat(event.session) else { return .Nothing }
+    if ends && !held && open.chats[chat].unsettled {
+        // The end of a turn that is over for us already.
+        open.chats[chat].unsettled = false
+        return .Nothing
+    }
+    match event.kind {
+        "session.model.selected" => {
+            open.chats[chat].model = model_in(event.data, "model")
+            open.ran_model(chat, event.data)
+        },
+        "session.step.started" => open.ran_model(chat, event.data),
+        "session.inbox.enqueued" => {
+            if text(event.data, "item.type") == "synthetic" { open.report(event.session, event.data) } else { open.queued(chat, event.data, held) }
+            return .Nothing
+        },
+        "session.inbox.delivered" => return open.read(event.session, text(event.data, "inboxID"), true),
+        "session.inbox.cancelled" => return open.read(event.session, text(event.data, "inboxID"), false),
+        _ => {},
+    }
+    let .Some(at) = open.turn(event.session) else {
+        if event.kind != "session.execution.started" || open.chats[chat].unsettled { return .Nothing }
+        if open.chats[chat].kid is .None { return open.wake(chat) }
+        let (_, stopped) = open.take_reports(chat)
+        if stopped { return .Interrupt { sessions: [event.session.clone()] } }
+        open.begin_kid_turn(event.session)
+        return .Nothing
+    }
+    if open.turns[at].awaiting {
+        if event.kind == "session.execution.started" { open.turns[at].awaiting = false }
+        return .Nothing
+    }
+    if ends { return open.ended(event.session, terminal_of(event, open.turns[at].interrupted)) }
+    if event.kind == "session.execution.started" { open.turns[at].held = .None }
+    open.show_step(at, event)
+}
+
+fn Open.started(mut open: Open, session: str) {
+    if !open.busy.contains(session) { open.busy.push(session.clone()) }
+    let .Some(at) = open.chat(session) else { return }
+    if !open.chats[at].unsettled { return }
+    // The turn that was left had begun already: this is a new one.
+    if open.chats[at].unsettled_started { open.chats[at].unsettled = false } else { open.chats[at].unsettled_started = true }
+}
+
+fn terminal_of(event: Happened, stopped: bool) -> Terminal {
+    match event.kind {
+        "session.execution.succeeded" => if stopped { .Interrupted } else { .Completed },
+        "session.execution.interrupted" => .Interrupted,
+        _ => .Failed(if event.readable { failure_of(piece(event.data, "error")) } else { failure(UNREADABLE, .ProviderError) }),
+    }
+}
+
+const UNREADABLE: str = "OpenCode ended the turn with an error this version cannot read."
+
+/// The model OpenCode runs is kept on the chat's row, whoever chose it.
+fn Open.ran_model(mut open: Open, chat: u64, data: std.json.Value) needs { std.sys.Clock } {
+    if !report_model(mut open.chats[chat].thread, open.row.provider_instance_id, model_in(data, "model")) { return }
+    open.chats[chat].thread.updated_at = contracts.now()
+    open.tell_thread(chat)
+}
+
+/// A message waits to be read. Only one the app didn't send is news: a turn that shows a wake sent none.
+fn Open.queued(mut open: Open, chat: u64, data: std.json.Value, held: bool) {
+    let inbox_id = text(data, "inboxID")
+    let busy = open.turn(open.chats[chat].session) is .Some(_)
+    if text(data, "item.type") != "user" { return }
+    if open.chats[chat].kid is .Some(kid) {
+        if !busy && kid.prompt is .None { open.chats[chat].kid = .Some(Kid { prompt: .Some(text(data, "item.payload.text")), ..kid.clone() }) }
+        return
+    }
+    if inbox_id.starts_with("msg_t3_") || (busy && !held) { return }
+    open.chats[chat].outside.push(OutsidePrompt { inbox_id, text: text(data, "item.payload.text") })
+}
+
+/// A message was read, or taken back.
+fn Open.read(mut open: Open, session: str, inbox_id: str, delivered: bool) -> After needs { std.sys.Clock } {
+    let .Some(chat) = open.chat(session) else { return .Nothing }
+    let prompt = match open.chats[chat].outside.find_index({ one => one.inbox_id == inbox_id }) {
+        .Some(at) => open.chats[chat].outside.try_remove(at),
+        .None => Option<OutsidePrompt>.None,
+    }
+    let report = match open.chats[chat].reports.find_index({ one => one.inbox_id == inbox_id }) {
+        .Some(at) => open.chats[chat].reports.try_remove(at),
+        .None => Option<Report>.None,
+    }
+    if report is .Some(_) { open.tell_background(session) }
+    let .Some(at) = open.turn(session) else { return .Nothing }
+    if open.turns[at].steers.find_index({ one => one.inbox_id == inbox_id }) is .Some(place) {
+        let .Some(steer) = open.turns[at].steers.try_remove(place) else { return .Nothing }
+        open.turns[at].settled_inbox.push(inbox_id.clone())
+        let left = open.chats[chat].stranded.filter({ one => one != inbox_id })
+        open.chats[chat].stranded = left
+        if delivered || !open.turns[at].interrupted { open.out.steer(steer, if delivered { .Completed } else { .Cancelled }) }
+        return if delivered { .Nothing } else { open.ended_if_settled(session) }
+    }
+    if delivered && prompt is .Some(said) { show_outside_prompt(mut open.out, mut open.turns[at], inbox_id, said.text) }
+    if delivered && report is .Some(told) && told.of is .Some(of) { show_report(mut open.out, mut open.turns[at], inbox_id, of) }
+    .Nothing
+}
+
+fn Out.steer(mut out: Out, steer: Steer, status: contracts.AdapterSteerStatus) {
+    out.tell(contracts.AdapterEvent.SteerUpdated {
+        driver: ID.clone(), thread_id: steer.thread_id.clone(), run_id: steer.run_id.clone(), message_id: steer.message_id.clone(),
+        status, at_prompt_start: if status == .Completed { .Some(true) } else { .None },
+    })
+}
+
+/// What the running turn does.
+fn Open.show_step(mut open: Open, at: u64, event: Happened) -> After needs { std.sys.Clock, std.sys.Random } {
+    let data = event.data.clone()
+    let kind = event.kind.clone()
+    if open.turns[at].retry is .Some(_) && (kind == "session.text.started" || kind == "session.reasoning.started" || kind == "session.tool.input.started") {
+        show_retry(mut open.out, mut open.turns[at], .Completed, .None)
+        open.turns[at].retry = .None
+    }
+    if kind.starts_with("session.text.") { show_block(mut open.out, mut open.turns[at], data, .Text); return .Nothing }
+    if kind.starts_with("session.reasoning.") { show_block(mut open.out, mut open.turns[at], data, .Reasoning); return .Nothing }
+    if kind.starts_with("session.tool.") && open.call_step(at, kind, data) is .Some(after) { return after }
+    if kind == "session.tool.progress" && open.shell_began(at, data) is .Some(after) { return after }
+    if kind == "session.tool.success" && open.leaves_command(at, data) is .Some(after) { return after }
+    if kind.starts_with("session.tool.") { tool_step(mut open.out, mut open.turns[at], kind, data); return .Nothing }
+    match kind {
+        "session.compaction.started" => {
+            let id = "${open.turns[at].row.id}:compaction:${open.turns[at].compactions}"
+            open.turns[at].compactions += 1
+            open.turns[at].compaction = .Some(Compaction { id, started_at: contracts.now() })
+            show_compaction(mut open.out, mut open.turns[at], .Running, .None)
+        },
+        "session.compaction.ended" => {
+            show_compaction(mut open.out, mut open.turns[at], .Completed, text_at(data, "text"))
+            // How full the chat was says nothing any more.
+            if open.chat(event.session) is .Some(chat) && open.chats[chat].thread.context_usage is .Some(_) {
+                open.chats[chat].thread.context_usage = .None
+                open.chats[chat].thread.updated_at = contracts.now()
+                open.tell_thread(chat)
+            }
+        },
+        "session.compaction.failed" => show_compaction(mut open.out, mut open.turns[at], .Failed, .None),
+        "session.step.started" => {
+            open.turns[at].started_steps += 1
+            if model_in(data, "model") is .Some(model) && !open.turns[at].models.contains(model.slug()) { open.turns[at].models.push(model.slug()) }
+        },
+        "session.step.ended" | "session.step.failed" => return open.count_step(at, data),
+        "session.retry.scheduled" => {
+            let due = int_at(data, "at") ?? event.created
+            let started_at = match open.turns[at].retry { .Some(retry) => retry.started_at.clone(), .None => contracts.now() }
+            let why = failure_of(piece(data, "error"))
+            why.retryable = .Some(true)
+            let attempt = count_at(data, "attempt") ?? 1
+            open.turns[at].retry = .Some(Retry {
+                retry: contracts.ProviderRetry {
+                    attempt: if attempt > 2 { attempt - 1 } else { 1 },
+                    max_attempts: .None,
+                    retry_delay_ms: .Some(if due > event.created { (due - event.created).to_u64() } else { 0 }),
+                },
+                failure: why,
+                started_at,
+            })
+            show_retry(mut open.out, mut open.turns[at], .Running, .None)
+        },
+        _ => {},
+    }
+    .Nothing
+}
+
+fn Open.count_step(mut open: Open, at: u64, data: std.json.Value) -> After needs { std.sys.Clock } {
+    let .Some(tokens) = find(data, "tokens") else { return .Nothing }
+    let step = tokens_in(tokens)
+    open.turns[at].count(step)
+    let directory = open.folder(open.turns[at].input.runtime_policy)
+    let window = open.window(directory, open.turns[at].input.model_selection.model)
+    let row = open.turns[at].row.clone()
+    row.token_usage = .Some(step.usage(window, contracts.now()))
+    open.out.turn(open.turns[at], row)
+    if window is .None { .Models(directory) } else { .Nothing }
+}
+
+fn tool_step(mut out: Out, mut turn: Turn, kind: str, data: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+    let id = "${turn.scope}${text(data, "id")}"
+    if kind == "session.tool.input.started" {
+        // A question shows as itself.
+        if text(data, "name") == "question" { return }
+        turn.tools.push(Tool { id, name: text(data, "name"), input: .Null, started_at: contracts.now(), can_background: false })
+        show_tool(mut out, mut turn, turn.tools.len() - 1, .Running, nothing_given())
+        return
+    }
+    let .Some(at) = turn.tools.find_index({ one => one.id == id }) else { return }
+    match kind {
+        "session.tool.called" => {
+            turn.tools[at].input = piece(data, "input")
+            turn.tools[at].can_background = turn.tools[at].name == "shell" && !is_on(data, "input.background")
+            show_tool(mut out, mut turn, at, .Running, nothing_given())
+        },
+        "session.tool.progress" => if turn.tools[at].name == "execute" {
+            turn.tools[at].can_background = is_on(data, "metadata.background")
+            show_tool(mut out, mut turn, at, .Running, Given { output: .None, metadata: metadata_in(data), files: [] })
+        },
+        "session.tool.success" => tool_over(mut out, mut turn, at, true, data),
+        "session.tool.failed" => tool_over(mut out, mut turn, at, false, data),
+        _ => {},
+    }
+}
+
+fn tool_over(mut out: Out, mut turn: Turn, at: u64, worked: bool, data: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+    if worked {
+        let said: Vec<str> = []
+        let files: Vec<GivenFile> = []
+        for part in list_at(data, "content") {
+            if text(part, "type") == "text" { said.push(text(part, "text")) }
+            if text(part, "type") == "file" { files.push(GivenFile { uri: text(part, "uri"), mime: text_at(part, "mime") ?? "application/octet-stream" }) }
+        }
+        show_tool(mut out, mut turn, at, .Completed, Given { output: .Some(std.text.join(said, "\n")), metadata: metadata_in(data), files })
+    } else {
+        let status: contracts.TurnItemStatus = if text(data, "error.type") == "aborted" { .Interrupted } else { .Failed }
+        show_tool(mut out, mut turn, at, status, Given { output: .Some(text(data, "error.message")), metadata: metadata_in(data), files: [] })
+    }
+    let _ = turn.tools.try_remove(at)
+}
+
+/// How the tools still open in a turn ended, by the session's own history: nobody listened when they did.
+fn Open.tools_missed(mut open: Open, session: str, history: Vec<std.json.Value>) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(place) = open.turn(session) else { return }
+    for message in history {
+        for part in list_at(message, "content") {
+            let status = text(part, "state.status")
+            if text(part, "type") != "tool" || (status != "completed" && status != "error") { continue }
+            let id = text(part, "id")
+            let call = open.calls.find_index({ one => one.tool == id && one.session == session && is_working(one.row.status) })
+            if call is .Some(c) {
+                let (n, state) = (open.calls[c].n, piece(part, "state"))
+                let _ = open.join(n, text(state, "metadata.sessionID"))
+                if status == "completed" { open.call_worked(n, state) } else { open.settle_call(n, .Failed, .Some(text(state, "error.message"))) }
+                continue
+            }
+            let id = "${open.turns[place].scope}$id"
+            let found = open.turns[place].tools.find_index({ one => one.id == id })
+            if found is .Some(at) { tool_over(mut open.out, mut open.turns[place], at, status == "completed", piece(part, "state")) }
+        }
+    }
+}
+
+fn metadata_in(data: std.json.Value) -> std.json.Value { piece(data, "metadata") }

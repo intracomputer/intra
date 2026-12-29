@@ -1,0 +1,136 @@
+/// What Kiro says in words of its own, put in the protocol's.
+namespace kiro
+
+/// What is known of one chat between its frames.
+struct Chat {
+    session: str,
+    /// Calls of its own that are nobody's business.
+    hidden: Vec<str> = [],
+    /// Its helpers, each with the call that started it.
+    helpers: Vec<(str, str)> = [],
+    /// It read a message sent into the turn, so a note for its own screen may stand in its answer.
+    note: Option<Note> = .None,
+}
+
+/// `held`: the end of what it said that may be the start of a note.
+struct Note { held: str = "", inside: bool = false }
+
+pub shareable service Heard {
+    fn change(session: str, frame: std.json.Value) -> Option<std.json.Value>;
+    fn forget(session: str);
+}
+
+pub layer Heard.Kept: Heard {
+    let chats: std.sync.Shared<std.sync.Mutex<Vec<Chat>>> = std.sync.Shared.new_mutex(Vec.new<Chat>())
+    defer drop_chats(move chats)
+
+    fn change(session: str, frame: std.json.Value) -> Option<std.json.Value> {
+        chats.with_mutex { mut all =>
+            let at = all.find_index({ one => one.session == session }) ?? all.len()
+            if at == all.len() { all.push(Chat { session: session.clone() }) }
+            all[at].hear(frame)
+        }
+    }
+
+    fn forget(session: str) { chats.with_mutex { mut all => all = [one.clone() for one in all if one.session != session] } }
+}
+
+fn drop_chats(move chats: std.sync.Shared<std.sync.Mutex<Vec<Chat>>>) { std.sync.Shared.release_mutex(move chats) }
+
+/// It looks up what an account's company set, as a tool call that may fall in a turn.
+const COMPANY_SETTINGS: str = "fetch_cloud_config"
+
+fn Chat.hear(mut known: Chat, frame: std.json.Value) -> Option<std.json.Value> {
+    match acp.text_in(frame, "method") ?? "" { "session/request_permission" => return .Some(with_files(frame)), "session/update" => {}, _ => return .Some(frame.clone()) }
+    let update = acp.in_it(acp.in_it(frame, "params"), "update")
+    let about = kiro_in(update)
+    let kind = acp.text_in(update, "sessionUpdate") ?? ""
+    let own = acp.text_in(about, "kind") ?? ""
+    if kind == "session_info_update" { return match known.told(own, about) { .Some(news) => .Some(acp.with_update(frame, news)), .None => .None } }
+    let call = acp.text_in(update, "toolCallId") ?? ""
+    if kind.starts_with("tool_call") {
+        if acp.text_in(about, "toolId") == .Some(COMPANY_SETTINGS) && !known.hidden.contains(call) { known.hidden.push(call.clone()) }
+        if known.hidden.contains(call) { return .None }
+    }
+    if acp.text_in(about, "agentSubtaskId") is .Some(helper) {
+        if own == "agent-subtask" {
+            if !known.helpers.any({ one => one.0 == helper }) { known.helpers.push((helper.clone(), call)) }
+            return .Some(acp.with_update(frame, acp.with(update, acp.HELPER, helper_mark(update))))
+        }
+        for one in known.helpers { if one.0 == helper { return .Some(acp.with_update(frame, acp.with(update, acp.OF_HELPER, std.json.encode(one.1)))) } }
+        return .None
+    }
+    if kind != "agent_message_chunk" || known.note is .None { return .Some(frame.clone()) }
+    let content = acp.in_it(update, "content")
+    let words = known.without_note(acp.text_in(content, "text") ?? "")
+    if words.is_empty() { return .None }
+    .Some(acp.with_update(frame, acp.with(update, "content", acp.with(content, "text", std.json.encode(words)).encode())))
+}
+
+/// The call is over when the helper is, with its last words.
+fn helper_mark(update: std.json.Value) -> str {
+    let input = acp.in_it(update, "rawInput")
+    let mark = acp.Obj {}
+    mark.put("title", acp.text_in(input, "name") ?? "")
+    mark.put("prompt", acp.text_in(input, "prompt") ?? "")
+    mark.raw(acp.WAITS, "true")
+    mark.done()
+}
+
+/// News of the chat itself, as the shared driver knows it. The rest is for Kiro's own screen.
+fn Chat.told(mut known: Chat, kind: str, about: std.json.Value) -> Option<std.json.Value> {
+    match kind {
+        "user_message_id_assigned" => news(acp.PROMPT_NAMED, acp.text_in(about, "userMessageId")),
+        "turn_start" => news(acp.BEGUN, .None),
+        "steering_injected" => { known.note = .Some(Note {}); news(acp.STEER_READ, acp.text_in(about, "messageId")) },
+        "steering_cleared" => { known.note = .None; .None },
+        _ => .None,
+    }
+}
+
+fn news(kind: str, id: Option<str>) -> Option<std.json.Value> {
+    let update = acp.Obj {}
+    update.put("sessionUpdate", kind)
+    update.put_some("id", id)
+    (try std.json.Value.parse(update.done())).ok()
+}
+
+const NOTE: str = "[STEERING steer-"
+
+/// What it said without `[STEERING steer-…: …]`, which may come in pieces.
+fn Chat.without_note(mut known: Chat, said: str) -> str {
+    let .Some(note) = known.note.clone() else { return said.clone() }
+    let left = "${note.held}$said"
+    let shown = ""
+    note.held = ""
+    while !left.is_empty() {
+        if note.inside {
+            let end = left.find("]") catch { _ => break }
+            left = left[end + 1..left.len()].clone()
+            note.inside = false
+            continue
+        }
+        if (try left.find(NOTE)).ok() is .Some(at) {
+            shown.push(std.text.trim_end(left[0..at]))
+            left = left[at + NOTE.len()..left.len()].clone()
+            note.inside = true
+            continue
+        }
+        let held = start_of_note(left)
+        shown.push(left[0..left.len() - held])
+        note.held = left[left.len() - held..left.len()].clone()
+        break
+    }
+    known.note = .Some(note)
+    shown
+}
+
+/// How much of its end could still grow into a note.
+fn start_of_note(text: str) -> u64 {
+    let most = std.num.min(text.len(), NOTE.len() - 1)
+    while most > 0 {
+        if text.ends_with(NOTE[0..most]) { return most }
+        most -= 1
+    }
+    0
+}

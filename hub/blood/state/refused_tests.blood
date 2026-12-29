@@ -1,0 +1,123 @@
+namespace state
+
+fn state_says(route: str, params: str) -> str needs { contracts.State } { state_as(person(), route, params) }
+
+fn state_as(by: contracts.Admitted, route: str, params: str) -> str needs { contracts.State } {
+    said_to(try contracts.State.call(contracts.Call { number: 1, route: route.clone(), params: params.clone(), by: by.clone() }))
+}
+
+fn why_kept<T>(move done: Result<T, contracts.KeptError>) -> str { match done { .Ok(_) => "saved", .Err(error) => "${error.path}: ${error.cause}" } }
+
+/// Every file under a folder with its text, so two listings are the same only when nothing changed.
+fn all_files(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    let entries = std.sys.Fs.list(folder)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for it in entries {
+        let path = std.path.join(folder, it.name)
+        out.push("$path\n")
+        out.push(if it.kind == .Dir { all_files(path)? } else { std.sys.Fs.read_text(path) catch { _ => "unreadable" } })
+    }
+    out
+}
+
+/// The folder and those in it take no new file, or do again.
+fn shut(folder: str, on: bool) needs { Mac, std.sys.Fs } {
+    let _ = try allow(folder, if on { 0o500 } else { 0o700 })
+    for it in std.sys.Fs.list(folder) ?? [] { if it.kind == .Dir { shut(std.path.join(folder, it.name), on) } }
+}
+
+test "a save the disk refuses is answered as refused, and what was kept stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        let root = "${folder.path()}/root"
+        make_folder("$root/a")?
+        let setup = contracts.Setup { backups: "$root/backups", ..at(root) }
+        provide { contracts.Here.At(setup), Bell.Silent, Log.Silent, Serving.Empty, Script.Kept, Forward.Scripted, Live } {
+            let saves = [
+                ("data.set", "{\"key\":\"k\",\"value\":1}"), ("data.set", "{\"key\":\"new\",\"value\":1}"), ("data.delete", "{\"key\":\"k\"}"),
+                ("storage.write", "{\"area\":\"data\",\"key\":\"x\",\"value\":\"v\"}"), ("storage.delete", "{\"area\":\"data\",\"key\":\"x\"}"),
+            ]
+            let own = [
+                ("threads.pin", "{\"threadId\":\"t\",\"pinned\":true}"), ("shell.set", "{\"sidebarWidth\":300}"), ("rightpanel.set", "{\"active\":\"\",\"tabs\":[]}"),
+                ("theme.set", "{\"theme\":null,\"mode\":\"dark\"}"), ("themes.import", ZED), ("themes.delete", "{\"name\":\"kept\"}"),
+                ("threads.send", "{\"threadId\":\"t\",\"text\":\"x\"}"),
+            ]
+            assert state_as(plugin("a"), "data.set", "{\"key\":\"k\",\"value\":0}") == "{\"sequence\":1}"
+            assert state_as(plugin("a"), "storage.write", "{\"area\":\"data\",\"key\":\"x\",\"value\":\"old\"}") == "{}"
+            assert state_says("themes.import", ZED.replace("Zed", "kept")).contains("\"label\":\"kept\"")
+            contracts.Notes.set_phone(true)?
+            contracts.Kept.replace("$root/k/one", std.bytes.of_str("one"))?
+            let before = all_files(root)?
+            let theme = state_says("theme.get", "{}")
+            let _ = Script.asked()
+
+            shut(root, true)
+            defer shut(root, false)
+            for it in saves {
+                let said = state_as(plugin("a"), it.0, it.1)
+                if !said.starts_with("-32") || !said.contains("permission denied") { std.sys.Stdio.eprintln("${it.0}: $said") }
+                assert said.starts_with("-32") && said.contains("permission denied")
+            }
+            for it in own {
+                let said = state_says(it.0, it.1)
+                if !said.starts_with("-32") || !said.contains("permission denied") { std.sys.Stdio.eprintln("${it.0}: $said") }
+                assert said.starts_with("-32") && said.contains("permission denied")
+            }
+            assert why_kept(try contracts.Kept.replace("$root/k/one", std.bytes.of_str("two"))).contains("permission denied")
+            assert why_kept(try contracts.Kept.replace("$root/new/one", std.bytes.of_str("two"))).contains("permission denied")
+            assert why_kept(try contracts.Kept.quarantine("$root/k/one")).contains("permission denied")
+            assert why_kept(try contracts.Kept.data_folder("other")).contains("permission denied")
+            assert why_kept(try contracts.Notes.set_phone(false)).starts_with("settings.json: ")
+            assert why_kept(try contracts.Notes.back_up(contracts.Delivery { bundle: "", plugins: [made("a", false)] })).starts_with("a: ")
+
+            // Nothing was sent, nothing on disk moved, and memory says what the disk does.
+            assert !std.text.join(Script.asked(), " ").contains("threads.send")
+            assert all_files(root)? == before
+            assert state_as(plugin("a"), "data.list", "{}") == "{\"sequence\":1,\"entries\":[{\"key\":\"k\",\"value\":0}]}"
+            assert state_says("theme.get", "{}") == theme && contracts.Notes.phone()?
+        }
+    }
+}
+
+test "a kept message that can't be cancelled is said: a stop still stops the turn, and a delete doesn't begin" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        let runs = std.path.join(folder.path(), "runs")
+        make_folder(runs)?
+        std.sys.write_text(std.path.join(runs, "send-t9-1.json"), LEFT)?
+        provide { contracts.Here.At(at(folder.path())), Mac, Log.Silent, Script.Kept, Forward.Scripted, Runs.Kept, Runs.Quick } {
+            // 0o500: listed, not written. 0o000: not even listed.
+            for mode in [0o500u16, 0o000] {
+                allow(runs, mode)?
+                defer { let _ = try allow(runs, 0o700) }
+                let stop = sent("threads.stop", "{\"threadId\":\"t9\"}")
+                assert stop.starts_with("-32004 threads.stop: a message waiting to be sent could not be cancelled: ") && stop.ends_with("permission denied")
+                assert Script.asked().len() == 1
+                assert sent("threads.delete", "{\"threadId\":\"t9\"}").starts_with("-32004 threads.delete: a message waiting to be sent could not be cancelled: ")
+                assert Script.asked().len() == 0
+            }
+            assert std.sys.Fs.read_text(std.path.join(runs, "send-t9-1.json"))? == LEFT
+            assert sent("threads.delete", "{\"threadId\":\"t9\"}") == "{}"
+            assert only_run(folder.path()).contains("\"lastError\":\"thread deleted\"")
+        }
+    }
+}
+
+test "values that can't be listed are an error, never an empty list" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("state")?
+        defer drop_folder(move folder)
+        let values = "${folder.path()}/a/values"
+        make_folder(values)?
+        provide { contracts.Here.At(at(folder.path())), Mac, Bell.Silent, Stores } {
+            allow(values, 0)?
+            defer { shut(folder.path(), false) }
+            assert ask(plugin("a"), "data.list", "{}").ends_with("permission denied")
+            shut(folder.path(), false)
+            assert ask(plugin("a"), "data.list", "{}") == "{\"sequence\":0,\"entries\":[]}"
+        }
+    }
+}

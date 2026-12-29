@@ -1,0 +1,102 @@
+/// One page of a PDF drawn to a PNG with the Mac's own renderer, kept by the file's identity so that
+/// stepping back through a document draws nothing twice.
+namespace program
+
+@repr(C) @derive(Copy)
+struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@repr(C) @derive(Copy)
+struct Affine { a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64 }
+
+/// CoreFoundation, CoreGraphics and ImageIO. A u64 is one of their references; 0 is none.
+pub shareable extern service Drawing {
+    priv fn url(with: u64, path: [u8], folder: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    priv fn string(with: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    priv fn release(one: u64) = "CFRelease";
+    priv fn document(url: u64) -> u64 = "CGPDFDocumentCreateWithURL";
+    priv fn page_count(document: u64) -> u64 = "CGPDFDocumentGetNumberOfPages";
+    priv fn page(document: u64, number: u64) -> u64 = "CGPDFDocumentGetPage";
+    priv fn box_of(page: u64, which: i32) -> Rect = "CGPDFPageGetBoxRect";
+    priv fn turn_of(page: u64) -> i32 = "CGPDFPageGetRotationAngle";
+    priv fn fitting(page: u64, which: i32, move into: Rect, turn: i32, keep_shape: bool) -> Affine = "CGPDFPageGetDrawingTransform";
+    priv fn colors() -> u64 = "CGColorSpaceCreateDeviceRGB";
+    priv fn canvas(data: u64, w: u64, h: u64, bits: u64, row: u64, colors: u64, info: u32) -> u64 = "CGBitmapContextCreate";
+    priv fn fill_color(canvas: u64, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor";
+    priv fn fill(canvas: u64, move area: Rect) = "CGContextFillRect";
+    priv fn scale(canvas: u64, x: f64, y: f64) = "CGContextScaleCTM";
+    priv fn transform(canvas: u64, move by: Affine) = "CGContextConcatCTM";
+    priv fn draw(canvas: u64, page: u64) = "CGContextDrawPDFPage";
+    priv fn image(canvas: u64) -> u64 = "CGBitmapContextCreateImage";
+    priv fn writer(url: u64, kind: u64, count: u64, options: u64) -> u64 = "CGImageDestinationCreateWithURL";
+    priv fn add(writer: u64, image: u64, options: u64) = "CGImageDestinationAddImage";
+    priv fn finish(writer: u64) -> bool = "CGImageDestinationFinalize";
+}
+
+/// The long side a page is drawn at, in pixels: crisp on a Retina stage up to ~1000 pt.
+priv const LONG_SIDE: f64 = 2000.0
+priv const CROP_BOX: i32 = 1
+
+priv fn let_go_of(one: u64) needs { Drawing } { if one != 0 { Drawing.release(one) } }
+
+priv fn url_of(path: str) -> u64 needs { Drawing } { Drawing.url(0, std.bytes.of_str(path), 0) }
+
+/// The page's picture (`kept`-<page>.png), the page drawn, and how many there are.
+pub fn draw_page(path: str, want: u64, kept: str) -> (str, u64, u64) needs { Drawing, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    let url = url_of(path)
+    if url == 0 { fail intra.bad_input("src: not a file path") }
+    defer let_go_of(url)
+    let document = Drawing.document(url)
+    if document == 0 { fail intra.bad_input("src: not a readable PDF") }
+    defer let_go_of(document)
+    let pages = Drawing.page_count(document)
+    if pages == 0 { fail intra.bad_input("src: the PDF has no pages") }
+    let at = std.num.min<u64>(want, pages - 1)
+    let picture = "$kept-$at.png"
+    let there = try { std.sys.Fs.exists(picture)? } catch { _ => false }
+    if !there {
+        let page = Drawing.page(document, at + 1)
+        if page == 0 { fail intra.bad_input("src: no such page") }
+        let drawn = "$kept-$at.${short_id()}.tmp.png"
+        paint(page, drawn)?
+        try { std.sys.Fs.rename(drawn, picture)? } catch { e => fail broken(why(e)) }
+    }
+    (picture, at, pages)
+}
+
+priv fn paint(page: u64, to: str) needs { Drawing } fails { intra.Refusal } {
+    let area = Drawing.box_of(page, CROP_BOX)
+    let turned = Drawing.turn_of(page) % 180 != 0
+    let (w, h) = if turned { (area.h, area.w) } else { (area.w, area.h) }
+    if !(w > 0.0 && h > 0.0) { fail intra.bad_input("src: the page has no size") }
+    let scale = LONG_SIDE / (if w > h { w } else { h })
+    let across = std.f64.round(w * scale)
+    let down = std.f64.round(h * scale)
+    let colors = Drawing.colors()
+    defer let_go_of(colors)
+    // kCGImageAlphaPremultipliedLast.
+    let canvas = Drawing.canvas(0, across.to_u64(), down.to_u64(), 8, 0, colors, 1)
+    if canvas == 0 { fail broken("no bitmap for the page") }
+    defer let_go_of(canvas)
+    Drawing.fill_color(canvas, 1.0, 1.0, 1.0, 1.0)
+    Drawing.fill(canvas, Rect { x: 0.0, y: 0.0, w: across, h: down })
+    Drawing.scale(canvas, scale, scale)
+    Drawing.transform(canvas, Drawing.fitting(page, CROP_BOX, Rect { x: 0.0, y: 0.0, w, h }, 0, true))
+    Drawing.draw(canvas, page)
+    let image = Drawing.image(canvas)
+    if image == 0 { fail broken("the page did not draw") }
+    defer let_go_of(image)
+    if !write_png(image, to) { fail broken("cannot write the page") }
+}
+
+priv fn write_png(image: u64, to: str) -> bool needs { Drawing } {
+    let url = url_of(to)
+    defer let_go_of(url)
+    // kCFStringEncodingUTF8.
+    let kind = Drawing.string(0, c"public.png", 0x0800_0100)
+    defer let_go_of(kind)
+    if url == 0 || kind == 0 { return false }
+    let writer = Drawing.writer(url, kind, 1, 0)
+    if writer == 0 { return false }
+    defer let_go_of(writer)
+    Drawing.add(writer, image, 0)
+    Drawing.finish(writer)
+}

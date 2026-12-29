@@ -1,0 +1,199 @@
+/// What OpenCode asks of the person: leave to do a thing, or answers to questions.
+namespace opencode
+
+/// Shows what OpenCode asks in the turn it belongs to. Asked again, it is shown once.
+fn Open.ask(mut open: Open, session: str, move ask: Ask) -> After needs { std.sys.Clock, std.sys.Random } {
+    if ask is .Permission { for_app: true, .. } { return if open.app_calls.contains(session) { .Allow { session: session.clone(), ask } } else { .Refuse { session: session.clone(), ask } } }
+    let owner = open.owner(session)
+    let .Some(chat) = open.chat(owner) else { return .Nothing }
+    let found = open.asked_in(session)
+    let ready = match found { .Some(turn) => !turn.awaiting, .None => false }
+    if !ready {
+        let refused = open.chats[chat].unsettled || open.turn(owner) is .Some(_) || open.above(session).any({ c => open.calls[c].background })
+        return if refused { .Refuse { session: session.clone(), ask } } else { .Nothing }
+    }
+    match ask {
+        .Permission { action, resources, save, .. } => {
+            let options: Vec<contracts.ProviderApprovalOption> = [option(.Cancel, "Cancel"), option(.Decline, "Decline")]
+            if save.len() > 0 { options.push(option(.AcceptForSession, session_label(action, save))) }
+            options.push(option(.Accept, "Approve"))
+            let asking = open.tool_asking(session, ask)
+            let kind = kind_of(action, match asking { .Some(tool) => tool.name.clone(), .None => "" })
+            // Of a script OpenCode names only the commands in it, so the person is shown the whole of what will run.
+            let script = match asking { .Some(tool) => if action == "shell" { text(tool.input, "command") } else { "" }, .None => "" }
+            let prompt = if !script.trim().is_empty() { script } else if resources.len() == 0 { action.clone() } else { std.text.join(resources, "\n") }
+            open.show(session, ask, kind_as_request(kind), .ApprovalRequest, .Some(action.clone())) { request_id =>
+                contracts.TurnItemKind.ApprovalRequest(contracts.ApprovalRequestItem {
+                    request_id: request_id.clone(), request_kind: kind, prompt: .Some(prompt.clone()), reason: .None, full_access_override: .None,
+                    app_name: .None, push_hooks: .None, options: .Some(options.clone()),
+                })
+            }
+        },
+        .Form { id, form } => {
+            let what = unshowable(form)
+            if what is .Some(thing) { return .Unshowable { session: session.clone(), form: id.clone(), what: thing.clone() } }
+            open.show(session, ask, .UserInput, .UserInputRequest, .Some("User input")) { request_id =>
+                contracts.TurnItemKind.UserInputRequest(contracts.UserInputRequestItem {
+                    request_id: request_id.clone(), questions: questions_in(form), question_answer: .None, response_mode: .None,
+                })
+            }
+        },
+    }
+    .Nothing
+}
+
+fn option(decision: contracts.ProviderApprovalDecision, label: str) -> contracts.ProviderApprovalOption {
+    contracts.ProviderApprovalOption { decision, label: label.clone(), warning: .None, r#scope: .None }
+}
+
+fn session_label(action: str, save: Vec<str>) -> str {
+    if save.all({ pattern => pattern == "*" }) { "Allow every $action request this session" } else { "Allow ${std.text.join(save, ", ")} this session" }
+}
+
+/// The turn a question is shown in: the one that runs, or the one that sent the asker to the background.
+fn Open.asked_in(open: Open, session: str) -> Option<Turn> {
+    let out: Option<u64> = .None
+    for c in open.above(session) { if open.calls[c].background { out = .Some(c) } }
+    let .Some(c) = out else { return match open.turn(open.owner(session)) { .Some(at) => .Some(open.turns[at].clone()), .None => .None } }
+    if !is_working(open.calls[c].row.status) { return .None }
+    let id = open.calls[c].turn_id
+    for one in open.turns { if one.row.id == id { return .Some(one.clone()) } }
+    open.past.find({ one => one.row.id == id })
+}
+
+fn Open.tool_asking(open: Open, session: str, ask: Ask) -> Option<Tool> {
+    if ask is .Permission { tool, .. } && open.turn(session) is .Some(at) {
+        let id = "${open.turns[at].scope}$tool"
+        for one in open.turns[at].tools { if one.id == id { return .Some(one.clone()) } }
+    }
+    .None
+}
+
+fn kind_of(action: str, tool: str) -> contracts.ProviderRequestKind {
+    let (verb, name) = (std.text.ascii_lower_str(action), std.text.ascii_lower_str(tool))
+    let edits: Vec<str> = ["edit", "write", "patch", "apply_patch"]
+    let reads: Vec<str> = ["read", "glob", "grep", "lsp", "external_directory"]
+    if edits.contains(verb) || edits.contains(name) { return .FileChange }
+    if reads.contains(verb) || name == "read" || name.contains("glob") || name.contains("grep") || name.contains("search") { return .FileRead }
+    .Command
+}
+
+fn kind_as_request(kind: contracts.ProviderRequestKind) -> contracts.RuntimeRequestKind {
+    match kind { .Command => .Command, .FileRead => .FileRead, .FileChange => .FileChange, .McpElicitation => .McpElicitation, .Permission => .Permission }
+}
+
+fn Open.show(mut open: Open, session: str, ask: Ask, kind: contracts.RuntimeRequestKind, node_kind: contracts.ExecutionNodeKind, title: Option<str>, item_kind: str -> contracts.TurnItemKind) needs { std.sys.Clock, std.sys.Random } {
+    let native_id = ask.id()
+    if open.pending.any({ one => one.ask.id() == native_id }) { return }
+    let .Some(shown) = open.asked_in(session) else { return }
+    let turn = shown.row.id.clone()
+    let request_id = contracts.new_id("runtime-request", ["provider", ID.clone(), "provider-turn", turn.clone(), "native-request", native_id.clone()]) catch { _ => return }
+    let now = contracts.now()
+    let span = Span { started_at: now.clone(), completed_at: .None, now: now.clone() }
+    let node = shown.node(native_id, node_kind, .Waiting, span)
+    node.id = contracts.approval_node_id(request_id)
+    node.runtime_request_id = .Some(request_id.clone())
+    let base = shown.item(native_id, .Waiting, span)
+    for one in mut open.turns { if one.row.id == turn { one.places = shown.places.clone() } }
+    for one in mut open.past { if one.row.id == turn { one.places = shown.places.clone() } }
+    base.id = contracts.approval_turn_item_id(request_id)
+    base.node_id = .Some(node.id.clone())
+    base.title = title.clone()
+    let item = contracts.TurnItem { base, kind: item_kind(request_id) }
+    let request = contracts.RuntimeRequest {
+        id: request_id.clone(),
+        node_id: node.id.clone(),
+        provider_turn_id: .Some(turn),
+        native_request_ref: .Some(ref_to(native_id, .Strong)),
+        kind,
+        status: .Pending,
+        response_capability: .Live { provider_session_id: open.id.clone(), supports_feedback: .None },
+        created_at: now,
+        resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    }
+    open.out.node(node.clone())
+    open.out.item(item.base.clone(), item.kind.clone())
+    open.tell_request(item.base.thread_id, request)
+    open.pending.push(Pending { session: session.clone(), ask: ask.clone(), request, item, node, answering: false })
+    open.set_status(.Waiting, .None)
+}
+
+fn Open.tell_request(mut open: Open, thread_id: str, request: contracts.RuntimeRequest) {
+    open.out.tell(contracts.AdapterEvent.RuntimeRequestUpdated { driver: ID.clone(), thread_id: .Some(thread_id.clone()), runtime_request: request.clone() })
+}
+
+/// The request is over: answered, or taken back. One the person just answered is told by the core.
+fn Open.settle(mut open: Open, request_id: str, resolved: bool) needs { std.sys.Clock } {
+    let .Some(at) = open.pending.find_index({ one => one.request.id == request_id }) else { return }
+    let .Some(gone) = open.pending.try_remove(at) else { return }
+    if open.pending.len() == 0 && open.row.status == .Waiting { open.set_status(open.status(), .None) }
+    if gone.answering { return }
+    let now = contracts.now()
+    let request = gone.request.clone()
+    request.status = if resolved { .Resolved } else { .Cancelled }
+    request.resolved_at = .Some(now.clone())
+    open.tell_request(gone.item.base.thread_id, request)
+    let status: contracts.TurnItemStatus = if resolved { .Completed } else { .Cancelled }
+    let node = gone.node.clone()
+    node.status = node_status(status)
+    node.completed_at = .Some(now.clone())
+    open.out.node(node)
+    let base = gone.item.base.clone()
+    base.status = status
+    base.completed_at = .Some(now.clone())
+    base.updated_at = now
+    open.out.item(base, gone.item.kind.clone())
+}
+
+/// OpenCode says a question of its own is over.
+fn Open.settle_native(mut open: Open, native_id: str, resolved: bool) needs { std.sys.Clock } {
+    let .Some(at) = open.pending.find_index({ one => one.ask.id() == native_id }) else { return }
+    if !open.pending[at].answering { open.settle(open.pending[at].request.id.clone(), resolved) }
+}
+
+fn permission_in(data: std.json.Value) -> Ask {
+    .Permission { id: text(data, "id"), action: text(data, "action"), resources: texts_at(data, "resources"), save: texts_at(data, "save"), tool: text(data, "source.id"), for_app: is_apps(data) }
+}
+
+fn form_in(form: std.json.Value) -> Ask { .Form { id: text(form, "id"), form: form.clone() } }
+
+/// Takes a question back, or refuses it. False: OpenCode could not be told.
+fn refuse(at: Connection, session: str, ask: Ask) -> bool needs { Wire } {
+    match ask {
+        .Permission { id, .. } => told(at, .Post, permission_path(session, id), "{\"decision\":\"reject\"}"),
+        .Form { id, .. } => told(at, .Delete, form_path(session, id), ""),
+    }
+}
+
+fn permission_path(session: str, id: str) -> str { "/api/session/$session/permission/${encoded(id)}/reply" }
+fn form_path(session: str, id: str) -> str { "/api/session/$session/form/${encoded(id)}" }
+
+/// A question that is gone needs no word more.
+fn told(at: Connection, method: http.Method, path: str, body: str) -> bool needs { Wire } {
+    try { let _ = Wire.ask(at, method, path, body, REPLY_MS)?; true } catch { refused => refused.is_gone() }
+}
+
+const CANT_ANSWER: str = "OpenCode is waiting on a request Intra couldn't answer."
+
+/// Ends a turn that waits on what can't be answered, and stops it at OpenCode.
+fn abandon(desk: Desk, id: str, session: str) needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let .Some(at) = desk.at(id) else { return }
+    if give_up(desk, id, session, CANT_ANSWER) { let _ = try Wire.ask(at, .Post, "/api/session/$session/interrupt", "", 2_000) }
+}
+
+/// Fails the turn that asks, an agent's own if it is one, which OpenCode may go on with. False: it has none.
+fn give_up(desk: Desk, id: str, session: str, why: str) -> bool needs { Wire, Work, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let ending = desk.on(id) { mut open =>
+        let owner = if open.chat(session) is .Some(_) { session.clone() } else { open.owner(session) }
+        match open.turn(owner) {
+            .Some(at) => {
+                if open.turns[at].scope.is_empty() { open.unsettle(owner) }
+                Option<Ending>.Some(Ending { session: owner, turn_id: open.turns[at].row.id.clone(), terminal: .Failed(failure(why, .ProviderError)) })
+            },
+            .None => Option<Ending>.None,
+        }
+    } ?? Option<Ending>.None
+    let .Some(end) = ending else { return false }
+    end_turn(desk, id, end)
+    true
+}

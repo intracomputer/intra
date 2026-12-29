@@ -1,0 +1,85 @@
+/// Messages sent into a turn that goes on. The core sends one again when its run ends and it still
+/// waits to be read, so one Codex took never waits past the end, whether Codex recorded it or not.
+namespace codex
+
+struct Steer {
+    message_id: str,
+    thread_id: str,
+    run_id: str,
+    /// The request that carries it, once it is written.
+    request: u64 = 0,
+    /// Codex answered that it has it.
+    taken: bool = false,
+}
+
+fn Session.steer(mut s: Session, input: contracts.AdapterSteerInput) -> Stepped {
+    if s.is_between(input.provider_turn_id) { return .Later { key: "again:${input.provider_turn_id}" } }
+    let .Some(t) = s.turn_named(input.provider_turn_id) else { return .Refused { reason: "Provider turn ${input.provider_turn_id} is not active and cannot be steered." } }
+    // Before it is sent: Codex can record it before it answers.
+    let steer = Steer { message_id: input.message.message_id.clone(), thread_id: input.thread_id.clone(), run_id: input.run_id.clone() }
+    s.steers.push(steer.clone())
+    s.tell_steer(steer, .Pending, .None)
+    .Turn { native: s.turns[t].native.clone() }
+}
+
+/// The request with this message was just written.
+fn Session.steer_asked(mut s: Session, message_id: str, request: u64) {
+    for i in 0..s.steers.len() { if s.steers[i].message_id == message_id { s.steers[i].request = request } }
+}
+
+/// The answer to `turn/steer`, before anything Codex says after it.
+fn Session.steer_answered(mut s: Session, request: u64, reply: Reply) {
+    if !(reply is .Result { .. }) { return }
+    for i in 0..s.steers.len() { if s.steers[i].request == request { s.steers[i].taken = true } }
+}
+
+/// A message is not waiting to be read: Codex read it, or did not take it.
+fn Session.steer_read(mut s: Session, message_id: str, at_prompt_start: Option<bool>) -> bool {
+    for i in 0..s.steers.len() {
+        if s.steers[i].message_id != message_id { continue }
+        let steer = s.steers[i].clone()
+        let _ = s.steers.try_remove(i)
+        s.tell_steer(steer, .Completed, at_prompt_start)
+        return true
+    }
+    false
+}
+
+/// The run's turn is over. One Codex hasn't answered yet is the asker's to send again if it is refused.
+/// After a Stop they stay unread, and the core says that they may not have arrived.
+fn Session.steers_over(mut s: Session, t: u64, stopped: bool) {
+    if s.turns[t].agent is .Some(_) { return }
+    let run_id = s.turns[t].input.run_id.clone()
+    if !stopped { for steer in s.steers.clone() { if steer.run_id == run_id { let _ = s.steer_read(steer.message_id, .None) } } }
+    s.steers = s.steers.filter { steer => steer.run_id != run_id }
+}
+
+/// The process is ending. What it never answered it may have or not, so nobody sends it again: its
+/// asker tells the person. After a Stop the core does.
+fn Session.steers_cut(mut s: Session) {
+    let is_stopped = [s.turns.any { turn => turn.input.run_id == steer.run_id && turn.interrupting } for steer in s.steers]
+    let cut = s.steers.clone()
+    s.steers = []
+    for i in 0..cut.len() {
+        if is_stopped[i] { s.steers.push(cut[i].clone()) } else { s.tell_steer(cut[i], if cut[i].taken { .Completed } else { .Cancelled }, .None) }
+    }
+}
+
+/// Codex recorded a message: the steers it carried were read.
+fn Session.prompt_recorded(mut s: Session, t: u64, client_id: Option<str>) {
+    s.turns[t].prompt_pending = .Some(false)
+    let .Some(id) = client_id else { return }
+    // That it is recorded answers for it, should the answer itself never come.
+    for steer in s.steers.clone() { if steer.message_id == id && !steer.taken { s.over.push("request:${steer.request}") } }
+    if s.steer_read(id, .Some(true)) { return }
+    if s.turns[t].carried_recorded || s.turns[t].input.message.message_id != id { return }
+    let .Some(carried) = s.turns[t].input.message.carried_steer_message_ids.clone() else { return }
+    s.turns[t].carried_recorded = true
+    let thread_id = s.turns[t].input.thread_id.clone()
+    let run_id = s.turns[t].input.run_id.clone()
+    for message in carried { s.tell_steer(Steer { message_id: message.clone(), thread_id: thread_id.clone(), run_id: run_id.clone() }, .Completed, .None) }
+}
+
+fn Session.tell_steer(mut s: Session, steer: Steer, status: contracts.AdapterSteerStatus, at_prompt_start: Option<bool>) {
+    s.tell(.SteerUpdated { driver: DRIVER, thread_id: steer.thread_id.clone(), run_id: steer.run_id.clone(), message_id: steer.message_id.clone(), status, at_prompt_start })
+}

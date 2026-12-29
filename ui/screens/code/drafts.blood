@@ -1,0 +1,307 @@
+/// What a person typed and did not send, for each chat and for each folder's new chat. They are saved, but
+/// for what is typed in a chat that the hub is still making.
+namespace code
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FileKind { Image, File }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FileState {
+    Ready
+    /// `done` of 100.
+    Uploading { done: u64 }
+    Failed
+    /// The files are more than 10 MB together.
+    Over
+}
+
+/// A file added to a message. `data` is base64; `bare`: it is sent without a token in the text.
+@derive(Eq)
+pub struct Attachment {
+    pub id: str
+    pub name: str
+    pub type: str
+    pub data: str
+    pub kind: FileKind = .File
+    pub bare: bool = false
+    pub state: FileState = .Ready
+}
+
+/// `atoms`: the stretches of the text drawn as one chip, in bytes; a file's `label` is not saved. `here`: a prompt that is for the folder itself, not a copy of it.
+/// `edits`: the waiting message these words are for, instead of what it says.
+@derive(Eq)
+pub struct Draft { pub text: str = "", pub atoms: Vec<input.Atom> = [], pub attachments: Vec<Attachment> = [], pub here: bool = false, pub edits: Option<Rewrite> = .None }
+
+/// The message `id` in the box. `text` is what it said when that began.
+@derive(Eq, std.Json)
+pub struct Rewrite { pub id: str, pub text: str }
+
+pub fn Draft.is_empty(d: Draft) -> bool { d.text.is_empty() && d.attachments.is_empty() && d.edits is .None }
+
+pub struct Drafts {
+    priv by: Map<str, Draft>
+    /// The saved ones that are not as the hub has them.
+    priv moved: Vec<str> = []
+    /// The saved ones last written in this window. Any other is as the hub has it, so words sent from one window are in no other.
+    priv typed: Vec<str> = []
+    /// What the hub has of each, as `mark_of` says it.
+    priv there: Map<str, u64>
+    /// The words that were in this window's box lately: with others there, another window's are waiting, and this one leaves them.
+    priv known: Vec<u64> = []
+    /// Those of which a write has no answer yet. The next one waits for it, or it could be overtaken and the older words stay.
+    priv going: Vec<str> = []
+    /// Nothing was typed since the last beat, so they can be written.
+    priv still: bool = false
+    /// Beats since the first change that is not written.
+    priv beats: u64 = 0
+    /// The saved ones were read.
+    pub ready: bool = false
+}
+
+/// How the key of a new chat's draft begins; the folder it is written for comes after.
+const NEW: str = "new:"
+/// And that of a waiting message being written again; its chat comes after.
+const EDIT: str = "edit:"
+const SAVED: str = "drafts/"
+/// How the id begins that a chat has here until the hub has made it.
+pub const STARTING: str = "starting:"
+/// How many words this window remembers as its own.
+const KNOWN: u64 = 64
+
+/// How long a text rests before it is written.
+const REST_MS: u64 = 250
+/// The beats after which it is written also while the person goes on typing: a crash takes a second's words at most.
+const BEATS: u64 = 4
+
+/// Where the draft of a new chat in `folder` is kept.
+pub fn new_draft(folder: str) -> str { "$NEW$folder" }
+
+/// Where the words of a waiting message of `thread` are kept, so that what was being written there stays as it is.
+fn rewrite_draft(thread: str) -> str { "$EDIT$thread" }
+
+fn Drafts.new() -> Drafts { Drafts { by: Map.new<str, Draft>(), there: Map.new<str, u64>() } }
+
+pub fn Drafts.get(d: Drafts, key: str) -> Option<view Draft> { d.by.get_view(key) }
+
+/// Keeps `draft` for `key`, or forgets the one there when this one is empty.
+pub fn Drafts.set(mut d: Drafts, key: str, move draft: Draft) {
+    let had = d.by.get_view(key)
+    if had is .Some(h) && h == draft { return }
+    let none = draft.is_empty()
+    if none {
+        if d.by.remove(key) is .None { return }
+    } else {
+        d.by.insert(key.clone(), move draft)
+    }
+    if key.starts_with(STARTING) { return }
+    d.typed.retain(|k: str| -> bool { k != key })
+    if !none { d.typed.push(key.clone()) }
+    if !d.moved.contains(key) { d.moved.push(key.clone()) }
+    d.still = false
+}
+
+pub fn Drafts.clear(mut d: Drafts, key: str) { d.set(key, Draft {}) }
+
+/// Moves what was typed for `from` to `to`, before what is already there.
+pub fn Drafts.move_to(mut d: Drafts, from: str, to: str) {
+    let .Some(typed) = d.by.get_cloned(from) else { return }
+    d.clear(from)
+    d.give_back(to, typed)
+}
+
+/// Puts a message that did not go back in front of what was typed since.
+pub fn Drafts.give_back(mut d: Drafts, key: str, sent: Draft) {
+    let next = sent.clone()
+    if d.by.get_view(key) is .Some(now) {
+        if !now.text.is_empty() {
+            let shift = if next.text.is_empty() { 0u64 } else { next.text.len() + 1 }
+            if shift > 0 { next.text.push("\n") }
+            next.text.push(now.text)
+            for a in now.atoms { next.atoms.push(input.Atom { from: a.from + shift, to: a.to + shift, id: a.id.clone(), label: a.label.clone() }) }
+        }
+        for a in now.attachments { next.attachments.push(a.clone()) }
+    }
+    d.set(key, move next)
+}
+
+/// The saved ones came, or one of them changed, here or in another window. What was typed here stays.
+fn Drafts.heard(mut d: Drafts, change: hub.Change, entries: [hub.Entry]) {
+    let first = !d.ready
+    d.ready = true
+    let changed: Vec<str> = []
+    match change {
+        .Put(at) | .Gone(at) | .Grew(at) => changed.push(at.clone())
+        _ => {
+            for e in entries { changed.push(e.key.clone()) }
+            if !first {
+                for key in d.by.keys_view() { if !changed.contains("$SAVED$key") { changed.push("$SAVED$key") } }
+                for key in d.there.keys_view() { if !changed.contains("$SAVED$key") { changed.push("$SAVED$key") } }
+            }
+        }
+    }
+    for at in changed { d.follow(at, entries, first) }
+}
+
+fn Drafts.follow(mut d: Drafts, at: str, entries: [hub.Entry], first: bool) {
+    if !at.starts_with(SAVED) || at.len() == SAVED.len() { return }
+    let key = at[SAVED.len()..at.len()].clone()
+    let there: Option<u64> = .None
+    for i in 0..entries.len() { if entries[i].key == at { there = .Some(i) } }
+    let had = d.there.get_cloned(key)
+    let draft = Draft {}
+    let whole = true
+    if there is .Some(i) {
+        // One that nobody can read is there until something else is written, or its chat goes.
+        if (try std.json.decode<SavedDraft>(entries[i].value)).ok() is .Some(s) { draft = s.opened() } else { whole = false }
+        d.there.insert(key.clone(), if whole { mark_of(key, draft) } else { 0 })
+    } else { let _ = d.there.remove(key) }
+    if !whole { return }
+    if d.moved.contains(key) {
+        // Typed before the saved ones came: those were not sent, and stay in front.
+        if first && !draft.is_empty() { d.give_back(key, draft) }
+        return
+    }
+    if d.typed.contains(key) {
+        if there is .Some(_) { return }
+        // Another window sent or erased what waited. Were they these words, they are done with; others stay, and wait now.
+        let mine: Option<u64> = if d.by.get_view(key) is .Some(m) { .Some(mark_of(key, m)) } else { .None }
+        if had != mine { d.moved.push(key); d.still = false; return }
+        d.typed.retain(|k: str| -> bool { k != key })
+    }
+    // A message is written again in the window where that began, and in one that opens later.
+    if draft.edits is .Some(_) && !first && !d.by.contains(key) { return }
+    if draft.is_empty() { let _ = d.by.remove(key) } else {
+        d.know(mark_of(key, draft))
+        d.by.insert(key, move draft)
+    }
+}
+
+fn Drafts.know(mut d: Drafts, mark: u64) {
+    if d.known.contains(mark) { return }
+    if d.known.len() >= KNOWN { let _ = d.known.try_remove(0) }
+    d.known.push(mark)
+}
+
+/// The hub removed the chat `id`: what was typed there goes, here and on disk. One that is only missing from a list keeps its words.
+fn Drafts.gone(mut d: Drafts, id: str) {
+    for key in [id.clone(), "$EDIT$id"] {
+        d.clear(key)
+        let .Some(m) = d.there.get_cloned(key) else { continue }
+        d.know(m)
+        if !d.moved.contains(key) { d.moved.push(key.clone()) }
+    }
+}
+
+/// The app quits, or the window closes: all that is not written yet is, at once.
+fn Drafts.leave(mut d: Drafts, mut out: kit.Out<Msg>) {
+    if !d.waits() { return }
+    d.still = true
+    d.going.clear()
+    d.beat(mut out)
+}
+
+/// What tells one draft from another as it is saved.
+fn mark_of(key: str, d: Draft) -> u64 { "$key ${std.json.encode(SavedDraft.of(d))}".hash() }
+
+/// Whether a beat is needed to write what was typed.
+fn Drafts.waits(d: Drafts) -> bool { d.ready && !d.moved.is_empty() }
+
+/// One beat: the first after a change waits, the next with nothing typed in between writes, or the fourth.
+fn Drafts.beat(mut d: Drafts, mut out: kit.Out<Msg>) {
+    if d.moved.is_empty() { return }
+    d.beats += 1
+    if !d.still && d.beats < BEATS {
+        d.still = true
+        return
+    }
+    d.beats = 0
+    for key in std.mem.replace(mut d.moved, []) {
+        if d.going.contains(key) { d.moved.push(key.clone()); continue }
+        let at = "$SAVED$key"
+        if d.by.get_cloned(key) is .Some(draft) {
+            d.know(mark_of(key, draft))
+            d.going.push(key.clone())
+            out.ask_for(key, keep(at, std.json.encode(SavedDraft.of(draft))), Msg.Kept)
+        } else {
+            // Another window's words are there: those are not the ones that were sent or erased here.
+            if d.there.get_cloned(key) is .Some(m) && !d.known.contains(m) { continue }
+            d.going.push(key.clone())
+            out.ask_for(key, hub.data_delete(.{ plugin: .Some("code"), key: at }), Msg.Kept)
+        }
+    }
+}
+
+/// How the write of `key` went. One the hub never answered, as when it starts again, is written at the next beat.
+fn Drafts.kept(mut d: Drafts, key: str, a: kit.Answer) {
+    d.going.retain(|k: str| -> bool { k != key })
+    let .Failed { code, .. } = a else { return }
+    if code == kit.GONE || !(kit.unreached(code) || code == "no_answer") || d.moved.contains(key) { return }
+    d.moved.push(key.clone())
+}
+
+/// The write that keeps one of Code's own things.
+fn keep(key: str, value: str) -> kit.Route { hub.data_set(.{ plugin: .Some("code"), key: key.clone(), value: value.clone() }) }
+
+/// A draft as it is saved. Its atoms count as JavaScript does, in UTF-16.
+@derive(std.Json)
+struct SavedDraft {
+    @std.Json(default: true) text: str
+    @std.Json(default: true) attachments: Vec<SavedFile>
+    @std.Json(default: true) atoms: Vec<SavedAtom>
+    @std.Json(omit_empty: true) here: Option<bool>
+    @std.Json(omit_empty: true) edits: Option<Rewrite>
+}
+
+@derive(std.Json)
+struct SavedFile { id: str, name: str, type: str, data: str, @std.Json(default: true) kind: str, @std.Json(omit_empty: true) bare: Option<bool> }
+
+@derive(std.Json)
+struct SavedAtom { from: u64, to: u64, id: str }
+
+fn SavedDraft.of(d: Draft) -> SavedDraft {
+    let files: Vec<SavedFile> = []
+    for a in d.attachments {
+        if a.state != .Ready { continue }
+        files.push(SavedFile { id: a.id.clone(), name: a.name.clone(), type: a.type.clone(), data: a.data.clone(), kind: if a.kind == .Image { "image" } else { "file" }, bare: if a.bare { .Some(true) } else { .None } })
+    }
+    let atoms = [SavedAtom { from: units_at(d.text, a.from), to: units_at(d.text, a.to), id: a.id.clone() } for a in d.atoms]
+    SavedDraft { text: d.text.clone(), attachments: files, atoms, here: if d.here { .Some(true) } else { .None }, edits: d.edits.clone() }
+}
+
+fn SavedDraft.opened(s: SavedDraft) -> Draft {
+    let d = Draft { text: s.text.clone(), here: s.here == .Some(true), edits: s.edits.clone() }
+    for f in s.attachments {
+        d.attachments.push(Attachment { id: f.id.clone(), name: f.name.clone(), type: f.type.clone(), data: f.data.clone(), kind: if f.kind == "image" { .Image } else { .File }, bare: f.bare == .Some(true) })
+    }
+    for a in s.atoms {
+        if a.to <= a.from || a.id.is_empty() { continue }
+        if bytes_at(s.text, a.from) is .Some(from) && bytes_at(s.text, a.to) is .Some(to) { d.atoms.push(input.Atom { from, to, id: a.id.clone() }) }
+    }
+    d
+}
+
+/// The place at byte `at` counted in UTF-16.
+fn units_at(s: str, at: u64) -> u64 {
+    let units: u64 = 0
+    let bytes: u64 = 0
+    for c in s.chars() {
+        if bytes >= at { break }
+        bytes += bytes_of(c)
+        units += if c < 0x10000 { 1 } else { 2 }
+    }
+    units
+}
+
+/// The byte at a place counted in UTF-16, or none past the end.
+fn bytes_at(s: str, at: u64) -> Option<u64> {
+    let units: u64 = 0
+    let bytes: u64 = 0
+    for c in s.chars() {
+        if units >= at { break }
+        bytes += bytes_of(c)
+        units += if c < 0x10000 { 1 } else { 2 }
+    }
+    if units >= at { .Some(bytes) } else { .None }
+}
+
+fn bytes_of(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }

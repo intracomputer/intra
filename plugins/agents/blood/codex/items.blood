@@ -1,0 +1,247 @@
+/// What Codex says of the items of a turn.
+namespace codex
+
+fn Session.item_started(mut s: Session, said: std.json.Value) {
+    let .Some(t) = s.live_turn(said) else { return }
+    let item = in_it(said, "item")
+    let id = text_in(item, "id") ?? ""
+    let kind = text_in(item, "type") ?? ""
+    let at = s.moment_in(said, "startedAtMs", 1)
+    if kind == "contextCompaction" { s.tell_compaction(t, id, .Running, at); return }
+    if kind == "userMessage" { s.agent_asked(t, item, .Some(at)); s.prompt_recorded(t, text_in(item, "clientId")); return }
+    if kind == "subAgentActivity" { s.agent_active(.Some(t), item); return }
+    if kind == "collabAgentToolCall" && text_in(item, "tool") == .Some("wait") { s.turns[t].waits.push(id.clone()); s.tell_stopped_agents(t) }
+    if is_tool_item(kind) || has_text(item) { s.recover(t) }
+    if kind != "reasoning" { let _ = s.place(t, id, .Some(at)) }
+    match kind {
+        "fileChange" => s.turns[t].changes.push(FileChanges { item: id, changes: changes_in(item) }),
+        "agentMessage" => {
+            s.note_answer(t, item)
+            if is_final(item) {
+                let kept: Vec<(str, bool)> = []
+                for one in s.turns[t].retried { if one.0 != id { kept.push(one.clone()) } }
+                s.turns[t].retried = kept
+            }
+        },
+        "commandExecution" => {
+            if text_in(item, "status") == .Some("inProgress") {
+                s.turns[t].commands.push(RunningCommand { id, command: text_in(item, "command") ?? "", output: text_in(item, "aggregatedOutput"), process_id: text_in(item, "processId") })
+            }
+            s.tell_command(t, item, false)
+            s.agent_does(t, text_in(item, "command") ?? "")
+        },
+        "mcpToolCall" | "dynamicToolCall" => {
+            if text_in(item, "status") == .Some("inProgress") { s.turns[t].tools.push(item.clone()) }
+            let now = s.now.clone()
+            s.tell_tool(t, item, .None, now)
+            s.agent_does(t, shown_tool(item).title ?? tool_name(item))
+        },
+        "webSearch" => {
+            s.turns[t].searches.push(item.clone())
+            let now = s.now.clone()
+            s.tell_search(t, item, .Running, now)
+        },
+        "imageGeneration" => {
+            if s.turns[t].interrupting { return }
+            s.turns[t].drawing.push(item.clone())
+            let now = s.now.clone()
+            s.tell_made_picture(t, item, .Running, now)
+        },
+        _ => {},
+    }
+}
+
+fn Session.item_completed(mut s: Session, said: std.json.Value) {
+    let item = in_it(said, "item")
+    let of_agents = text_in(item, "type") == .Some("subAgentActivity") || text_in(item, "type") == .Some("collabAgentToolCall")
+    if of_agents {
+        // Word of an agent outlives the turn that started it, but for one that was stopped.
+        if s.broken.contains(contracts.provider_turn_id(DRIVER, text_in(said, "turnId") ?? "")) { return }
+        if text_in(item, "type") == .Some("subAgentActivity") { s.agent_active(s.live_turn(said), item) } else { s.agents_called(s.live_turn(said), item) }
+        return
+    }
+    let .Some(t) = s.said_turn(said) else { return }
+    let settled = s.turns[t].settled
+    let id = text_in(item, "id") ?? ""
+    let now = s.now.clone()
+    // An answer that isn't streamed may have its first text only now.
+    if !settled && has_text(item) { s.recover(t) }
+    match text_in(item, "type") ?? "" {
+        "reasoning" => s.complete_reasoning(t, item),
+        "contextCompaction" => {
+            let at = s.moment_in(said, "completedAtMs", 1)
+            let thread = s.thread_at(s.turns[t].thread.clone())
+            s.threads[thread].compacted = true
+            s.tell_compaction(t, id, .Completed, at)
+        },
+        "userMessage" => { s.agent_asked(t, item, .None); s.prompt_recorded(t, text_in(item, "clientId")) },
+        "commandExecution" => s.command_completed(t, item, id),
+        "mcpToolCall" | "dynamicToolCall" => {
+            s.tell_tool(t, item, .None, now)
+            for i in 0..s.turns[t].tools.len() {
+                if text_in(s.turns[t].tools[i], "id") == .Some(id.clone()) { let _ = s.turns[t].tools.try_remove(i); break }
+            }
+            s.release(t)
+        },
+        "fileChange" => {
+            for i in 0..s.turns[t].changes.len() { if s.turns[t].changes[i].item == id { let _ = s.turns[t].changes.try_remove(i); break } }
+            s.tell_file_change(t, item)
+        },
+        "webSearch" => {
+            for i in 0..s.turns[t].searches.len() {
+                if text_in(s.turns[t].searches[i], "id") == .Some(id.clone()) { let _ = s.turns[t].searches.try_remove(i); break }
+            }
+            s.tell_search(t, item, .Completed, now)
+        },
+        "plan" => {
+            let _ = s.place(t, id, .None)
+            let at = s.open_text(t, id, id, .Plan, 0)
+            let whole = text_in(item, "text") ?? ""
+            let _ = s.complete_text(t, at, if whole.is_empty() { .None } else { .Some(whole) }, true)
+        },
+        "imageView" => s.tell_viewed_image(t, item),
+        "imageGeneration" => s.picture_made(t, item, id),
+        "agentMessage" => s.answer_completed(t, item, id),
+        _ => {},
+    }
+}
+
+/// A command ended, maybe after its turn did.
+fn Session.command_completed(mut s: Session, t: u64, item: std.json.Value, id: str) {
+    let late = false
+    for i in 0..s.turns[t].unknown.len() { if s.turns[t].unknown[i] == id { let _ = s.turns[t].unknown.try_remove(i); late = true; break } }
+    // Its run stopped listening once the command settled.
+    s.tell_command(t, item, late)
+    for i in 0..s.turns[t].commands.len() { if s.turns[t].commands[i].id == id { let _ = s.turns[t].commands.try_remove(i); break } }
+    s.release(t)
+}
+
+/// Forgets a turn that ended once nothing runs in it.
+fn Session.release(mut s: Session, t: u64) {
+    if s.turns[t].settled && s.turns[t].commands.is_empty() && s.turns[t].tools.is_empty() && s.turns[t].drawing.is_empty() && s.turns[t].unknown.is_empty() { let _ = s.turns.try_remove(t) }
+}
+
+fn is_final(item: std.json.Value) -> bool { (text_in(item, "phase") ?? "final_answer") == "final_answer" }
+
+/// What Codex says of an answer beside its text.
+fn Session.note_answer(mut s: Session, t: u64, item: std.json.Value) {
+    let id = text_in(item, "id") ?? ""
+    if text_in(item, "phase") is .Some(phase) { s.turns[t].phases.insert(id.clone(), phase) }
+    if text_in(item, "delivery") == .Some("async") && !s.turns[t].asyncs.contains(id) { s.turns[t].asyncs.push(id.clone()) }
+    if is_final(item) && !s.turns[t].finals.contains(id) { s.turns[t].finals.push(id) }
+}
+
+fn Session.answer_completed(mut s: Session, t: u64, item: std.json.Value, id: str) {
+    if text_in(item, "delivery") == .Some("async") && items_in(item, "questions").len() > 0 {
+        s.ask_by_message(t, item, id)
+        s.drop_final(t, id)
+        return
+    }
+    s.note_answer(t, item)
+    let _ = s.place(t, id, .None)
+    let at = s.open_text(t, id, id, .Answer, 0)
+    let whole = text_in(item, "text") ?? s.turns[t].texts[at].text
+    let again = is_final(item) && s.is_said_again(t, id, whole, true)
+    let text = s.complete_text(t, at, .Some(whole), true)
+    if is_final(item) && !again && s.turns[t].agent is .Some(native) && s.agent_at(native) is .Some(a) {
+        let status = s.agents[a].row.status
+        s.tell_agent(a, AgentNews { status, result: .Some(text.clone()) })
+    }
+    s.drop_final(t, id)
+    let kept: Vec<(str, bool)> = []
+    for one in s.turns[t].retried { if one.0 != id { kept.push((one.0.clone(), one.1 || (is_final(item) && !text.trim().is_empty()))) } }
+    s.turns[t].retried = kept
+}
+
+fn Session.drop_final(mut s: Session, t: u64, id: str) {
+    for i in 0..s.turns[t].finals.len() { if s.turns[t].finals[i] == id { let _ = s.turns[t].finals.try_remove(i); return } }
+}
+
+fn is_tool_item(kind: str) -> bool {
+    match kind {
+        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" | "webSearch" | "imageView" | "imageGeneration" | "sleep" => true,
+        _ => false,
+    }
+}
+
+/// Whether an answer, a plan or a thought says anything. Codex opens a stream with an empty item.
+fn has_text(item: std.json.Value) -> bool {
+    match text_in(item, "type") ?? "" {
+        "agentMessage" | "plan" => !(text_in(item, "text") ?? "").is_empty(),
+        "reasoning" => {
+            for part in texts_in(item, "summary") { if !part.is_empty() { return true } }
+            for part in texts_in(item, "content") { if !part.is_empty() { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// A row that belongs to the turn itself and has no node of its own.
+fn Session.turn_row(mut s: Session, t: u64, item: str, status: contracts.TurnItemStatus, at: str) -> contracts.TurnItemBase {
+    let base = s.base(t, item, status, at)
+    base.node_id = .Some(s.turns[t].input.root_node_id.clone())
+    base
+}
+
+fn Session.tell_compaction(mut s: Session, t: u64, item: str, status: contracts.TurnItemStatus, at: str) {
+    let _ = s.place(t, item, .Some(at.clone()))
+    for i in 0..s.turns[t].compactions.len() { if s.turns[t].compactions[i] == item { let _ = s.turns[t].compactions.try_remove(i); break } }
+    if status == .Running { s.turns[t].compactions.push(item.clone()) }
+    let base = s.turn_row(t, item, status, at)
+    base.title = .Some(match status {
+        .Running => "Compacting context",
+        .Completed => "Context compacted",
+        .Failed => "Context compaction failed",
+        _ => "Context compaction stopped",
+    })
+    s.tell_item(move base, .Compaction(contracts.CompactionItem { driver: .Some(DRIVER), summary: .None, before_token_count: .None, after_token_count: .None }), false)
+}
+
+/// What Codex or a hook of it warns of.
+fn Session.tell_notice(mut s: Session, t: u64, item: str, title: str, message: str) {
+    let place = s.place(t, item, .None)
+    let base = s.turn_row(t, item, .Completed, place.started_at)
+    base.title = .Some(title.clone())
+    let known = native_ref(item)
+    known.strength = .Weak
+    base.native_item_ref = .Some(known)
+    s.tell_item(move base, .SystemNotice(contracts.SystemNoticeItem { message: message.clone(), level: .None, mcp_sign_in: .None }), false)
+}
+
+fn Session.hook_completed(mut s: Session, said: std.json.Value) {
+    let .Some(t) = s.live_turn(said) else { return }
+    if text_in(said, "threadId") != .Some(s.turns[t].thread.clone()) { return }
+    let run = in_it(said, "run")
+    let label = "${text_in(run, "eventName") ?? ""} hook${match text_in(run, "source") { .Some(source) => " ($source)", .None => "" }}"
+    let warning = hook_text(run, "warning")
+    if !warning.is_empty() {
+        // Codex names the handler, not the run, and a hook may fire twice in a turn.
+        let item = "hook-warning:${s.turns[t].id}:${text_in(run, "id") ?? ""}:${s.turns[t].positions.len()}"
+        s.tell_notice(t, item, label, warning)
+    }
+    let reason = if text_in(run, "status") == .Some("stopped") { hook_text(run, "stop") } else { "" }
+    if !reason.is_empty() { s.turns[t].stopped_by = .Some("$label: $reason") }
+}
+
+fn hook_text(run: std.json.Value, kind: str) -> str {
+    let found: Vec<str> = []
+    for entry in items_in(run, "entries") {
+        if text_in(entry, "kind") == .Some(kind.clone()) && said_in(entry, "text") is .Some(text) { found.push(without_colours(text)) }
+    }
+    std.text.join(found, "\n")
+}
+
+/// Terminal text without its colours.
+fn without_colours(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 27 && at + 1 < text.len() && text.byte(at + 1) == '[' {
+            at += 2
+            while at < text.len() && (text.byte(at) < 64 || text.byte(at) > 126) { at += 1 }
+            at += 1
+        } else { out.push_byte(text.byte(at)); at += 1 }
+    }
+    out.to_str() ?? text.clone()
+}

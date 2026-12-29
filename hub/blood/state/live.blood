@@ -1,0 +1,90 @@
+/// Everything the hub keeps or lets others follow.
+namespace state
+
+pub bundle Live = { Answers, Pages, Kept.Files, Notes.Kept, Reports.Kept, Mac, Runs.Kept, Perf.Kept, Timings.Kept, SpanLog.Queued, Values.Kept, Houses.Kept, ThemeRoutes.Kept, Followers.Kept, Meters.Kept }
+
+/// The files alone, for whoever writes one before the hub runs.
+pub bundle Files = { Kept.Files }
+
+layer Answers: contracts.State needs { Values, Houses, ThemeRoutes, Followers, Meters, Timings, SpanLog, Reports, Runs, contracts.Forward, contracts.Log, contracts.Serving, contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let since: str = now_text()
+    fn routes() -> Vec<str> {
+        let all = stored_routes()
+        all.append_move(perf_routes())
+        all.append_move(theme_routes())
+        all.append_move(report_routes())
+        all.append_move(thread_routes())
+        all.push("picture.fetch")
+        all
+    }
+    fn quick() -> Vec<str> { ["state.get"] }
+    fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal } {
+        if call.route.starts_with("data.") || call.route.starts_with("storage.") { return metered(call)? }
+        if call.route.starts_with("theme.") || call.route.starts_with("themes.") { return ThemeRoutes.call(call)? }
+        if call.route.starts_with("perf.") { return perf(call, since)? }
+        if call.route == "projects.remove" || call.route.starts_with("threads.") && !call.route.starts_with("threads.pin") { return threads(call)? }
+        if call.route == "picture.fetch" { return fetch_picture(call)? }
+        if report_routes().contains(call.route) { return Reports.call(call)? }
+        housed(call)?
+    }
+    fn changes(number: u64) -> contracts.Changes { Followers.take(number) }
+    fn left(number: u64) { Followers.gone(number) }
+}
+
+fn now_text() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// A store call, its disk work counted for whose data it was, refused or not.
+priv fn metered(call: contracts.Call) -> contracts.Answer needs { Values, Meters, contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { contracts.Refusal } {
+    let t = Tally {}
+    let whose = ""
+    let answer = try stored(call, mut t, mut whose)
+    if whose != "" { Meters.count(whose, call.route, call.traceparent, t) }
+    answer?
+}
+
+layer Kept.Files: contracts.Kept needs { Mac, contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    /// One that others may read, an older hub's or a copied one, is its owner's alone from here on.
+    fn read(path: str) -> Option<Vec<u8>> fails { contracts.KeptError } {
+        if (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.kind is .File && stat.mode & 0o077 != 0 { let _ = try allow(path, 0o600) }
+        let t = Tally {}
+        read_file(mut t, path) catch { error => fail kept_error(path, error) }
+    }
+    fn replace(path: str, bytes: [u8]) fails { contracts.KeptError } {
+        let t = Tally {}
+        try {
+            make_folder(std.path.parent(path) ?? "")?
+            write_file(mut t, path, bytes)?
+        } catch { error => fail kept_error(path, error) }
+    }
+    fn quarantine(path: str) -> str fails { contracts.KeptError } { set_aside(path) catch { error => fail kept_error(path, error) } }
+    fn data_folder(plugin: str) -> str fails { contracts.KeptError } { area_folder(plugin, "data") catch { error => fail kept_error(plugin, error) } }
+}
+
+fn kept_error(path: str, error: Trouble) -> contracts.KeptError { contracts.KeptError { path: path.clone(), cause: error.what.clone() } }
+
+layer Perf.Kept: contracts.Perf needs { Timings, SpanLog, std.sys.Clock } {
+    fn begin(route: str, traceparent: str) -> str { Timings.begin(route, traceparent) }
+    fn finish(timed: contracts.Timed) {
+        Timings.finish(timed)
+        log_call(timed)
+    }
+    fn unknown(route: str, bytes: u64) { Timings.unknown(route, bytes) }
+    fn hop(traceparent: str, started_ns: i64, bytes: u64) {
+        SpanLog.add(Record { span: "stream.event_hop", ns: std.sys.Clock.now().to_i64() - started_ns, bytes_out: bytes })
+    }
+}
+
+/// Its own work: thread runs an earlier hub left and the spans' file. Ends after `stop`.
+pub fn run() needs { Runs, SpanLog, contracts.Forward, contracts.Log, contracts.Here, contracts.Serving, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    scope {
+        let runs = fork { resume_runs() }
+        write_spans(LOG_MOST)
+        std.tasks.Task.join_ok(move runs)
+    }
+}
+
+/// A message being tried again stays kept for the next hub.
+pub fn stop() needs { Runs, SpanLog } {
+    Runs.end()
+    SpanLog.close()
+}

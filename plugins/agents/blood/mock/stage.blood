@@ -1,0 +1,169 @@
+/// The open sessions, the turns that run in them, and what they wait for.
+namespace mock
+
+/// What a running turn is told.
+enum Word { Stop, Answer { input: contracts.AdapterRuntimeRequestResponseInput } }
+
+/// A turn to play, and where it is told things.
+linear struct Job { turn: Turn, words: std.sync.Channel<Word> }
+
+shareable service Stage {
+    /// False: it is open already.
+    fn open(session: contracts.ProviderSession) -> bool;
+    /// The session is over: its turns stop, and nothing more is said of it.
+    fn close(session_id: str);
+    fn is_open(session_id: str) -> bool;
+    /// Tells the core, as long as the session is open.
+    fn tell(session_id: str, event: contracts.AdapterEvent);
+    fn status(session_id: str, status: contracts.ProviderSessionStatus);
+    fn start(turn: Turn);
+    fn stop_turn(turn_id: str);
+    /// The turn is over.
+    fn ended(turn_id: str);
+    /// The person's answer to `request_id` goes to the turn from here on.
+    fn asks(turn_id: str, request_id: str);
+    fn forget(request_id: str);
+    /// False: nobody waits for that answer.
+    fn answer(input: contracts.AdapterRuntimeRequestResponseInput) -> bool;
+    // For `run`.
+    /// Waits for a turn to play. False: there will be none.
+    fn next() -> bool;
+    fn take() -> Option<Job>;
+    /// Stops every turn and takes no other.
+    fn stop();
+    fn finish();
+    fn wait_finished(timeout_ns: u64);
+}
+
+linear struct Playing { session_id: str, turn_id: str, line: std.sync.Sink<Word> }
+struct Asked { request_id: str, turn_id: str }
+linear struct Table { sessions: Vec<contracts.ProviderSession>, playing: Vec<Playing>, asked: Vec<Asked> }
+
+fn Playing.drop(move one: Playing) {
+    let Playing { line, .. } = move one
+    std.sync.Sink.release(move line)
+}
+
+fn drop_table(move table: std.sync.Shared<std.sync.Mutex<Table>>) {
+    std.sync.Shared.release_mutex_with(move table) { move last =>
+        let Table { playing, .. } = move last
+        for one in move playing { Playing.drop(move one) }
+    }
+}
+
+fn Job.drop(move job: Job) {
+    let Job { words, .. } = move job
+    std.sync.Channel.release(move words)
+}
+
+fn drop_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.close_drain(move jobs) { move job => Job.drop(move job) } }
+fn drop_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }
+fn drop_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) { std.sync.Shared.release_with(move flag) { move last => std.sync.WaitFlag.close(move last) } }
+
+layer Stage.Kept: Stage needs { contracts.AdapterEvents, std.sys.Clock } {
+    let table: std.sync.Shared<std.sync.Mutex<Table>> = std.sync.Shared.new_mutex(Table { sessions: [], playing: Vec.new_linear<Playing>(), asked: [] })
+    defer drop_table(move table)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer drop_jobs(move jobs)
+    let bell: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer drop_bell(move bell)
+    let over: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer drop_flag(move over)
+    fn open(session: contracts.ProviderSession) -> bool {
+        table.with_mutex { mut now =>
+            let free = now.session(session.id) is .None
+            if free { now.sessions.push(session.clone()) }
+            free
+        }
+    }
+    fn close(session_id: str) {
+        table.with_mutex { mut now =>
+            if now.session(session_id) is .Some(at) {
+                let _ = now.sessions.try_remove(at)
+                now.stop_all(session_id)
+                contracts.AdapterEvents.tell(session_id, .Ended)
+            }
+        }
+    }
+    fn is_open(session_id: str) -> bool { table.with_mutex { mut now => now.session(session_id) is .Some(_) } }
+    // Told with the lock held, so nothing comes after `Ended`; the core only puts it in its line.
+    fn tell(session_id: str, event: contracts.AdapterEvent) {
+        table.with_mutex { mut now => if now.session(session_id) is .Some(_) { contracts.AdapterEvents.tell(session_id, .Event { event: event.clone() }) } }
+    }
+    fn status(session_id: str, status: contracts.ProviderSessionStatus) { set_status(table, session_id, status) }
+    fn start(turn: Turn) {
+        let words: std.sync.Channel<Word> = std.sync.Channel.unbounded()
+        table.with_mutex { mut now => now.playing.push_linear(Playing { session_id: turn.session_id.clone(), turn_id: turn.row.id.clone(), line: words.sink() }) }
+        put_job(jobs, Job { turn: turn.clone(), words: move words })
+        let _ = bell.try_send(true)
+    }
+    fn stop_turn(turn_id: str) { let _ = table.with_mutex { mut now => now.send(turn_id, .Stop) } }
+    fn ended(turn_id: str) { table.with_mutex { mut now => now.end(turn_id) } }
+    fn asks(turn_id: str, request_id: str) { table.with_mutex { mut now => now.asked.push(Asked { request_id: request_id.clone(), turn_id: turn_id.clone() }) } }
+    fn forget(request_id: str) { table.with_mutex { mut now => { let _ = now.take_asked(request_id) } } }
+    fn answer(input: contracts.AdapterRuntimeRequestResponseInput) -> bool {
+        table.with_mutex { mut now =>
+            match now.take_asked(input.request_id) {
+                .Some(asked) => now.send(asked.turn_id, .Answer { input: input.clone() }),
+                .None => false,
+            }
+        }
+    }
+    fn next() -> bool { try { bell.recv()? } catch { _ => false } }
+    fn take() -> Option<Job> { jobs.try_recv().ok() }
+    fn stop() {
+        table.with_mutex { mut now => now.stop_all("") }
+        bell.close()
+    }
+    fn finish() { over.with { flag => flag.notify_all() } }
+    fn wait_finished(timeout_ns: u64) { over.with { flag => { let _ = flag.wait_timeout(timeout_ns) } } }
+}
+
+fn Table.session(table: Table, id: str) -> Option<u64> { table.sessions.find_index({ one => one.id == id }) }
+
+fn Table.turn(table: Table, id: str) -> Option<u64> {
+    let all = table.playing.view_linear()
+    for i in 0..all.len { if all[i].turn_id == id { return .Some(i) } }
+    .None
+}
+
+/// False: the turn is over.
+fn Table.send(table: Table, turn_id: str, move word: Word) -> bool {
+    let .Some(at) = table.turn(turn_id) else { return false }
+    table.playing.view_linear()[at].line.try_send(move word).is_ok()
+}
+
+/// Every turn of a session, or of all when it is empty.
+fn Table.stop_all(table: Table, session_id: str) {
+    let all = table.playing.view_linear()
+    for i in 0..all.len { if session_id.is_empty() || all[i].session_id == session_id { let _ = all[i].line.try_send(.Stop) } }
+}
+
+fn Table.end(mut table: Table, turn_id: str) {
+    let .Some(at) = table.turn(turn_id) else { return }
+    match table.playing.try_remove(at) { .Some(one) => Playing.drop(move one), .None => {} }
+}
+
+fn Table.take_asked(mut table: Table, request_id: str) -> Option<Asked> {
+    let .Some(at) = table.asked.find_index({ one => one.request_id == request_id }) else { return .None }
+    table.asked.try_remove(at)
+}
+
+fn put_job(jobs: std.sync.Channel<Job>, move job: Job) {
+    match jobs.try_send(move job) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => Job.drop(move item),
+        .Err(.Closed { item }) => Job.drop(move item),
+    }
+}
+
+fn set_status(table: std.sync.Shared<std.sync.Mutex<Table>>, session_id: str, status: contracts.ProviderSessionStatus) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let now_at = contracts.now()
+    table.with_mutex { mut now =>
+        if now.session(session_id) is .Some(at) {
+            now.sessions[at].status = status
+            now.sessions[at].updated_at = now_at.clone()
+            contracts.AdapterEvents.tell(session_id, .Event { event: contracts.AdapterEvent.ProviderSessionUpdated { driver: ID.clone(), provider_session: now.sessions[at].clone() } })
+        }
+    }
+}

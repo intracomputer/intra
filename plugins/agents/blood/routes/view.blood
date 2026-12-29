@@ -1,0 +1,231 @@
+/// One thread as a chat draws it, kept as its events arrive: the rows, the queue behind the running
+/// reply, the task list and how full the context is.
+namespace routes
+
+// By ids that come from the providers.
+struct View {
+    thread_id: str,
+    runs: std.SecureMap<str, contracts.Run>,
+    items: std.SecureMap<str, contracts.TurnItem>,
+    /// Where a fork's inherited items stand: before its own, so below zero.
+    inherited: std.SecureMap<str, i64>,
+    requests: std.SecureMap<str, contracts.RuntimeRequest>,
+    /// The person's own messages.
+    messages: std.SecureMap<str, contracts.ConversationMessage>,
+    tasks: Option<Vec<Step>>,
+    context: Option<Fill>,
+    /// By provider thread, what it left running.
+    left: std.SecureMap<str, Vec<contracts.PendingBackgroundTask>>,
+    /// What the running commands printed so far, and up to where it was read.
+    printed: std.SecureMap<str, str>,
+    printed_mark: u64,
+}
+
+fn View.open(thread_id: str) -> View needs { contracts.Threads, contracts.CommandOutput, std.sys.Random } fails { intra.Refusal } {
+    let kept = try {
+        contracts.Threads.records(thread_id, [.Runs, .TurnItems, .RuntimeRequests, .Messages, .Plans, .ProviderThreads, .ProviderTurns], contracts.RecordFilter { message_roles: .Some([.User]) })?
+    } catch { error => fail no_store(error) }
+    let view = View { thread_id: thread_id.clone(), runs: by_id()?, items: by_id()?, inherited: by_id()?, requests: by_id()?, messages: by_id()?, tasks: .None, context: .None, left: by_id()?, printed: by_id()?, printed_mark: 0 }
+    for run in kept.runs { view.runs.insert(run.id.clone(), run.clone()) }
+    for item in kept.turn_items { view.items.insert(item.base.id.clone(), item.clone()) }
+    for request in kept.runtime_requests { view.requests.insert(request.id.clone(), request.clone()) }
+    for message in kept.messages { view.keep_message(message) }
+    for turn in kept.provider_turns { view.keep_turn(turn) }
+    for thread in kept.provider_threads { view.keep_provider_thread(thread) }
+    for plan in kept.plans { view.keep_plan(plan) }
+    if kept.thread.forked_from.is_some() { view.inherit()? }
+    view.hear(contracts.CommandOutput.since(thread_id, 0))
+    view
+}
+
+fn View.hear(mut view: View, printed: contracts.Printed) {
+    view.printed_mark = printed.mark
+    for one in printed.texts { view.printed.insert(one.item_id.clone(), one.text.clone()) }
+}
+
+/// The item with what it printed so far, while it runs and has no output of its own.
+fn View.with_printed(view: View, item: contracts.TurnItem) -> contracts.TurnItem {
+    let .CommandExecution(ran) = item.kind else { return item.clone() }
+    if ran.output.is_some() || !(item.base.status is .Pending | .Running | .Waiting) { return item.clone() }
+    let .Some(text) = view.printed.get_cloned(item.base.id) else { return item.clone() }
+    let next = ran.clone()
+    next.output = .Some(text)
+    contracts.TurnItem { base: item.base.clone(), kind: .CommandExecution(next) }
+}
+
+/// The rows of the thread it was forked from, above its own.
+fn View.inherit(mut view: View) needs { contracts.Threads } fails { intra.Refusal } {
+    let items = try { contracts.Threads.inherited(view.thread_id)? } catch { error => fail no_store(error) }
+    let sources: Set<str> = Set.new()
+    for at in 0..items.len() {
+        let item = items[at]
+        let _ = sources.insert(item.base.thread_id.clone())
+        view.inherited.insert(item.base.id.clone(), at.to_i64() - items.len().to_i64())
+        view.items.insert(item.base.id.clone(), item.clone())
+    }
+    for source in sources.items_view() {
+        let kept = try { contracts.Threads.records(source, [.Runs, .RuntimeRequests], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
+        for one in kept.runs {
+            let run = one.clone()
+            // Taken back there after the fork, it still stands here.
+            if run.status is .RolledBack { run.status = .Completed }
+            view.runs.insert(run.id.clone(), run)
+        }
+        for request in kept.runtime_requests { view.requests.insert(request.id.clone(), request.clone()) }
+    }
+}
+
+fn View.place(view: View, item: contracts.TurnItem) -> i64 { view.inherited.get_cloned(item.base.id) ?? item.base.ordinal.to_i64() }
+
+fn View.keep_message(mut view: View, message: contracts.ConversationMessage) {
+    if message.role is .User { view.messages.insert(message.id.clone(), message.clone()) }
+}
+
+fn View.keep_plan(mut view: View, plan: contracts.PlanArtifact) {
+    if plan is .TodoList { steps, .. } {
+        let shown: Vec<Step> = []
+        for step in steps { shown.push(Step { text: step.text.clone(), status: step.status }) }
+        view.tasks = if shown.is_empty() { .None } else { .Some(shown) }
+    }
+}
+
+fn View.keep_turn(mut view: View, turn: contracts.ProviderTurn) {
+    if turn.token_usage is .Some(usage) { if usage.max_tokens is .Some(.Some(most)) { view.context = .Some(Fill { used_tokens: usage.used_tokens, max_tokens: most }) } }
+}
+
+fn View.keep_provider_thread(mut view: View, thread: contracts.ProviderThread) {
+    view.left.insert(thread.id.clone(), thread.pending_background_tasks.clone())
+    if thread.context_usage is .Some(usage) { if usage.max_tokens is .Some(most) { view.context = .Some(Fill { used_tokens: usage.used_tokens, max_tokens: most }) } }
+}
+
+/// The items whose rows an event may change.
+fn View.touched(view: View, event: contracts.DomainEventKind) -> Vec<str> {
+    let ids: Vec<str> = []
+    match event {
+        .TurnItemUpdated(item) => ids.push(item.base.id.clone()),
+        .RunCreated(run) | .RunUpdated(run) => {
+            for item in view.items.values_view() { if item.base.run_id == Option<str>.Some(run.id.clone()) { ids.push(item.base.id.clone()) } }
+        },
+        .RuntimeRequestUpdated(request) => {
+            for item in view.items.values_view() { if request_id(item) == Option<str>.Some(request.id.clone()) { ids.push(item.base.id.clone()) } }
+        },
+        _ => {},
+    }
+    ids
+}
+
+fn View.apply(mut view: View, event: contracts.DomainEventKind) {
+    match event {
+        .TurnItemUpdated(item) => {
+            if item.base.status is .Completed | .Failed | .Cancelled | .Interrupted { let _ = view.printed.remove(item.base.id) }
+            view.items.insert(item.base.id.clone(), item.clone())
+        },
+        .RunCreated(run) | .RunUpdated(run) => view.runs.insert(run.id.clone(), run.clone()),
+        .RuntimeRequestUpdated(request) => view.requests.insert(request.id.clone(), request.clone()),
+        .MessageUpdated(message) => view.keep_message(message),
+        .PlanUpdated(plan) => view.keep_plan(plan),
+        .ProviderTurnUpdated(turn) => view.keep_turn(turn),
+        .ProviderThreadUpdated(thread) => view.keep_provider_thread(thread),
+        _ => {},
+    }
+}
+
+/// The row an item draws now. A message still in the queue draws none, and neither does a turn that
+/// was rolled back.
+fn View.row(view: View, item_id: str) -> Option<Row> needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+    let .Some(item) = view.items.get_view(item_id) else { return .None }
+    let reply: Option<str> = .None
+    if item.base.run_id is .Some(id) {
+        if view.runs.get_view(id) is .Some(run) {
+            if run.status is .Queued | .RolledBack { return .None }
+            reply = .Some(run.user_message_id.clone())
+        }
+    }
+    let request: Option<contracts.RuntimeRequest> = .None
+    if request_id(item) is .Some(asked) { request = view.requests.get_cloned(asked) }
+    let .Some(row) = row_of(view.with_printed(item), reply, request) else { return .None }
+    let placed = row.clone()
+    placed.ordinal = view.place(item)
+    .Some(placed)
+}
+
+struct Page { rows: Vec<Row>, older: Option<i64> }
+
+struct Place { ordinal: i64, id: str }
+
+fn by_place(a: Place, b: Place) -> Ordering {
+    if a.ordinal < b.ordinal { return .Less }
+    if a.ordinal > b.ordinal { return .Greater }
+    std.text.cmp(a.id, b.id)
+}
+
+/// The newest rows, at most `limit`, of those before `before`. Only these are drawn, however long the
+/// thread is.
+fn View.page(view: View, before: Option<i64>, limit: u64) -> Page needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+    let places: Vec<Place> = []
+    for item in view.items.values_view() {
+        let ordinal = view.place(item)
+        if before is .Some(end) { if ordinal >= end { continue } }
+        places.push(Place { ordinal, id: item.base.id.clone() })
+    }
+    places.sort_by(by_place)
+    let rows: Vec<Row> = []
+    let more = false
+    let at = places.len()
+    while at > 0 {
+        at -= 1
+        let .Some(row) = view.row(places[at].id) else { continue }
+        if rows.len() == limit {
+            more = true
+            break
+        }
+        rows.push(row.clone())
+    }
+    rows.reverse()
+    let older: Option<i64> = if more && !rows.is_empty() { .Some(rows[0].ordinal) } else { .None }
+    Page { rows, older }
+}
+
+fn queue_place(run: contracts.Run) -> u64 { if run.queue_position is .Some(.Some(at)) { at + 1 } else { 0 } }
+
+fn by_queue(a: contracts.Run, b: contracts.Run) -> Ordering {
+    let (first, second) = (queue_place(a), queue_place(b))
+    if first < second { return .Less }
+    if first > second { return .Greater }
+    if a.ordinal < b.ordinal { return .Less }
+    if a.ordinal > b.ordinal { .Greater } else { .Equal }
+}
+
+/// The messages waiting, in the order they go out.
+fn waiting_in(runs: [contracts.Run]) -> Vec<contracts.Run> {
+    let waiting: Vec<contracts.Run> = []
+    for run in runs { if run.status is .Queued { waiting.push(run.clone()) } }
+    waiting.sort_by(by_queue)
+    waiting
+}
+
+fn View.queued(view: View, run: contracts.Run) -> Queued needs { contracts.Attachments, contracts.Folders } {
+    let one = Queued { id: run.user_message_id.clone(), text: "", attachments: .None }
+    if view.messages.get_view(run.user_message_id) is .Some(message) {
+        one.text = shown_text(message.text)
+        if !message.attachments.is_empty() { one.attachments = .Some(files_of(message.attachments)) }
+    }
+    one
+}
+
+/// The thread with what only a chat shows of it.
+fn View.dress(view: View, thread: Thread) -> Thread needs { contracts.Attachments, contracts.Folders } {
+    let dressed = thread.clone()
+    dressed.tasks = view.tasks.clone()
+    dressed.context = view.context.clone()
+    dressed.background = view.background()
+    let queue: Vec<Queued> = []
+    for run in waiting_in(view.runs.values_view()) {
+        if run.thread_id != view.thread_id { continue }
+        if run.queue_held ?? false { dressed.queue_held = .Some(true) }
+        if view.messages.get_view(run.user_message_id) is .Some(m) && m.is_automatic() { continue }
+        queue.push(view.queued(run))
+    }
+    if !queue.is_empty() { dressed.queue = .Some(queue) }
+    dressed
+}

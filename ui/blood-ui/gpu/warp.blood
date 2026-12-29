@@ -1,0 +1,585 @@
+/// Draws the pieces that move (`motion/pose.blood`): what a piece put into the frame is moved after it is encoded, so
+/// nothing is laid out, shaped or projected again. A piece that has left is drawn from a copy of its last frame.
+namespace ui.engine
+
+/// How much of each kind of instance the frame holds at one moment.
+@derive(Copy)
+struct Marks { quads: u64 = 0, tris: u64 = 0, images: u64 = 0, strokes: u64 = 0, icons: u64 = 0, runs: u64 = 0 }
+
+/// The deepest pieces may stand in each other; one below that stays at rest.
+const WARP_DEPTH: u64 = 8
+
+@derive(Copy)
+struct OpenWarp { ix: u64 = 0, first: Marks = Marks {} }
+
+/// What a piece that can leave put into the last frame, and where its words are in `WarpKeep.drawn_text`.
+@derive(Copy)
+struct DrawnPiece { id: ui.Id, first: Marks, end: Marks, w: Warp, text: u64 }
+
+/// A copy of a piece that has left, in `WarpKeep`'s own buffers. `lo` and `hi` are its draw bands on each layer.
+@derive(Copy)
+struct KeptPiece { id: ui.Id, first: Marks, end: Marks, w: Warp, clips: u64, gone: bool = false, lo: [u32; 2], hi: [u32; 2] }
+
+/// Buffers of the pieces that can leave and of those that have.
+pub struct WarpKeep {
+    priv drawn: Vec<DrawnPiece> = []
+    priv drawn_text: Vec<u8> = []
+    priv kept: Vec<KeptPiece> = []
+    priv quads: Vec<QuadInst> = []
+    priv tris: Vec<TriInst> = []
+    priv images: Vec<ImageInst> = []
+    priv strokes: Vec<StrokeInst> = []
+    priv icons: Vec<IconRun> = []
+    priv runs: Vec<TextRun> = []
+    priv clips: Vec<ClipRect> = []
+    priv text: Vec<u8> = []
+}
+
+@budget(max_heap_allocs: 0)
+fn FrameBuffers.marks(fb: FrameBuffers) -> Marks {
+    Marks { quads: fb.quads.len(), tris: fb.tris.len(), images: fb.images.len(), strokes: fb.strokes.len(), icons: fb.icons.len(), runs: fb.runs.len() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn times(v: simd<f16, 4>, k: f32) -> simd<f16, 4> {
+    let a = std.simd.f16x4.to_array(v)
+    half4(a[0].to_f32() * k, a[1].to_f32() * k, a[2].to_f32() * k, a[3].to_f32() * k)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fade(a: u8, k: f32) -> u8 { (ui.clamp01(a.to_f32() * k / 255.0) * 255.0 + 0.5).to_u8() }
+
+@budget(max_heap_allocs: 0)
+priv fn rect_at(v: simd<f32, 4>) -> ui.Rect {
+    let r = std.simd.f32x4.to_array(v)
+    ui.Rect.new(r[0], r[1], r[2], r[3])
+}
+
+/// A box keeps its sides level: its middle moves and its sides grow.
+@budget(max_heap_allocs: 0)
+priv fn Warp.level(w: Warp, v: simd<f32, 4>) -> simd<f32, 4> {
+    let r = rect_at(v)
+    let (sx, sy) = w.sizes()
+    let (cx, cy) = w.point(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    std.simd.f32x4.from_array([cx - r.w * sx * 0.5, cy - r.h * sy * 0.5, r.w * sx, r.h * sy])
+}
+
+@budget(max_heap_allocs: 0)
+fn QuadInst.moved(q: QuadInst, w: Warp) -> QuadInst {
+    let (b, h) = (std.simd.f16x4.to_array(q.border), std.simd.f16x4.to_array(q.shadow))
+    let (b0, b1, b2, b3) = (b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32())
+    let (h0, h1, h2, h3) = (h[0].to_f32(), h[1].to_f32(), h[2].to_f32(), h[3].to_f32())
+    let (sx, sy) = w.sizes()
+    let (s, a) = (std.f32.min(sx, sy), w.shows)
+    let rect = w.level(q.rect)
+    // The values of an app's own shader are its own.
+    if q.kind >= QUAD_MATERIAL_BASE { return QuadInst { rect, shadow: half4(h0, h1, h2, h3 * a), ..q } }
+    let (border, shadow) = if q.kind == QUAD_GLASS || q.kind == QUAD_GLASS_PILL { (half4(b0 * s, b1 * s, b2 * a, b3 * a), half4(h0, h1, h2 * a, h3)) }
+        else if q.kind == QUAD_GRADIENT { (half4(b0 * s, b1, b2, b3), half4(h0, h1 * a, h2, h3)) }
+        else if q.kind == QUAD_LAYER { (q.border, half4(h0 * s, h1 * s, h2 * s, h3)) }
+        else if q.kind == QUAD_GLOW { (q.border, q.shadow) }
+        else { (half4(b0 * s, b1, b2, if (q.flags & QUAD_FROST) != 0u32 { b3 * a } else { b3 }), half4(h0 * s, h1 * s, h2 * s, h3 * a)) }
+    QuadInst { rect, radii: times(q.radii, s), border, fill: times(q.fill, a), second_ink: times(q.second_ink, a), shadow, ..q }
+}
+
+@budget(max_heap_allocs: 0)
+fn ImageInst.moved(im: ImageInst, w: Warp) -> ImageInst { ImageInst { rect: w.level(im.rect), tint: times(im.tint, w.shows), ..im } }
+
+@budget(max_heap_allocs: 0)
+fn IconRun.moved(r: IconRun, w: Warp) -> IconRun {
+    let (sx, sy) = w.sizes()
+    IconRun { rect: w.level(r.rect), size_milli: (r.size_milli.to_f32() * std.f32.min(sx, sy) + 0.5).to_u16(), rgba: [r.rgba[0], r.rgba[1], r.rgba[2], fade(r.rgba[3], w.shows)], ..r }
+}
+
+/// The words are shaped as they rest: the host turns and scales their glyphs about the run's top left (`TextRun.bend`).
+@budget(max_heap_allocs: 0)
+fn TextRun.moved(r: TextRun, w: Warp) -> TextRun {
+    let (at, sh, b) = (std.simd.f32x4.to_array(r.rect), std.simd.f32x2.to_array(r.shift), std.simd.f32x4.to_array(r.bend))
+    let (x, y) = w.point(at[0] + sh[0], at[1] + sh[1])
+    let (xx, xy, yx, yy) = (1.0 + b[0], b[1], b[2], 1.0 + b[3])
+    TextRun {
+        shift: std.simd.f32x2.from_array([x - at[0], y - at[1]])
+        bend: std.simd.f32x4.from_array([w.xx * xx + w.xy * yx - 1.0, w.xx * xy + w.xy * yy, w.yx * xx + w.yy * yx, w.yx * xy + w.yy * yy - 1.0])
+        rgba: [r.rgba[0], r.rgba[1], r.rgba[2], fade(r.rgba[3], w.shows)]
+        lit: [r.lit[0], r.lit[1], r.lit[2], fade(r.lit[3], w.shows)]
+        ..r
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Warp.pair(w: Warp, v: simd<f32, 2>) -> simd<f32, 2> {
+    let p = std.simd.f32x2.to_array(v)
+    let (x, y) = w.point(p[0], p[1])
+    std.simd.f32x2.from_array([x, y])
+}
+
+@budget(max_heap_allocs: 0)
+fn TriInst.moved(t: TriInst, w: Warp) -> TriInst {
+    TriInst { a: w.pair(t.a), b: w.pair(t.b), c: w.pair(t.c), ink_a: times(t.ink_a, w.shows), ink_b: times(t.ink_b, w.shows), ink_c: times(t.ink_c, w.shows), ..t }
+}
+
+@budget(max_heap_allocs: 0)
+fn StrokeInst.moved(t: StrokeInst, w: Warp) -> StrokeInst {
+    let (c, e, r) = (std.simd.f32x4.to_array(t.ctrl), std.simd.f32x4.to_array(t.end_w), std.simd.f16x4.to_array(t.arc))
+    let (sx, sy) = w.sizes()
+    let s = std.f32.min(sx, sy)
+    let (x0, y0) = w.point(c[0], c[1])
+    let arc = half4(r[0].to_f32() * s, r[1].to_f32() * s, r[2].to_f32(), r[3].to_f32() * s)
+    let ink = times(t.ink, w.shows)
+    if std.simd.u32x4.to_array(t.meta)[3] == STROKE_ARC {
+        let turn = if w.yx == 0.0 { 0.0 } else { std.f32.atan2(w.yx, w.xx) }
+        return StrokeInst { ctrl: std.simd.f32x4.from_array([x0, y0, c[2] + turn, c[3] + turn]), end_w: std.simd.f32x4.from_array([e[0] * s, e[1], e[2] * s, e[3] * s]), arc, ink, ..t }
+    }
+    let ((x1, y1), (x2, y2)) = (w.point(c[2], c[3]), w.point(e[0], e[1]))
+    StrokeInst { ctrl: std.simd.f32x4.from_array([x0, y0, x1, y1]), end_w: std.simd.f32x4.from_array([x2, y2, e[2] * s, e[3] * s]), arc, ink, ..t }
+}
+
+/// A box whose edges are soft, and how deep each is: left, top, right, bottom (`gpu/soft.blood`).
+@derive(Copy)
+struct SoftEdge { at: ui.Rect = ui.Rect.zero(), deep: [f32; 4] = [0.0; 4] }
+
+/// A clip as its rect and corners, and the `n` boxes with soft edges it lies in.
+@derive(Copy)
+struct Cut { at: ui.Rect, radii: [f32; 4] = [0.0; 4], softs: [SoftEdge; 4] = [SoftEdge {}; 4], n: u64 = 0 }
+
+/// Slot `slot` of `clips` from `from` on; one that is not there cuts all away.
+@budget(max_heap_allocs: 0)
+fn cut_at(clips: Vec<ClipRect>, from: u64, slot: u32) -> Cut {
+    if slot == NO_CLIP { return Cut { at: ui.Rect.zero() } }
+    let k = from + slot.to_u64()
+    if k >= clips.len() { return Cut { at: empty_clip() } }
+    let c = Cut { at: rect_at(clips[k].rect), radii: std.simd.f32x4.to_array(clips[k].radii) }
+    let lanes = std.simd.u32x4.to_array(clips[k].softs)
+    while c.n < 4 && lanes[c.n] != 0u32 && from + lanes[c.n].to_u64() <= clips.len() {
+        let e = clips[from + lanes[c.n].to_u64() - 1]
+        c.softs[c.n] = SoftEdge { at: rect_at(e.rect), deep: std.simd.f32x4.to_array(e.radii) }
+        c.n += 1
+    }
+    c
+}
+
+/// The slot of `c`; `MAX_CLIPS` on a full table.
+@budget(max_heap_allocs: 0)
+fn FrameBuffers.slot_of(mut fb: FrameBuffers, c: Cut) -> u32 {
+    let lanes = [0u32, 0u32, 0u32, 0u32]
+    for i in 0..c.n {
+        // As it is: a depth less than 0 says dots, where a corner's is never less.
+        let slot = fb.clip_index.intern(mut fb.clips, ClipRect { rect: rect4(safe_clip(c.softs[i].at)), radii: std.simd.f32x4.from_array(c.softs[i].deep) })
+        if slot.to_u64() >= MAX_CLIPS { return slot }
+        lanes[i] = slot + 1u32
+    }
+    let cut = clip_rect_rounded(safe_clip(c.at), c.radii[0], c.radii[1], c.radii[2], c.radii[3])
+    fb.clip_index.intern(mut fb.clips, ClipRect { softs: std.simd.u32x4.from_array(lanes), ..cut })
+}
+
+/// A clip inside the piece moves with it and stays inside `outer`, which stands still. So does a soft edge of what holds the piece.
+@budget(max_heap_allocs: 0)
+priv fn Warp.cut(w: Warp, c: Cut, outer: Cut) -> Cut {
+    if is_no_clip(c.at) || same_rect_bits(c.at, outer.at) && c.n == 0 || !(c.at.w > 0.0 && c.at.h > 0.0) { return c }
+    let (sx, sy) = w.sizes()
+    let s = std.f32.min(sx, sy)
+    let moved = c
+    if !same_rect_bits(c.at, outer.at) {
+        let (at, radii) = clip_rounded_to(outer.at, outer.radii, w.bounds(c.at), [c.radii[0] * s, c.radii[1] * s, c.radii[2] * s, c.radii[3] * s])
+        moved.at = at
+        moved.radii = radii
+    }
+    for i in 0..c.n {
+        let e = c.softs[i]
+        if !is_no_clip(outer.at) && e.at.x <= outer.at.x && e.at.y <= outer.at.y && e.at.right() >= outer.at.right() && e.at.bottom() >= outer.at.bottom() { continue }
+        moved.softs[i] = SoftEdge { at: w.bounds(e.at), deep: [e.deep[0] * sx, e.deep[1] * sy, e.deep[2] * sx, e.deep[3] * sy] }
+    }
+    moved
+}
+
+/// How an instance is drawn again: `clips` from `from` on are the ones it names, and `up` lifts its draw band on each
+/// layer over `lo`.
+@derive(Copy)
+struct Redraw { w: Warp, outer: Cut, from: u64 = 0, lo: [u32; 2] = [0u32, 0u32], up: [u32; 2] = [0u32, 0u32] }
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.band(r: Redraw, band: u32, over: bool) -> u32 {
+    let l: u64 = if over { 1 } else { 0 }
+    std.num.min<u32>(band.saturating_sub(r.lo[l]) + r.up[l], MAX_DRAW_BAND)
+}
+
+@budget(max_heap_allocs: 0)
+fn quad_cut(flags: u32, clip: simd<f32, 4>, clips: Vec<ClipRect>, from: u64) -> Cut {
+    if (flags & QUAD_CLIP_INDEX) != 0u32 { cut_at(clips, from, flags >> 16u32) } else { Cut { at: rect_at(clip) } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn banded(flags: u32, r: Redraw) -> u32 {
+    let band = (flags & QUAD_DRAW_BAND_MASK) >> QUAD_DRAW_BAND_SHIFT
+    (flags & (0xFFFF_FFFFu32 ^ QUAD_DRAW_BAND_MASK)) | (r.band(band, (flags & QUAD_OVERLAY) != 0u32) << QUAD_DRAW_BAND_SHIFT)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.quad(r: Redraw, q: QuadInst, c: Cut, mut fb: FrameBuffers) -> QuadInst {
+    let cut = r.w.cut(c, r.outer)
+    let base = QuadInst { flags: banded(q.flags, r), ..q.moved(r.w) }.with_clip_ix(NO_CLIP)
+    if cut.n > 0 { return base.with_clip_ix(fb.slot_of(cut)) }
+    apply_quad_clip(QuadInst { clip: rect4(cut.at), ..base }, cut.at, cut.radii, mut fb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.image(r: Redraw, im: ImageInst, c: Cut, mut fb: FrameBuffers) -> ImageInst {
+    let cut = r.w.cut(c, r.outer)
+    let base = ImageInst { flags: banded(im.flags, r), ..im.moved(r.w) }.with_clip_ix(NO_CLIP)
+    if cut.n > 0 { return base.with_clip_ix(fb.slot_of(cut)) }
+    apply_image_clip(ImageInst { clip: rect4(cut.at), ..base }, cut.at, cut.radii, mut fb)
+}
+
+/// The clip a run or an icon names, and a run's band beside it.
+@budget(max_heap_allocs: 0)
+fn lane_cut(indexed: bool, clip: simd<f32, 4>, clips: Vec<ClipRect>, from: u64) -> Cut {
+    if indexed { cut_at(clips, from, std.simd.f32x4.to_array(clip)[0].to_bits()) } else { Cut { at: rect_at(clip) } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_band(t: TextRun) -> u32 { if (t.align & RUN_BANDED) != 0u8 { std.simd.f32x4.to_array(t.clip)[1].to_bits() } else { 0u32 } }
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.run(r: Redraw, t: TextRun, c: Cut, mut fb: FrameBuffers) -> TextRun {
+    let cut = r.w.cut(c, r.outer)
+    let band = r.band(run_band(t), (t.align & 128u8) != 0u8)
+    let base = TextRun { align: t.align & (255u8 ^ (RUN_BANDED | RUN_CLIP_INDEX)), clip: rect4(cut.at), ..t.moved(r.w) }
+    let there = apply_run_clip_and_band(base, cut.at, cut.radii, band, mut fb)
+    if cut.n > 0 { there.cut_by(fb.slot_of(cut)) } else { there }
+}
+
+/// The run under clip `slot`; one that is not there cuts all of it away.
+@budget(max_heap_allocs: 0)
+fn TextRun.cut_by(t: TextRun, slot: u32) -> TextRun {
+    if slot.to_u64() >= MAX_CLIPS { return TextRun { align: t.align & (255u8 ^ (RUN_BANDED | RUN_CLIP_INDEX)), clip: rect4(empty_clip()), ..t } }
+    TextRun { align: t.align | RUN_CLIP_INDEX, clip: clip_slot_band_vec(slot, run_band(t)), ..t }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn icon_band(t: IconRun) -> u32 { (((t.kind & ICON_BAND_LO_MASK) >> ICON_BAND_LO_SHIFT) | (t.weight & ICON_BAND_HI_MASK)).to_u32() }
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.icon(r: Redraw, t: IconRun, c: Cut, mut fb: FrameBuffers) -> IconRun {
+    let cut = r.w.cut(c, r.outer)
+    let base = IconRun { kind: t.kind & (255u8 ^ ICON_CLIP_INDEX), clip: rect4(cut.at), ..t.moved(r.w) }.with_band(r.band(icon_band(t), (t.kind & ICON_OVERLAY) != 0u8))
+    if cut.n > 0 { base.cut_by(fb.slot_of(cut)) } else { apply_icon_clip(base, cut.at, cut.radii, mut fb) }
+}
+
+@budget(max_heap_allocs: 0)
+fn IconRun.cut_by(t: IconRun, slot: u32) -> IconRun {
+    if slot.to_u64() >= MAX_CLIPS { return IconRun { kind: t.kind & (255u8 ^ ICON_CLIP_INDEX), clip: rect4(empty_clip()), ..t } }
+    IconRun { kind: t.kind | ICON_CLIP_INDEX, clip: clip_slot_vec(slot), ..t }
+}
+
+/// The slot a stroke or a triangle names for its moved clip, and whether anything of it is left to draw.
+@budget(max_heap_allocs: 0)
+priv fn Redraw.slot(r: Redraw, c: Cut, mut fb: FrameBuffers) -> (u32, bool) {
+    if is_no_clip(c.at) { return (NO_CLIP, true) }
+    let cut = r.w.cut(c, r.outer)
+    if !(cut.at.w > 0.0 && cut.at.h > 0.0) { return (NO_CLIP, false) }
+    let slot = fb.slot_of(cut)
+    if slot.to_u64() < MAX_CLIPS { (slot, true) } else { (NO_CLIP, false) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.tri(r: Redraw, t: TriInst, c: Cut, mut fb: FrameBuffers) -> TriInst {
+    let (slot, seen) = r.slot(c, mut fb)
+    let m = std.simd.u32x4.to_array(t.meta)
+    let band = r.band((m[1] & TRI_BAND_MASK) >> TRI_BAND_SHIFT, ui.canvas.tri_is_overlay(t))
+    let w = if seen { r.w } else { Warp { shows: 0.0, ..r.w } }
+    TriInst { meta: std.simd.u32x4.from_array([slot, m[1], m[2], m[3]]), ..t.moved(w) }.with_band(band)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Redraw.stroke(r: Redraw, t: StrokeInst, c: Cut, mut fb: FrameBuffers) -> StrokeInst {
+    let (slot, seen) = r.slot(c, mut fb)
+    let m = std.simd.u32x4.to_array(t.meta)
+    let band = r.band((m[2] & STROKE_BAND_MASK) >> STROKE_BAND_SHIFT, ui.canvas.stroke_is_overlay(t))
+    let w = if seen { r.w } else { Warp { shows: 0.0, ..r.w } }
+    StrokeInst { meta: std.simd.u32x4.from_array([slot, m[1], m[2], m[3]]), ..t.moved(w) }.with_band(band)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_ix_of(meta: simd<u32, 4>) -> u32 { std.simd.u32x4.to_array(meta)[0] }
+
+/// Moves what the frame holds from `first` to `end`.
+@budget(max_heap_allocs: 0)
+priv fn warp_span(mut fb: FrameBuffers, first: Marks, end: Marks, at: WarpAt) {
+    let r = Redraw { w: at.w, outer: Cut { at: at.clip, radii: at.radii } }
+    for i in first.quads..end.quads {
+        let q = fb.quads[i]
+        let c = quad_cut(q.flags, q.clip, fb.clips, 0)
+        fb.quads[i] = r.quad(q, c, mut fb)
+    }
+    for i in first.tris..end.tris {
+        let t = fb.tris[i]
+        let c = cut_at(fb.clips, 0, clip_ix_of(t.meta))
+        fb.tris[i] = r.tri(t, c, mut fb)
+    }
+    for i in first.images..end.images {
+        let im = fb.images[i]
+        let c = quad_cut(im.flags, im.clip, fb.clips, 0)
+        fb.images[i] = r.image(im, c, mut fb)
+    }
+    for i in first.strokes..end.strokes {
+        let t = fb.strokes[i]
+        let c = cut_at(fb.clips, 0, clip_ix_of(t.meta))
+        fb.strokes[i] = r.stroke(t, c, mut fb)
+    }
+    for i in first.icons..end.icons {
+        let t = fb.icons[i]
+        let c = lane_cut((t.kind & ICON_CLIP_INDEX) != 0u8, t.clip, fb.clips, 0)
+        fb.icons[i] = r.icon(t, c, mut fb)
+    }
+    for i in first.runs..end.runs {
+        let t = fb.runs[i]
+        let c = lane_cut((t.align & RUN_CLIP_INDEX) != 0u8, t.clip, fb.clips, 0)
+        fb.runs[i] = r.run(t, c, mut fb)
+    }
+}
+
+/// What is drawn from here on lies above all before it: a piece that moves can come over what it does not touch at rest.
+@budget(max_heap_allocs: 0)
+fn LayerBand.lift(mut lb: LayerBand, by: u32) {
+    lb.band = std.num.min<u32>(lb.band + by, MAX_DRAW_BAND)
+    lb.count = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+fn DrawBands.lift(mut b: DrawBands) {
+    b.base.lift(1u32)
+    b.ov.lift(1u32)
+}
+
+/// Ends the innermost open piece.
+@budget(max_heap_allocs: 0)
+fn end_warp(decl: Decl, shown: Shown, mut bands: DrawBands, mut fb: FrameBuffers) {
+    bands.open_n -= 1
+    let o = bands.open[bands.open_n]
+    let at = shown.warps[o.ix]
+    let end = fb.marks()
+    if !at.w.still() {
+        warp_span(mut fb, o.first, end, at)
+        bands.lift()
+    }
+    if at.keeps { fb.note_piece(decl, at, o.first, end) }
+}
+
+/// Starts the pieces whose rows start at `row`.
+@budget(max_heap_allocs: 0)
+fn start_warps(shown: Shown, row: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    while bands.warp_cur < shown.warps.len() && shown.warps[bands.warp_cur].lo.to_u64() <= row {
+        let at = shown.warps[bands.warp_cur]
+        if at.lo.to_u64() == row && bands.open_n < WARP_DEPTH {
+            if !at.w.still() { bands.lift() }
+            bands.open[bands.open_n] = OpenWarp { ix: bands.warp_cur, first: fb.marks() }
+            bands.open_n += 1
+        }
+        bands.warp_cur += 1
+    }
+}
+
+/// The next row after `row` where a piece starts or ends, or `end`.
+@budget(max_heap_allocs: 0)
+fn next_warp(shown: Shown, bands: DrawBands, row: u64, end: u64) -> u64 {
+    let stop = end
+    if bands.warp_cur < shown.warps.len() { stop = std.num.min<u64>(stop, shown.warps[bands.warp_cur].lo.to_u64()) }
+    if bands.open_n > 0 { stop = std.num.min<u64>(stop, shown.warps[bands.open[bands.open_n - 1].ix].hi.to_u64()) }
+    std.num.max<u64>(stop, row + 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn FrameBuffers.note_piece(mut fb: FrameBuffers, decl: Decl, at: WarpAt, first: Marks, end: Marks) {
+    fb.keep.drawn.push(DrawnPiece { id: at.id, first, end, w: at.w, text: fb.keep.drawn_text.len() })
+    let own = fb.text.len() > 0
+    for i in first.runs..end.runs { fb.note_text(decl, own, fb.runs[i].byte_off, fb.runs[i].byte_len) }
+    for i in first.icons..end.icons { fb.note_text(decl, own, fb.icons[i].byte_off, fb.icons[i].byte_len) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn FrameBuffers.note_text(mut fb: FrameBuffers, decl: Decl, own: bool, off: u32, len: u32) {
+    let (a, n) = (off.to_u64(), len.to_u64())
+    let have = if own { fb.text.len() } else { decl.bytes.len() }
+    if a > have || n > have - a {
+        for _ in 0..n { fb.keep.drawn_text.push(32u8) }
+        return
+    }
+    if own { fb.keep.drawn_text.push_bytes(fb.text[a..a + n]) } else { fb.keep.drawn_text.push_bytes(decl.bytes[a..a + n]) }
+}
+
+/// Follows the pieces that can leave when the frame's layers are sorted apart: `over` of `n` is on the upper one.
+@budget(max_heap_allocs: 0)
+priv fn sorted_span(first: u64, end: u64, n: u64, over: Vec<u64>) -> (u64, u64) {
+    let (before, inside, all): (u64, u64, u64) = (0, 0, 0)
+    for i in over {
+        all += 1
+        if i < first { before += 1 } else if i < end { inside += 1 }
+    }
+    if inside > 0 { (n - all + before, n - all + before + inside) } else { (first - before, end - before) }
+}
+
+/// Both sorts of `encode_gpu` keep the order inside a layer, so a piece stays in one stretch.
+fn FrameBuffers.sort_pieces(mut fb: FrameBuffers, tris: bool, strokes: bool) {
+    if fb.keep.drawn.len() == 0 { return }
+    if tris {
+        let over: Vec<u64> = []
+        for i in 0..fb.tris.len() { if ui.canvas.tri_is_overlay(fb.tris[i]) { over.push(i) } }
+        for k in 0..fb.keep.drawn.len() {
+            let (a, b) = sorted_span(fb.keep.drawn[k].first.tris, fb.keep.drawn[k].end.tris, fb.tris.len(), over)
+            fb.keep.drawn[k].first.tris = a
+            fb.keep.drawn[k].end.tris = b
+        }
+    }
+    if strokes {
+        let over: Vec<u64> = []
+        for i in 0..fb.strokes.len() { if ui.canvas.stroke_is_overlay(fb.strokes[i]) { over.push(i) } }
+        for k in 0..fb.keep.drawn.len() {
+            let (a, b) = sorted_span(fb.keep.drawn[k].first.strokes, fb.keep.drawn[k].end.strokes, fb.strokes.len(), over)
+            fb.keep.drawn[k].first.strokes = a
+            fb.keep.drawn[k].end.strokes = b
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn WarpKeep.drawn_at(k: WarpKeep, id: ui.Id) -> Option<u64> {
+    for i in 0..k.drawn.len() { if k.drawn[i].id == id { return .Some(i) } }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Shown.leaving_of(s: Shown, id: ui.Id) -> Option<LeavingAt> {
+    for l in s.leaving { if l.id == id { return .Some(l) } }
+    .None
+}
+
+/// Copies the pieces that left since the last frame out of it, before the next one is written over it.
+fn FrameBuffers.keep_leaving(mut fb: FrameBuffers, shown: Shown) {
+    if shown.leaving.len() == 0 {
+        if fb.keep.kept.len() > 0 { fb.keep.forget() }
+        return
+    }
+    for i in 0..fb.keep.kept.len() {
+        let id = fb.keep.kept[i].id
+        if !shown.leaving.any({ l => l.id == id }) { fb.keep.kept[i].gone = true }
+    }
+    for l in shown.leaving {
+        let .Some(at) = fb.keep.drawn_at(l.id) else { continue }
+        for i in 0..fb.keep.kept.len() { if fb.keep.kept[i].id == l.id { fb.keep.kept[i].gone = true } }
+        fb.copy_piece(fb.keep.drawn[at])
+    }
+    fb.keep.drawn.clear()
+}
+
+fn WarpKeep.forget(mut k: WarpKeep) {
+    k.kept.clear()
+    k.quads.clear()
+    k.tris.clear()
+    k.images.clear()
+    k.strokes.clear()
+    k.icons.clear()
+    k.runs.clear()
+    k.clips.clear()
+    k.text.clear()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn KeptPiece.spans(mut k: KeptPiece, band: u32, over: bool) {
+    let l: u64 = if over { 1 } else { 0 }
+    k.lo[l] = std.num.min<u32>(k.lo[l], band)
+    k.hi[l] = std.num.max<u32>(k.hi[l], band)
+}
+
+priv fn FrameBuffers.copy_piece(mut fb: FrameBuffers, d: DrawnPiece) {
+    let k = KeptPiece {
+        id: d.id, w: d.w, clips: fb.keep.clips.len(), lo: [MAX_DRAW_BAND, MAX_DRAW_BAND], hi: [0u32, 0u32], end: Marks {}
+        first: Marks { quads: fb.keep.quads.len(), tris: fb.keep.tris.len(), images: fb.keep.images.len(), strokes: fb.keep.strokes.len(), icons: fb.keep.icons.len(), runs: fb.keep.runs.len() }
+    }
+    for c in fb.clips { fb.keep.clips.push(c) }
+    for i in d.first.quads..d.end.quads {
+        let q = fb.quads[i]
+        k.spans((q.flags & QUAD_DRAW_BAND_MASK) >> QUAD_DRAW_BAND_SHIFT, (q.flags & QUAD_OVERLAY) != 0u32)
+        fb.keep.quads.push(q)
+    }
+    for i in d.first.tris..d.end.tris {
+        let t = fb.tris[i]
+        k.spans((std.simd.u32x4.to_array(t.meta)[1] & TRI_BAND_MASK) >> TRI_BAND_SHIFT, ui.canvas.tri_is_overlay(t))
+        fb.keep.tris.push(t)
+    }
+    for i in d.first.images..d.end.images {
+        let im = fb.images[i]
+        k.spans((im.flags & IMAGE_DRAW_BAND_MASK) >> IMAGE_DRAW_BAND_SHIFT, (im.flags & QUAD_OVERLAY) != 0u32)
+        fb.keep.images.push(im)
+    }
+    for i in d.first.strokes..d.end.strokes {
+        let t = fb.strokes[i]
+        k.spans((std.simd.u32x4.to_array(t.meta)[2] & STROKE_BAND_MASK) >> STROKE_BAND_SHIFT, ui.canvas.stroke_is_overlay(t))
+        fb.keep.strokes.push(t)
+    }
+    let at = d.text
+    for i in d.first.runs..d.end.runs {
+        let t = fb.runs[i]
+        k.spans(run_band(t), (t.align & 128u8) != 0u8)
+        fb.keep.runs.push(TextRun { byte_off: fb.keep.text.len().to_u32(), ..t })
+        fb.keep.text.push_bytes(fb.keep.drawn_text[at..at + t.byte_len.to_u64()])
+        at += t.byte_len.to_u64()
+    }
+    for i in d.first.icons..d.end.icons {
+        let t = fb.icons[i]
+        k.spans(icon_band(t), (t.kind & ICON_OVERLAY) != 0u8)
+        fb.keep.icons.push(IconRun { byte_off: fb.keep.text.len().to_u32(), ..t })
+        fb.keep.text.push_bytes(fb.keep.drawn_text[at..at + t.byte_len.to_u64()])
+        at += t.byte_len.to_u64()
+    }
+    k.end = Marks { quads: fb.keep.quads.len(), tris: fb.keep.tris.len(), images: fb.keep.images.len(), strokes: fb.keep.strokes.len(), icons: fb.keep.icons.len(), runs: fb.keep.runs.len() }
+    fb.keep.kept.push(k)
+}
+
+/// Draws the pieces that have left over all else. Their words start at `text` in the frame's.
+@budget(max_heap_allocs: 0)
+fn draw_leaving(shown: Shown, text: u32, mut bands: DrawBands, mut fb: FrameBuffers) {
+    for ki in 0..fb.keep.kept.len() {
+        let k = fb.keep.kept[ki]
+        if k.gone { continue }
+        let .Some(l) = shown.leaving_of(k.id) else { continue }
+        let .Some(back) = k.w.back() else { continue }
+        let r = Redraw { w: l.w.after(back), outer: Cut { at: l.clip, radii: l.radii }, from: k.clips, lo: k.lo, up: [bands.base.band + 1u32, bands.ov.band + 1u32] }
+        for i in k.first.quads..k.end.quads {
+            let q = fb.keep.quads[i]
+            if q.kind == QUAD_GLASS || q.kind == QUAD_GLASS_PILL { fb.glass_layers |= if (q.flags & QUAD_OVERLAY) != 0u32 { 2u8 } else { 1u8 } }
+            let c = quad_cut(q.flags, q.clip, fb.keep.clips, k.clips)
+            fb.quads.push(r.quad(q, c, mut fb))
+        }
+        for i in k.first.tris..k.end.tris {
+            let t = fb.keep.tris[i]
+            let c = cut_at(fb.keep.clips, k.clips, clip_ix_of(t.meta))
+            if ui.canvas.tri_is_overlay(t) { bands.saw_ov_tri = true } else if bands.saw_ov_tri { bands.tris_mixed = true }
+            fb.tris.push(r.tri(t, c, mut fb))
+        }
+        for i in k.first.images..k.end.images {
+            let im = fb.keep.images[i]
+            let c = quad_cut(im.flags, im.clip, fb.keep.clips, k.clips)
+            fb.images.push(r.image(im, c, mut fb))
+        }
+        for i in k.first.strokes..k.end.strokes {
+            let t = fb.keep.strokes[i]
+            let c = cut_at(fb.keep.clips, k.clips, clip_ix_of(t.meta))
+            if ui.canvas.stroke_is_overlay(t) { bands.saw_ov_stroke = true } else if bands.saw_ov_stroke { bands.strokes_mixed = true }
+            fb.strokes.push(r.stroke(t, c, mut fb))
+        }
+        for i in k.first.icons..k.end.icons {
+            let t = fb.keep.icons[i]
+            fb.glyph_layers |= if (t.kind & ICON_OVERLAY) != 0u8 { 2u8 } else { 1u8 }
+            let c = lane_cut((t.kind & ICON_CLIP_INDEX) != 0u8, t.clip, fb.keep.clips, k.clips)
+            fb.icons.push(IconRun { byte_off: text + t.byte_off, ..r.icon(t, c, mut fb) })
+        }
+        for i in k.first.runs..k.end.runs {
+            let t = fb.keep.runs[i]
+            fb.glyph_layers |= if (t.align & 128u8) != 0u8 { 2u8 } else { 1u8 }
+            let c = lane_cut((t.align & RUN_CLIP_INDEX) != 0u8, t.clip, fb.keep.clips, k.clips)
+            fb.runs.push(TextRun { byte_off: text + t.byte_off, ..r.run(t, c, mut fb) })
+        }
+        bands.base.lift(1u32 + k.hi[0].saturating_sub(k.lo[0]))
+        bands.ov.lift(1u32 + k.hi[1].saturating_sub(k.lo[1]))
+    }
+}

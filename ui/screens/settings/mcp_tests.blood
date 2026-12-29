@@ -1,0 +1,142 @@
+/// The MCP page driven as the host drives it: what the hub answers and presses in, asks out.
+namespace settings
+
+const ASKS: str = "{\"servers\":[{\"id\":\"s1\",\"name\":\"Linear\",\"kind\":\"remote\",\"url\":\"https://mcp.linear.example/mcp\",\"auth\":\"oauth\",\"enabled\":true,\"status\":\"connected\",\"accounts\":[{\"id\":\"a1\",\"name\":\"\",\"active\":true,\"hasSecret\":false}]}],\"requests\":[{\"id\":\"r1\",\"action\":\"add\",\"serverName\":\"Files\",\"from\":\"Claude\",\"reason\":\"To read your notes\",\"status\":\"pending\",\"digest\":\"d1\",\"server\":{\"kind\":\"local\",\"command\":\"npx\",\"args\":[\"-y\",\"@acme/files\"]}},{\"id\":\"r2\",\"action\":\"add\",\"serverName\":\"Old\",\"status\":\"pending\"}]}"
+
+fn listed() -> Rig<Mcp, McpMsg> {
+    let r = rig<Mcp, McpMsg>(Mcp {})
+    let _ = r.answer("mcpservers.list", ASKS)
+    r
+}
+
+test "Allow answers for what was on screen, and a request that changed is shown again" {
+    let r = listed()
+    let card = ui.key("mcp").child("waiting").child("request-r1")
+    assert r.w.a11y.speak(card.child("runs").child("pieces").child("piece-2")).contains("@acme/files")
+    r.stood()
+    r.press(card.child("answer").child("allow"))
+    let sent = r.reply("mcpservers.resolve-request", .Failed { code: "-32005", message: "changed", field: "" })
+    assert sent == "{\"id\":\"r1\",\"allow\":true,\"seen\":\"d1\"}"
+    assert r.w.a11y.speak(ui.key("mcp").child("notice")).contains("changed while you were looking")
+    let _ = r.answer("mcpservers.list", ASKS)
+}
+
+test "a request Intra can't show has Decline and no Allow" {
+    let r = listed()
+    let answer = ui.key("mcp").child("waiting").child("request-r2").child("answer")
+    assert r.w.rect_of(answer.child("allow")) is .None
+    r.press(answer.child("decline"))
+    assert r.answer("mcpservers.resolve-request", "{}") == "{\"id\":\"r2\",\"allow\":false}"
+}
+
+/// Presses a field of the dialog, so that what is typed next goes there.
+fn into(mut r: Rig<Mcp, McpMsg>, f: McpField) {
+    let key = f.key()
+    let box = float("mcp-form").child("in").child("$key-row").child("$key-row-control").child("$key-box")
+    // What others must not read stands in an input group, with its eye.
+    let in_box = if f == .Key || f == .ClientSecret { box.child("$key-control") } else { box }
+    r.press(in_box.child("$key-room").child(key))
+}
+
+test "a local server is sent as typed; its variables leave the page when sent, and a refusal stays under its field" {
+    let r = listed()
+    r.say(.AddServer)
+    r.type("Files")
+    r.press(float("mcp-form").child("in").child("kind").child("kind-control").child("kinds").child("in").child("local"))
+    into(mut r, .Command)
+    r.type("npx")
+    into(mut r, .Args)
+    r.type("-y \"/My Files\"")
+    into(mut r, .Env)
+    r.type("made-up-value")
+    r.press(float("mcp-form").child("in").child("auth").child("auth-control").child("ways").child("in").child("none"))
+    r.press(float("mcp-form").child("foot").child("submit"))
+    assert r.app.take_asks().len() == 0
+    assert r.app.slot.screen.form is .Some(f) && f.refused is .Some(e) && e.field == "env" && e.message == "Line 1 isn't a variable. Write it as NAME=value."
+    into(mut r, .Env)
+    r.type("KEY=a=")
+    assert r.app.slot.screen.form is .Some(f) && f.refused is .None
+    r.press(float("mcp-form").child("foot").child("submit"))
+    let sent = r.reply("mcpservers.add", .Failed { code: "-32602", message: "That name is taken", field: "name" })
+    assert sent.contains(r#""name":"Files","kind":"local","command":"npx","args":["-y","/My Files"],"env":{"#) && sent.contains("KEY") && sent.contains(r#""auth":"none""#)
+    assert r.app.slot.screen.words.env.text.is_empty() && r.words().contains("That name is taken") && !r.words().contains("made-up")
+    r.press(float("mcp-form").child("foot").child("submit"))
+    let _ = r.answer("mcpservers.add", "{}")
+    assert r.app.slot.screen.form is .None && r.app.slot.screen.words.name.text.is_empty()
+}
+
+test "Cancel and Escape both forget the headers typed" {
+    let r = listed()
+    for escape in [false, true] {
+        r.say(.AddServer)
+        r.press(float("mcp-form").child("in").child("auth").child("auth-control").child("ways").child("in").child("headers"))
+        into(mut r, .Headers)
+        r.type("Authorization: Bearer made-up")
+        assert !r.app.slot.screen.words.headers.text.is_empty()
+        if escape { r.escape() } else { r.press(float("mcp-form").child("foot").child("cancel")) }
+        assert r.app.slot.screen.words.headers.text.is_empty() && r.w.rect_of(float("mcp-form")) is .None
+    }
+}
+
+test "a sign-in going on stays with Escape, and Cancel stops it at the hub" {
+    let r = listed()
+    r.say(.Connect { server: "s1", account: "a1" })
+    r.press(float("mcp-form").child("foot").child("submit"))
+    let _ = r.answer("mcpservers.connect-oauth-start", r#"{"flowId":"f1","authorizeUrl":"https://linear.example/authorize","redirectUrl":""}"#)
+    assert r.answer("link.open", "{}").contains("https://linear.example/authorize")
+    r.escape()
+    assert r.w.rect_of(float("mcp-wait")) is .Some(_)
+    r.press(float("mcp-wait").child("foot").child("cancel"))
+    assert r.answer("mcpservers.connect-oauth-cancel", "{}") == r#"{"flowId":"f1"}"#
+    assert r.w.rect_of(float("mcp-wait")) is .None
+}
+
+test "a sign-in opens its page outside Intra, says when it could not, and ends by itself when the hub says done" {
+    let r = listed()
+    r.say(.Connect { server: "s1", account: "a1" })
+    r.say(.Submit)
+    assert r.answer("mcpservers.connect-oauth-start", "{\"flowId\":\"f1\",\"authorizeUrl\":\"https://linear.example/authorize\",\"redirectUrl\":\"\"}") == "{\"serverId\":\"s1\",\"accountId\":\"a1\"}"
+    assert r.app.slot.screen.wait is .Some(w) && w.server == "Linear" && w.url == "https://linear.example/authorize"
+    let _ = r.reply("link.open", .Failed { code: "unavailable", message: "", field: "" })
+    assert r.words().contains(NO_PAGE)
+    r.press(float("mcp-wait").child("foot").child("page"))
+    assert r.answer("link.open", "{}").contains("https://linear.example/authorize")
+    r.say(.Beat(.Ok { json: "{}" }))
+    r.say(.Beat(.Ok { json: "{}" }))
+    assert r.answer("mcpservers.connect-oauth-poll", "{\"status\":\"pending\",\"message\":\"\"}") == "{\"flowId\":\"f1\"}" && r.app.slot.screen.wait is .Some(_)
+    r.say(.Beat(.Ok { json: "{}" }))
+    assert r.answer("mcpservers.connect-oauth-poll", "{\"status\":\"done\",\"message\":\"\"}") == "{\"flowId\":\"f1\"}"
+    assert r.app.slot.screen.wait is .None
+    let _ = r.answer("mcpservers.list", ASKS)
+}
+
+test "a server is removed from its menu, after a dialog that stays with a refusal" {
+    let r = listed()
+    r.press(ui.key("mcp").child("servers").child("server-s1").child("server").child("more-s1"))
+    r.press(float("mcp-menu").child("in").child("remove"))
+    assert r.words().contains("Remove Linear?")
+    r.press(float("mcp-form").child("foot").child("submit"))
+    assert r.reply("mcpservers.remove", .Failed { code: "x", message: "It is in use", field: "" }) == r#"{"id":"s1"}"#
+    assert r.words().contains("It is in use")
+    r.press(float("mcp-form").child("foot").child("submit"))
+    let _ = r.answer("mcpservers.remove", "{}")
+    assert r.w.rect_of(float("mcp-form")) is .None
+}
+
+test "an account that is not signed in has no sign-out in its menu" {
+    let r = listed()
+    r.press(ui.key("mcp").child("servers").child("server-s1").child("account-a1").child("more-s1-a1"))
+    let said = r.words()
+    assert said.contains("Remove account") && !said.contains("Sign out")
+}
+
+test "an API key is hidden while typed, sent once, and gone when the hub refuses it" {
+    let r = rig<Mcp, McpMsg>(Mcp {})
+    let _ = r.answer("mcpservers.list", ASKS.replace(r#""auth":"oauth""#, r#""auth":"bearer""#))
+    r.press(ui.key("mcp").child("servers").child("server-s1").child("account-a1").child("sign-in"))
+    r.type("made-up-key")
+    assert !r.words().contains("made-up") && r.words().contains("Show API key")
+    r.press(float("mcp-form").child("foot").child("submit"))
+    assert r.reply("mcpservers.connect-key", .Failed { code: "x", message: "It wasn't accepted", field: "key" }) == r#"{"serverId":"s1","accountId":"a1","key":"made-up-key"}"#
+    assert r.app.slot.screen.words.key.text.is_empty() && r.words().contains("It wasn't accepted")
+}

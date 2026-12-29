@@ -1,0 +1,177 @@
+namespace core
+
+/// A run whose turn is with a provider, and what of the provider's events is its own.
+pub struct LiveRun {
+    session_id: str,
+    run: contracts.Run,
+    attempt: contracts.RunAttempt,
+    root_node: contracts.ExecutionNode,
+    scope_id: str,
+    /// As the provider last told it.
+    provider_thread: contracts.ProviderThread,
+    /// The threads of the run: its own and its subagents'.
+    threads: Set<str>,
+    provider_threads: Set<str>,
+    provider_turns: Set<str>,
+    root_turn: Option<contracts.ProviderTurn>,
+    /// The root turn's first row is stored, and nobody had stopped the run before it.
+    turn_seen: bool,
+    /// The highest ordinal among the root turn's items.
+    last_item: u64,
+    /// The root turn is over; what still comes is its background work.
+    ended: bool,
+    /// The chat's runs before it in this session, whose agents may still work.
+    earlier: Vec<str>,
+}
+
+fn LiveRun.takes_over(mut live: LiveRun, old: LiveRun) {
+    live.earlier = old.earlier.clone()
+    live.earlier.push(old.run.id.clone())
+    old.threads.for_each { id => let _ = live.threads.insert(id.clone()) }
+    old.provider_threads.for_each { id => let _ = live.provider_threads.insert(id.clone()) }
+}
+
+/// The runs with a provider now and the sessions open. In memory: a restart recovers from the store.
+pub shareable service LiveRuns {
+    /// Takes a run in before its prompt is sent, so none of its events finds nobody. It replaces the
+    /// ended run its thread had before, and takes over that one's agents.
+    fn begin(move live: LiveRun);
+    fn of_session(session_id: str) -> Vec<LiveRun>;
+    /// Keeps what an event changed. A run let go meanwhile stays gone.
+    fn keep(move live: LiveRun);
+    fn let_go(attempt_id: str);
+    fn opened(move session: contracts.AdapterSession);
+    fn session(session_id: str) -> Option<contracts.AdapterSession>;
+    /// Whether the session has this thread as `load` says: the same native thread, model and policy.
+    fn has_loaded(session_id: str, thread_id: str, load: str) -> bool;
+    fn loaded(session_id: str, thread_id: str, load: str);
+    /// Its next turn loads it again. None: all of the session's threads.
+    fn forget_load(session_id: str, thread_id: Option<str>);
+    /// We let the session go: it and its runs are forgotten, and answered. What its driver still says of
+    /// its end is then not taken for that of the next one opened under the same id.
+    fn closed(session_id: str) -> Vec<LiveRun>;
+    /// The driver said the session is over. Its runs, unless we had let it go before.
+    fn ended(session_id: str) -> Vec<LiveRun>;
+    /// Keeps the session from resting while a turn is on its way to it. Each `hold` has its `let_rest`.
+    fn hold(session_id: str);
+    fn let_rest(session_id: str, now: u64);
+    /// Something was heard of the session at `now`.
+    fn heard(session_id: str, now: u64);
+    /// The open sessions with no turn since `before`.
+    fn resting(before: u64) -> Vec<str>;
+    /// The threads the session has loaded.
+    fn threads_of(session_id: str) -> Vec<str>;
+    /// A person writes a waiting message again, so it does not go out. Each `edit_begins` has its `edit_ends`.
+    fn edit_begins(run_id: str);
+    fn edit_ends(run_id: str);
+    fn being_edited(run_id: str) -> bool;
+}
+
+/// `loads`: what each open session has loaded, by its threads.
+/// `owed`: the ends still to come of sessions we closed. `heard` and `held` are of open ones or ones being opened.
+struct LiveTable { runs: Map<str, LiveRun>, sessions: Map<str, contracts.AdapterSession>, loads: Vec<Load>, owed: Map<str, u64>, heard: Map<str, u64>, held: Map<str, u64>, edited: Map<str, u64> }
+
+struct Load { session_id: str, thread_id: str, load: str }
+
+fn LiveTable.forget(mut t: LiveTable, session_id: str, thread_id: Option<str>) {
+    t.loads = [l.clone() for l in t.loads if l.session_id != session_id || (thread_id is .Some(id) && l.thread_id != id)]
+}
+
+pub layer LiveRuns.Memory: LiveRuns {
+    let table: std.sync.Shared<std.sync.Mutex<LiveTable>> = std.sync.Shared.new_mutex(live_table())
+    fn begin(move live: LiveRun) {
+        table.with_mutex { mut t =>
+            for id in t.ids({ r => r.run.thread_id == live.run.thread_id && r.ended }) {
+                if t.runs.remove(id) is .Some(old) && old.session_id == live.session_id { live.takes_over(old) }
+            }
+            t.runs.insert(live.attempt.id.clone(), live)
+        }
+    }
+    fn of_session(session_id: str) -> Vec<LiveRun> {
+        table.with_mutex { mut t =>
+            let out: Vec<LiveRun> = []
+            t.runs.for_each { _, r => if r.session_id == session_id { out.push(r.clone()) } }
+            out
+        }
+    }
+    fn keep(move live: LiveRun) {
+        table.with_mutex { mut t => if t.runs.contains(live.attempt.id) { t.runs.insert(live.attempt.id.clone(), live) } }
+    }
+    fn let_go(attempt_id: str) { table.with_mutex { mut t => let _ = t.runs.remove(attempt_id) } }
+    fn opened(move session: contracts.AdapterSession) {
+        table.with_mutex { mut t => t.sessions.insert(session.provider_session.id.clone(), session) }
+    }
+    fn session(session_id: str) -> Option<contracts.AdapterSession> { table.with_mutex { mut t => t.sessions.lookup(session_id) } }
+    fn has_loaded(session_id: str, thread_id: str, load: str) -> bool {
+        table.with_mutex { mut t => t.loads.any({ l => l.session_id == session_id && l.thread_id == thread_id && l.load == load }) }
+    }
+    fn loaded(session_id: str, thread_id: str, load: str) {
+        table.with_mutex { mut t =>
+            t.forget(session_id, .Some(thread_id.clone()))
+            // One that ended meanwhile has nothing loaded, and its id may be opened again.
+            if t.sessions.contains(session_id) { t.loads.push(Load { session_id: session_id.clone(), thread_id: thread_id.clone(), load: load.clone() }) }
+        }
+    }
+    fn forget_load(session_id: str, thread_id: Option<str>) { table.with_mutex { mut t => t.forget(session_id, thread_id) } }
+    fn closed(session_id: str) -> Vec<LiveRun> {
+        table.with_mutex { mut t =>
+            if t.sessions.contains(session_id) { t.owed.insert(session_id.clone(), (t.owed.lookup(session_id) ?? 0) + 1) }
+            t.let_go_session(session_id)
+        }
+    }
+    fn ended(session_id: str) -> Vec<LiveRun> {
+        table.with_mutex { mut t =>
+            let owed = t.owed.lookup(session_id) ?? 0
+            if owed == 0 { t.let_go_session(session_id) } else {
+                if owed == 1 { let _ = t.owed.remove(session_id) } else { t.owed.insert(session_id.clone(), owed - 1) }
+                Vec<LiveRun>.new()
+            }
+        }
+    }
+    fn hold(session_id: str) { table.with_mutex { mut t => t.held.insert(session_id.clone(), (t.held.lookup(session_id) ?? 0) + 1) } }
+    fn let_rest(session_id: str, now: u64) {
+        table.with_mutex { mut t =>
+            let left = (t.held.lookup(session_id) ?? 1) - 1
+            if left == 0 { let _ = t.held.remove(session_id) } else { t.held.insert(session_id.clone(), left) }
+            if t.sessions.contains(session_id) { t.heard.insert(session_id.clone(), now) }
+        }
+    }
+    fn heard(session_id: str, now: u64) {
+        table.with_mutex { mut t => if t.sessions.contains(session_id) { t.heard.insert(session_id.clone(), now) } }
+    }
+    fn resting(before: u64) -> Vec<str> {
+        table.with_mutex { mut t =>
+            let busy: Set<str> = Set.new()
+            t.runs.for_each { _, r => if !r.ended { let _ = busy.insert(r.session_id.clone()) } }
+            let out: Vec<str> = []
+            t.sessions.for_each { id, _ => if !busy.contains(id) && !t.held.contains(id) && (t.heard.lookup(id) ?? 0) <= before { out.push(id.clone()) } }
+            out
+        }
+    }
+    fn threads_of(session_id: str) -> Vec<str> { table.with_mutex { mut t => [l.thread_id.clone() for l in t.loads if l.session_id == session_id] } }
+    fn edit_begins(run_id: str) { table.with_mutex { mut t => t.edited.insert(run_id.clone(), (t.edited.lookup(run_id) ?? 0) + 1) } }
+    fn edit_ends(run_id: str) {
+        table.with_mutex { mut t =>
+            let left = (t.edited.lookup(run_id) ?? 1) - 1
+            if left == 0 { let _ = t.edited.remove(run_id) } else { t.edited.insert(run_id.clone(), left) }
+        }
+    }
+    fn being_edited(run_id: str) -> bool { table.with_mutex { mut t => t.edited.contains(run_id) } }
+}
+
+fn live_table() -> LiveTable { LiveTable { runs: Map.new(), sessions: Map.new(), loads: [], owed: Map.new(), heard: Map.new(), held: Map.new(), edited: Map.new() } }
+
+fn LiveTable.let_go_session(mut t: LiveTable, session_id: str) -> Vec<LiveRun> {
+    let _ = t.sessions.remove(session_id)
+    let _ = t.heard.remove(session_id)
+    t.forget(session_id, .None)
+    let out: Vec<LiveRun> = []
+    for id in t.ids({ r => r.session_id == session_id }) { if t.runs.remove(id) is .Some(r) { out.push(r) } }
+    out
+}
+
+fn LiveTable.ids(t: LiveTable, wanted: LiveRun -> bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    t.runs.for_each { id, r => if wanted(r) { ids.push(id.clone()) } }
+    ids
+}

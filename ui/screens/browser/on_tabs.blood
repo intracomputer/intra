@@ -1,0 +1,693 @@
+/// What happens to tabs: the hub's news of them, a press, a close, the private window.
+namespace browser
+
+fn Browser.shown_place(s: Browser) -> Option<u64> { shown_in(s.tabs, s.profile, s.own, s.active) }
+
+/// Works the lists out again, after a change of the tabs, the groups or the bookmarks.
+fn Browser.list_again(mut s: Browser) {
+    let pins = s.lists.pinned.len()
+    s.lists = lists(s.tabs, s.profile, s.own, s.marks, s.groups)
+    // The one that came first is its page's own tile now.
+    if s.lists.pinned.len() < pins { s.work.pinning = [] }
+    for _ in pins..s.lists.pinned.len() { let _ = s.work.pinning.try_remove(0) }
+    s.strip_due = true
+}
+
+fn Browser.hear_tabs(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let first = s.heard.value is .None
+    if hub.take(mut s.heard, a) == .None { return }
+    if s.heard.value is .Some(now) {
+        let links = now.links ?? 0
+        // The person pressed one in another app, and looks for its page.
+        if links > s.links { out.send(.Handed) }
+        s.links = links
+    }
+    s.take_tabs(first, mut out)
+    s.find_again()
+}
+
+/// The window knows its own tabs from here on, and whether it is a private one, which has none of the groups and names.
+fn Browser.named(mut s: Browser, own: str, is_private: bool, mut out: kit.Out<Msg>) {
+    if s.own == own { return }
+    s.own = own.clone()
+    if is_private {
+        s.profile = PRIVATE
+        s.read_groups()
+        s.read_titles()
+    }
+    if s.work.dirty { s.save_groups(mut out) }
+    s.take_tabs(true, mut out)
+    s.find_again()
+    for m in std.mem.replace(mut s.early, []) { kit.Screen.on(mut s, m, mut out) }
+}
+
+/// Takes the tabs the hub has now, without the new ones nobody knows the owner of yet.
+fn Browser.take_tabs(mut s: Browser, first: bool, mut out: kit.Out<Msg>) {
+    let .Some(all) = s.heard.value.clone() else { return }
+    let heard = all.tabs.clone()
+    s.follow_sleepers(mut heard, mut out)
+    let now = s.with_owners(move heard, first, mut out)
+    let left = s.hold_leavers(mut now)
+    let next = if s.stays is .Some(id) && tab_at(now, id) is .Some(i) { Option.Some(i) } else { active_of(now, s.window()) }
+    if !s.work.returning && s.stays is .Some(id) && now.all(|t: hub.Tab| -> bool { t.id != id || t.active }) { s.stays = .None }
+    let near = s.instead_of_agents(now, next)
+    let had = s.active.clone()
+    // The browser takes a tab out before it says which one is next. That one is no other page than was gone to.
+    let between = active_of(s.tabs, s.window()) is .None
+    let before = std.mem.replace(mut s.tabs, move now)
+    if near is .Some(id) {
+        s.active = id.clone()
+        out.tell(activate_call(id))
+    } else if next is .Some(i) {
+        s.active = s.tabs[i].id.clone()
+    }
+    // What lay over the page that was left does not lie over the one that is shown now, unless that page led to it.
+    if !first && !between && (s.active != had || tab_at(s.tabs, had) is .None) && !s.led.any(|l: Led| -> bool { l.tab == had }) { s.lay_over(.None) }
+    s.going = ""
+    if s.joining.all(|id: str| -> bool { tab_of(s.tabs, id) is .Some(t) && t.split is .Some(_) }) || s.joining.any(|id: str| -> bool { tab_of(s.tabs, id) is .None }) { s.joining = [] }
+    s.keep_pins(mut out)
+    s.settle()
+    if s.active == had { s.see_loaded(before, mut out) }
+    s.follow_icons(before, mut out)
+    s.follow_doors(before, mut out)
+    if !first { s.follow_stand_in(before) }
+    s.follow_marks(mut out)
+    s.follow_groups(before, mut out)
+    s.place_out(mut out)
+    if !s.work.returned.is_empty() { s.put_returned(mut out) }
+    s.release(mut out)
+    if left { out.send(.Settled) }
+}
+
+/// Reload is Stop while the page loads, as in Chrome, and for a moment after: a press that was on its way to Stop must not load it again.
+/// `on`: the tab that moment is of; `pressed`: the one the person stopped, whose button is Reload at once.
+struct StopButton { on: str = "", n: u64 = 0, pressed: str = "" }
+
+const STOP_RESTS_MS: u64 = 500
+
+/// Whether the button of the shown tab says Stop.
+fn Browser.loads(s: Browser) -> bool { if s.shown() is .Some(t) { (t.loading && !is_blank(t.url)) || s.stop.on == t.id } else { false } }
+
+fn Browser.see_loaded(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    let (.Some(was), .Some(t)) = (tab_of(before, s.active), s.shown()) else { return }
+    if !was.loading || t.loading || is_blank(t.url) { return }
+    let id = t.id.clone()
+    if s.stop.pressed == id { s.stop.pressed = ""; return }
+    s.stop.on = move id
+    s.stop.n += 1
+    out.after(STOP_RESTS_MS, .StopRests(s.stop.n))
+}
+
+/// The window whose active tab is on screen: this one, or the agent's that is watched.
+fn Browser.window(s: Browser) -> str { if tab_of(s.tabs, s.active) is .Some(t) && holds(s.own, t) { t.window.clone() } else { s.own.clone() } }
+
+/// The tab the browser calls active in `window`.
+fn active_of(tabs: Vec<hub.Tab>, window: str) -> Option<u64> { tabs.find_index(|t: hub.Tab| -> bool { t.active && t.window == window }) }
+
+/// When the shown tab is gone and the browser went on to an agent's, the person's own nearest one.
+fn Browser.instead_of_agents(s: Browser, now: Vec<hub.Tab>, next: Option<u64>) -> Option<str> {
+    let .Some(n) = next else { return .None }
+    if !is_agents(now[n]) || tab_at(now, s.active) is .Some(_) { return .None }
+    let row = s.lists.order.map(|i: u64| -> str { s.tabs[i].id.clone() })
+    let at = row.find_index(|id: str| -> bool { id == s.active }) ?? 0
+    for i in at..row.len() { if tab_at(now, row[i]) is .Some(_) { return .Some(row[i].clone()) } }
+    for back in 0..at { if tab_at(now, row[at - 1 - back]) is .Some(_) { return .Some(row[at - 1 - back].clone()) } }
+    .None
+}
+
+/// Forgets what is no longer there, and lists the rest.
+fn Browser.settle(mut s: Browser) {
+    s.active = if s.shown() is .Some(t) { t.id.clone() } else { "" }
+    s.list_again()
+}
+
+fn Browser.press(mut s: Browser, id: str, mut out: kit.Out<Msg>) {
+    if s.naming is .Some(n) && n.what == .Tab && n.id != id { s.name_it(mut out) }
+    // One that is kept in a project is called by its bookmark.
+    if tab_at(s.tabs, id) is .None && s.marks.item(id) is .Some(_) { return s.press_mark(id, false, mut out) }
+    s.activate(id, mut out)
+}
+
+pub enum TabAct {
+    Menu(str)
+    /// The menu of a pinned tab.
+    Tile(str)
+    CopyLink(str)
+    /// The shown page's.
+    CopyShown
+    Reload(Vec<str>)
+    /// A tab with nothing in it, or the same page again, under this one.
+    Below(str)
+    Twin(str)
+    /// The sites of their pages, everywhere they are open.
+    Mute(Vec<str>, bool)
+    /// To a window of its own, or to this one that is open.
+    ToWindow(str, Option<str>)
+    /// The others, or those listed below it.
+    CloseRest(str, bool)
+}
+
+const EMPTY_TAB: str = "chrome://newtab/"
+
+/// Neither pinned nor an agent's: what may stand anywhere, and twice.
+fn is_free(t: hub.Tab) -> bool { !t.pinned && !is_agents(t) }
+
+/// Whether it shows a site, which can be muted.
+fn is_site(t: hub.Tab) -> bool { t.url.starts_with("http://") || t.url.starts_with("https://") }
+fn mute_says(t: hub.Tab) -> str { if t.muted == .Some(true) { "Unmute site" } else { "Mute site" } }
+fn mute_icon(t: hub.Tab) -> kit.Icon { if t.muted == .Some(true) { .SpeakerHigh } else { .SpeakerSlash } }
+
+/// What the page of a tab does that the person wants to know of from anywhere.
+@derive(Copy, Eq, Hash)
+enum GoesOn { Screen, Call, Camera, Microphone, Plays, Muted }
+
+/// The first of them, in Chrome's order. As there a muted site that is still says nothing.
+fn goes_on(t: hub.Tab) -> Option<GoesOn> {
+    let (camera, microphone) = (t.camera == .Some(true), t.microphone == .Some(true))
+    if t.screen == .Some(true) { .Some(.Screen) }
+    else if camera && microphone { .Some(.Call) }
+    else if camera { .Some(.Camera) }
+    else if microphone { .Some(.Microphone) }
+    else if t.audible == .Some(true) { .Some(if t.muted == .Some(true) { .Muted } else { .Plays }) }
+    else { .None }
+}
+
+/// Whether it uses the camera, the microphone or the screen.
+fn takes(t: hub.Tab) -> bool { t.camera == .Some(true) || t.microphone == .Some(true) || t.screen == .Some(true) }
+
+/// Its mark on the row of these tabs.
+fn GoesOn.mark(g: GoesOn, tabs: Vec<str>) -> kit.Live<Msg> {
+    match g {
+        .Screen => .Takes(.Monitor, "Shares your screen")
+        .Call => .Takes(.VideoCamera, "Uses your camera and microphone")
+        .Camera => .Takes(.VideoCamera, "Uses your camera")
+        .Microphone => .Takes(.Microphone, "Uses your microphone")
+        .Plays => .Sound(false, .Tab(.Mute(tabs.clone(), true)))
+        .Muted => .Sound(true, .Tab(.Mute(tabs.clone(), false)))
+    }
+}
+
+/// What these say together: what one takes from the person, else their sound.
+fn Browser.live_in(s: Browser, ids: Vec<str>) -> Option<kit.Live<Msg>> {
+    for id in ids { if tab_of(s.tabs, id) is .Some(t) && takes(t) { return goes_on(t).map({ move on => on.mark([id.clone()]) }) } }
+    s.sound_in(ids).map({ move a => kit.Live<Msg>.Sound(a.0, a.1.clone()) })
+}
+
+/// The press on the speaker of these: all that play go quiet, or sound again once each of them is.
+fn Browser.sound_in(s: Browser, ids: Vec<str>) -> Option<(bool, Msg)> {
+    let plays = ids.filter({ id => tab_of(s.tabs, id) is .Some(t) && t.audible == .Some(true) })
+    if plays.is_empty() { return .None }
+    let muted = plays.all({ id => tab_of(s.tabs, id) is .Some(t) && t.muted == .Some(true) })
+    .Some((muted, .Tab(.Mute(plays, !muted))))
+}
+
+/// Whether it can go to a window of its own: not one that is alone in its window, nor one of a private window.
+fn Browser.may_leave(s: Browser, t: hub.Tab) -> bool { is_free(t) && s.profile != PRIVATE && s.tabs.any(|x: hub.Tab| -> bool { x.window == t.window && x.id != t.id }) }
+
+/// The other open windows it can go to, each with the name of the page it shows: those of its profile, and none of an agent's.
+fn Browser.windows_for(s: Browser, t: hub.Tab) -> Vec<(str, str)> {
+    if !is_free(t) || s.profile == PRIVATE { return [] }
+    let out: Vec<(str, str)> = []
+    for x in s.tabs { if x.active && x.window != t.window && x.profile == t.profile && !is_agents(x) { out.push((x.window.clone(), s.title(x))) } }
+    out
+}
+
+/// The tabs that go when all but `id` are closed, or all below it: as in Chrome never a pinned one, nor the one beside it in its split.
+/// One an agent works in stays too.
+fn Browser.rest_of(s: Browser, id: str, below: bool) -> Vec<str> {
+    let .Some(me) = tab_of(s.tabs, id) else { return [] }
+    let out: Vec<str> = []
+    let past = !below
+    for i in s.lists.order {
+        let t = s.tabs[i]
+        if t.id == id { past = true; continue }
+        if past && !t.pinned && s.agent_in(t.id) is .None && t.window == me.window && (t.split is .None || t.split != me.split) { out.push(t.id.clone()) }
+    }
+    out
+}
+
+/// Opens an empty tab under the tab, in its group when it is in one.
+fn Browser.open_under(mut s: Browser, id: str, mut out: kit.Out<Msg>) {
+    s.work.next = if s.groups.holding(id) is .Some(g) { s.groups.list[g].id.clone() } else { "" }
+    s.work.under = id.clone()
+    out.ask_for("", s.opens(hub.browser_open(hub.BrowserOpenInput { url: sendable(EMPTY_TAB), new_tab: OWN, beside: .Some(id.clone()), profile: .Some(s.profile.clone()), private: OWN })), Msg.Went)
+}
+
+/// The tab, and the one beside it in its split.
+fn Browser.with_half(s: Browser, id: str) -> Vec<str> {
+    let .Some(t) = tab_of(s.tabs, id) else { return [] }
+    [x.id.clone() for x in s.tabs.filter(|x: hub.Tab| -> bool { x.id == id || (x.split is .Some(_) && x.split == t.split) })]
+}
+
+fn Browser.on_tab(mut s: Browser, act: TabAct, mut out: kit.Out<Msg>) {
+    match act {
+        .Menu(id) => out.open(TAB_MENU, id)
+        .Tile(id) => out.open(TILE_MENU, id)
+        .CopyLink(id) => {
+            let url = if tab_of(s.tabs, id) is .Some(t) { told_address(t.url) } else if s.marks.item(id) is .Some(it) { it.url.clone() } else { return }
+            out.clip(url)
+            s.toasts.say(.{ id: "link-copied", title: "Link copied" }, mut out, Msg.Toasts)
+        }
+        .CopyShown => if s.shown() is .Some(t) && !is_blank(t.url) { s.on_tab(.CopyLink(t.id.clone()), mut out) }
+        .Reload(ids) => { for id in ids { ask_told(travel_call(id, .Reload), mut out) } }
+        .Below(id) => s.open_under(id, mut out)
+        .Twin(id) => {
+            let tabs = s.with_half(id)
+            s.work.copied = [Copied { tab: x.clone(), after: tabs.len() } for x in tabs]
+            out.ask(native_call(.Duplicate, s.own, id), Msg.Copied)
+        }
+        .Mute(ids, on) => { for id in ids { ask_told(native_call(if on { .MuteSite } else { .UnmuteSite }, s.own, id), mut out) } }
+        // The other half of its split goes with it, as in Chrome.
+        .ToWindow(id, window) => {
+            let tabs = s.with_half(id)
+            if !tabs.is_empty() { out.ask_for(std.text.join(tabs, "\n"), hub.browser_native(hub.BrowserNativeInput { action: .TabWindow, tab: .Some(id.clone()), window: window.clone(), private: OWN }), Msg.WentOut) }
+        }
+        // The window closes them (`wants`). The one that stays is shown, not whichever the browser finds next.
+        .CloseRest(id, below) => if s.rest_of(id, below).contains(s.active) { s.activate(id, mut out) }
+    }
+}
+
+fn Browser.were_copied(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed("browser.native", a, mut out)
+    if (try a.read<hub.BrowserNativeOutput>()).ok() is .Some(got) && got.done { return }
+    s.work.copied = []
+}
+
+/// A group stays in its window: what left for another one is out of it.
+fn Browser.went_out(mut s: Browser, tabs: Vec<str>, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed("browser.native", a, mut out)
+    if (try a.read<hub.BrowserNativeOutput>()).ok() is .Some(got) && got.done && s.groups.take_out(tabs, "") { s.save_groups(mut out) }
+}
+
+fn Browser.activate(mut s: Browser, id: str, mut out: kit.Out<Msg>) {
+    let .Some(i) = tab_at(s.tabs, id) else { return }
+    if !holds(s.own, s.tabs[i]) { return }
+    let url = s.tabs[i].url.clone()
+    s.stays = .None
+    s.active = id.clone()
+    s.going = ""
+    s.lay_over(.None)
+    s.leave(false)
+    out.ask_for(url, activate_call(id), Msg.Switched)
+    s.settle()
+}
+
+/// A tab that was closed here, its page, its place in the strip, and the bookmark it was open for: when it comes back it is that
+/// one's again.
+struct ShutTab { tab: str, url: str, at: u64 = 0, mark: str = "" }
+/// One that comes back: its page, then what the browser calls it, and its place before it was closed. `anew`: the browser knows
+/// nothing of it, as of all in a private window, so this address opens again.
+@derive(std.Json)
+struct Due { id: str, at: u64, anew: str = "" }
+/// Those that are still to be asked for, and the tabs of those that are back.
+@derive(std.Json)
+struct Returning { left: Vec<Due> = [], back: Vec<Due> = [] }
+const WENT_KEPT: u64 = 500
+/// How long the next of several that come back is waited for at most.
+const RETURN_MS: u64 = 1_500
+
+/// A tab that was told to close, by its closing. `front`: it was seen, and has its row until the browser has the next one.
+/// `was`: it was left just before, and the browser does not know yet. `said`: the browser told that it is on its way.
+/// `out`: its page asks the person, or it takes long, so it has its row again. `again`: one that says nothing of it may be told once more.
+struct Leaver { tab: str, n: u64, front: bool, was: bool, said: bool = false, out: bool = false, again: bool = false }
+/// How long a tab is on its way at most before its row is there again.
+const LEAVES_MS: u64 = 3_000
+/// From when on a second closing is one the person means, who answered its page with Cancel: Cmd-W held down says it faster.
+const AGAIN_MS: u64 = 500
+
+/// What became of tabs that were to close, each in its place. The browser's tabs are gone through once, however many were closed.
+fn Browser.leaving(s: Browser, ids: Vec<str>) -> Vec<shell.Leaving> {
+    let known: Map<str, shell.Leaving> = Map.new<str, shell.Leaving>()
+    for id in ids { known.insert(id.clone(), .Gone) }
+    for t in s.tabs { if known.contains(t.id) { known.insert(t.id.clone(), if t.closing == .Some(true) { .Asks } else { .Here }) } }
+    for t in s.work.held { if known.get_cloned(t.id) == .Some(.Gone) { known.insert(t.id.clone(), .Here) } }
+    for l in s.work.leavers { if known.get_cloned(l.tab) is .Some(at) && at != .Gone { known.insert(l.tab.clone(), if l.out { .Asks } else { .Going }) } }
+    ids.map(|id: str| -> shell.Leaving { known.get_cloned(id) ?? .Gone })
+}
+
+/// Whether the browser still has it, with a row or without.
+fn Browser.still(s: Browser, id: str) -> bool { tab_at(s.tabs, id) is .Some(_) || tab_at(s.work.held, id) is .Some(_) }
+
+/// Takes those out of `now` that are on their way, and says whether one of them is no longer. A page that asks comes to the
+/// front of its window; one that stays is on its way no more. A browser that never says so is taken to have told by then.
+fn Browser.hold_leavers(mut s: Browser, mut now: Vec<hub.Tab>) -> bool {
+    s.work.held = []
+    if s.work.leavers.is_empty() { return false }
+    let changed = false
+    let left: Vec<Leaver> = []
+    for one in s.work.leavers {
+        let l = one.clone()
+        let .Some(i) = tab_at(now, l.tab) else { changed = true; left.push(l); continue }
+        let had = l.out
+        let closing = now[i].closing == .Some(true)
+        if closing { l.said = true }
+        if !now[i].active { l.was = false } else if !l.front && !l.was { l.out = true }
+        if !closing && (l.said || l.out) { changed = true; continue }
+        if l.out != had { changed = true }
+        if !l.out && !l.front { s.work.held.push(now[i].clone()) }
+        left.push(l)
+    }
+    s.work.leavers = move left
+    let held = s.work.held.clone()
+    now.retain(|t: hub.Tab| -> bool { tab_at(held, t.id) is .None })
+    changed
+}
+
+/// The same with the tabs that are known, when no news of them came.
+fn Browser.look_at_leavers(mut s: Browser, mut out: kit.Out<Msg>) {
+    let now = s.tabs.clone()
+    now.append_move(s.work.held.clone())
+    let _ = s.hold_leavers(mut now)
+    s.tabs = move now
+    s.settle()
+    out.send(.Settled)
+}
+
+fn Browser.leaves_late(mut s: Browser, n: u64, mut out: kit.Out<Msg>) {
+    if !s.work.leavers.any({ l => l.n == n }) { return }
+    for l in mut s.work.leavers { if l.n == n { l.out = true } }
+    s.look_at_leavers(mut out)
+}
+
+fn Browser.leaves_again(mut s: Browser, n: u64) { for l in mut s.work.leavers { if l.n == n { l.again = true } } }
+
+/// Tells the browser to close them, and looks after them until they are gone.
+fn Browser.tell_leaving(mut s: Browser, tabs: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    out.after(AGAIN_MS, .LeavesAgain(s.work.leaves))
+    out.after(LEAVES_MS, .LeavesLate(s.work.leaves))
+    out.ask_for(std.json.encode(tabs), close_call(tabs.map(|t: hub.Tab| -> str { t.id.clone() })), Msg.Closed)
+}
+
+/// Whether the window holds a tab of this id.
+fn Browser.here(s: Browser, id: str) -> bool { if tab_of(s.tabs, id) is .Some(t) { holds(s.own, t) } else { false } }
+
+/// Closes tabs in one step, or the shown one. Those in the background go at once; the shown one stays until the browser has the next.
+fn Browser.close(mut s: Browser, asked: Vec<str>, mut out: kit.Out<Msg>) {
+    if asked.len() > 1 { out.unpick() }
+    let ids: Vec<str> = if asked.is_empty() { [s.active.clone()] } else { asked.clone() }
+    s.work.leaves += 1
+    let again: Vec<hub.Tab> = []
+    for l in mut s.work.leavers {
+        if !l.again || l.said || !ids.contains(l.tab) { continue }
+        l.again = false
+        l.n = s.work.leaves
+        if tab_at(s.tabs, l.tab) is .Some(k) { again.push(s.tabs[k].clone()) }
+    }
+    if !again.is_empty() { s.tell_leaving(again, mut out) }
+    ids.retain(|id: str| -> bool { s.here(id) && !s.work.leavers.any({ l => l.tab == id }) })
+    // The browser lets a pinned one stand, and frees its page.
+    for t in s.tabs { if t.pinned && ids.contains(t.id) { ask_told(close_call([t.id.clone()]), mut out) } }
+    let going = s.tabs.filter(|t: hub.Tab| -> bool { !t.pinned && ids.contains(t.id) })
+    if going.is_empty() { return }
+    s.went.retain(|w: ShutTab| -> bool { !ids.contains(w.tab) })
+    s.passes = false
+    // An empty one that is closed alone leaves nothing to bring back.
+    for t in going { if going.len() > 1 || !is_empty(t) { s.went.push(ShutTab { tab: t.id.clone(), url: t.url.clone(), at: t.index, mark: s.mark_of(t.id) }) } }
+    s.work.returned.retain({ d => !ids.contains(d.id) })
+    while s.went.len() > WENT_KEPT { let _ = s.went.try_remove(0) }
+    for t in going { s.work.leavers.push(Leaver { tab: t.id.clone(), n: s.work.leaves, front: t.id == s.active, was: t.active && t.id != s.active }) }
+    s.tell_leaving(going, mut out)
+    let now = s.tabs.clone()
+    let _ = s.hold_leavers(mut now)
+    if now.len() == s.tabs.len() { return }
+    s.tabs = move now
+    s.settle()
+}
+
+/// The browser would not close them, so they are where they were.
+fn Browser.unclose(mut s: Browser, kept: str, mut out: kit.Out<Msg>) {
+    let tabs = std.json.decode<Vec<hub.Tab>>(kept) catch { _ => return }
+    s.work.leavers.retain(|l: Leaver| -> bool { tab_at(tabs, l.tab) is .None })
+    s.look_at_leavers(mut out)
+}
+
+/// Brings back the page that was closed last, with what else belongs to it; or these, which were closed together, behind the shown one.
+fn Browser.reopen(mut s: Browser, ids: Vec<str>, mut out: kit.Out<Msg>) {
+    if s.work.returning { return s.work.then.push(ids.clone()) }
+    if ids.is_empty() {
+        // The browser keeps none of a private window's.
+        if s.profile == PRIVATE { return }
+        let due = Due { id: "", at: 0 }
+        // One that stayed did not go.
+        let i = s.went.len()
+        while i > 0 && s.still(s.went[i - 1].tab) { i -= 1 }
+        if i > 0 && s.went.try_remove(i - 1) is .Some(last) {
+            s.awaits_back(last)
+            due = Due { id: last.url.clone(), at: last.at }
+        }
+        s.stays = .None
+        s.begin_return(mut out)
+        return out.ask_for(std.json.encode(due), hub.browser_native_closed_tabs(hub.BrowserNativeClosedTabsInput { private: OWN }), Msg.ReopensLast)
+    }
+    for w in s.went.clone() { if ids.contains(w.tab) { s.awaits_back(w) } }
+    let pages = s.went.filter(|w: ShutTab| -> bool { ids.contains(w.tab) }).map(|w: ShutTab| -> Due { Due { id: w.url.clone(), at: w.at } })
+    s.went.retain(|w: ShutTab| -> bool { !ids.contains(w.tab) })
+    if pages.is_empty() { return }
+    if !s.active.is_empty() && s.active != s.stand_in { s.stays = .Some(s.active.clone()) }
+    s.begin_return(mut out)
+    if s.profile == PRIVATE { return s.reopen_these(pages, [], mut out) }
+    out.ask_for(std.json.encode(pages), hub.browser_native_closed_tabs(hub.BrowserNativeClosedTabsInput { private: OWN }), Msg.Reopens)
+}
+
+fn Browser.begin_return(mut s: Browser, mut out: kit.Out<Msg>) {
+    s.work.returning = true
+    s.work.put = false
+    s.work.before = s.tabs.map(|t: hub.Tab| -> str { t.id.clone() })
+    s.await_next(mut out)
+}
+
+/// One comes back whose name only the browser knows: the next tab that comes is taken for it, so nothing is asked for when there is
+/// none, and nothing waits on once the browser said no, or the person opens one.
+fn Browser.brings_back(mut s: Browser, move at: kit.Route, mut out: kit.Out<Msg>) {
+    s.passes = true
+    let again = std.json.encode(at)
+    out.ask_for(again, move at, Msg.CameBack)
+}
+
+fn Browser.came_back(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let done = (a.read<hub.BrowserNativeReopenClosedOutput>() catch { _ => hub.BrowserNativeReopenClosedOutput { done: false } }).done
+    if !done { s.passes = false }
+    s.answered(asked, a, mut out)
+}
+
+/// The person opens a page of their own.
+fn Browser.opens(mut s: Browser, move at: kit.Route) -> kit.Route {
+    s.passes = false
+    at
+}
+
+/// The page that was closed last here comes back in front. The browser's own last one may be another: an empty tab, or a page
+/// of another window. It is meant when nobody here knows of one: from before the start, or with a whole window.
+fn Browser.reopens_last(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let one = std.json.decode<Due>(asked) catch { _ => return }
+    let all = closed_there(a)
+    for e in all { if e.url == one.id { return s.reopen_next(Returning { left: [Due { id: e.id.clone(), at: one.at }] }, mut out) } }
+    if !all.is_empty() { s.brings_back(native_call(.ReopenClosed, s.own), mut out) }
+    s.end_return(false, mut out)
+}
+
+/// What the browser can bring back, the last one first.
+fn closed_there(a: kit.Answer) -> Vec<hub.ClosedTab> {
+    let all = (a.read<hub.BrowserNativeClosedTabsOutput>() catch { _ => hub.BrowserNativeClosedTabsOutput { entries: [] } }).entries.clone()
+    newest_first(mut all)
+    all
+}
+
+/// The last page closed and an empty tab is there instead.
+fn Browser.follow_stand_in(mut s: Browser, before: Vec<hub.Tab>) {
+    let mine = s.tabs.filter(|t: hub.Tab| -> bool { t.window == s.own && !is_agents(t) })
+    if mine.len() == 1 && is_blank(mine[0].url) && tab_at(before, mine[0].id) is .None { s.stand_in = mine[0].id.clone() }
+}
+
+/// It goes when a page is back, unless something is typed in it.
+fn Browser.shut_stand_in(mut s: Browser, mut out: kit.Out<Msg>) {
+    let .Some(i) = tab_at(s.tabs, s.stand_in) else { return }
+    let t = s.tabs[i].clone()
+    s.stand_in = ""
+    if is_empty(t) && s.blank.field.own().is_empty() { s.shut_door(t, mut out) }
+}
+
+fn Browser.mark_of(s: Browser, tab: str) -> str {
+    for one in s.marks.tabs.entries() { if one.1 == tab { return one.0.clone() } }
+    ""
+}
+
+/// The page that comes back is its group's and its bookmark's, unless that woke meanwhile.
+fn Browser.awaits_back(mut s: Browser, w: ShutTab) {
+    if s.work.closed.find_index({ c => c.tab == w.tab }) is .Some(k) { s.work.closed[k].asked = true }
+    if s.marks.item(w.mark) is .Some(_) && s.mark_tab(w.mark) is .None { s.marks.opening.insert(w.mark.clone(), w.url.clone()) }
+}
+
+/// What the browser knows of those that were closed, the last one first: of two with one address that is the one meant.
+fn Browser.reopens(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let pages = std.json.decode<Vec<Due>>(asked) catch { _ => return }
+    s.reopen_these(pages, closed_there(a), mut out)
+}
+
+/// Those the browser still knows come back whole, and the others by their address.
+fn Browser.reopen_these(mut s: Browser, asked: Vec<Due>, all: Vec<hub.ClosedTab>, mut out: kit.Out<Msg>) {
+    let pages = asked.clone()
+    let left: Vec<Due> = []
+    for e in all {
+        let .Some(i) = pages.find_index(|p: Due| -> bool { p.id == e.url }) else { continue }
+        left.push(Due { id: e.id.clone(), at: pages[i].at })
+        let _ = pages.try_remove(i)
+    }
+    for p in pages { left.push(Due { id: "", at: p.at, anew: p.id.clone() }) }
+    s.reopen_next(Returning { left }, mut out)
+}
+
+fn Browser.reopened(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed("browser-native.reopen-closed", a, mut out)
+    let all = std.json.decode<Returning>(asked) catch { _ => return }
+    let .Some(one) = all.left.try_remove(0) else { return }
+    let tab: Option<str> = .None
+    if one.anew.is_empty() {
+        if (try a.read<hub.BrowserNativeReopenClosedOutput>()).ok() is .Some(got) { tab = got.tab.clone() }
+    } else if (try a.read<hub.BrowserOpenOutput>()).ok() is .Some(got) { tab = .Some(got.tab.id.clone()) }
+    if tab is .Some(id) {
+        all.back.push(Due { id: id.clone(), at: one.at })
+        s.shut_stand_in(mut out)
+    }
+    s.reopen_next(all, mut out)
+}
+
+/// One after the other. The browser shows each, so the shown one is shown again.
+fn Browser.reopen_next(mut s: Browser, all: Returning, mut out: kit.Out<Msg>) {
+    s.await_next(mut out)
+    if !all.left.is_empty() {
+        let one = all.left[0].clone()
+        let call = if one.anew.is_empty() { hub.browser_native_reopen_closed(hub.BrowserNativeReopenClosedInput { id: one.id.clone(), private: OWN }) } else if s.stays is .Some(_) { s.open_behind_call(one.anew) } else { s.open_new_call(one.anew) }
+        return out.ask_for(std.json.encode(all), call, Msg.Reopened)
+    }
+    s.work.returned = all.back.clone()
+    s.put_returned(mut out)
+    if s.stays is .Some(id) && tab_at(s.tabs, id) is .Some(_) { out.tell(activate_call(id)) } else { s.stays = .None }
+}
+
+fn Browser.await_next(mut s: Browser, mut out: kit.Out<Msg>) {
+    s.work.returns += 1
+    out.after(RETURN_MS, .ReturnedLate(s.work.returns))
+}
+
+/// The sidebar has what is there, also when the browser never told of one of them.
+fn Browser.end_return(mut s: Browser, late: bool, mut out: kit.Out<Msg>) {
+    if late { s.stays = .None }
+    if !s.work.returning { return }
+    s.work.returning = false
+    s.work.returned = []
+    s.list_again()
+    if !s.work.then.is_empty() && s.work.then.try_remove(0) is .Some(ids) { s.reopen(ids, mut out) }
+}
+
+/// Whether the browser has these tabs in this order.
+fn Browser.stand_so(s: Browser, ids: Vec<str>) -> bool {
+    let .Some(all) = s.heard.value else { return false }
+    let there = all.tabs.filter(|t: hub.Tab| -> bool { ids.contains(t.id) })
+    there.sort_by(|a: hub.Tab, b: hub.Tab| -> std.Ordering { a.index.cmp(b.index) })
+    there.map(|t: hub.Tab| -> str { t.id.clone() }) == ids
+}
+
+/// Whether the browser has it where it stood, or at the end when there are fewer tabs now.
+fn Browser.in_place(s: Browser, d: Due) -> bool {
+    let .Some(t) = tab_of(s.tabs, d.id) else { return false }
+    let last: u64 = 0
+    for o in s.tabs { if o.window == t.window { last = std.num.max(last, o.index) } }
+    t.index == std.num.min(d.at, last)
+}
+
+/// Whether this tab is on its way back with others.
+fn Browser.is_returning(s: Browser, id: str) -> bool { s.work.returning && !s.work.before.contains(id) }
+
+/// The browser forgets the places of several that it closed in one step, and puts each at the end: once all of them are there
+/// they go where they stood, the first one first, and so do the members of a group. The sidebar has them when they are there.
+fn Browser.put_returned(mut s: Browser, mut out: kit.Out<Msg>) {
+    if s.work.returned.any({ d => tab_at(s.tabs, d.id) is .None }) { return }
+    let all = s.work.returned.clone()
+    all.sort_by { a, b => a.at.cmp(b.at) }
+    let ids = all.map({ d => d.id.clone() })
+    if s.work.put || all.is_empty() {
+        if s.stand_so(ids) { s.end_return(false, mut out) }
+        return
+    }
+    // One that is there already is not moved, and the browser would say no more of it.
+    if all.all({ d => s.in_place(d) }) {
+        if s.groups.as_strip(ids, s.tabs) { s.save_groups(mut out) }
+        return s.end_return(false, mut out)
+    }
+    s.work.put = true
+    for here in s.by_window(ids) {
+        let these = all.filter({ d => here.contains(d.id) })
+        let i: u64 = 0
+        while i < these.len() {
+            let run: Vec<str> = [these[i].id.clone()]
+            while i + run.len() < these.len() && these[i + run.len()].at == these[i].at + run.len() { run.push(these[i + run.len()].id.clone()) }
+            s.move_tabs(run, these[i].at, mut out)
+            i += run.len()
+        }
+    }
+    if s.groups.as_strip(ids, s.tabs) { s.save_groups(mut out) }
+}
+
+/// Pins tabs of one window, or unpins them, and puts them together at `index`. A pinned tab is in no group.
+fn Browser.pin(mut s: Browser, ids: Vec<str>, on: bool, index: Option<u64>, mut out: kit.Out<Msg>) {
+    let these = ids.filter(|id: str| -> bool { tab_at(s.tabs, id) is .Some(_) })
+    if on && s.groups.take_out(these, "") { s.save_groups(mut out) }
+    if !on { for id in these { if !s.marks.has_tab(id) { out.tell(keep_call(id, false)) } } }
+    let changed = false
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].pinned == on || !these.contains(s.tabs[i].id) { continue }
+        s.tabs[i].pinned = on
+        changed = true
+    }
+    if changed {
+        if index is .Some(to) { moved(mut s.tabs, these, to) }
+        ask_told(pin_call(these, on, index), mut out)
+    } else if index is .Some(to) { s.move_tabs(these, to, mut out) }
+    s.list_again()
+}
+
+/// Pins several, the first at `index` of the tiles.
+fn Browser.pin_all(mut s: Browser, ids: Vec<str>, index: u64, mut out: kit.Out<Msg>) {
+    for some in s.by_window(ids) {
+        let rest = s.lists.pinned.filter(|n: u64| -> bool { !some.contains(s.tabs[n].id) })
+        s.pin(some, true, s.strip_place(rest, some, index), mut out)
+    }
+    out.unpick()
+}
+
+/// The tabs of each window apart: only those of one can be moved or pinned together.
+fn Browser.by_window(s: Browser, ids: Vec<str>) -> Vec<Vec<str>> {
+    let all: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for id in ids { if tab_of(s.tabs, id) is .Some(t) { all.push_entry(t.window.clone(), id.clone()) } }
+    let out: Vec<Vec<str>> = []
+    for window in all.keys_view() { out.push(all.get_cloned(window) ?? []) }
+    out
+}
+
+/// Puts tabs of one window together at `index`, in this order.
+fn Browser.move_tabs(mut s: Browser, ids: Vec<str>, index: u64, mut out: kit.Out<Msg>) {
+    let there = true
+    for n in 0..ids.len() { if tab_of(s.tabs, ids[n]) is .Some(t) && t.index != index + n { there = false } }
+    if there { return }
+    moved(mut s.tabs, ids, index)
+    ask_told(move_call(ids, index), mut out)
+    s.list_again()
+}
+
+/// Asks for the move that brings the browser's strip nearer to the sidebar, once for each state the browser told of: a tab it
+/// still has pinned stays above the others, so what is asked before it heard of the unpinning does nothing (row 185).
+fn Browser.lead_strip(mut s: Browser, mut out: kit.Out<Msg>) {
+    if !s.strip_due || !s.joining.is_empty() || s.heard.value is .None || !s.work.known || !s.marks.loaded { return }
+    s.strip_due = false
+    let next = strip_move(s.tabs, s.profile, s.lists)
+    let .Some(m) = next else {
+        s.strip_asked = ""
+        return
+    }
+    let told = if s.heard.value is .Some(h) { h.tabs.clone() } else { [] }
+    let now = "${std.text.join(m.0, ",")}:${m.1}:${std.text.join(strip(told, s.profile).map(|i: u64| -> str { "${told[i].id}${if told[i].pinned { "^" } else { "" }}" }), ",")}"
+    if now == s.strip_asked { return }
+    s.strip_asked = now
+    out.tell(move_call(m.0, m.1))
+}

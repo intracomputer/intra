@@ -1,0 +1,144 @@
+/// threads.follow: a thread's newest page of rows, and what changes after it.
+namespace routes
+
+const PAGE: u64 = 200
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct FollowInput { thread_id: Option<str>, watch: Option<bool>, until_idle: Option<bool>, before: Option<i64>, limit: Option<u64> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Followed {
+    sequence: u64,
+    thread: Thread,
+    rows: Vec<Row>,
+    @std.Json(omit_empty: true)
+    before_ordinal: Option<i64>,
+}
+
+@derive(std.Json)
+struct RowUpdated { sequence: u64, row: Row }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RowText {
+    sequence: u64,
+    row_id: str,
+    /// How many bytes of the text stay before `delta`. None: all.
+    @std.Json(omit_empty: true)
+    at: Option<u64>,
+    delta: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RowRemoved { sequence: u64, row_id: str }
+
+@derive(std.Json)
+struct ThreadUpdated { sequence: u64, thread: Thread }
+
+fn followed(sequence: u64, thread: Thread, page: Page) -> str {
+    std.json.encode(Followed { sequence, thread: thread.clone(), rows: page.rows.clone(), before_ordinal: page.older })
+}
+
+/// How a row's text changed, when nothing else about it did but its time. A command writes over its last
+/// line, so what its text keeps of the old one may end before it.
+fn retold(was: Row, now: Row) -> Option<RowText> {
+    let same = was.clone()
+    same.text = now.text.clone()
+    same.updated_at = now.updated_at.clone()
+    if same != now { return .None }
+    let most = std.num.min(was.text.len(), now.text.len())
+    let at: u64 = 0
+    while at < most && was.text.byte(at) == now.text.byte(at) { at += 1 }
+    if at < was.text.len() && !is_command(now) { return .None }
+    if at == was.text.len() && at == now.text.len() { return .None }
+    at = now.text.floor_char_boundary(at)
+    .Some(RowText { sequence: 0, row_id: now.id.clone(), at: if at < was.text.len() { .Some(at) } else { .None }, delta: now.text[at..now.text.len()].clone() })
+}
+
+fn is_command(row: Row) -> bool { if row.tool is .Some(tool) { tool.kind == "command" } else { false } }
+
+/// Tells how a row changed, in how many bytes of text. None: nobody listens.
+fn tell_row(was: Option<Row>, now: Option<Row>, stored: u64, mut places: Places, mut out: intra.Stream) -> Option<u64> needs { std.sys.Net } {
+    let .Some(row) = now else {
+        let .Some(gone) = was else { return .Some(0) }
+        return if out.tell("row.removed", std.json.encode(RowRemoved { sequence: places.next(stored), row_id: gone.id.clone() })) { .Some(0) } else { .None }
+    }
+    if was is .Some(before) {
+        if before == row { return .Some(0) }
+        if retold(before, row) is .Some(told) {
+            let text = RowText { sequence: places.next(stored), ..told.clone() }
+            return if out.tell("row.text", std.json.encode(text)) { .Some(text.delta.len()) } else { .None }
+        }
+    }
+    if out.tell("row.updated", std.json.encode(RowUpdated { sequence: places.next(stored), row: row.clone() })) { .Some(row.text.len()) } else { .None }
+}
+
+struct Touched { id: str, was: Option<Row>, sequence: u64 }
+
+fn follow(call: intra.Call, mut out: intra.Stream) -> str needs { Reading } fails { intra.Refusal } {
+    let input = read<FollowInput>(call)?
+    let id = need(input.thread_id, "threadId")?
+    let asked = input.limit ?? PAGE
+    let limit: u64 = if asked == 0 { 1 } else { asked }
+    let start = latest(.None)?
+    // The thread before its rows: one that rests then has every row of its last reply.
+    let bare = thread_at(id)?
+    let view = View.open(id)?
+    let thread = view.dress(bare)
+    let snapshot = followed(start, thread, view.page(input.before, limit))
+    let until_idle = input.until_idle ?? false
+    if !until_idle && !(input.watch ?? false) { return snapshot }
+    if until_idle && !thread.works() { return snapshot }
+    if !out.tell("snapshot", snapshot) { return "null" }
+    let places = Places { last: start }
+    let sequence = start
+    // The last change to the thread that isn't answered for yet.
+    let stands: Option<u64> = .None
+    let pace = Pace { timer: std.time.Timer.start(), gap_ms: 0 }
+    loop {
+        let .Some(news) = next_news(id, sequence, view.printed_mark, pace, out)? else { return "null" }
+        let events = news.events
+        let touched: Vec<Touched> = []
+        let places_of: std.SecureMap<str, u64> = by_id()?
+        for stored in events {
+            let event = stored.event.event
+            for item in view.touched(event) {
+                if places_of.get_cloned(item) is .Some(at) {
+                    touched[at].sequence = stored.sequence
+                } else {
+                    places_of.insert(item.clone(), touched.len())
+                    touched.push(Touched { id: item.clone(), was: view.row(item), sequence: stored.sequence })
+                }
+            }
+            view.apply(event)
+            if event.changes_a_thread() || (thread.background.is_some() && event is .TurnItemUpdated(item) && command_in(item).is_some()) { stands = .Some(stored.sequence) }
+        }
+        sequence = end_of(events, sequence)
+        if news.printed is .Some(printed) {
+            for one in printed.texts { if places_of.get_cloned(one.item_id).is_none() { touched.push(Touched { id: one.item_id.clone(), was: view.row(one.item_id), sequence }) } }
+            view.hear(printed)
+        }
+        let bytes: u64 = 0
+        for one in touched {
+            let .Some(told) = tell_row(one.was, view.row(one.id), one.sequence, mut places, mut out) else { return "null" }
+            bytes += told
+        }
+        if news.printed.is_some() { pace.told(bytes) }
+        let .Some(at) = stands else { continue }
+        let .Some(shell) = find_shell(id)? else { return "null" }
+        let now = view.dress(thread_of(shell)?)
+        if now != thread {
+            thread = now
+            if !out.tell("thread.updated", std.json.encode(ThreadUpdated { sequence: places.next(at), thread: thread.clone() })) { return "null" }
+        }
+        if until_idle && !thread.works() {
+            // The thread is read as it is now, which may be after rows not taken yet: it ends with them.
+            if !has_more(.Some(id.clone()), sequence)? { return followed(places.next(at), thread, view.page(input.before, limit)) }
+            continue
+        }
+        stands = .None
+    }
+}

@@ -1,0 +1,63 @@
+namespace store
+
+fn whole(id: str) -> contracts.ThreadProjection needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.records(id, [.Runs, .Attempts, .Nodes, .Subagents, .ProviderSessions, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Messages, .Plans, .TurnItems, .CheckpointScopes, .Checkpoints, .ContextHandoffs, .ContextTransfers], contracts.RecordFilter {})?
+}
+
+test "a parent reads its delegated child's runs, and what the child still owes" {
+    provide { std.sys.Host, native.Sqlite } {
+        let folder = rust_made()?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), Base.Kept, Bells.Kept, CommandOutput, Threads, Events } {
+            let chat = reading("find") { db => try word(db, "SELECT thread_id FROM orchestration_v2_projection_threads WHERE title = 'Título 🧪'", []) }?.clone() ?? ""
+            let all = whole(chat)?
+            let first = all.runs[0].clone()
+            let last = all.runs[1].clone()
+
+            let one = contracts.Threads.run_records(chat, first.id, first.root_node_id ?? "")?
+            assert one.runs == [first.clone()] && one.nodes.len() == 1 && one.nodes[0].id == (first.root_node_id ?? "")
+            assert one.attempts.len() == 1 && first.active_attempt_id == .Some(one.attempts[0].id.clone())
+            assert one.provider_turns.len() == 1 && one.provider_threads.len() == 1 && one.messages.is_empty()
+
+            // The latest only; with the task named, also the older one that did it.
+            let window = contracts.Threads.child_controls(chat, [], 1)?
+            assert window.records.runs == [last.clone()] && window.runs_floor == .Some(last.clone())
+            first.delegated_task_id = .Some("task:1")
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:1", chat, .RunUpdated(first.clone()))] })?
+            assert contracts.Threads.child_controls(chat, ["task:1"], 1)?.records.runs == [first.clone(), last.clone()]
+            // A child's end that started the last run brings that run with its parent's.
+            let wake = all.messages[0].clone()
+            for m in all.messages { if m.id == last.user_message_id { wake = m.clone() } }
+            wake.delegated_completion = .Some(contracts.ConversationMessageDelegatedCompletion { parent_run_id: first.id.clone(), generation: 1, task_ids: ["task:1"] })
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:2", chat, .MessageUpdated(wake.clone()))] })?
+            let whole_child = contracts.Threads.child_controls(chat, [], 25)?
+            assert whole_child.runs_floor.is_none() && whole_child.records.runs.len() == 2 && whole_child.records.messages == [wake.clone()]
+
+            let parent = reading("find") { db => try word(db, "SELECT thread_id FROM orchestration_v2_projection_subagents LIMIT 1", []) }?.clone() ?? ""
+            let task = whole(parent)?.subagents[0].clone()
+            let run = whole(parent)?.runs[0].clone()
+            task.origin = .AppOwned
+            task.child_thread_id = .Some(chat.clone())
+            task.run_id = .Some(run.id.clone())
+            task.result = .None
+            assert !contracts.Threads.owes_delegated_result(chat)?
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:3", parent, .SubagentUpdated(task.clone()))] })?
+            assert contracts.Threads.owes_delegated_result(chat)?
+            // Its result is in, but the message that tells of it is still to go.
+            task.status = .Completed
+            task.result = .Some("done")
+            task.completion_delivery = .Some(contracts.DelegatedCompletionTaskDelivery { state: .Claimed, observed_by_run_id: .None })
+            run.delegated_completion = .Some(contracts.DelegatedCompletionCohort { disposition: .Open, reopened_after_stop: .None, next_generation: 2, delivery: .Some(contracts.DelegatedCompletionDelivery { generation: 1, message_id: "message:1", task_ids: [task.id.clone()] }) })
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:4", parent, .SubagentUpdated(task.clone())), event("event:5", parent, .RunUpdated(run.clone()))] })?
+            assert contracts.Threads.owes_delegated_result(chat)?
+            task.completion_delivery = .Some(contracts.DelegatedCompletionTaskDelivery { state: .Acknowledged, observed_by_run_id: .None })
+            let _ = contracts.Events.write(contracts.Write { events: [event("event:6", parent, .SubagentUpdated(task.clone()))] })?
+            assert !contracts.Threads.owes_delegated_result(chat)?
+
+            let open = contracts.Threads.records(parent, [.Subagents], contracts.RecordFilter { omit_settled_subagents: true })?.subagents
+            assert !open.any({ s => s.id == task.id })
+            let kept = contracts.Threads.records(parent, [.Subagents], contracts.RecordFilter { omit_settled_subagents: true, keep_subagent_ids: [task.id.clone()] })?.subagents
+            assert kept.len() == open.len() + 1 && kept.any({ s => s.id == task.id })
+        }
+    }
+}

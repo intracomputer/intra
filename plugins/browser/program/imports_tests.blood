@@ -1,0 +1,74 @@
+/// Imports from made-up profiles: what the hub's tests do not reach.
+namespace program
+
+fn made_database(file: str, commands: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let make = std.sys.command("/usr/bin/sqlite3")
+    make.args = [file.clone()]
+    make.args.append_cloned(commands)
+    assert std.sys.Process.run_status(make)?.status is .Code { code: 0 }
+}
+
+test "history is read from the log beside it, from pages below the first and from values that spill over" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("import")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let live = std.path.join(temp.path(), "live")
+        let profile = std.path.join(temp.path(), "profile")
+        std.sys.Fs.make_dir_all(profile)?
+        made_database(live, [
+            "PRAGMA page_size=1024; PRAGMA journal_mode=WAL; CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, \"title\" TEXT, visit_count INTEGER, last_visit_time INTEGER NOT NULL, CHECK (id > 0));",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO urls SELECT i, 'https://site.invalid/' || i, printf('%.*c', i, 'x'), i, 13300000000000000 FROM n;",
+            // Copied while it is open: closing it would empty the log.
+            ".shell cp '$live' '$profile/History'; cp '$live-wal' '$profile/History-wal'",
+        ])?
+        let visits = source_history(profile)?
+        assert visits.len() == 3000
+        assert visits[2999].url == "https://site.invalid/3000"
+        assert visits[2999].title.len() == 3000
+        assert visits[2999].visits == 3000
+        assert visits[2999].visited_at_ms == 1_655_526_400_000
+        // A torn write is not there yet, and a file cut short is refused.
+        let wal = std.sys.Fs.read("$profile/History-wal")?
+        wal[wal.len() - 1] = wal[wal.len() - 1] ^ 1
+        std.sys.Fs.write("$profile/History-wal", wal)?
+        assert (source_history(profile) ?? []).len() < 3000
+        std.sys.write_text("$profile/History", "SQLite format 3")?
+        assert (try source_history(profile)).is_err()
+    }
+}
+
+test "Arc's spaces come with their pinned sites in order, folders opened, and a second import adds only what is new" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("import")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = std.path.join(temp.path(), "User Data/Default")
+        std.sys.Fs.make_dir_all(profile)?
+        std.sys.write_text(std.path.join(temp.path(), "StorableSidebar.json"), "{\"sidebar\":{\"containers\":[{\"global\":{}},{\"spaces\":[\"s1\",{\"id\":\"S1\",\"title\":\"Work\",\"profile\":{\"default\":true},\"containerIDs\":[\"unpinned\",\"u\",\"pinned\",\"p\"]},\"s2\",{\"id\":\"S2\",\"title\":\"Other\",\"profile\":{\"custom\":{\"_0\":{\"directoryBasename\":\"Profile 1\"}}}}],\"items\":[\"p\",{\"id\":\"p\",\"childrenIds\":[\"f\",\"t2\",\"t3\"]},\"f\",{\"id\":\"f\",\"parentID\":\"p\",\"data\":{\"list\":{}},\"childrenIds\":[\"t1\"]},\"t1\",{\"id\":\"t1\",\"title\":\"One\",\"data\":{\"tab\":{\"savedURL\":\"https://one.invalid/\"}}},\"t2\",{\"id\":\"t2\",\"data\":{\"tab\":{\"savedURL\":\"https://two.invalid/\",\"savedTitle\":\"Two\"}}},\"t3\",{\"id\":\"t3\",\"data\":{\"tab\":{\"savedURL\":\"file:///etc/passwd\"}}}]}]}}")?
+        let spaces = source_spaces("arc", profile)?
+        assert spaces.len() == 1
+        assert text_at(spaces[0], "id") == "arc-s1"
+        assert items_at(spaces[0], "pins").map { pin => text_at(pin, "title") } == ["One", "Two"]
+        let held: Vec<std.json.Value> = []
+        assert merge_spaces(mut held, spaces) == [1, 0, 2, 0]
+        assert merge_spaces(mut held, spaces) == [0, 1, 0, 2]
+    }
+}
+
+test "an extension is its newest version, by the name its own languages give and nothing outside its folder" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("import")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let home = std.path.join(temp.path(), "Extensions/abc")
+        std.sys.Fs.make_dir_all("$home/1.9")?
+        std.sys.Fs.make_dir_all("$home/1.10/_locales/pt")?
+        std.sys.write_text("$home/1.9/manifest.json", "{\"name\":\"Old\",\"version\":\"1.9\"}")?
+        std.sys.write_text("$home/1.10/manifest.json", "{\"name\":\"__MSG_app__\",\"version\":\"1.10\",\"default_locale\":\"../../../out\"}")?
+        std.sys.Fs.make_dir_all(std.path.join(temp.path(), "out"))?
+        std.sys.write_text(std.path.join(temp.path(), "out/messages.json"), "{\"app\":{\"message\":\"Outside\"}}")?
+        std.sys.write_text("$home/1.10/_locales/pt/messages.json", "{\"app\":{\"message\":\"Bloqueador\"}}")?
+        let found = source_extensions(temp.path())?
+        assert found.len() == 1
+        assert text_at(found[0], "name") == "Bloqueador"
+        assert text_at(found[0], "version") == "1.10"
+    }
+}

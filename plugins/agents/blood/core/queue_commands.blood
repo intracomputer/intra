@@ -1,0 +1,134 @@
+/// What a person does with the messages that wait: let them go on, take one back, change its words,
+/// send one now, or move it. A Stop holds them all until one of these, or their next message.
+namespace core
+
+/// The waiting runs of a thread, and what is needed to end one.
+fn queued_records(thread_id: str) -> contracts.ThreadProjection needs { contracts.Threads } fails { contracts.StoreError } {
+    contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes, .Messages, .Subagents], contracts.RecordFilter { run_statuses: .Some([.Queued, .Preparing, .Starting, .Running, .Waiting]), message_roles: .Some([.User]) })?
+}
+
+fn message_of(seen: contracts.ThreadProjection, run: contracts.Run) -> Option<contracts.ConversationMessage> { seen.messages.find({ m => m.id == run.user_message_id }) }
+
+fn waits_by_itself(seen: contracts.ThreadProjection, run: contracts.Run) -> bool { message_of(seen, run) is .Some(m) && m.is_automatic() }
+
+/// A Stop keeps what waits from starting by itself. What a provider wanted to go on with ends with it.
+fn plan_hold_queue(thread_id: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = queued_records(thread_id)?
+    let now = contracts.now()
+    for run in queued_in_order(seen.runs) {
+        if message_of(seen, run) is .Some(m) && is_provider_wake(m) {
+            plan_drop_queued(seen, run, now, mut plan)?
+            continue
+        }
+        if run.queue_held ?? false { continue }
+        plan.add(thread_id, about_run(run), now, .RunUpdated(contracts.Run { queue_held: .Some(true), ..run.clone() }))?
+    }
+}
+
+/// `queue.resume`, and `queued-run.start` with the one that goes first. The start itself follows the
+/// command, once it is stored.
+fn plan_resume(thread_id: str, first: Option<str>, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = queued_records(thread_id)?
+    if seen.thread.archived_at is .Some(_) || seen.thread.deleted_at is .Some(_) { fail refused("Thread $thread_id is not active.") }
+    let queued = queued_in_order(seen.runs)
+    let ran = contracts.Threads.records(thread_id, [.Runs, .TurnItems], contracts.RecordFilter { turn_item_types: .Some(["error"]) })?
+    let now = contracts.now()
+    if first is .Some(id) {
+        let chosen = queued.find({ r => r.id == id })
+        let can_go = chosen is .Some(r) && message_of(seen, r) is .Some(m) && !m.is_automatic() && !seen.runs.any({ r => is_active(r.status) })
+        let .Some(chosen) = chosen else { fail refused(ONLY_WHILE_STOPPED) }
+        if !can_go { fail refused(ONLY_WHILE_STOPPED) }
+        let order: Vec<contracts.Run> = [chosen]
+        for r in queued { if r.id != id { order.push(r.clone()) } }
+        queued = order
+    }
+    // Refused, or it would seem to have worked and nothing would start.
+    let next = if queued.is_empty() { seen.thread.provider_instance_id.clone() } else { queued[0].provider_instance_id.clone() }
+    if limit_holds(ran, next, .None) { fail refused("Continue the limited thread before resuming its queue.") }
+    for i in 0..queued.len() {
+        let place: Option<Option<u64>> = if first is .Some(_) { .Some(.Some(i + 1)) } else { queued[i].queue_position }
+        plan.add(thread_id, about_run(queued[i]), now, .RunUpdated(contracts.Run { queue_held: .Some(false), queue_position: place, ..queued[i].clone() }))?
+    }
+    if queued.is_empty() { plan.add(thread_id, About {}, now, .ThreadMetadataUpdated(seen.thread.clone()))? }
+}
+
+priv const ONLY_WHILE_STOPPED: str = "A queued user message can only be sent now while the thread is stopped."
+
+/// `queued-run.cancel`. The tasks a wake would have told of are told no more.
+fn plan_cancel_queued(c: contracts.QueuedRunCancelCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = queued_records(c.thread_id)?
+    let .Some(run) = seen.runs.find({ r => r.id == c.run_id && r.status is .Queued }) else { fail refused("Run ${c.run_id} is not queued.") }
+    let now = contracts.now()
+    if message_of(seen, run) is .Some(m) && m.delegated_completion is .Some(done) {
+        for t in seen.subagents {
+            if !done.task_ids.contains(t.id) || !has_delivery(t, .Claimed) { continue }
+            plan.add(c.thread_id, about_task(t), now, .SubagentUpdated(contracts.Subagent { completion_delivery: delivery(.Disposed), updated_at: now.clone(), ..t.clone() }))?
+        }
+    }
+    plan_drop_queued(seen, run, now, mut plan)?
+}
+
+/// `queued-run.edit`.
+fn plan_edit_queued(c: contracts.QueuedRunEditCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    if c.text.trim().is_empty() { fail refused("Queued run ${c.run_id} cannot be edited to an empty message.") }
+    // The app changes only the words.
+    if c.attachments is .Some(_) { fail refused(contracts.NOT_YET) }
+    let seen = queued_records(c.thread_id)?
+    let .Some(run) = seen.runs.find({ r => r.id == c.run_id && r.status is .Queued }) else { fail refused("Run ${c.run_id} is not queued.") }
+    let .Some(message) = message_of(seen, run) else { fail refused("Queued run ${run.id} has no user message.") }
+    if message.is_automatic() { fail refused("Automatic completion deliveries cannot be edited.") }
+    if message.context is .Some(context) && context.guest is .Some(_) { fail refused("A guest's message cannot be edited. Cancel it instead.") }
+    let now = contracts.now()
+    let after = run.clone()
+    if c.model_selection is .Some(chosen) {
+        after.model_selection = chosen.clone()
+        after.provider_instance_id = chosen.instance_id.clone()
+        message.follows_thread_selection = .None
+    }
+    // A command can't join a turn.
+    let joins_no_more = run.steer_when_ready_run_id is .Some(_) && is_slash_command(c.text)
+    if joins_no_more { after.steer_when_ready_run_id = .None }
+    if joins_no_more || c.model_selection is .Some(_) { plan.add(c.thread_id, about_run(run), now, .RunUpdated(after))? }
+    message.text = c.text.clone()
+    if c.context is .Some(context) { message.context = .Some(context.clone()) }
+    message.updated_at = now.clone()
+    plan.add(c.thread_id, about_run(run), now, .MessageUpdated(message.clone()))?
+    // One that was in the chat before it waited has its row there.
+    let rows = contracts.Threads.records(c.thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(run.id.clone()), turn_item_types: .Some(["user_message"]) })?
+    for item in rows.turn_items {
+        if !(item.kind is .UserMessage(m) && m.message_id == message.id) { continue }
+        let .UserMessage(shown) = item.kind else { continue }
+        plan.add(c.thread_id, about_run(run), now, .TurnItemUpdated(contracts.TurnItem {
+            base: contracts.TurnItemBase { updated_at: now.clone(), ..item.base.clone() },
+            kind: .UserMessage(contracts.UserMessageItem { text: c.text.clone(), context: message.context.clone(), ..shown.clone() }),
+        }))?
+    }
+}
+
+/// `queued-run.reorder`.
+fn plan_reorder(c: contracts.QueuedRunReorderCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = queued_records(c.thread_id)?
+    let queued = queued_in_order(seen.runs)
+    let .Some(moving) = queued.find({ r => r.id == c.run_id }) else { fail refused("Run ${c.run_id} is not queued.") }
+    if waits_by_itself(seen, moving) { fail refused("Automatic completion deliveries cannot be reordered.") }
+    let order = queued.filter({ r => waits_by_itself(seen, r) })
+    if c.before_run_id is .Some(id) && order.any({ r => r.id == id }) { fail refused("Queued messages cannot be reordered ahead of automatic completion delivery.") }
+    let placed = false
+    for r in queued {
+        if r.id == moving.id || waits_by_itself(seen, r) { continue }
+        if c.before_run_id is .Some(id) && id == r.id {
+            order.push(moving.clone())
+            placed = true
+        }
+        order.push(r.clone())
+    }
+    if !placed {
+        if c.before_run_id is .Some(id) { fail refused("Queue target $id is not queued.") }
+        order.push(moving.clone())
+    }
+    let now = contracts.now()
+    for i in 0..order.len() {
+        if (order[i].queue_position ?? .None) is .Some(at) && at == i + 1 { continue }
+        plan.add(c.thread_id, about_run(order[i]), now, .RunUpdated(contracts.Run { queue_position: .Some(.Some(i + 1)), ..order[i].clone() }))?
+    }
+}

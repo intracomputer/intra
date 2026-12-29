@@ -1,0 +1,263 @@
+/// How a turn ends: what the CLI's last word means, and the limits behind it.
+namespace claude
+
+priv const LIMIT_WORDS: str = "Claude usage limit reached. Send the message again once the limit resets."
+priv const WINDOW_FULL: str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread."
+priv const SIGNED_OUT: str = "Claude could not authenticate. Sign in to Claude in Settings"
+
+fn failure(class: contracts.ProviderFailureClass, message: str, code: str) -> contracts.ProviderFailure {
+    contracts.provider_failure(contracts.unless_blank(.Some(message.clone())), if code.is_empty() { .None } else { .Some(code.clone()) }, class, .None, .None)
+}
+
+fn overage_allowed(info: std.json.Value) -> bool {
+    let word = text_or(info, "overageStatus")
+    flag_at(info, "isUsingOverage") || flag_at(info, "overageInUse") || word == "allowed" || word == "allowed_warning"
+}
+
+/// When a limit resets, as we store times.
+fn reset_time(info: std.json.Value) -> Option<str> {
+    let .Some(seconds) = number_at(info, "resetsAt") else { return .None }
+    if seconds == 0 || seconds > 8640000000000 { return .None }
+    .Some(contracts.later("1970-01-01T00:00:00.000Z", seconds.to_i64() * 1000) catch { _ => return .None })
+}
+
+/// The CLI tells of a limit as soon as it meets one.
+fn on_limit(mut s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let .Some(info) = v.get_view("rate_limit_info") else { return }
+    let status = text_or(info, "status")
+    let free = overage_allowed(info)
+    let kind = text_at(info, "rateLimitType") ?? "unknown"
+    if status != "rejected" || free {
+        if free || status == "allowed" || status == "allowed_warning" { let _ = t.limits.remove(kind) }
+        return
+    }
+    let resets = reset_time(info)
+    t.limits.insert(kind.clone(), resets.clone())
+    let key = "$kind:${json_at(info, "resetsAt") ?? "unknown"}"
+    if t.announced.contains(key) { return }
+    t.announced.insert(key.clone(), true)
+    let words = limit_notice(kind, resets)
+    tell_notice(s, mut t, "usage-limit:${t.id}:$key", words, words, .Weak)
+}
+
+fn tell_notice(s: Session, mut t: Turn, item: str, title: str, words: str, strength: contracts.NativeRefStrength, level: Option<contracts.SystemNoticeLevel> = .None) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let now = contracts.now()
+    let base = base_of(t.place(), item, t.ordinal(item), .Completed, .Some(title.clone()), Span { started_at: now.clone(), now, done: true })
+    base.node_id = .Some(t.input.root_node_id.clone())
+    base.native_item_ref = .Some(native_ref(item, strength))
+    tell_item(s, base, .SystemNotice(contracts.SystemNoticeItem { message: words.clone(), level, mcp_sign_in: .None }))
+}
+
+fn limit_notice(kind: str, resets: Option<str>) -> str needs { std.sys.Clock } {
+    let window = match kind {
+        "five_hour" => "5-hour ",
+        "seven_day" => "7-day ",
+        "seven_day_opus" => "7-day Opus ",
+        "seven_day_sonnet" => "7-day Sonnet ",
+        "seven_day_overage_included" => "7-day model ",
+        "overage" => "overage ",
+        _ => "",
+    }
+    let wait = ""
+    if resets is .Some(at) {
+        let ms = ms_between(contracts.now(), at)
+        if ms > 0 && ms <= 2592000000 {
+            let minutes = (ms.to_u64() + 59999) / 60000
+            let hours = minutes / 60
+            let rest = minutes % 60
+            wait = if hours == 0 { " in ${rest}m" } else if rest == 0 { " in ${hours}h" } else { " in ${hours}h ${rest}m" }
+        }
+    }
+    "Claude usage limit reached. This turn is paused until the ${window}limit resets$wait."
+}
+
+fn ms_between(from: str, to: str) -> i64 {
+    try {
+        let a = std.time.parse_rfc3339(from)?
+        let b = std.time.parse_rfc3339(to)?
+        std.time.between(a, b).ns / 1000000
+    } catch { _ => 0 }
+}
+
+/// The API refused a request and the CLI tries again: one row that says so.
+fn on_retry(s: Session, mut t: Turn, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let now = contracts.now()
+    let error = text_or(v, "error")
+    let status = number_at(v, "error_status")
+    let class: contracts.ProviderFailureClass = if status == .Some(429) { .UsageLimit } else if status.is_none() { .TransportError } else { .ProviderError }
+    let why = failure(class, "Claude API ${error.replace("_", " ")}.", if status is .Some(n) { "api_error_$n" } else { error })
+    why.retryable = .Some(true)
+    let attempt = number_at(v, "attempt") ?? 1
+    let most = number_at(v, "max_retries") ?? 1
+    let retry = contracts.ProviderRetry { attempt: std.num.max(attempt, 1), max_attempts: .Some(std.num.max(most, 1)), retry_delay_ms: .Some(number_at(v, "retry_delay_ms") ?? 0) }
+    let started = if t.retry is .Some(before) { before.started_at.clone() } else { now }
+    let ordinal = t.ordinal("terminal-failure:${t.id}")
+    t.retry = .Some(Retry { failure: why, retry, started_at: started, ordinal, until: std.sys.Clock.now() + contracts.PROVIDER_RETRY_BUDGET_MS.to_u64() * 1000000 })
+    tell_retry(s, t, .Running)
+}
+
+fn tell_retry(s: Session, t: Turn, status: contracts.TurnItemStatus) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let .Some(retry) = t.retry else { return }
+    let title = contracts.retry_title(status, retry.failure.class)
+    let base = base_of(t.place(), "terminal-failure:${t.id}", retry.ordinal, status, .Some(title), Span { started_at: retry.started_at.clone(), now: contracts.now(), done: !(status is .Running) })
+    base.node_id = .Some(t.input.root_node_id.clone())
+    base.native_item_ref = .None
+    tell_item(s, base, .Error(contracts.ErrorItem { failure: retry.failure.clone(), retry: .Some(retry.retry.clone()) }))
+}
+
+/// The words for a turn the CLI itself gave up on.
+fn reason_words(reason: str, hint: str) -> str {
+    match reason {
+        "api_error" => if hint.is_empty() { "Claude gave up after repeated API errors." } else { hint.clone() },
+        "malformed_tool_use_exhausted" => "Claude gave up after repeated malformed tool calls.",
+        "budget_exhausted" => "Claude stopped: the turn's token budget was exhausted.",
+        "structured_output_retry_exhausted" => "Claude could not produce the requested structured output.",
+        "tool_deferred_unavailable" => "Claude could not resume a deferred tool call: the tool is no longer available.",
+        "turn_setup_failed" => "Claude could not start the turn.",
+        "blocking_limit" => if hint.is_empty() { WINDOW_FULL } else { hint.clone() },
+        "rapid_refill_breaker" => "Claude stopped: the context refilled too quickly after compaction.",
+        "prompt_too_long" => WINDOW_FULL,
+        "image_error" => "Claude stopped: an image in the conversation could not be processed.",
+        "model_error" => "Claude stopped: the model returned an error.",
+        _ => "",
+    }
+}
+
+/// How the turn ended, and why when it failed.
+struct Ending {
+    status: contracts.ProviderTurnStatus,
+    failure: Option<contracts.ProviderFailure> = .None,
+    cooldown: Option<contracts.AdapterModelCooldown> = .None,
+    /// The prompt never reached a session: it can be sent again.
+    dropped: bool = false,
+    result: Option<std.json.Value> = .None,
+}
+
+fn is_aborted(v: std.json.Value) -> bool { text_or(v, "terminal_reason") == "aborted_streaming" || text_or(v, "terminal_reason") == "aborted_tools" }
+
+/// Whether a result answers another prompt than this turn's.
+fn is_other_turns(t: Turn, v: std.json.Value) -> bool {
+    if t.woke { return is_empty_wake(v) }
+    let echoed = echoes(v)
+    if !echoed.is_empty() {
+        for uuid in echoed { if t.prompts.contains(uuid) { return false } }
+        return true
+    }
+    let origin = text_under(v, "origin", "kind") ?? ""
+    !origin.is_empty() && origin != "human"
+}
+
+/// The prompts of ours a frame says it answers.
+fn echoes(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view("user_message_uuids") is .Some(all) && all.is_array() {
+        for i in 0..all.len() { if all.at_view(i) is .Some(one) && one.as_str() is .Some(uuid) { out.push(uuid) } }
+        return out
+    }
+    if text_at(v, "user_message_uuid") is .Some(uuid) { out.push(uuid) }
+    out
+}
+
+fn listed_errors(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view("errors") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(one) { out.push(one.as_str() ?? one.encode()) } } }
+    out
+}
+
+fn ending_of(t: Turn, v: std.json.Value) -> Ending needs { std.sys.Clock } {
+    if t.interrupted { return Ending { status: .Interrupted, result: .Some(v.clone()) } }
+    let success = text_or(v, "subtype") == "success"
+    let api = number_at(v, "api_error_status")
+    let reason = text_or(v, "terminal_reason")
+    let said = text_or(v, "result")
+    let errored = flag_at(v, "is_error")
+    if is_aborted(v) { return Ending { status: .Interrupted, result: .Some(v.clone()) } }
+    let limited = !t.signed_out && (t.limits.len() > 0 || t.assistant_limit.is_some()) && (!success || api.is_none() || api == .Some(429)) && (reason.is_empty() || reason == "api_error" || reason == "blocking_limit")
+    let hint = if success && api == .Some(403) { said.clone() } else if t.signed_out { "$SIGNED_OUT, then start a new thread. For API-key authentication, check this instance's configured credentials." } else if limited { LIMIT_WORDS } else { "" }
+    let errors = listed_errors(v)
+    let own = ""
+    for error in errors { if own.is_empty() && !error.starts_with("[ede_diagnostic]") { own = error.clone() } }
+    if !success {
+        let all = std.text.ascii_lower_str(std.text.join(errors, "\n"))
+        if all.contains("interrupt") { return Ending { status: .Interrupted, result: .Some(v.clone()) } }
+        if all.contains("cancel") { return Ending { status: .Cancelled, result: .Some(v.clone()) } }
+    }
+    let spelled = if success && reason == "api_error" && said.trim().starts_with("API Error:") { cut(said.trim(), 500) } else { "" }
+    let structured = if success && api == .Some(529) { "Claude API is overloaded (529). Try again shortly." }
+        else if success && api == .Some(429) { "Claude API rate limit reached. Try again later." }
+        else { reason_words(reason, if hint.is_empty() { spelled } else { hint }) }
+    let failed = !success || api == .Some(529) || api == .Some(429) || !structured.is_empty() || (errored && !hint.is_empty())
+    if !failed && !errored { return Ending { status: .Completed, result: .Some(v.clone()) } }
+    let first = if success && !errored { "" } else { own }
+    let words = if !first.is_empty() { first } else if !structured.is_empty() { structured } else if !success { std.text.join(errors, "\n") } else if !hint.is_empty() { hint } else { said }
+    let code = if !success { text_or(v, "subtype") } else if api is .Some(n) { "api_error_$n" } else if reason.is_empty() { "sdk_result_error" } else { reason }
+    let why = failure(if limited || (success && api == .Some(429)) { .UsageLimit } else { .ProviderError }, words, code)
+    if success && (api == .Some(429) || api == .Some(529)) { why.retryable = .Some(true) }
+    let ending = Ending { status: if failed { .Failed } else { .Completed }, failure: .Some(why.clone()), result: .Some(v.clone()) }
+    if why.class is .UsageLimit { note_resets(t, mut ending, why) }
+    ending
+}
+
+/// When it can go on: the latest of the limits that hold it, the model's own or the account's.
+fn note_resets(t: Turn, mut ending: Ending, why: contracts.ProviderFailure) {
+    let limits: Vec<Limit> = []
+    t.limits.for_each { kind, time => limits.push(Limit { kind: .Some(kind.clone()), resets_at: time.clone() }) }
+    if t.assistant_limit is .Some(limit) && limit.kind is .Some(kind) && !t.limits.contains(kind) { limits.push(limit.clone()) }
+    let model = ""
+    let window: Option<str> = .None
+    let account = ""
+    let has_account = false
+    let unknown = false
+    for limit in limits {
+        let kind = limit.kind.clone() ?? ""
+        let time = limit.resets_at.clone() ?? ""
+        if time.is_empty() { unknown = true }
+        if kind.starts_with("seven_day_") {
+            if time > model { model = time; window = if kind == "seven_day_opus" || kind == "seven_day_sonnet" { .Some(kind.clone()) } else { .None } }
+        } else { has_account = true; if time > account { account = time } }
+    }
+    let reset = if unknown { "" } else if model > account { model.clone() } else { account.clone() }
+    let failed = why.clone()
+    failed.reset_at = .Some(if reset.is_empty() { .None } else { .Some(reset.clone()) })
+    ending.failure = .Some(failed)
+    if !model.is_empty() || (!account.is_empty() && reset.is_empty()) {
+        ending.cooldown = .Some(contracts.AdapterModelCooldown {
+            reset_at: if model.is_empty() { .None } else { .Some(model) },
+            window_id: window,
+            account_reset_at: if !has_account { .None } else { .Some(if account.is_empty() { .None } else { .Some(account) }) },
+        })
+    }
+}
+
+fn add_tokens(mut t: Turn, v: std.json.Value) {
+    let .Some(usage) = v.get_view("usage") else { return }
+    if !usage.is_object() || usage.len() == 0 { return }
+    t.used.known = true
+    t.used.fresh += number_at(usage, "input_tokens") ?? 0
+    t.used.cached += number_at(usage, "cache_read_input_tokens") ?? 0
+    t.used.created += number_at(usage, "cache_creation_input_tokens") ?? 0
+    t.used.output += number_at(usage, "output_tokens") ?? 0
+    if usage.get_view("output_tokens_details") is .Some(details) { t.used.thinking += number_at(details, "thinking_tokens") ?? 0 }
+}
+
+/// What the turn spent.
+fn turn_tokens(t: Turn, status: contracts.ProviderTurnStatus, local: bool) -> contracts.TurnTokenUsage {
+    let used = t.used
+    let input = used.fresh + used.cached + used.created
+    let known = used.known && (status is .Completed || input + used.output > 0)
+    contracts.TurnTokenUsage {
+        usage_status: if !known { .Unavailable } else if status is .Completed { .Complete } else { .Partial },
+        common: contracts.TurnTokenUsageCommon {
+            usage_scope: .MainAgent,
+            cached_input_tokens: if known { .Some(used.cached) } else { .None },
+            cache_creation_tokens: if known { .Some(used.created) } else { .None },
+            reasoning_tokens: if known && used.thinking > 0 { .Some(std.num.min(used.thinking, used.output)) } else { .None },
+            has_subagents: t.had_agents,
+            models: if t.models.is_empty() { .None } else { .Some(t.models.clone()) },
+            local_command: if local { .Some(true) } else { .None },
+            other_usage: if known { other_usage(t, input) } else { .None },
+        },
+        input_tokens: if known { .Some(input) } else { .None },
+        output_tokens: if known { .Some(used.output) } else { .None },
+    }
+}

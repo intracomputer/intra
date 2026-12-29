@@ -1,0 +1,363 @@
+/// The network's door: one task for every phone. TLS is the Mac's (`tls.blood`); what is inside goes through a socket
+/// of ours to the hub's own door, once the phone's token is known. Two addresses exist here, to pair and to join.
+namespace trust
+
+/// Where a connection stands.
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Nobody known yet. It has until `until` to say who it is.
+    Asking,
+    /// Its answer is on its way, and then it ends.
+    Answered,
+    /// A paired phone, at the hub's door.
+    Joined,
+    /// Cancelled: only its last word is missing.
+    Ending,
+}
+
+priv struct Link {
+    handle: u64,
+    stage: Stage = .Asking,
+    opening: u64,
+    until: u64,
+    /// What the phone sent that isn't read, or that the hub's door has no room for yet.
+    inbox: std.bytes.Bytes,
+    /// Our end of the socket to the hub's door; -1 before it joins.
+    io: i32 = -1,
+    interest: std.sys.Interest,
+    /// Something is on its way to the phone: nothing more is read for it meanwhile.
+    sending: bool = false,
+    token: str = "",
+}
+
+priv struct Doorway {
+    poller: std.sys.Poller,
+    links: Map<u64, Link> = Map.new(),
+    /// What the connections and the listener write to.
+    to: i32,
+    last: u64 = 0,
+}
+
+/// Connections that didn't say yet who they are, and all together.
+priv const MOST_ASKING: u64 = 32
+priv const MOST_LINKS: u64 = 256
+priv const ASKING_NS: u64 = 10_000_000_000
+priv const CHUNK: u64 = 65_536
+priv const TOLD: u64 = 0
+
+pub bundle RemoteNeeds = { Phones, Tokens, Tls, Network, contracts.Sockets, contracts.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Two ends of one socket.
+fn socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } { provide { std.sys.Unix.Live } { std.sys.Unix.pair()? } }
+
+/// Serves phones until `Phones.end`. Sleeps while nothing comes.
+fn remote_work() needs { RemoteNeeds } {
+    let (ours, theirs) = socket_pair() catch { _ => return contracts.Log.line("hub: remote: no socket, so no phone gets in") }
+    let poller = std.sys.Poll.open() catch { _ => {
+        std.sys.Net.close_quiet(move ours)
+        std.sys.Net.close_quiet(move theirs)
+        return
+    } }
+    let way = Doorway { poller: move poller, to: theirs.borrow().raw_fd() }
+    let _ = try std.sys.Net.set_nonblocking(ours, true)
+    let _ = try std.sys.Poll.register_fd(mut way.poller, ours.borrow(), std.sys.Token { raw: TOLD }, std.sys.Interest.of(.Readable))
+    Phones.told_at(way.to)
+    let told = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    while !Phones.is_over() || way.links.len() > 0 {
+        let _ = std.sys.Poll.wait(mut way.poller, mut events, way.wait_ns()) catch { _ => 0 }
+        for event in events { if event.token.raw != TOLD { way.hub_said(event.token.raw, event) } }
+        while (std.sys.Net.recv_upto(ours, mut told, CHUNK) catch { _ => 0 }) > 0 {
+            let whole = told.len() / TOLD_BYTES
+            for i in 0..whole { way.told(read_told(told.view_of(), i * TOLD_BYTES)) }
+            told = std.bytes.Bytes.from_vec(told.view_of()[whole * TOLD_BYTES..told.len()].to_vec())
+        }
+        way.end_late()
+    }
+    Phones.told_at(-1)
+    let _ = try std.sys.Poll.close(mut way.poller)
+    std.sys.Net.close_quiet(move ours)
+    // The listener's last word may still come, and must not find this number given to another file: it stays open
+    // for the little that is left of this program.
+    let _ = std.os.into_raw(move theirs)
+}
+
+priv fn Doorway.count(way: Doorway, stage: Stage) -> u64 {
+    let n: u64 = 0
+    way.links.for_each { _, link => { if link.stage == stage { n += 1 } } }
+    n
+}
+
+/// Until the first connection that is short of time.
+priv fn Doorway.wait_ns(way: Doorway) -> Option<u64> needs { std.sys.Clock } {
+    let first: u64 = std.u64.MAX
+    way.links.for_each { _, link => { if link.stage != .Joined && link.until < first { first = link.until } } }
+    if first == std.u64.MAX { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if first > now { first - now } else { 0 })
+}
+
+/// Ends whoever took too long to say who they are, or to take their answer.
+priv fn Doorway.end_late(mut way: Doorway) needs { RemoteNeeds } {
+    let now = std.sys.Clock.now()
+    for number in way.links.keys_view().to_vec() {
+        let .Some(link) = way.links.get_view(number) else { continue }
+        if link.stage == .Joined || link.until > now { continue }
+        // Its last word to a phone that takes nothing more.
+        if link.stage == .Ending || link.stage == .Answered { Tls.cancel(link.handle, true) }
+        way.end(number)
+    }
+}
+
+/// Cancels a connection; its place is free once the Mac says so.
+priv fn Doorway.end(mut way: Doorway, number: u64) needs { RemoteNeeds } {
+    let .Some(link) = way.links.remove(number) else { return }
+    if link.io >= 0 {
+        let _ = try std.sys.Poll.deregister(mut way.poller, link.io)
+        // The hub's door sees it end, and ends every call of this phone.
+        std.sys.Net.close_quiet(move std.os.from_raw(link.io))
+        link.io = -1
+    }
+    if !link.token.is_empty() { Tokens.end(link.token) }
+    // Only an answer that is out may still take a moment to get there.
+    if link.stage != .Ending { Tls.cancel(link.handle, link.stage != .Answered) }
+    link.until = if link.stage == .Answered { std.sys.Clock.now() + ASKING_NS } else { std.u64.MAX }
+    link.stage = .Ending
+    way.links.insert(number, link)
+}
+
+priv fn Doorway.told(mut way: Doorway, told: Told) needs { RemoteNeeds } {
+    if told.kind == ARRIVED {
+        way.arrived(told.it)
+        return
+    }
+    if told.kind == ASKED {
+        way.look_again()
+        return
+    }
+    let .Some(link) = way.links.get_view(told.number) else { return }
+    let handle = link.handle
+    let stage = link.stage
+    if told.kind == CHANGED {
+        if told.it == READY && stage == .Asking { Tls.receive(handle, told.number, way.to) }
+        if told.it == FAILED { way.end(told.number) }
+        if told.it == CANCELLED {
+            way.end(told.number)
+            let _ = way.links.remove(told.number)
+            Tls.release(handle)
+        }
+    }
+    if told.kind == RECEIVED { way.received(told.number, told.it, told.more == 1) }
+    if told.kind == SENT { way.sent(told.number, told.more == 1) }
+}
+
+priv fn Doorway.arrived(mut way: Doorway, handle: u64) needs { RemoteNeeds } {
+    if !Phones.is_open() || way.links.len() >= MOST_LINKS || way.count(.Asking) >= MOST_ASKING {
+        Tls.cancel(handle, true)
+        Tls.release(handle)
+        return
+    }
+    way.last += 1
+    way.links.insert(way.last, Link { handle, opening: Phones.opening(), until: std.sys.Clock.now() + ASKING_NS, inbox: std.bytes.Bytes.new(), interest: std.sys.Interest.empty() })
+    Tls.start(handle, way.last, way.to)
+}
+
+/// The door was closed, or a phone unpaired: whoever has no right to be here ends now.
+priv fn Doorway.look_again(mut way: Doorway) needs { RemoteNeeds } {
+    let opening = Phones.opening()
+    for number in way.links.keys_view().to_vec() {
+        let .Some(link) = way.links.get_view(number) else { continue }
+        let gone = link.opening != opening || link.stage == .Joined && !is_paired(link.token)
+        if gone && link.stage != .Ending { way.end(number) }
+    }
+}
+
+priv fn is_paired(token: str) -> bool needs { Tokens } { Tokens.known(contracts.Presented { entry: .Remote, authorization: "Bearer $token" }).is_some() }
+
+priv fn Doorway.received(mut way: Doorway, number: u64, content: u64, over: bool) needs { RemoteNeeds } {
+    let came = Tls.take(content)
+    let .Some(link) = way.links.remove(number) else { return }
+    let stage = link.stage
+    if stage == .Asking || stage == .Joined { link.inbox.push_bytes(came) }
+    way.links.insert(number, link)
+    if stage == .Asking { way.read(number) } else if stage == .Joined { way.to_hub(number) }
+    let .Some(after) = way.links.get_view(number) else { return }
+    if after.stage == .Ending { return }
+    if over {
+        // The phone hung up, or said its last word: an answer may still be on its way.
+        if after.stage != .Answered { way.end(number) }
+        return
+    }
+    // More, once there is room for it.
+    if after.stage == .Asking || after.stage == .Joined && after.inbox.is_empty() { Tls.receive(after.handle, number, way.to) }
+}
+
+/// What somebody unknown asks, once all of it came.
+priv fn Doorway.read(mut way: Doorway, number: u64) needs { RemoteNeeds } {
+    let .Some(link) = way.links.get_view(number) else { return }
+    match read_request(link.inbox.view_of()) {
+        .More => {}
+        .Bad => way.answer(number, reply("400 Bad Request", "text/plain; charset=utf-8", "400 Bad Request"))
+        .Request { asked } => {
+            if asked.method == "GET" && asked.path == "/remote" {
+                way.join(number, asked.authorization)
+                return
+            }
+            if asked.method != "POST" || asked.path != "/remote/pair" {
+                way.answer(number, reply("404 Not Found", "text/plain; charset=utf-8", "404 page not found\n"))
+                return
+            }
+            if asked.length > LONGEST_BODY {
+                way.answer(number, refused_reply("200 OK", contracts.forbidden(WHAT_TO_PAIR)))
+                return
+            }
+            if link.inbox.len() < asked.head + asked.length { return }
+            let body = link.inbox.view_of()[asked.head..asked.head + asked.length].to_vec()
+            let said = try { reply("200 OK", "application/json", "${pair_phone(body)?}\n") } catch { refusal => refused_reply("200 OK", refusal) }
+            way.answer(number, said)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct PairInput { code: str = "", name: str = "" }
+@derive(std.Json)
+priv struct PairOutput { device: str, name: str, token: str }
+
+priv const WHAT_TO_PAIR: str = "send {\"code\": <the code the app shows>, \"name\": <the phone's name>}"
+
+priv fn pair_phone(body: Vec<u8>) -> str needs { Phones, std.sys.Clock } fails { contracts.Refusal } {
+    let it: PairInput = std.json.decode_bytes(body) catch { _ => fail contracts.forbidden(WHAT_TO_PAIR) }
+    let paired = Phones.pair(it.code, it.name, now_ms())?
+    std.json.encode(PairOutput { device: paired.device.id, name: paired.device.name, token: paired.token })
+}
+
+priv fn Doorway.answer(mut way: Doorway, number: u64, bytes: Vec<u8>) needs { RemoteNeeds } {
+    let .Some(link) = way.links.remove(number) else { return }
+    link.stage = .Answered
+    link.until = std.sys.Clock.now() + ASKING_NS
+    Tls.send(link.handle, number, bytes, true, way.to)
+    way.links.insert(number, link)
+}
+
+/// A paired phone goes on at the hub's own door, as itself. Its headers count for nothing there: this says who it is,
+/// by a token of this one connection.
+priv fn Doorway.join(mut way: Doorway, number: u64, authorization: str) needs { RemoteNeeds } {
+    let secret = if authorization.starts_with("Bearer ") { authorization[7..authorization.len()].clone() } else { "" }
+    if secret.is_empty() {
+        way.answer(number, refused_reply("401 Unauthorized", contracts.forbidden("a paired device's token is required")))
+        return
+    }
+    let .Some(device) = Phones.find(secret) else {
+        way.answer(number, refused_reply("401 Unauthorized", contracts.forbidden("this device is not paired with this hub, or was unpaired")))
+        return
+    }
+    let token = Tokens.add(.Device { id: device.id.clone() }) catch { _ => {
+        way.end(number)
+        return
+    } }
+    let (ours, theirs) = socket_pair() catch { _ => return way.turn_away(number, token) }
+    let _ = try std.sys.Net.set_nonblocking(ours, true)
+    let .Some(link) = way.links.remove(number) else {
+        std.sys.Net.close_quiet(move ours)
+        std.sys.Net.close_quiet(move theirs)
+        return
+    }
+    link.stage = .Joined
+    link.io = std.os.into_raw(move ours)
+    link.token = token.clone()
+    contracts.Sockets.adopt(move theirs, contracts.Presented { entry: .Remote, peer: Tls.peer(link.handle), authorization: "Bearer $token" })
+    way.links.insert(number, link)
+    // Unpaired since it was looked up: the token came too late to be ended with the others.
+    if Phones.find(secret).is_none() {
+        way.end(number)
+        return
+    }
+    way.to_hub(number)
+}
+
+priv fn Doorway.turn_away(mut way: Doorway, number: u64, token: str) needs { RemoteNeeds } {
+    Tokens.end(token)
+    way.end(number)
+}
+
+/// Gives the hub's door what the phone sent, as much as it takes.
+priv fn Doorway.to_hub(mut way: Doorway, number: u64) needs { RemoteNeeds } {
+    let .Some(link) = way.links.remove(number) else { return }
+    let from: u64 = 0
+    let broken = false
+    let io = std.os.from_raw(link.io)
+    while from < link.inbox.len() {
+        let sent = try std.sys.Net.send_from(io, link.inbox, from)
+        match sent {
+            .Ok(n) => { from += n }
+            .Err(error) => {
+                broken = !(error.kind is .WouldBlock)
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move io)
+    link.inbox = if from == link.inbox.len() { std.bytes.Bytes.new() } else { std.bytes.Bytes.from_vec(link.inbox.view_of()[from..link.inbox.len()].to_vec()) }
+    way.links.insert(number, link)
+    if broken { way.end(number) } else { way.watch(number) }
+}
+
+/// The hub's door has room, or something for the phone.
+priv fn Doorway.hub_said(mut way: Doorway, number: u64, event: std.sys.PollEvent) needs { RemoteNeeds } {
+    if event.writable {
+        let had = way.links.get_view(number) is .Some(link) && link.stage == .Joined && !link.inbox.is_empty()
+        if had {
+            way.to_hub(number)
+            // All of it is gone: the phone may send again.
+            if way.links.get_view(number) is .Some(link) && link.stage == .Joined && link.inbox.is_empty() { Tls.receive(link.handle, number, way.to) }
+        }
+    }
+    let .Some(link) = way.links.get_view(number) else { return }
+    if link.stage != .Joined || link.sending || !event.readable && !event.hangup { return }
+    let bytes = std.bytes.Bytes.new()
+    let io = std.os.from_raw(link.io)
+    let got = try std.sys.Net.recv_upto(io, mut bytes, CHUNK)
+    let _ = std.os.into_raw(move io)
+    match got {
+        .Ok(n) => way.to_phone(number, bytes, n == 0),
+        .Err(error) => if !(error.kind is .WouldBlock) { way.end(number) },
+    }
+}
+
+/// One piece at a time, so a slow phone waits in the hub's door and not in memory here.
+priv fn Doorway.to_phone(mut way: Doorway, number: u64, bytes: std.bytes.Bytes, last: bool) needs { RemoteNeeds } {
+    let .Some(link) = way.links.remove(number) else { return }
+    link.sending = true
+    if last {
+        link.stage = .Answered
+        link.until = std.sys.Clock.now() + ASKING_NS
+    }
+    Tls.send(link.handle, number, bytes.view_of(), last, way.to)
+    way.links.insert(number, link)
+    way.watch(number)
+}
+
+priv fn Doorway.sent(mut way: Doorway, number: u64, failed: bool) needs { RemoteNeeds } {
+    let .Some(link) = way.links.remove(number) else { return }
+    link.sending = false
+    let stage = link.stage
+    way.links.insert(number, link)
+    if failed || stage == .Answered { way.end(number) } else if stage == .Joined { way.watch(number) }
+}
+
+/// Reads for the phone while nothing is on its way there, and writes while something is left of what it sent.
+priv fn Doorway.watch(mut way: Doorway, number: u64) needs { RemoteNeeds } {
+    let .Some(link) = way.links.remove(number) else { return }
+    let wanted = std.sys.Interest.empty()
+    if link.stage == .Joined && !link.sending { wanted = wanted.with(.Readable) }
+    if link.stage == .Joined && !link.inbox.is_empty() { wanted = wanted.with(.Writable) }
+    let token = std.sys.Token { raw: number }
+    if wanted != link.interest {
+        if wanted.is_empty() { let _ = try std.sys.Poll.deregister(mut way.poller, link.io) }
+        else if link.interest.is_empty() { let _ = try std.sys.Poll.register(mut way.poller, link.io, token, wanted) }
+        else { let _ = try std.sys.Poll.modify(mut way.poller, link.io, token, wanted) }
+        link.interest = wanted
+    }
+    way.links.insert(number, link)
+}

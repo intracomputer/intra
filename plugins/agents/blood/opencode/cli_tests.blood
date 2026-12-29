@@ -1,0 +1,166 @@
+/// The CLI and its server, over the stand-in.
+namespace opencode
+
+const SELECTION: contracts.ModelSelection = contracts.ModelSelection { instance_id: "opencode", model: "test/test-model", options: .None }
+
+test "OpenCode that is missing or too old says so, and starts nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Bare(temp.path()), Slices } {
+            let row = contracts.OpencodeCli.providers()[0]
+            assert !row.installed
+            assert row.message == .Some(MISSING)
+            assert contracts.OpencodeCli.check_sign_in(ID) == .Some(false)
+            let why = try { let _ = contracts.OpencodeCli.invocations(ID, "/", false)?; "" } catch { contracts.ProviderError { reason } => reason }
+            assert why == MISSING
+        }
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), ["OPENCODE_FAKE_VERSION=1.2.3"])?
+            assert contracts.OpencodeCli.check_sign_in(ID) == .Some(false)
+            let row = contracts.OpencodeCli.providers()[0]
+            assert row.version == .Some("1.2.3")
+            assert row.message == .Some(TOO_OLD)
+            assert started_servers(temp.path()).len() == 0
+        }
+    }
+}
+
+test "the CLI lists its models, commands and skills, names a chat, and leaves no server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_fake(temp.path(), [])?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                assert contracts.OpencodeCli.providers()[0].checking
+                assert contracts.OpencodeCli.check_sign_in(ID) == .Some(true)
+                let row = contracts.OpencodeCli.providers()[0]
+                assert row.version == .Some("2.6.6")
+                assert row.models.map({ one => one.name.clone() }) == ["Test Model · Test Provider", "Old Model · Test Provider"]
+                assert row.models[0].levels == ["low", "high"]
+                assert row.models[1].legacy
+                let rows = contracts.OpencodeCli.invocations(ID, temp.path(), false)?
+                assert rows.map({ one => "${one.kind} ${one.label}" }) == ["command /compact", "command /review", "skill deploy"]
+                assert contracts.OpencodeCli.invocations(ID, temp.path(), true)? == rows
+                let request = contracts.TitleRequest { model_selection: SELECTION, cwd: temp.path(), message: "Fix the door", project_title: .None, attachments: [], previous_title: .None }
+                assert contracts.OpencodeCli.title(ID, request)? == "Named by OpenCode"
+            }
+            // One server did all of it, and it is gone.
+            let servers = started_servers(temp.path())
+            assert servers.len() == 1
+            assert !lives(servers[0])
+        }
+    }
+}
+
+/// Connects its account from the app where none is, the way its page ends: its page, how that is told, and the row after.
+fn connected_how(ends: str) -> (str, str, contracts.Provider, Vec<str>) needs { std.sys.Host, std.tasks.Tasks, intra.Spawn } fails { std.sys.IoError, std.Malformed } {
+    let temp = std.test.TempDir.with_prefix("oc")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let page = ""
+    let told = ""
+    let after: Vec<contracts.Provider> = []
+    provide { intra.Children, Place.Fake(temp.path()), Slices } {
+        put_fake(temp.path(), ["OPENCODE_FAKE_EMPTY=1", "OPENCODE_FAKE_SIGN_IN=$ends"])?
+        scope {
+            let work = fork { run() }
+            defer std.tasks.Task.join_ok(move work)
+            defer stop()
+            page = try { contracts.OpencodeCli.sign_in()? } catch { contracts.ProviderError { reason } => reason.clone() }
+            // The page is the same one while it waits, and it is left by the person.
+            if ends.is_empty() {
+                page = "$page ${try { contracts.OpencodeCli.sign_in()? } catch { contracts.ProviderError { reason } => reason.clone() }}"
+                contracts.OpencodeCli.sign_in_cancel()
+            }
+            while SignIn.now().running { std.sys.Clock.sleep(std.time.millis(10)) }
+            told = if contracts.OpencodeCli.signing_in() is .Some(any) { any.text.clone() } else { "" }
+            let _ = contracts.OpencodeCli.check_sign_in(ID)
+            after = contracts.OpencodeCli.providers()
+        }
+    }
+    let calls = [text(one, "method") for one in asked_of(temp.path()) if text(one, "path").contains("/connect/oauth")]
+    (page, told, after[0].clone(), calls)
+}
+
+const PAGE: str = "https://opencode.example/device?user_code=ABCD-EFGH"
+
+test "connecting answers OpenCode's page and is over when that page says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Spawn } {
+        let (page, told, after, _) = connected_how("done")?
+        assert page == PAGE && told.is_empty()
+        assert after.signed_in == .Some(true) && after.models.len() == 2 && !after.signs_in
+    }
+}
+
+test "a page that failed is told, and one the person leaves is cancelled with OpenCode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, intra.Spawn } {
+        let refused = connected_how("failed")?
+        assert refused.1.contains("\"step\":\"failed\"") && refused.1.contains(UNFINISHED)
+        assert refused.2.message == .Some(NO_PROVIDER) && refused.2.signs_in && refused.2.signs_in_on_page
+        let left = connected_how("")?
+        assert left.0 == "$PAGE $PAGE" && left.1.is_empty() && left.3.contains("DELETE")
+    }
+}
+
+/// The stand-in really runs into a port that is taken, and keeps what it was started with.
+const TAKEN: str = """
+echo "$$@" > "$$(dirname "$$0")/started"
+exec /usr/bin/python3 -Ic 'import socket
+a = socket.socket()
+a.bind(("127.0.0.1", 0))
+a.listen()
+socket.socket().bind(a.getsockname())'
+"""
+
+test "a port that is taken: any free one is asked for, and the reason is told when there is none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_program(temp.path(), TAKEN)?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let why = try { let _ = Server.connect()?; "" } catch { Trouble { detail } => detail }
+                assert why.contains("Address already in use")
+                assert std.sys.Fs.read_text("${temp.path()}/started")?.contains("--port=0")
+            }
+        }
+    }
+}
+
+test "a server that can't start says why, and the next try starts another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("oc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { intra.Children, Place.Fake(temp.path()), Slices } {
+            put_program(temp.path(), "echo 'listen EADDRINUSE: address already in use 127.0.0.1:4096' >&2; exit 1\n")?
+            scope {
+                let work = fork { run() }
+                defer std.tasks.Task.join_ok(move work)
+                defer stop()
+                let why = try { let _ = Server.connect()?; "" } catch { Trouble { detail } => detail }
+                assert why.contains("address already in use")
+                put_fake(temp.path(), [])?
+                let first = Server.connect()?
+                assert first.version == "2.6.6"
+                // Two borrowers share it; one that died is replaced.
+                let again = Server.connect()?
+                assert again == first
+                intra.Processes.signal(started_servers(temp.path())[0], 9)
+                for _ in 0..100 {
+                    if started_servers(temp.path()).len() == 2 { break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    let _ = try Server.connect()
+                }
+                assert started_servers(temp.path()).len() == 2
+            }
+            for pid in started_servers(temp.path()) { assert !lives(pid) }
+        }
+    }
+}

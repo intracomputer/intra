@@ -1,0 +1,182 @@
+/// Imported bookmarks on their way to the browser: kept in a file until they land.
+namespace program
+
+struct Bookmark { id: str, title: str, url: str }
+
+/// `parent` is the folder it is in, "" for the bar, and `index` its place there, bookmarks and folders counted together.
+struct Folder { id: str, title: str, items: Vec<Bookmark>, parent: str = "", index: Option<i64> = .None }
+
+/// How many queued bookmarks an import lands before it answers. More land after the answer.
+const LAND_INLINE_MAX: u64 = 200
+
+/// More than this never go one by one: thousands of adds would slow the browser itself. The bookmark
+/// tree and the address bar show such a set from the file.
+const DRAIN_MAX: u64 = 500
+
+fn folders_of(snapshot: std.json.Value) -> Vec<Folder> {
+    let out: Vec<Folder> = []
+    for folder in items_at(snapshot, "folders") {
+        let items: Vec<Bookmark> = []
+        for item in items_at(folder, "items") {
+            items.push(Bookmark { id: text_at(item, "id"), title: text_at(item, "title"), url: text_at(item, "url") })
+        }
+        out.push(Folder { id: text_at(folder, "id"), title: text_at(folder, "title"), items, parent: text_at(folder, "parentId"), index: if at(folder, "index").is_some() { .Some(int_at(folder, "index")) } else { .None } })
+    }
+    out
+}
+
+fn bookmark_doc(item: Bookmark) -> std.json.Value { object([("id", js(item.id)), ("title", js(item.title)), ("url", js(item.url))]) }
+
+fn folder_doc(folder: Folder) -> std.json.Value {
+    object([("id", js(folder.id)), ("title", js(folder.title)), ("items", list_of(folder.items.map { item => bookmark_doc(item) }))])
+}
+
+/// `more` added to `into`: folders by title, their bookmarks by address.
+fn merge_folders(into: Vec<Folder>, more: Vec<Folder>) -> Vec<Folder> needs { Place } {
+    let out = into.clone()
+    let place = keyed<u64>()
+    for i in 0..out.len() { place.insert(out[i].title.clone(), i) }
+    for folder in more {
+        if !place.contains(folder.title) {
+            place.insert(folder.title.clone(), out.len())
+            out.push(Folder { id: folder.id.clone(), title: folder.title.clone(), items: [] })
+        }
+        let i = place.get_cloned(folder.title) ?? 0
+        let have = keyed<bool>()
+        for item in out[i].items { have.insert(item.url.clone(), true) }
+        for item in folder.items {
+            if have.contains(item.url) { continue }
+            have.insert(item.url.clone(), true)
+            out[i].items.push(item.clone())
+        }
+    }
+    out
+}
+
+fn read_queue(dir: str) -> Vec<Folder> needs { std.sys.Fs } fails { intra.Refusal } {
+    let .Some(doc) = read_doc(std.path.join(dir, PENDING_FILE), "bookmarks")? else { return [] }
+    folders_of(doc)
+}
+
+/// What waits, for a screen that shows it beside the browser's own; none when it can't be read.
+fn pending_folders() -> Vec<Folder> needs { Place, std.sys.Fs } {
+    let dir = Place.data()
+    if dir.is_empty() { return [] }
+    read_queue(dir) ?? []
+}
+
+/// An empty queue has no file.
+fn write_queue(dir: str, folders: Vec<Folder>) needs { std.sys.Fs } fails { intra.Refusal } {
+    let path = std.path.join(dir, PENDING_FILE)
+    if folders.is_empty() {
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    write_doc(path, object([("folders", list_of(folders.map { folder => folder_doc(folder) }))]), "$path.tmp", "bookmarks")?
+}
+
+/// Adds folders to the queue and answers all of it.
+fn queue_up(dir: str, folders: Vec<Folder>) -> Vec<Folder> needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let merged = merge_folders(read_queue(dir)?, folders)
+    write_queue(dir, merged)?
+    merged
+}
+
+fn bookmark_count(folders: Vec<Folder>) -> u64 {
+    let count: u64 = 0
+    for folder in folders { count += folder.items.len() }
+    count
+}
+
+/// Folder and address of every bookmark the browser has.
+fn held_bookmarks() -> std.SecureMap<str, bool> needs { intra.Hub, Place } fails { intra.Refusal } {
+    let have = keyed<bool>()
+    for folder in folders_of(hub("browser-native.bookmarks", nothing())?) {
+        for item in folder.items { have.insert("${folder.title}\n${item.url}", true) }
+    }
+    have
+}
+
+struct Landed { imported: i64, skipped: i64, why: Option<intra.Refusal> }
+
+/// Puts the folders in the browser, or only counts what that would add.
+fn land(folders: Vec<Folder>, only_count: bool) -> Landed needs { intra.Hub, Place } {
+    let done = Landed { imported: 0, skipped: 0, why: .None }
+    let have = held_bookmarks() catch { why => { done.why = .Some(why.clone()); return done } }
+    for folder in folders {
+        for item in folder.items {
+            let key = "${folder.title}\n${item.url}"
+            if have.contains(key) { done.skipped += 1; continue }
+            if !only_count {
+                let put = object([("folderId", js(folder.title)), ("title", js(or_else(item.title, item.url))), ("url", js(item.url))])
+                let _ = hub("browser-native.bookmark-add", put) catch { why => { done.why = .Some(why.clone()); return done } }
+            }
+            done.imported += 1
+            have.insert(key, true)
+        }
+    }
+    done
+}
+
+/// Lands the queue and drops it. A failure leaves it whole for the next call.
+fn flush(dir: str) needs { intra.Hub, Place, std.sys.Fs } {
+    let held = read_queue(dir) ?? []
+    if held.is_empty() || bookmark_count(held) > DRAIN_MAX { return }
+    if land(held, false).why.is_none() { let _ = try write_queue(dir, []) }
+}
+
+/// Runs before a browser call reaches the shell, so bookmarks imported before the browser was there
+/// still land. A call that finds another one at it goes on: landing calls the browser itself.
+fn drain(kept: Kept) needs { intra.Hub, Place, std.sys.Fs } {
+    let dir = Place.data()
+    if dir.is_empty() { return }
+    if old_bookmarks_wait(store_root(dir)) {
+        let first = kept.copying.with_mutex { mut busy => { let was = busy; busy = true; !was } }
+        // One round trip per bookmark, so a call never waits for it.
+        if first {
+            let _ = kept.jobs.send(.CopyOldBookmarks)
+            return
+        }
+    }
+    if is_there(std.path.join(dir, OLD_HISTORY)) && kept.carrying.with_mutex({ mut busy => { let was = busy; busy = true; !was } }) { let _ = kept.jobs.send(.CarryHistory) }
+    if !is_there(std.path.join(dir, PENDING_FILE)) { return }
+    let _ = kept.landing.try_with_mutex { mut _held => flush(dir) }
+}
+
+fn work(kept: Kept, job: Job) needs { intra.Hub, Place, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let dir = Place.data()
+    match job {
+        .CopyOldBookmarks => {
+            let _ = kept.landing.try_with_mutex { mut _held => { copy_old_bookmarks(store_root(dir)); flush(dir) } }
+            kept.copying.with_mutex { mut busy => { busy = false } }
+        },
+        .CarryHistory => {
+            let over = carry_history(kept)
+            kept.carrying.with_mutex { mut busy => { busy = over } }
+        },
+        .ReadPrompts { active } => read_prompts(kept, active),
+        .EndRecordings { tab, why } => end_recordings(kept, { one => tab.is_empty() || one.tab == tab }, why),
+        .StopListening { tab } => {
+            let _ = try hub_within("browser-native.devtools", object([("tab", js(tab)), ("method", js("Network.disable"))]), TABS_MS)
+            // A step meanwhile had it listen: the next one asks again.
+            change_page(kept, tab, { mut page => { page.asked = 0 } })
+        },
+        // After the bookmarks and the history: the browser keeps the icon of a page it knows. A browser that can't is no failure.
+        .BringIcons { source, profile } => {
+            let _ = try hub_within("browser-native.import-run", object([("source", js(source)), ("profile", js(profile)), ("confirmed", jb(true)), ("kinds", texts(["icons"]))]), BRING_ICONS_MS)
+        },
+        .LandQueue => {
+            // The import that asked for this answers first.
+            std.sys.Clock.sleep(std.time.millis(50))
+            let _ = kept.landing.try_with_mutex { mut _held => flush(dir) }
+        },
+    }
+}
+
+/// Does the work calls left behind, one at a time, until the program ends.
+fn run_jobs(kept: Kept, jobs: std.sync.Channel<Job>) needs { intra.Hub, Place, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while (try jobs.recv()) is .Ok(job) {
+        work(kept, job)
+        kept.news.tell()
+    }
+}

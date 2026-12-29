@@ -1,0 +1,68 @@
+/// A provider's process is not kept for a chat nobody writes in: the next message opens it again and
+/// takes the chat up where it was.
+namespace core
+
+/// How long a session keeps its process after the last thing heard of it. A test sets its own.
+priv const SESSION_IDLE_MS: u64 = 60_000
+
+priv fn idle_ms() -> u64 needs { contracts.Environment } { std.num.parse_u64(contracts.Environment.var("INTRA_SESSION_IDLE_MS") ?? "") catch { _ => SESSION_IDLE_MS } }
+
+priv const IDLE_LOOK_MS: u64 = 10000
+
+/// The longest that work which outlives the session keeps it open.
+priv const MAX_PIN_NS: u64 = 14_400_000_000_000
+
+/// Until the program stops.
+fn close_idle_sessions() needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, contracts.Environment, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let pinned: Map<str, u64> = Map.new()
+    let idle = idle_ms()
+    while !Lifetime.wait_stop(if idle < IDLE_LOOK_MS { idle } else { IDLE_LOOK_MS }) {
+        try { close_resting(mut pinned, idle * 1_000_000)? } catch {
+            contracts.StoreError.ThreadNotFound { .. } => {},
+            contracts.StoreError.Failed { operation, cause } => std.sys.Stdio.eprintln("agents: an idle session's end could not be stored: $operation: $cause"),
+            std.os.Errno { .. } => std.sys.Stdio.eprintln("agents: an idle session's end could not be stored: no id could be made"),
+        }
+    }
+}
+
+/// One look. `pinned`: since when each session is kept only for work it left running.
+fn close_resting(mut pinned: Map<str, u64>, idle_ns: u64) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let now = std.sys.Clock.now()
+    if now < idle_ns { return }
+    let resting = LiveRuns.resting(now - idle_ns)
+    let still: Map<str, u64> = Map.new()
+    for id in resting { if pinned.lookup(id) is .Some(since) { still.insert(id.clone(), since) } }
+    pinned = still
+    for id in resting {
+        let .Some(open) = LiveRuns.session(id) else { continue }
+        // One that can't tell may have some.
+        if contracts.call_for_flag(id, .HasBackgroundWork { provider_thread: .None, include_subagents: true }) catch { _ => true } {
+            let since = pinned.lookup(id) ?? now
+            pinned.insert(id.clone(), since)
+            if open.background_tasks_end_with_process || now - since < MAX_PIN_NS { continue }
+        }
+        let _ = pinned.remove(id)
+        lose_runs(close_if_resting(id, now - idle_ns)?, contracts.AdapterError {
+            driver: open.provider_session.driver.clone(),
+            fault: .EventStream { provider_session_id: id.clone(), detached_thread_id: .None, raised_by_us: true },
+            cause: .Some("Provider session released: idle_timeout."),
+        })?
+    }
+}
+
+/// Under the session's lock, so a message that comes now waits and opens another.
+fn close_if_resting(session_id: str, before: u64) -> Vec<LiveRun> needs { contracts.Events, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    ThreadLocks.enter(session_id)
+    defer { ThreadLocks.leave(session_id) }
+    if !LiveRuns.resting(before).contains(session_id) { return [] }
+    let .Some(open) = LiveRuns.session(session_id) else { return [] }
+    let threads = LiveRuns.threads_of(session_id)
+    let runs = close_held(session_id)
+    let now = contracts.now()
+    let row = contracts.ProviderSession { status: .Stopped, startup_phase: .None, startup_phase_thread_id: .None, extension_statuses: [], updated_at: now.clone(), last_error: .None, ..open.provider_session.clone() }
+    let about = About { driver: .Some(row.driver.clone()), instance_id: .Some(row.provider_instance_id.clone()) }
+    let events: Vec<contracts.DomainEvent> = []
+    for id in threads { events.push(domain_event(id, about, now, .ProviderSessionUpdated(row.clone()))?) }
+    if !events.is_empty() { let _ = contracts.Events.write(contracts.Write { events })? }
+    runs
+}

@@ -1,0 +1,196 @@
+/// A turn as it runs: what OpenCode has begun and not ended, and what the app was told of it.
+namespace opencode
+
+/// What waits to be told, in its order. Filled with the lock held, told without it.
+struct Out { said: Vec<contracts.SessionSaid> }
+
+fn Out.tell(mut out: Out, move event: contracts.AdapterEvent) { out.said.push(contracts.SessionSaid.Event(move event)) }
+
+@derive(Copy, std.Eq)
+enum BlockKind { Text, Reasoning }
+
+/// Text that grows.
+struct Block { id: str, kind: BlockKind, started_at: str, text: str }
+
+struct Tool { id: str, name: str, input: std.json.Value, started_at: str, can_background: bool, shell: str = "", printed: str = "" }
+
+struct Tokens { input: u64, output: u64, reasoning: u64, read: u64, write: u64 }
+
+struct Retry { retry: contracts.ProviderRetry, failure: contracts.ProviderFailure, started_at: str }
+
+struct Compaction { id: str, started_at: str }
+
+struct Todo { plan_id: str, started_at: str }
+
+/// How a turn ended.
+enum Terminal { Completed, Interrupted, Failed { failure: contracts.ProviderFailure } }
+
+struct Turn {
+    /// OpenCode's session it runs in.
+    session: str,
+    /// Set for an agent's turn, which is no run's: before the ids of its tools, which are unique only in a session.
+    scope: str,
+    input: contracts.AdapterTurnInput,
+    row: contracts.ProviderTurn,
+    /// The id of the provider's thread as the app knows it.
+    provider_thread_id: str,
+    blocks: Vec<Block>,
+    tools: Vec<Tool>,
+    /// Every item so far, in order: its place is its ordinal.
+    places: Vec<str>,
+    used: Tokens,
+    last: Option<Tokens>,
+    started_steps: u64,
+    steps: u64,
+    models: Vec<str>,
+    /// The stream broke while it ran, so its counts may lack some.
+    missed: bool,
+    compaction: Option<Compaction>,
+    compactions: u64,
+    /// The MCP servers OpenCode has at the folder.
+    servers: Vec<str>,
+    todo: Option<Todo>,
+    retry: Option<Retry>,
+    interrupted: bool,
+    /// Its prompt hasn't left yet.
+    unsent: bool,
+    /// The steers sent and not yet read, by OpenCode's inbox id.
+    steers: Vec<Steer>,
+    settled_inbox: Vec<str>,
+    /// It ended, and waits for its steers.
+    held: Option<Terminal>,
+    /// What comes belongs to the turn before, until OpenCode starts this one.
+    awaiting: bool,
+    used_agents: bool,
+    /// The last text it ended.
+    answer: Option<str>,
+}
+
+struct Steer { inbox_id: str, thread_id: str, run_id: str, message_id: str }
+
+fn Turn.begin(input: contracts.AdapterTurnInput, session: str, servers: Vec<str>, awaiting: bool, at: str) -> Turn {
+    Turn {
+        session: session.clone(), scope: "",
+        input: input.clone(),
+        row: contracts.ProviderTurn {
+            id: turn_id(session, input.attempt_id),
+            provider_thread_id: input.provider_thread.id.clone(),
+            node_id: input.root_node_id.clone(),
+            run_attempt_id: .Some(input.attempt_id.clone()),
+            native_turn_ref: .Some(ref_to(prompt_id(session, input.attempt_id), .Weak)),
+            native_thread_ref: .None,
+            ordinal: input.provider_turn_ordinal,
+            status: .Running,
+            started_at: .Some(at.clone()),
+            completed_at: .None,
+            token_usage: .None,
+            turn_token_usage: .None,
+            model: .None,
+            prompt_dropped: .None,
+        },
+        provider_thread_id: input.provider_thread.id.clone(),
+        blocks: [], tools: [], places: [],
+        used: Tokens { input: 0, output: 0, reasoning: 0, read: 0, write: 0 },
+        last: .None, started_steps: 0, steps: 0, models: [], missed: false,
+        compaction: .None, compactions: 0,
+        servers: servers.clone(),
+        todo: .None, retry: .None, interrupted: false, unsent: false,
+        steers: [], settled_inbox: [], held: .None, awaiting, used_agents: false, answer: .None,
+    }
+}
+
+fn turn_id(session: str, attempt: str) -> str { contracts.provider_turn_id(ID, "$session:attempt:$attempt") }
+fn prompt_id(session: str, attempt: str) -> str { "msg_t3_turn_$session:$attempt" }
+fn steer_id(session: str, message: str) -> str { "msg_t3_steer_$session:$message" }
+
+fn ref_to(native_id: str, strength: contracts.NativeRefStrength) -> contracts.ProviderRef {
+    contracts.ProviderRef { driver: ID.clone(), native_id: .Some(native_id.clone()), strength, fingerprint: .None, ordinal: .None }
+}
+
+/// The run it is, unless it is an agent's.
+fn Turn.run(turn: Turn) -> Option<str> { if turn.scope.is_empty() { .Some(turn.input.run_id.clone()) } else { .None } }
+
+/// An item keeps the place it first took.
+fn Turn.place(mut turn: Turn, native_id: str) -> u64 {
+    let first = turn.input.provider_turn_ordinal * 100 + 1
+    let at = turn.places.len()
+    while at > 0 {
+        at -= 1
+        if turn.places[at] == native_id { return first + at }
+    }
+    turn.places.push(native_id.clone())
+    first + turn.places.len() - 1
+}
+
+/// When a thing began, and when it ended if it did.
+struct Span { started_at: str, completed_at: Option<str>, now: str }
+
+fn Turn.item(mut turn: Turn, native_id: str, status: contracts.TurnItemStatus, at: Span) -> contracts.TurnItemBase {
+    contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: contracts.provider_item_id("turn-item", ID, native_id),
+        thread_id: turn.input.thread_id.clone(),
+        run_id: turn.run(),
+        node_id: .Some(contracts.provider_item_id("node", ID, native_id)),
+        provider_thread_id: .Some(turn.provider_thread_id.clone()),
+        provider_turn_id: .Some(turn.row.id.clone()),
+        native_item_ref: .Some(ref_to(native_id, .Strong)),
+        parent_item_id: .None,
+        ordinal: turn.place(native_id),
+        status,
+        title: .None,
+        started_at: .Some(at.started_at.clone()),
+        completed_at: at.completed_at.clone(),
+        updated_at: at.now.clone(),
+    }
+}
+
+fn Turn.node(turn: Turn, native_id: str, kind: contracts.ExecutionNodeKind, status: contracts.ExecutionNodeStatus, at: Span) -> contracts.ExecutionNode {
+    contracts.ExecutionNode {
+        id: contracts.provider_item_id("node", ID, native_id),
+        thread_id: turn.input.thread_id.clone(),
+        run_id: turn.run(),
+        parent_node_id: .Some(turn.input.root_node_id.clone()),
+        root_node_id: turn.input.root_node_id.clone(),
+        kind, status,
+        counts_for_run: false,
+        provider_thread_id: .Some(turn.provider_thread_id.clone()),
+        provider_turn_id: .Some(turn.row.id.clone()),
+        native_item_ref: .Some(ref_to(native_id, .Strong)),
+        runtime_request_id: .None,
+        checkpoint_scope_id: .None,
+        started_at: .Some(at.started_at.clone()),
+        completed_at: at.completed_at.clone(),
+    }
+}
+
+fn node_status(status: contracts.TurnItemStatus) -> contracts.ExecutionNodeStatus {
+    match status {
+        .Running => .Running,
+        .Completed => .Completed,
+        .Failed => .Failed,
+        .Interrupted => .Interrupted,
+        .Cancelled => .Cancelled,
+        _ => .Waiting,
+    }
+}
+
+/// How a thing is told: still running, or over now.
+fn Span.of(started_at: str, status: contracts.TurnItemStatus, now: str) -> Span {
+    Span { started_at: started_at.clone(), completed_at: if status == .Running { .None } else { .Some(now.clone()) }, now: now.clone() }
+}
+
+fn Out.item(mut out: Out, move base: contracts.TurnItemBase, move kind: contracts.TurnItemKind) {
+    out.tell(contracts.AdapterEvent.TurnItemUpdated {
+        driver: ID.clone(), turn_item: contracts.TurnItem { base: move base, kind: move kind }, rate_limited: .None, retry_model: .None, session_scoped: .None,
+    })
+}
+
+fn Out.node(mut out: Out, move node: contracts.ExecutionNode) { out.tell(contracts.AdapterEvent.NodeUpdated { driver: ID.clone(), node: move node }) }
+
+/// The turn's row, as it is or as `row` has it.
+fn Out.turn(mut out: Out, turn: Turn, move row: contracts.ProviderTurn) {
+    out.tell(contracts.AdapterEvent.ProviderTurnUpdated {
+        driver: ID.clone(), thread_id: .Some(turn.input.thread_id.clone()), provider_turn: move row, retained_runtime_request_ids: .None,
+    })
+}

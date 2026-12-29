@@ -1,0 +1,285 @@
+/// The one task that waits for every connection. It reads, writes and never does work that waits: that
+/// goes to the desk.
+namespace door
+
+struct Door {
+    poller: std.sys.Poller,
+    listener: i32,
+    /// Accepting stops for a moment when the Mac has no descriptor left.
+    resting: bool = false,
+    conns: Vec<Conn> = [],
+    free: Vec<u64> = [],
+    lives: Vec<Live> = [],
+    free_lives: Vec<u64> = [],
+    serial: u64 = 0,
+    /// Programs' connections between two calls, the last used last.
+    kept: Vec<u64> = [],
+    /// When the next call may be late; 0: none waits.
+    late_at: u64 = 0,
+    /// The refusals last written in the log: one that is asked again and again is there once.
+    refusals: Vec<str> = [],
+}
+
+const LISTENER: u64 = 1
+const WAKE: u64 = 2
+/// A token and a call's number are a serial over a place in the table.
+const PLACES: u64 = 65_536
+const REST_NS: u64 = 20_000_000
+const LOOK_NS: u64 = 50_000
+const MOST_WORKERS: u64 = 200
+const MOST_REFUSALS: u64 = 64
+
+pub bundle Needs = { Desk, Router, programs.Programs, contracts.Trust, contracts.Tokens, contracts.State, contracts.Perf, contracts.Log, Mac, Callers, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock }
+
+/// Serves `listener` until the desk closes, then ends every connection.
+pub fn run_loop(listener: std.os.Fd) needs { Needs, std.tasks.Tasks } fails { std.sys.IoError } {
+    allow_many_descriptors()
+    std.sys.Net.set_nonblocking(listener, true)?
+    let door = Door { poller: std.sys.Poll.open()?, listener: listener.borrow().raw_fd() }
+    Desk.wake_with(door.poller.waker(std.sys.Token { raw: WAKE })?)
+    std.sys.Poll.register(mut door.poller, door.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer ended.release()
+    let events: Vec<std.sys.PollEvent> = []
+    let busy = false
+    scope {
+        let crew = intra.Crew.new()
+        while !Desk.closed() {
+            crew.reap(ended)
+            if crew.size() == 0 || (Desk.short_of_workers() && crew.size() < MOST_WORKERS) {
+                let key = crew.next_key()
+                crew.add(fork { work(ended, key) })
+            }
+            let wait: Option<u64> = if door.resting { .Some(REST_NS) } else if door.late_at > 0 { .Some(until(door.late_at)) } else { .None }
+            busy = door.next(mut events, wait, busy) > 0
+            for event in events {
+                match event.token.raw {
+                    LISTENER => door.accept_all(),
+                    WAKE => {},
+                    token => door.ready(token, event),
+                }
+            }
+            if door.resting { door.accept_all() }
+            for done in move Desk.told() { door.done(move done) }
+            for one in Desk.adopted() { door.adopt(one) }
+            for one in Desk.asked() { door.asked_by_hub(one) }
+            for number in Desk.rung() { door.rung(number) }
+            if door.late_at > 0 && std.sys.Clock.now() >= door.late_at { door.end_the_late() }
+        }
+        for at in 0..door.lives.len() { if door.lives[at].asker != 0 { door.forget(door.lives[at].number) } }
+        for at in 0..door.conns.len() { if door.conns[at].use_ != .None { door.close(door.conns[at].token) } }
+        intra.Crew.finish(move crew)
+    }
+    let _ = try std.sys.Poll.close(mut door.poller)
+}
+
+/// Waits for what comes next, and says how much did. After a `busy` round the next call is often a few microseconds
+/// away, less than the Mac takes to wake a sleeping thread, so it looks a moment longer first (#2136: twice the calls).
+fn Door.next(mut door: Door, mut events: Vec<std.sys.PollEvent>, wait: Option<u64>, busy: bool) -> u64 needs { std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + LOOK_NS
+    while busy && std.sys.Clock.now() < until {
+        let n = std.sys.Poll.wait(mut door.poller, mut events, .Some(0)) catch { _ => 0 }
+        if n > 0 { return n }
+    }
+    std.sys.Poll.wait(mut door.poller, mut events, wait) catch { _ => 0 }
+}
+
+/// Where a token's connection sits; none for one that is gone.
+fn Door.at(door: Door, token: u64) -> Option<u64> {
+    let place = token % PLACES
+    if place < door.conns.len() && door.conns[place].token == token && door.conns[place].use_ != .None { .Some(place) } else { .None }
+}
+
+fn Door.live(door: Door, number: u64) -> Option<u64> {
+    let place = number % PLACES
+    if place < door.lives.len() && door.lives[place].number == number { .Some(place) } else { .None }
+}
+
+fn Door.next_serial(mut door: Door) -> u64 {
+    door.serial += 1
+    door.serial
+}
+
+/// Gives a descriptor a place. None: the table is full, and it is closed.
+fn Door.add(mut door: Door, fd: i32, use_: Use, by: contracts.Presented) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let place = door.free.pop() catch { _ => {
+        if door.conns.len() + 1 >= PLACES {
+            close_fd(fd)
+            return .None
+        }
+        door.conns.push(Conn.new())
+        door.conns.len() - 1
+    } }
+    let token = door.next_serial() * PLACES + place
+    door.conns[place] = Conn { use_, fd, token, by: by.clone(), ..Conn.new() }
+    door.watch(place)
+    .Some(token)
+}
+
+fn until(at: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if at > now { at - now } else { 0 }
+}
+
+/// Serves a connection that another part of the hub let in.
+fn Door.adopt(mut door: Door, one: Adopted) needs { std.sys.Net, std.sys.Poll } {
+    let io = std.os.from_raw(one.fd)
+    let _ = try std.sys.Net.set_nonblocking(io, true)
+    let _ = std.os.into_raw(move io)
+    let .Some(token) = door.add(one.fd, .Http, one.by) else { return }
+    if door.at(token) is .Some(place) { door.conns[place].adopted = true }
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } { let _ = try std.sys.Net.close(move std.os.from_raw(fd)) }
+
+fn Door.accept_all(mut door: Door) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    door.resting = false
+    loop {
+        let io = std.os.from_raw(door.listener)
+        let got = try std.sys.Net.accept_nonblocking(io)
+        let _ = std.os.into_raw(move io)
+        match move got {
+            .Ok(caller) => {
+                let fd = std.os.into_raw(move caller)
+                let _ = door.add(fd, .Http, contracts.Presented { entry: .Local, since: std.sys.Clock.wall().ns.to_u64() / 1000 })
+            },
+            .Err(error) => {
+                if error.kind is .WouldBlock { break }
+                // It left before it was taken, or there is no descriptor: look again in a moment.
+                door.resting = true
+                break
+            },
+        }
+    }
+    let listener = door.listener
+    if door.resting {
+        let _ = try std.sys.Poll.deregister(mut door.poller, listener)
+    } else {
+        // Exists: it never stopped.
+        let _ = try std.sys.Poll.register(mut door.poller, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))
+    }
+}
+
+/// Watches for what this connection waits for now: always for its end, but not while its callers'
+/// answers pile up.
+fn Door.watch(mut door: Door, place: u64) needs { std.sys.Poll } {
+    let conn = door.conns[place]
+    let reading = !conn.ending && conn.rx.len() + conn.got.len() < LONGEST + LONGEST_HEAD && !door.stalled(place)
+    let writing = conn.waiting() > 0 || conn.file >= 0
+    if reading == conn.reading && writing == conn.writing { return }
+    let was = conn.reading || conn.writing
+    let fd = conn.fd
+    let token = std.sys.Token { raw: conn.token }
+    let interest = std.sys.Interest.empty()
+    if reading { interest = interest.with(.Readable) }
+    if writing { interest = interest.with(.Writable) }
+    if interest.is_empty() {
+        let _ = try std.sys.Poll.deregister(mut door.poller, fd)
+    } else if was {
+        let _ = try std.sys.Poll.modify(mut door.poller, fd, token, interest)
+    } else {
+        let _ = try std.sys.Poll.register(mut door.poller, fd, token, interest)
+    }
+    door.conns[place].reading = reading
+    door.conns[place].writing = writing
+}
+
+/// Past this much unread by its caller, a program's answer waits in the program.
+const PILE: u64 = 1_048_576
+
+fn Door.stalled(door: Door, place: u64) -> bool {
+    if door.conns[place].use_ != .Program { return false }
+    let live = door.live(door.conns[place].call) ?? return false
+    let caller = door.at(door.lives[live].conn) ?? return false
+    door.conns[caller].waiting() > PILE
+}
+
+fn Door.ready(mut door: Door, token: u64, event: std.sys.PollEvent) needs { Needs } {
+    if event.writable { door.flush(token) }
+    if !event.readable && !event.hangup { return }
+    let place = door.at(token) ?? return
+    let fd = door.conns[place].fd
+    let over = false
+    // A few reads, then the others' turn; the poller says again when there is more.
+    for _ in 0..4 {
+        match read_some(fd, mut door.conns[place].rx) {
+            .Bytes { n } => if n < READ { break },
+            .Nothing => break,
+            .Over => {
+                over = true
+                break
+            },
+        }
+    }
+    match door.conns[place].use_ {
+        .Program => door.program_said(token, over),
+        // Nothing was asked: it ends, or it is not one to ask again.
+        .Kept => over = true,
+        _ => door.caller_said(token),
+    }
+    if over && door.at(token) is .Some(_) { door.close(token) }
+    if door.at(token) is .Some(place) { door.watch(place) }
+}
+
+/// Writes what the socket takes. Once all is out, what waited for that goes on.
+fn Door.flush(mut door: Door, token: u64) needs { Needs } {
+    let place = door.at(token) ?? return
+    if door.conns[place].file >= 0 && door.conns[place].waiting() == 0 {
+        door.send_file(token)
+        return
+    }
+    if door.conns[place].waiting() > 0 {
+        loop {
+            match write_some(door.conns[place].fd, door.conns[place].tx, door.conns[place].sent) {
+                .Bytes { n } => door.conns[place].sent += n,
+                .Nothing => break,
+                .Over => {
+                    door.close(token)
+                    return
+                },
+            }
+            if door.conns[place].waiting() == 0 { break }
+        }
+        if door.conns[place].waiting() == 0 {
+            // Its room goes too: thousands of quiet connections keep none.
+            let out = std.mem.replace(mut door.conns[place].tx, std.bytes.Bytes.new())
+            if door.conns[place].use_ == .Program && door.conns[place].used { door.conns[place].request = move out }
+            door.conns[place].sent = 0
+            if door.conns[place].file >= 0 {
+                door.send_file(token)
+                return
+            }
+            if door.conns[place].ending {
+                door.close(token)
+                return
+            }
+        }
+        if door.conns[place].waiting() <= PILE / 2 { door.go_on(place) }
+    }
+    if door.at(token) is .Some(place) { door.watch(place) }
+}
+
+/// This caller's socket has room again: its followers may ask, its programs may send.
+fn Door.go_on(mut door: Door, place: u64) needs { Needs } {
+    let calls = door.conns[place].calls.clone()
+    for number in calls {
+        let live = door.live(number) ?? continue
+        if door.lives[live].rung { door.follow(number) }
+        if door.live(number) is .Some(live) {
+            if door.at(door.lives[live].program) is .Some(program) { door.watch(program) }
+        }
+    }
+}
+
+/// Ends a connection, and with a caller's every call it still waits for.
+fn Door.close(mut door: Door, token: u64) needs { Needs } {
+    let place = door.at(token) ?? return
+    let conn = std.mem.replace(mut door.conns[place], Conn.new())
+    door.free.push(place)
+    if conn.use_ == .Kept { door.kept = door.kept.filter { one => one != token } }
+    if conn.reading || conn.writing { let _ = try std.sys.Poll.deregister(mut door.poller, conn.fd) }
+    close_fd(conn.fd)
+    if conn.file >= 0 { close_file(conn.file) }
+    for number in conn.calls { door.forget(number) }
+    for token in conn.lent { contracts.Tokens.withdraw(token) }
+}

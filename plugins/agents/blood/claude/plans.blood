@@ -1,0 +1,75 @@
+/// Claude's to-do list and the plan it proposes.
+namespace claude
+
+fn todo_steps(input: std.json.Value) -> Vec<contracts.PlanStep> {
+    let steps: Vec<contracts.PlanStep> = []
+    let .Some(todos) = input.get_view("todos") else { return steps }
+    for i in 0..todos.len() {
+        let .Some(todo) = todos.at_view(i) else { continue }
+        let text = text_or(todo, "content").trim().clone()
+        if text.is_empty() { continue }
+        steps.push(contracts.PlanStep {
+            id: "todo-$i",
+            text,
+            status: match text_or(todo, "status") { "completed" => .Completed, "in_progress" => .Running, _ => .Pending },
+            duration_anchor_at: .None,
+            duration_ms: .None,
+        })
+    }
+    steps
+}
+
+fn plan_base(s: Session, mut t: Turn, item: str, status: contracts.PlanArtifactStatus) -> contracts.PlanArtifactBase needs { std.sys.Random } {
+    let known = t.plans.get_cloned(item)
+    let id = known ?? (contracts.new_id("plan", ["thread", t.input.thread_id.clone(), "provider", DRIVER, "run", t.input.run_id.clone()]) catch { _ => "plan:$item" })
+    t.plans.insert(item.clone(), id.clone())
+    contracts.PlanArtifactBase { id, thread_id: t.input.thread_id.clone(), run_id: .Some(t.input.run_id.clone()), node_id: node_id(item), status, detail_in_turn_item: .None }
+}
+
+fn tell_todos(mut s: Session, mut t: Turn, tool: str, steps: Vec<contracts.PlanStep>) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let item = "todo_list:$tool"
+    let open = steps.find_index { step => !(step.status is .Completed) }
+    let base = plan_base(s, mut t, item, if open.is_some() { .Active } else { .Completed })
+    let plan = contracts.PlanArtifact.TodoList { base: base.clone(), steps: steps.clone(), explanation: .None, reported_by_run_id: .None }
+    tell_plan(mut s, mut t, tool, item, "todo_list", .TodoList, base, plan, .TodoList(contracts.TodoListItem { plan_id: base.id.clone(), steps: steps.clone(), explanation: .None }))
+}
+
+fn tell_proposal(mut s: Session, mut t: Turn, tool: str, markdown: str) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let item = "proposed_plan:$tool"
+    let base = plan_base(s, mut t, item, .Active)
+    let plan = contracts.PlanArtifact.ProposedPlan { base: base.clone(), markdown: markdown.clone() }
+    tell_plan(mut s, mut t, tool, item, "proposed_plan", .Plan, base, plan, .ProposedPlan(contracts.ProposedPlanItem { plan_id: base.id.clone(), markdown: markdown.clone(), streaming: false }))
+}
+
+/// A plan replaces the one of its kind before it.
+fn tell_plan(mut s: Session, mut t: Turn, tool: str, item: str, kind: str, node_kind: contracts.ExecutionNodeKind, base: contracts.PlanArtifactBase, plan: contracts.PlanArtifact, row: contracts.TurnItemKind) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let key = "${t.input.thread_id}:$kind"
+    if s.plans.lookup(key) is .Some(before) && superseded(before, base.id) is .Some(old) { tell(s, .PlanUpdated { driver: DRIVER, plan: old }) }
+    let now = contracts.now()
+    let span = Span { started_at: now.clone(), now, done: true }
+    let node = node_of(t.place(), item, node_kind, .Completed, span)
+    node.native_item_ref = .Some(native_ref(tool, .Strong))
+    tell_node(s, node)
+    tell(s, .PlanUpdated { driver: DRIVER, plan: plan.clone() })
+    let shown = base_of(t.place(), item, t.ordinal(item), .Completed, .None, span)
+    shown.native_item_ref = .Some(native_ref(tool, .Strong))
+    tell_item(s, shown, row)
+    s.plans.insert(key, plan.clone())
+}
+
+fn superseded(before: contracts.PlanArtifact, id: str) -> Option<contracts.PlanArtifact> {
+    match before {
+        .TodoList { base, steps, explanation, reported_by_run_id } => {
+            if base.id == id { return .None }
+            let old = base.clone()
+            old.status = .Superseded
+            .Some(.TodoList { base: old, steps: steps.clone(), explanation: explanation.clone(), reported_by_run_id: reported_by_run_id.clone() })
+        },
+        .ProposedPlan { base, markdown } => {
+            if base.id == id || base.status is .Completed { return .None }
+            let old = base.clone()
+            old.status = .Superseded
+            .Some(.ProposedPlan { base: old, markdown: markdown.clone() })
+        },
+    }
+}

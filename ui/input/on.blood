@@ -1,0 +1,237 @@
+/// What the person does to the input: keys, typing, the pointer, the wheel.
+namespace input
+
+/// Whether an event is for the input. A node answers its event while it is drawn, before `on` may
+/// change anything.
+pub fn Input.takes(i: Input, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button, .. } => (button is .Left || button is .Right) && i.block_at(e.y + i.top) is .None
+        .Move => i.grab != .Nothing
+        .Up { .. } => i.grab != .Nothing
+        .Cancel => i.grab != .Nothing
+        .Wheel { .. } => true
+        .Key { key, .. } => {
+            // Keys belong to the input method until it is done.
+            if i.marked is .Some(_) { return true }
+            let what = act(key, e.mods, i.rules)
+            if i.rules.read_only { what is .Go { .. } || what is .All || what is .Copy } else { !(what is .Pass) }
+        }
+        .Text { .. } | .Composing { .. } => !i.rules.read_only
+        .Focus => true
+        .Blur => true
+        _ => false
+    }
+}
+
+/// Where the wheel can still take it.
+fn Input.turns(i: Input) -> ui.Turns { .Room { up: i.held(i.top - 1.0) != i.top, down: i.held(i.top + 1.0) != i.top, left: i.held_left(i.left - 1.0) != i.left, right: i.held_left(i.left + 1.0) != i.left } }
+
+/// `e` as the input's own node got it. Call `settle` before the next one: the caret moves by the lines
+/// as measured.
+pub fn Input.on(mut i: Input, e: ui.InputEvent) -> Did {
+    if !i.takes(e) { return .Pass }
+    if e.time_ns > i.now { i.now = e.time_ns }
+    match e.kind {
+        .Down { button: .Right, .. } => i.point(e.x, e.y)
+        .Down { clicks, .. } => {
+            i.hand = (e.x, e.y)
+            if e.x < i.side { return i.number_press(e.y) }
+            i.press(e.x, e.y, clicks, e.mods.shift)
+            if clicks == 1u32 && !e.mods.shift && i.atom_at(e.x, e.y) is .Some(p) { return .Pill { id: p.id.clone() } }
+        }
+        .Move => {
+            i.hand = (e.x, e.y)
+            return i.drag()
+        }
+        .Up { .. } => {
+            let grab = i.grab
+            i.grab = .Nothing
+            if grab is .Numbers { from, to } { return .Lines { from, to, done: true } }
+        }
+        .Cancel => { i.grab = .Nothing }
+        .Wheel { dx, dy, .. } => { i.top = i.held(i.top + dy); i.left = i.held_left(i.left + dx) }
+        .Key { key, .. } => return i.key(key, e.mods)
+        .Text { text } => if !i.rules.read_only { let _ = i.unoffer(); i.typed(i.clean(text)) }
+        .Composing { text, caret } => if !i.rules.read_only && (i.marked is .Some(_) || !text.is_empty()) { let _ = i.unoffer(); i.compose(text, caret) }
+        .Focus => { i.focused = true; i.wake() }
+        .Blur => {
+            i.unmark()
+            i.history.open = .Nothing
+            i.grab = .Nothing
+            i.focused = false
+        }
+        _ => {}
+    }
+    .Took
+}
+
+priv fn Input.key(mut i: Input, key: ui.KeyIn, mods: ui.Mods) -> Did {
+    if i.marked is .Some(_) { return .Took }
+    let what = act(key, mods, i.rules)
+    let (lo, hi) = i.selected()
+    match what {
+        .Pass => return .Pass
+        .Send => return .Send
+        .Paste => return .Paste
+        .Copy | .Cut if i.rules.secret => return .Took
+        .Copy => return if lo < hi { .Copy { text: i.text[lo..hi].clone() } } else { .Took }
+        .Cut => {
+            if lo == hi { return .Took }
+            let text = i.text[lo..hi].clone()
+            if !i.unoffer() { i.put(lo, hi, "", .Other, []) }
+            return .Copy { text: move text }
+        }
+        .Go { to, extend } => i.go(to, extend)
+        .Erase { to } => if !i.unoffer() { i.erase(to) }
+        .All => i.select_all()
+        .Undo => i.undo()
+        .Redo => i.redo()
+        .Yank => i.paste(i.killed.clone())
+        .Break => if i.rules.code && !mods.shift { i.new_line() } else { i.typed("\n") }
+        .Swap => i.swap()
+        .Indent => i.indent()
+        .Outdent => i.outdent()
+    }
+    .Took
+}
+
+priv fn Input.go(mut i: Input, to: To, extend: bool) {
+    i.history.open = .Nothing
+    let (lo, hi) = i.selected()
+    if lo < hi && !extend && (to == .Back || to == .On || to == .Left || to == .Right) {
+        let on = if to == .Back || to == .On { to == .On } else { i.goes_on(i.caret, to == .Right) }
+        i.stand(if on { hi } else { lo })
+        return
+    }
+    let (spot, column) = i.land(text.Spot { at: i.caret, after: i.after }, i.whole(to))
+    i.reach(spot, extend)
+    i.column = column
+}
+
+/// Where `to` is in a secret, which does not tell where its words are: at its ends.
+priv fn Input.whole(i: Input, to: To) -> To {
+    if !i.rules.secret { return to }
+    match to { .WordBack | .WordLeft => .TextStart, .WordOn | .WordRight => .TextEnd, _ => to }
+}
+
+/// Moves the caret, taking the anchor along unless it extends.
+priv fn Input.reach(mut i: Input, spot: text.Spot, extend: bool) {
+    i.select(ui.doc.Selection { anchor: if extend { i.anchor } else { spot.at }, caret: spot.at })
+    i.after = spot.after
+}
+
+/// Erases the selection, or up to where `to` lands. What Control-K erases, Control-Y puts back.
+priv fn Input.erase(mut i: Input, to: To) {
+    let to = i.whole(to)
+    let (lo, hi) = i.selected()
+    if lo < hi { i.put(lo, hi, "", .Erased, []); return }
+    if to == .Back { i.put(erase_from(i.text, lo), lo, "", .Erased, []); return }
+    let (spot, _) = i.land(text.Spot { at: lo, after: i.after }, to)
+    let end = if to == .ParaEnd && spot.at == lo && lo < i.text.len { lo + 1 } else { spot.at }
+    let a = if end < lo { end } else { lo }
+    let b = if end < lo { lo } else { end }
+    if a == b { return }
+    if to == .ParaEnd { i.killed = i.text[a..b].clone() }
+    i.put(a, b, "", if to == .On { .Erased } else { .ErasedRun }, [])
+}
+
+priv fn Input.press(mut i: Input, x: f32, y: f32, clicks: u32, extend: bool) {
+    i.unmark()
+    i.history.open = .Nothing
+    let spot = i.spot_at(x, y)
+    if clicks < 2u32 || extend {
+        i.reach(spot, extend)
+        i.grab = .Letters
+        return
+    }
+    let words = clicks == 2u32
+    let (from, to) = if words { i.word_at(spot.at, x, y) } else { (para_start(i.text, spot.at), para_end(i.text, spot.at)) }
+    i.select(ui.doc.Selection { anchor: from, caret: to })
+    i.grab = if words { .Words { from, to } } else { .Paras { from, to } }
+}
+
+/// What a right press there leaves picked, as the Mac's fields do: the selection it is in, or the word under it.
+pub fn Input.pointed(i: Input, x: f32, y: f32) -> (u64, u64) {
+    let (lo, hi) = i.selected()
+    if x < i.side { return (lo, hi) }
+    let at = i.spot_at(x, y).at
+    if lo < hi && at >= lo && at <= hi { return (lo, hi) }
+    if i.rules.secret || i.text.is_empty() { return (at, at) }
+    let (from, to) = i.word_at(at, x, y)
+    for n in from..to { if !blank(i.text, n) { return (from, to) } }
+    (at, at)
+}
+
+priv fn Input.point(mut i: Input, x: f32, y: f32) {
+    i.unmark()
+    let (lo, hi) = i.pointed(x, y)
+    if (lo, hi) == i.selected() { return }
+    i.history.open = .Nothing
+    i.select(ui.doc.Selection { anchor: lo, caret: hi })
+}
+
+/// The text's own line at `y`, from 0.
+priv fn Input.number_at(i: Input, y: f32) -> u64 { i.lines.hard_of(i.line_at(y + i.top)) }
+
+priv fn Input.number_press(mut i: Input, y: f32) -> Did {
+    let from = i.number_at(y)
+    i.grab = .Numbers { from, to: from }
+    .Lines { from, to: from, done: false }
+}
+
+/// Takes the drag to the pointer. Outside the input it goes to the edge, and `tick` scrolls on.
+fn Input.drag(mut i: Input) -> Did {
+    let (x, y) = i.hand
+    let row = std.num.clamp(y, 0.0, std.f32.max(i.height - 0.5, 0.0))
+    if i.grab is .Numbers { from, .. } {
+        let to = i.number_at(row)
+        i.grab = .Numbers { from, to }
+        return .Lines { from, to, done: false }
+    }
+    i.select_to(if i.rules.wrap { x } else { std.num.clamp(x, i.side, std.f32.max(i.width, i.side)) }, row)
+    // It stands at the pointer, in view: only the beats scroll.
+    i.follow = false
+    .Took
+}
+
+/// Selects up to there, by what the press took.
+priv fn Input.select_to(mut i: Input, x: f32, y: f32) {
+    let spot = i.spot_at(x, y)
+    let (a, b) = match i.grab {
+        .Words { .. } => i.word_at(spot.at, x, y)
+        .Paras { .. } => (para_start(i.text, spot.at), para_end(i.text, spot.at))
+        _ => { i.reach(spot, true); return }
+    }
+    let (from, to) = match i.grab {
+        .Words { from, to } => (from, to)
+        .Paras { from, to } => (from, to)
+        _ => (a, b)
+    }
+    i.select(if a < from { ui.doc.Selection { anchor: to, caret: a } } else { ui.doc.Selection { anchor: from, caret: if b > to { b } else { to } } })
+}
+
+/// The word at a press: a pill whole, and never into one beside it.
+priv fn Input.word_at(i: Input, at: u64, x: f32, y: f32) -> (u64, u64) {
+    if i.rules.secret { return (0, i.text.len) }
+    if i.atom_at(x, y) is .Some(p) { return (p.from, p.to) }
+    let (lo, hi) = run_at(i.text, at)
+    for p in i.atoms {
+        if p.to <= at && p.to > lo { lo = p.to }
+        if p.from >= at && p.from < hi { hi = p.from }
+    }
+    (lo, hi)
+}
+
+/// Control-T: the letters on each side of the caret change places and the caret goes past them. At the
+/// end of a line, the two before it.
+priv fn Input.swap(mut i: Input) {
+    let (at, hi) = i.selected()
+    let from = para_start(i.text, at)
+    if at != hi || at == from { return }
+    let mid = if at == para_end(i.text, at) { std.text.prev_grapheme(i.text, at) } else { at }
+    if mid == from { return }
+    let a = std.text.prev_grapheme(i.text, mid)
+    let b = std.text.next_grapheme(i.text, mid)
+    if i.cover(a, b) != (a, b) { return }
+    i.put(a, b, "${i.text[mid..b]}${i.text[a..mid]}", .Other, [])
+}

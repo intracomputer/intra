@@ -1,0 +1,422 @@
+/// What a command printed, as the last screen of a terminal shows it: a carriage return writes over its line,
+/// the cursor moves within the last lines, and of the escape codes only the colours stay, each line's own.
+/// T3's `terminalOutput.ts`, less what no command here prints. A chat shows the live output and the finished
+/// one through it, so that one takes the other's place unseen.
+namespace contracts
+
+/// The most text of one command that is shown. Past it the start goes, back to `OUTPUT_KEPT` at once: whoever
+/// follows is sent what is new, and the whole only once for every so many bytes printed.
+pub const OUTPUT_MOST: u64 = 65536
+pub const OUTPUT_KEPT: u64 = 32768
+pub const OUTPUT_CUT: str = "[Earlier output truncated]\n\n"
+/// Of one long text only its end is read.
+priv const OUTPUT_READ: u64 = 262144
+/// How many of the last lines the cursor can go back to.
+priv const LIVE_LINES: u64 = 64
+priv const WIDEST: u64 = 65536
+/// An escape code longer than this is none.
+priv const LONGEST_ESCAPE: u64 = 4096
+priv const ESC: u8 = 27
+
+/// A style: bits for bold, dim, italic, underline, inverse and strike, and two colours.
+@derive(Copy, std.Eq)
+priv struct Pen { marks: u32 = 0, ink: Ink = no_ink(), ground: Ink = no_ink() }
+priv fn no_ink() -> Ink { Ink { kind: 0, a: 0, b: 0, c: 0 } }
+
+/// `kind` 0: none; 1: the code itself; 2: a number of the palette; 3: red, green and blue.
+@derive(Copy, std.Eq)
+priv struct Ink { kind: u32 = 0, a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+
+priv fn Pen.is_plain(p: Pen) -> bool { p.marks == 0 && p.ink.kind == 0 && p.ground.kind == 0 }
+
+priv const MARKS: [u64; 6] = [1, 2, 3, 4, 7, 9]
+
+priv struct Stretch { pen: Pen, text: str }
+
+/// `cols` counts letters, `size` about the bytes it takes when written out.
+priv struct ScreenLine { runs: Vec<Stretch> = [], cols: u64 = 0, size: u64 = 0 }
+
+pub struct Screen {
+    /// The lines the cursor can't reach any more, each with its line break.
+    settled: str = ""
+    lines: Vec<ScreenLine> = []
+    row: u64 = 0
+    col: u64 = 0
+    pen: Pen
+    saved: (u64, u64)
+    /// An escape code that is not whole yet.
+    pending: str = ""
+    cut: bool = false
+}
+
+pub fn Screen.new() -> Screen { Screen { lines: [ScreenLine {}], pen: Pen {}, saved: (0, 0) } }
+
+pub fn Screen.feed(mut s: Screen, chunk: str) {
+    let input: str = if s.pending.is_empty() { chunk.clone() } else { "${s.pending}$chunk" }
+    s.pending = ""
+    if input.len() > OUTPUT_READ {
+        let pen = s.pen
+        s = Screen.new()
+        s.pen = pen
+        s.cut = true
+        input = end_of_text(input, OUTPUT_READ)
+    }
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b >= 32 && b != 127 {
+            let end = std.text.skip_bytes(input, i, |x| x >= 32 && x != 127)
+            s.write(input[i..end].clone())
+            i = end
+            continue
+        }
+        if b == ESC {
+            let .Some(n) = code_len(input, i) else {
+                if input.len() - i > LONGEST_ESCAPE { i += 1; continue }
+                s.pending = input[i..input.len()].clone()
+                break
+            }
+            s.obey(input[i..i + n].clone())
+            i += n
+            continue
+        }
+        if b == '\n' || b == 11 || b == 12 { s.newline() }
+        else if b == '\r' { s.col = 0 }
+        else if b == 8 { if s.col > 0 { s.col -= 1 } }
+        else if b == '\t' { s.write("\t") }
+        i += 1
+    }
+    s.trim()
+}
+
+pub fn Screen.text(s: Screen) -> str {
+    let out = if s.cut { "$OUTPUT_CUT${s.settled}" } else { s.settled.clone() }
+    for i in 0..s.lines.len() {
+        if i > 0 { out.push("\n") }
+        write_line(mut out, s.lines[i])
+    }
+    out
+}
+
+/// A command's finished output, as its live one would stand now.
+pub fn shown_output(output: str) -> str {
+    if output.len() <= OUTPUT_MOST && std.text.skip_bytes(output, 0, |b| (b >= 32 && b != 127) || b == '\n' || b == '\t') == output.len() { return output.clone() }
+    let s = Screen.new()
+    s.feed(output)
+    s.text()
+}
+
+/// The last `most` bytes or a little less, from the start of a line when there is one.
+priv fn end_of_text(text: str, most: u64) -> str {
+    let from = text.len() - most
+    while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    let line = (text.find_from("\n", from) catch { _ => text.len() }) + 1
+    if line + OUTPUT_MOST <= text.len() { from = line }
+    text[from..text.len()].clone()
+}
+
+priv fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Where letter `n` begins.
+priv fn at_letter(text: str, n: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 0xc0 == 0x80 { continue }
+        if seen == n { return i }
+        seen += 1
+    }
+    text.len()
+}
+
+priv fn ScreenLine.add(mut l: ScreenLine, pen: Pen, text: str, cols: u64) {
+    if cols == 0 { return }
+    let last = l.runs.len()
+    if last > 0 && l.runs[last - 1].pen == pen { l.runs[last - 1].text.push(text) } else {
+        l.runs.push(Stretch { pen, text: text.clone() })
+        l.size += if pen.is_plain() { 4 } else { 12 }
+    }
+    l.cols += cols
+    l.size += text.len()
+}
+
+/// The letters `from..to` of a line, added to another.
+priv fn ScreenLine.add_part(mut l: ScreenLine, of: ScreenLine, from: u64, to: u64) {
+    let at: u64 = 0
+    for run in of.runs {
+        let cols = letters(run.text)
+        let (a, b) = (std.num.max(from, at), std.num.min(to, at + cols))
+        if a < b { l.add(run.pen, run.text[at_letter(run.text, a - at)..at_letter(run.text, b - at)].clone(), b - a) }
+        at += cols
+    }
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+priv fn Screen.write(mut s: Screen, text: str) {
+    let cols = letters(text)
+    let row = s.row
+    if s.col > s.lines[row].cols {
+        let more = s.col - s.lines[row].cols
+        s.lines[row].add(Pen {}, spaces(more), more)
+    }
+    if s.col == s.lines[row].cols { s.lines[row].add(s.pen, text, cols) } else {
+        let was = std.mem.replace(mut s.lines[row], ScreenLine {})
+        let now = ScreenLine {}
+        now.add_part(was, 0, s.col)
+        now.add(s.pen, text, cols)
+        now.add_part(was, s.col + cols, was.cols)
+        s.lines[row] = move now
+    }
+    s.col += cols
+    if s.lines[row].size > OUTPUT_MOST { s.shorten(row) }
+}
+
+/// A line with no end keeps only its own.
+priv fn Screen.shorten(mut s: Screen, row: u64) {
+    let was = std.mem.replace(mut s.lines[row], ScreenLine {})
+    let over = was.size - OUTPUT_KEPT
+    let gone: u64 = 0
+    let bytes: u64 = 0
+    for run in was.runs {
+        if bytes >= over { break }
+        let size = run.text.len() + 12
+        if bytes + size <= over { gone += letters(run.text) } else {
+            let to = std.num.min(over - bytes, run.text.len())
+            while to < run.text.len() && !run.text.is_char_boundary(to) { to += 1 }
+            gone += letters(run.text[0..to])
+        }
+        bytes += size
+    }
+    let now = ScreenLine {}
+    now.add_part(was, gone, was.cols)
+    s.lines[row] = move now
+    s.col = if s.col > gone { s.col - gone } else { 0 }
+    s.cut = true
+}
+
+priv fn Screen.newline(mut s: Screen) {
+    s.row += 1
+    s.col = 0
+    if s.row == s.lines.len() { s.lines.push(ScreenLine {}) }
+    if s.lines.len() <= LIVE_LINES { return }
+    let first = s.lines.try_remove(0) ?? ScreenLine {}
+    write_line(mut s.settled, first)
+    s.settled.push("\n")
+    s.row -= 1
+    s.saved = (if s.saved.0 > 0 { s.saved.0 - 1 } else { 0 }, s.saved.1)
+    s.trim()
+}
+
+/// Keeps the whole within its bounds: what is oldest goes first, by whole lines.
+priv fn Screen.trim(mut s: Screen) {
+    let live: u64 = 0
+    for l in s.lines { live += l.size + 1 }
+    if s.settled.len() + live <= OUTPUT_MOST { return }
+    s.cut = true
+    let over = s.settled.len() + live - OUTPUT_KEPT
+    if over < s.settled.len() {
+        let end = (s.settled.find_from("\n", over) catch { _ => s.settled.len() - 1 }) + 1
+        s.settled = s.settled[end..s.settled.len()].clone()
+        return
+    }
+    s.settled = ""
+    while live > OUTPUT_KEPT && s.row > 0 {
+        let first = s.lines.try_remove(0) ?? ScreenLine {}
+        live -= first.size + 1
+        s.row -= 1
+    }
+}
+
+priv fn write_line(mut out: str, l: ScreenLine) {
+    let now = Pen {}
+    for run in l.runs {
+        if run.pen != now { write_pen(mut out, run.pen); now = run.pen }
+        out.push(run.text)
+    }
+    if !now.is_plain() { write_pen(mut out, Pen {}) }
+}
+
+priv fn write_pen(mut out: str, pen: Pen) {
+    out.push("\x1b[0")
+    for i in 0..MARKS.len() { if pen.marks & (1u32 << i.to_u32()) != 0 { out.push(";${MARKS[i]}") } }
+    write_ink(mut out, pen.ink, 38)
+    write_ink(mut out, pen.ground, 48)
+    out.push("m")
+}
+
+priv fn write_ink(mut out: str, ink: Ink, of: u64) {
+    if ink.kind == 1 { out.push(";${ink.a}") }
+    if ink.kind == 2 { out.push(";$of;5;${ink.a}") }
+    if ink.kind == 3 { out.push(";$of;2;${ink.a};${ink.b};${ink.c}") }
+}
+
+/// How long the escape code at `i` is. None: it is not whole yet.
+priv fn code_len(input: str, i: u64) -> Option<u64> {
+    if i + 1 >= input.len() { return .None }
+    let kind = input.byte(i + 1)
+    if kind == '[' {
+        for at in i + 2..input.len() {
+            let b = input.byte(at)
+            if b >= 0x40 && b <= 0x7e { return .Some(at + 1 - i) }
+            // Anything else ends it unfinished, and is read by itself.
+            if b < 32 || b > 0x7e { return .Some(at - i) }
+        }
+        return .None
+    }
+    if kind == ']' || kind == 'P' || kind == 'X' || kind == '_' || kind == '^' {
+        for at in i + 2..input.len() {
+            let b = input.byte(at)
+            if b == 7 { return .Some(at + 1 - i) }
+            // A stray one must not hide what is printed after it.
+            if b == '\n' { return .Some(at - i) }
+            if b == ESC {
+                if at + 1 == input.len() { return .None }
+                return .Some(if input.byte(at + 1) == '\\' { at + 2 - i } else { at - i })
+            }
+        }
+        return .None
+    }
+    let end = std.text.skip_bytes(input, i + 1, |b| b >= 0x20 && b <= 0x2f)
+    if end == input.len() { return .None }
+    .Some(if input.byte(end) < 0x30 || input.byte(end) > 0x7e { end - i } else { end + 1 - i })
+}
+
+priv fn Screen.obey(mut s: Screen, code: str) {
+    if code.len() < 2 { return }
+    let kind = code.byte(1)
+    if kind != '[' {
+        if code.len() != 2 { return }
+        match kind {
+            '7' => s.saved = (s.row, s.col),
+            '8' => s.go(s.saved.0, s.saved.1),
+            'M' => s.go(if s.row > 0 { s.row - 1 } else { 0 }, s.col),
+            'E' => s.newline(),
+            'c' => { s.wipe(); s.pen = Pen {} },
+            _ => {},
+        }
+        return
+    }
+    if code.len() < 3 { return }
+    let said: str = code[2..code.len() - 1].clone()
+    let last = code.byte(code.len() - 1)
+    if std.text.skip_bytes(said, 0, |b| (b >= '0' && b <= '9') || b == ';' || b == ':') < said.len() { return }
+    if last == 'm' { s.pen = styled(s.pen, said); return }
+    let all = said.split(";")
+    let first = number(all[0])
+    let n = std.num.max(first, 1)
+    let up = if s.row > n { s.row - n } else { 0 }
+    match last {
+        'A' => s.go(up, s.col),
+        'B' | 'e' => s.go(s.row + n, s.col),
+        'C' | 'a' => s.go(s.row, s.col + n),
+        'D' => s.go(s.row, if s.col > n { s.col - n } else { 0 }),
+        'E' => s.go(s.row + n, 0),
+        'F' => s.go(up, 0),
+        'G' | '`' => s.go(s.row, n - 1),
+        'd' => s.go(n - 1, s.col),
+        'H' | 'f' => s.go(n - 1, if all.len() > 1 { std.num.max(number(all[1]), 1) - 1 } else { 0 }),
+        's' => s.saved = (s.row, s.col),
+        'u' => s.go(s.saved.0, s.saved.1),
+        'K' => s.erase(first),
+        'J' => {
+            if first == 0 { s.erase(0); s.lines.truncate(s.row + 1) }
+            else if first == 1 {
+                for row in 0..s.row { s.lines[row] = ScreenLine {} }
+                s.erase(1)
+            } else if first == 3 { s.settled = "" }
+            else { s.lines = [ScreenLine {}]; s.row = 0; s.col = 0 }
+        },
+        _ => {},
+    }
+}
+
+/// Clears all there is, as `clear` does.
+priv fn Screen.wipe(mut s: Screen) {
+    s.settled = ""
+    s.lines = [ScreenLine {}]
+    s.row = 0
+    s.col = 0
+}
+
+priv fn Screen.go(mut s: Screen, row: u64, col: u64) {
+    s.row = std.num.min(row, s.lines.len() - 1)
+    s.col = std.num.min(col, WIDEST)
+}
+
+/// 0: from the cursor to the end of its line; 1: up to it; 2: all of it.
+priv fn Screen.erase(mut s: Screen, how: u64) {
+    let was = std.mem.replace(mut s.lines[s.row], ScreenLine {})
+    let now = ScreenLine {}
+    if how == 0 { now.add_part(was, 0, s.col) }
+    if how == 1 {
+        let gone = std.num.min(s.col + 1, was.cols)
+        now.add(Pen {}, spaces(gone), gone)
+        now.add_part(was, gone, was.cols)
+    }
+    s.lines[s.row] = move now
+}
+
+priv fn number(word: str) -> u64 { std.num.min(std.num.parse_u64(word) catch { _ => 0 }, WIDEST) }
+
+/// The pen after the codes of one `ESC[…m`. `38:2::r:g:b` says the same as `38;2;r;g;b`.
+priv fn styled(pen: Pen, said: str) -> Pen {
+    let p = pen
+    let words = said.split(";")
+    let i: u64 = 0
+    while i < words.len() {
+        let parts = words[i].split(":")
+        let n = number(parts[0])
+        i += 1
+        if n == 38 || n == 48 || n == 58 {
+            let ink = Ink {}
+            if parts.len() > 2 {
+                let last = parts.len()
+                if number(parts[1]) == 5 { ink = Ink { kind: 2, a: number(parts[2]) } }
+                else if last >= 5 { ink = Ink { kind: 3, a: number(parts[last - 3]), b: number(parts[last - 2]), c: number(parts[last - 1]) } }
+            } else if i + 1 < words.len() && number(words[i]) == 5 {
+                ink = Ink { kind: 2, a: number(words[i + 1]) }
+                i += 2
+            } else if i + 3 < words.len() && number(words[i]) == 2 {
+                ink = Ink { kind: 3, a: number(words[i + 1]), b: number(words[i + 2]), c: number(words[i + 3]) }
+                i += 4
+            } else { return p }
+            if n == 38 { p.ink = ink } else if n == 48 { p.ground = ink }
+            continue
+        }
+        if n == 0 { p = Pen {} }
+        else if n == 4 && parts.len() > 1 && number(parts[1]) == 0 { p.marks = p.marks & ~8u32 }
+        else if n == 22 { p.marks = p.marks & ~3u32 }
+        else if n == 23 { p.marks = p.marks & ~4u32 }
+        else if n == 24 { p.marks = p.marks & ~8u32 }
+        else if n == 27 { p.marks = p.marks & ~16u32 }
+        else if n == 29 { p.marks = p.marks & ~32u32 }
+        else if n == 39 { p.ink = Ink {} }
+        else if n == 49 { p.ground = Ink {} }
+        else if (n >= 30 && n <= 37) || (n >= 90 && n <= 97) { p.ink = Ink { kind: 1, a: n } }
+        else if (n >= 40 && n <= 47) || (n >= 100 && n <= 107) { p.ground = Ink { kind: 1, a: n } }
+        else { for m in 0..MARKS.len() { if MARKS[m] == n { p.marks = p.marks | (1u32 << m.to_u32()) } } }
+    }
+    p
+}
+
+/// The text in some bytes a program printed, and how many of the last ones are the start of a letter whose rest
+/// has not come yet. Bytes that are no text are shown as such.
+pub fn text_printed(bytes: [u8]) -> (str, u64) {
+    let left: u64 = 0
+    for back in 1u64..=std.num.min(3u64, bytes.len()) {
+        let b = bytes[bytes.len() - back]
+        if b & 0xc0 == 0x80 { continue }
+        let needs: u64 = if b >= 0xf0 && b < 0xf8 { 4 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xc0 && b < 0xe0 { 2 } else { 1 }
+        if needs > back { left = back }
+        break
+    }
+    (std.text.from_utf8_lossy(bytes[0..bytes.len() - left]), left)
+}

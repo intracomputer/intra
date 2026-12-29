@@ -1,0 +1,98 @@
+/// The lines a file read brought, out of what each provider answers: T3 Code's `fileReadExcerpt`.
+namespace routes
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+struct Excerpt {
+    path: str,
+    start: u64,
+    end: u64,
+    lines: Vec<str>,
+    @std.Json(omit_empty: true)
+    summary: Option<str> = .None,
+}
+
+const READS: [str; 4] = ["read", "read_file", "readfile", "view_file"]
+const READ_PATHS: [str; 6] = ["file_path", "filePath", "path", "Path", "AbsolutePath", "absolute_path"]
+const READ_STARTS: [str; 4] = ["offset", "startLine", "start_line", "line"]
+
+/// None when it is no read, has not ended well, or is not understood: then the row has its plain output.
+fn excerpt_of(used: contracts.DynamicToolItem, status: contracts.TurnItemStatus) -> Option<Excerpt> {
+    let name = std.text.ascii_lower_str(used.tool_name ?? "")
+    if status != .Completed || used.app.is_some() || !READS.any({ one => one == name }) { return .None }
+    let .Some(output) = used.output else { return .None }
+    let asked = std.json.Value.parse(used.input.text) ?? .Null
+    let start: u64 = 1
+    for key in READ_STARTS { if asked.get_view(key) is .Some(n) && n.as_u64() is .Some(line) && line > 0 { start = line; break } }
+    let answer = std.json.Value.parse(output.text) ?? .Null
+    if contracts.has_picture(answer) { return .None }
+    // Claude's own record of it.
+    if answer.get_view("file") is .Some(file) && file.get_view("content") is .Some(content) && content.as_str() is .Some(words) && text_field(file.encode(), "filePath") is .Some(path) {
+        let first = if file.get_view("startLine") is .Some(n) { n.as_u64() ?? start } else { start }
+        let count: Option<u64> = if file.get_view("numLines") is .Some(n) { n.as_u64() } else { .None }
+        return .Some(excerpt(path, std.num.max(first, 1), lines_of(words, count), .None))
+    }
+    // Grok's.
+    if answer.get_view("FileContent") is .Some(file) && text_field(file.encode(), "raw_output") is .Some(words) && text_field(file.encode(), "absolute_path") is .Some(path) {
+        let first = if file.get_view("offset") is .Some(n) { n.as_u64() ?? start } else { start }
+        return .Some(excerpt(path, std.num.max(first, 1), lines_of(words, .None), .None))
+    }
+    let path = ""
+    for key in READ_PATHS { if text_field(used.input.text, key) is .Some(said) && !said.trim().is_empty() { path = said.trim(); break } }
+    if path.is_empty() || answer.is_object() && answer.get_view("content") is .None { return .None }
+    let raw = answer_text(output)
+    if raw.starts_with("Read file ") {
+        let head = raw.find("\n") catch { _ => 0 }
+        if head > 0 { raw = raw[head + 1..].clone() }
+    }
+    let (body, note) = without_end(raw)
+    if body.is_empty() { return .None }
+    let lines = lines_of(body, .None)
+    if numbered(lines) is .Some(found) { return .Some(excerpt(path, found.0, found.1, note)) }
+    .Some(excerpt(path, start, lines, note))
+}
+
+fn excerpt(path: str, start: u64, lines: Vec<str>, summary: Option<str>) -> Excerpt {
+    Excerpt { path: path.clone(), start, end: start + std.num.max(lines.len(), 1) - 1, lines: lines.clone(), summary: if lines.is_empty() { .Some("The file is empty.") } else { summary.clone() } }
+}
+
+/// `count`: how many there are, when it is known: else the break at the end starts no line.
+fn lines_of(words: str, count: Option<u64>) -> Vec<str> {
+    if words.is_empty() { return [] }
+    let out = [if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() } for line in words.split("\n")]
+    if out[out.len() - 1].is_empty() && count != .Some(out.len()) { let _ = out.pop() catch { _ => "" } }
+    out
+}
+
+/// Lines with their numbers before them, `12:`, `12→` or `12` and a tab, one after the other: the first number, and the lines.
+fn numbered(lines: Vec<str>) -> Option<(u64, Vec<str>)> {
+    let first: u64 = 0
+    let out: Vec<str> = []
+    for line in lines {
+        let from = std.text.skip_bytes(line, 0, |b| b == ' ')
+        let end = std.text.skip_bytes(line, from, |b| b >= '0' && b <= '9')
+        let no = std.num.parse_u64(line[from..end]) catch { _ => return .None }
+        if out.is_empty() { first = no }
+        if no == 0 || no != first + out.len() { return .None }
+        let rest = line[end..]
+        out.push(if rest.starts_with("→") { rest["→".len()..].clone() } else if rest.starts_with("\t") { rest[1..].clone() } else if rest.starts_with(": ") { rest[2..].clone() } else if rest.starts_with(":") { rest[1..].clone() } else { return .None })
+    }
+    if out.is_empty() { .None } else { .Some((first, out)) }
+}
+
+const ENDS: [str; 4] = ["(End of file", "(Showing lines ", "(Output capped at ", "[Showing lines "]
+
+/// The words without the line a tool puts under a file, and that line when it says there is more.
+fn without_end(said: str) -> (str, Option<str>) {
+    let raw = said.clone()
+    let words = std.text.trim_end(raw)
+    if words.ends_with("</system-reminder>") {
+        let parts = words.split("\n\n<system-reminder>")
+        if parts.len() > 1 { words = std.text.join(parts.slice(0, parts.len() - 1), "\n\n<system-reminder>") }
+        raw = words.clone()
+    }
+    let parts = words.split("\n\n")
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() < 2 || last.contains("\n") || !ENDS.any({ end => last.starts_with(end) }) { return (raw, .None) }
+    (std.text.join(parts.slice(0, parts.len() - 1), "\n\n"), if last.starts_with("(End") { .None } else { .Some(last) })
+}

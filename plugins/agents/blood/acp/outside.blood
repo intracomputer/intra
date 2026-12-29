@@ -1,0 +1,79 @@
+/// What an agent asks that can't be answered with the lock held, for the answer is on the disk: whether
+/// a change stays in the chat's folders, and what a file says. The task that heard it finds the answer
+/// before it hears anything else.
+namespace acp
+
+enum Outside {
+    /// `shown`: the request with what is known of its tool call, for the person. `judged`: the same with
+    /// every file the call ever named, for the policy.
+    Leave { rpc: str, shown: std.json.Value, judged: std.json.Value, policy: contracts.AdapterRuntimePolicy },
+    Form { rpc: str, asked: std.json.Value, policy: contracts.AdapterRuntimePolicy },
+    Read { rpc: str, asked: std.json.Value, policy: contracts.AdapterRuntimePolicy },
+    /// What the agent's own files say of the chat.
+    Beside { instance_id: str, chat: str, news: u64, calls: Vec<str> },
+}
+
+/// The step that answers it.
+fn answer_to(driver: str, one: Outside) -> Step needs { Agent, contracts.Folders, std.sys.Fs } {
+    match one {
+        .Leave { rpc, shown, judged, policy } => {
+            if Agent.question(driver, shown) is .Some(question) { return .Choose { rpc: rpc.clone(), item: question.id.clone(), questions: [question.clone()], kind: .Options { request: shown.clone() } } }
+            match Agent.disposition(driver, policy, judged) {
+                .Allow => .Decide { rpc: rpc.clone(), request: shown.clone(), allowed: true },
+                .Deny => .Decide { rpc: rpc.clone(), request: shown.clone(), allowed: false },
+                .Ask => .Leave { rpc: rpc.clone(), request: shown.clone(), card: Agent.card(driver, shown) },
+            }
+        },
+        .Beside { instance_id, chat, news, calls } => .Beside { chat: chat.clone(), news, beside: Agent.beside(driver, instance_id, chat, calls) },
+        .Form { rpc, asked, policy } => {
+            if server_tool_disposition(policy, asked, rpc) is .Some(.Allow) { return .Reply { rpc: rpc.clone(), result: "{\"action\":\"accept\",\"content\":{}}" } }
+            let form = if text_in(asked, "mode") == .Some("form") { Agent.form(driver, asked) } else { Option<Form>.None }
+            match form {
+                .Some(known) => .Choose { rpc: rpc.clone(), item: "elicitation:$rpc", questions: known.questions.clone(), kind: .Form { form: known.clone() } },
+                .None => .Reply { rpc: rpc.clone(), result: "{\"action\":\"decline\"}" },
+            }
+        },
+        .Read { rpc, asked, policy } => {
+            let roots: Vec<str> = match policy.cwd { .Some(cwd) => [cwd.clone()], .None => [] }
+            if policy.workspace is .Some(workspace) { for root in workspace.extra_roots { roots.push(root.clone()) } }
+            // Where the files sent with messages are kept.
+            roots.push(std.path.join(contracts.Folders.data(), "attachments"))
+            let path = text_in(asked, "path") ?? ""
+            try { .Served { rpc: rpc.clone(), path: path.clone(), content: .Some(read_for(asked, policy.cwd, roots)?), trouble: .None } } catch {
+                trouble => .Served { rpc: rpc.clone(), path: path.clone(), content: .None, trouble: .Some(trouble.clone()) },
+            }
+        },
+    }
+}
+
+/// A request that names its tool call by the id alone, with what the agent told of the call before.
+fn with_known(request: std.json.Value, tool: Option<Tool>, for_policy: bool) -> std.json.Value {
+    let .Some(known) = tool else { return request.clone() }
+    let call = in_it(request, "toolCall")
+    let whole = Obj {}
+    let input = in_it(call, "rawInput")
+    let has_input = call.get_view("rawInput") is .Some(_) && !(input.is_object() && input.len() == 0)
+    let places = in_it(call, "locations")
+    let replaced: Vec<str> = []
+    if text_in(call, "title") is .None && !known.title.is_empty() { whole.put("title", known.title); replaced.push("title") }
+    if text_in(call, "kind") is .None && !known.kind.is_empty() && (!asks_for_command(request) || known.kind == "execute") { whole.put("kind", known.kind); replaced.push("kind") }
+    if !has_input && !known.input.is_null() { whole.raw("rawInput", known.input.encode()); replaced.push("rawInput") }
+    if for_policy {
+        // A blank name is one the policy can't read, so all of the change is unknown to it.
+        let all: Vec<str> = []
+        match known.changed { .Files { paths } => { all = paths.clone() }, .Unknown => all.push("") }
+        if !all.is_empty() && (places.is_null() || places.is_array()) {
+            let entries = [one.encode() for one in items_in(call, "locations")]
+            for path in all { entries.push("{\"path\":${std.json.encode(path)}}") }
+            whole.raw("locations", json_list(entries))
+            replaced.push("locations")
+        }
+    } else if places.is_null() && !known.paths.is_empty() {
+        whole.raw("locations", json_list(["{\"path\":${std.json.encode(path)}}" for path in known.paths]))
+        replaced.push("locations")
+    }
+    if call is .Object { keys, values } { for i in 0..keys.len() { if !replaced.contains(keys[i]) { whole.raw(keys[i], values[i].encode()) } } }
+    let full = Obj {}
+    if request is .Object { keys, values } { for i in 0..keys.len() { full.raw(keys[i], if keys[i] == "toolCall" { whole.done() } else { values[i].encode() }) } }
+    std.json.Value.parse(full.done()) catch { _ => std.json.Value.Null }
+}

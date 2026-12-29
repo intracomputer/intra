@@ -1,0 +1,88 @@
+namespace link
+
+/// Where the hub is and what it knows us by. The application that opens the window says so (`Link.aim`);
+/// nothing here reads it from a file, and nothing here writes it anywhere but to the hub.
+@derive(Eq)
+pub struct Hub { priv at: std.sys.SocketAddr, priv host: str, priv token: str }
+
+/// `url` is `http://` and this Mac: the token goes over it in the clear.
+pub fn Hub.new(url: str, token: str) -> Hub fails { std.Malformed } {
+    if !url.starts_with("http://") || !plain(token) { fail std.Malformed { at: 0 } }
+    let host = url["http://".len()..url.len()].clone()
+    if host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    let colon = host.find(":") catch { NotFound => { fail std.Malformed { at: 0 } } }
+    let name = host[0..colon]
+    if name != "127.0.0.1" && name != "localhost" { fail std.Malformed { at: 0 } }
+    let port = std.num.parse_u64(host[colon + 1..host.len()]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if port == 0 || port > 65535 { fail std.Malformed { at: 0 } }
+    Hub { at: std.sys.SocketAddr.localhost(port.to_u16()), host: move host, token: token.clone() }
+}
+
+/// Nothing that could end a header.
+fn plain(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 32 || s.byte(i) >= 127 { return false } }
+    true
+}
+
+/// The whole request. HTTP/1.0: the hub then sends its answer as it is, not in chunks, and hangs up after it.
+fn Hub.request(h: Hub, route: str, input: str, follow: bool) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(route)},\"params\":")
+    if follow && input.starts_with("{") {
+        body.push_str("{\"watch\":true")
+        if input != "{}" { body.push_str(",") }
+        body.push_str(input[1..input.len()])
+    } else {
+        body.push_str(input)
+    }
+    body.push_str("}")
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST /rpc HTTP/1.0\r\nHost: ${h.host}\r\nAuthorization: Bearer ${h.token}\r\n")
+    out.push_str("Content-Type: application/json\r\nAccept: application/x-ndjson, application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// What one line of the hub's answer says.
+enum Said {
+    Event { name: str, json: str }
+    Done { json: str }
+    Refused { code: str, message: str, field: str }
+    Nothing
+}
+
+fn said(line: [u8]) -> Said { read(line) catch { std.json.Bad { .. } => .Nothing } }
+
+priv fn read(line: [u8]) -> Said fails { std.json.Bad } {
+    let of = std.json.Cursor.new(line)
+    if !(of.kind()? is .Object) { return .Nothing }
+    if of.str_or("method", "")? == "event" {
+        let p = of.field("params")?
+        return .Event { name: p.field("event")?.as_str()?, json: json(p, "data")? }
+    }
+    let .Some(e) = of.opt_field("error")? else { return .Done { json: json(of, "result")? } }
+    let more = e.opt_field("data")?
+    let (code, field) = if more is .Some(d) && d.kind()? is .Object { (word(d, "code")?, word(d, "field")?) } else { ("", "") }
+    .Refused {
+        code: if code.is_empty() { word(e, "code")? } else { code }
+        message: e.str_or("message", "Intra refused that")?
+        field: if field.is_empty() { word(e, "field")? } else { field }
+    }
+}
+
+/// The value as it was sent.
+fn json(of: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = of.get_field(key)? else { return "null" }
+    let raw = v.raw()?
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "null" }
+}
+
+/// A name or a number, as a word.
+fn word(of: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = of.opt_field(key)? else { return "" }
+    match v.kind()? {
+        .Str => v.as_str()?
+        .Number => json(of, key)?
+        _ => ""
+    }
+}

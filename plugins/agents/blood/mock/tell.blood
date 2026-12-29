@@ -1,0 +1,118 @@
+/// What a turn tells the core, in the shapes a real driver uses.
+namespace mock
+
+fn Turn.tell(turn: Turn, event: contracts.AdapterEvent) needs { Stage } { Stage.tell(turn.session_id, event) }
+
+fn Turn.tell_row(turn: Turn) needs { Stage } {
+    turn.tell(contracts.AdapterEvent.ProviderTurnUpdated { driver: ID.clone(), thread_id: .Some(turn.input.thread_id.clone()), provider_turn: turn.row.clone(), retained_runtime_request_ids: .None })
+}
+
+fn Turn.tell_thread(turn: Turn, status: contracts.ProviderThreadStatus) needs { Stage, std.sys.Clock } {
+    let thread = turn.input.provider_thread.clone()
+    thread.status = status
+    thread.updated_at = contracts.now()
+    turn.tell(contracts.AdapterEvent.ProviderThreadUpdated { driver: ID.clone(), provider_thread: thread, pending_background_work: .Some(false), session_scoped: .None, retained_native_turn_ids: .None })
+}
+
+fn Turn.tell_request(turn: Turn, request: contracts.RuntimeRequest) needs { Stage } {
+    turn.tell(contracts.AdapterEvent.RuntimeRequestUpdated { driver: ID.clone(), thread_id: .Some(turn.input.thread_id.clone()), runtime_request: request.clone() })
+}
+
+fn Turn.item(mut turn: Turn) -> Item needs { std.sys.Clock } {
+    let ordinal = turn.next
+    turn.next += 1
+    let native = "${turn.row.id}:$ordinal"
+    Item {
+        id: contracts.provider_item_id("turn-item", ID, native),
+        node: contracts.provider_item_id("node", ID, native),
+        message: contracts.provider_item_id("message", ID, native),
+        native, ordinal, started: contracts.now(),
+    }
+}
+
+fn ended(status: contracts.TurnItemStatus) -> Option<str> needs { std.sys.Clock } { if status == .Running || status == .Waiting { .None } else { .Some(contracts.now()) } }
+
+fn node_status(status: contracts.TurnItemStatus) -> contracts.ExecutionNodeStatus {
+    match status { .Running => .Running, .Waiting => .Waiting, .Cancelled => .Cancelled, _ => .Completed }
+}
+
+/// The item as it stands, and its node before it.
+fn Turn.show(turn: Turn, item: Item, node: contracts.ExecutionNodeKind, status: contracts.TurnItemStatus, body: contracts.TurnItemKind) needs { Stage, std.sys.Clock } {
+    let request: Option<str> = match body { .ApprovalRequest(one) => .Some(one.request_id.clone()), .UserInputRequest(one) => .Some(one.request_id.clone()), _ => .None }
+    turn.tell(contracts.AdapterEvent.NodeUpdated { driver: ID.clone(), node: contracts.ExecutionNode {
+        id: item.node.clone(), thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()),
+        parent_node_id: .Some(turn.input.root_node_id.clone()), root_node_id: turn.input.root_node_id.clone(), kind: node, status: node_status(status), counts_for_run: false,
+        provider_thread_id: .Some(turn.input.provider_thread.id.clone()), provider_turn_id: .Some(turn.row.id.clone()), native_item_ref: .Some(native_ref(item.native)),
+        runtime_request_id: request, checkpoint_scope_id: .None, started_at: .Some(item.started.clone()), completed_at: ended(status),
+    } })
+    let base = contracts.TurnItemBase {
+        deferred_work: .None, tool_non_execution_kind: .None, tool_surface: .None, tool_icon: .None, tool_source: .None,
+        id: item.id.clone(), thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()), node_id: .Some(item.node.clone()),
+        provider_thread_id: .Some(turn.input.provider_thread.id.clone()), provider_turn_id: .Some(turn.row.id.clone()), native_item_ref: .Some(native_ref(item.native)),
+        parent_item_id: .None, ordinal: item.ordinal, status, title: .None, started_at: .Some(item.started.clone()), completed_at: ended(status), updated_at: contracts.now(),
+    }
+    turn.tell(contracts.AdapterEvent.TurnItemUpdated { driver: ID.clone(), turn_item: contracts.TurnItem { base, kind: body.clone() }, rate_limited: .None, retry_model: .None, session_scoped: .None })
+}
+
+fn Turn.say(turn: Turn, item: Item, said: str, done: bool) needs { Stage, std.sys.Clock } {
+    turn.tell(contracts.AdapterEvent.MessageUpdated { driver: ID.clone(), message: contracts.ConversationMessage {
+        notification: .None, created_by: .Agent, creation_source: .Provider, scheduled_task_id: .None, follows_thread_selection: .None,
+        sender_thread_id: .None, linked_sender: .None, idle_compaction: .None, workflow_script: .None,
+        id: item.message.clone(), thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()), node_id: .Some(item.node.clone()),
+        role: .Assistant, text: said.clone(), context: .None, attachments: [], media_sizes: .None, streaming: !done,
+        created_at: item.started.clone(), updated_at: contracts.now(), delegated_completion: .None,
+    } })
+    turn.show(item, .AssistantMessage, if done { .Completed } else { .Running }, contracts.TurnItemKind.AssistantMessage(contracts.AssistantMessageItem {
+        phase: .None, delivery: .None, message_id: item.message.clone(), text: said.clone(), text_omitted: .None, attachments: .None, media_sizes: .None, streaming: !done,
+    }))
+}
+
+/// A command as it runs, or with what it printed.
+fn Turn.command(turn: Turn, item: Item, input: str, output: Option<str>) needs { Stage, std.sys.Clock } {
+    let exit_code: Option<i64> = if output is .Some(_) { .Some(0) } else { .None }
+    turn.show(item, .ToolCall, if output is .Some(_) { .Completed } else { .Running }, contracts.TurnItemKind.CommandExecution(contracts.CommandExecutionItem {
+        input: input.clone(), description: .None, output: output.clone(), output_omitted: .None, output_indicates_failure: .None, exit_code, monitor: .None, completion_wake: .None,
+    }))
+}
+
+/// `done` steps are over, and the next one runs.
+fn Turn.todo(mut turn: Turn, list: Vec<str>, done: u64) needs { Stage, std.sys.Clock } {
+    let item = turn.item()
+    let plan = "plan:${turn.row.id}"
+    let steps: Vec<contracts.PlanStep> = []
+    for at in 0..list.len() {
+        steps.push(contracts.PlanStep { id: "step-$at", text: list[at].clone(), status: if at < done { .Completed } else if at == done { .Running } else { .Pending }, duration_anchor_at: .None, duration_ms: .None })
+    }
+    turn.show(item, .TodoList, .Completed, contracts.TurnItemKind.TodoList(contracts.TodoListItem { plan_id: plan.clone(), steps: steps.clone(), explanation: .None }))
+    turn.tell(contracts.AdapterEvent.PlanUpdated { driver: ID.clone(), plan: contracts.PlanArtifact.TodoList {
+        base: contracts.PlanArtifactBase { id: plan, thread_id: turn.input.thread_id.clone(), run_id: .Some(turn.input.run_id.clone()), node_id: item.node.clone(), status: .Active, detail_in_turn_item: .None },
+        steps, explanation: .None, reported_by_run_id: .None,
+    } })
+}
+
+fn Turn.finish(mut turn: Turn, how: Then) needs { Stage, std.sys.Clock } {
+    turn.row.status = match how { .Go => .Completed, .Stopped => .Interrupted, .Failed { .. } => .Failed }
+    turn.row.completed_at = .Some(contracts.now())
+    turn.row.token_usage = .Some(contracts.ProviderTurnTokenUsage {
+        used_tokens: 1200, max_tokens: .Some(.Some(200_000)), input_tokens: .None, cached_input_tokens: .None, output_tokens: .None, reasoning_output_tokens: .None,
+        prompt_cache_ttl_ms: .None, auto_compact_threshold: .None, prompt_cache_expires_at: .None, updated_at: contracts.now(),
+    })
+    turn.tell_row()
+    turn.tell_thread(.Idle)
+    Stage.status(turn.session_id, .Ready)
+    Stage.ended(turn.row.id)
+    match how {
+        .Failed { why } => turn.tell(contracts.AdapterEvent.TurnTerminalFailed {
+            driver: ID.clone(), provider_thread_id: turn.input.provider_thread.id.clone(), provider_turn_id: turn.row.id.clone(), run_ordinal: turn.input.run_ordinal,
+            failure_item_ordinal: turn.next, failure_item_id: .None,
+            failure: contracts.ProviderFailure { class: .ProviderError, message: why.clone(), code: .None, retryable: .None, reset_at: .None, verification_url: .None },
+            rate_limited: .None, model_cooldown: .None, retry: .None, retry_started_at: .None, thread_disposition: .Reusable,
+            prompt_dropped: .None, child_turns_continue: .None, retained_runtime_request_ids: .None,
+        }),
+        _ => turn.tell(contracts.AdapterEvent.TurnTerminalCompleted {
+            driver: ID.clone(), provider_thread_id: turn.input.provider_thread.id.clone(), provider_turn_id: turn.row.id.clone(), run_ordinal: turn.input.run_ordinal,
+            status: if how is .Go { .Completed } else { .Interrupted }, failure: .None, reason: .None, thread_disposition: .Reusable,
+            permission_denied: .None, prompt_dropped: .None, retained_runtime_request_ids: .None,
+        }),
+    }
+}

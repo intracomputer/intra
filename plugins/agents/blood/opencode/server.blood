@@ -1,0 +1,279 @@
+/// `opencode serve`: one server for everything here, started when it is first needed, stopped once
+/// nobody has used it for a while, and started again when it died.
+namespace opencode
+
+/// Where the server answers, and the word it asks for. The password never leaves the two processes.
+@derive(std.Eq)
+struct Connection { url: str, password: str, version: str }
+
+/// What OpenCode's server could not do, in words for the person.
+struct Trouble { detail: str }
+
+shareable service Server {
+    /// The running server, started when there is none. Each `connect` ends with one `release`.
+    fn connect() -> Connection fails { Trouble };
+    fn release(connection: Connection);
+    /// How long until a server nobody uses is stopped. None: there is none, or it is in use.
+    fn idle_left() -> Option<u64>;
+    fn stop_idle();
+    /// Stops it, waits for its end and starts no other.
+    fn stop();
+    // The keeper's own: the server's life as its task sees it.
+    fn came_up(url: str, password: str, pid: i32);
+    fn went_down(why: str);
+}
+
+const IDLE_NS: u64 = 30_000_000_000
+const START_NS: u64 = 30_000_000_000
+const GRACE_NS: u64 = 2_000_000_000
+const LAST_WORDS: u64 = 4_096
+const INFO_MS: u64 = 5_000
+
+enum Phase { Down, Starting, Up { url: str, password: str, pid: i32, version: Option<str> }, Ending { pid: i32 } }
+
+linear struct Owned {
+    phase: Phase,
+    borrowers: u64,
+    idle_from: u64,
+    /// How many starts have failed, and what the last one said.
+    failures: u64,
+    failure: str,
+    stopping: bool,
+    bell: Bell,
+}
+
+fn drop_owned(move owned: std.sync.Shared<std.sync.Mutex<Owned>>) {
+    std.sync.Shared.release_mutex_with(move owned) { move last =>
+        let Owned { bell, .. } = move last
+        Bell.drop(move bell)
+    }
+}
+
+/// What a borrower found.
+enum Found { Ready { url: str, password: str, version: Option<str> }, Wait, Start, Stopping, Failed { why: str } }
+
+fn Owned.look(mut owned: Owned, failures_before: u64) -> Found {
+    if owned.stopping { return .Stopping }
+    if owned.failures > failures_before { return .Failed { why: owned.failure.clone() } }
+    match owned.phase {
+        .Up { url, password, version, .. } => {
+            owned.borrowers += 1
+            .Ready { url: url.clone(), password: password.clone(), version: version.clone() }
+        },
+        .Starting | .Ending { .. } => .Wait,
+        .Down => {
+            owned.phase = .Starting
+            .Start
+        },
+    }
+}
+
+layer Server.One: Server needs { Work, Wire, std.sys.Clock, intra.Processes } {
+    let owned: std.sync.Shared<std.sync.Mutex<Owned>> = std.sync.Shared.new_mutex(Owned { phase: .Down, borrowers: 0, idle_from: 0, failures: 0, failure: "", stopping: false, bell: Bell.new() })
+    defer drop_owned(move owned)
+    fn connect() -> Connection fails { Trouble } { connect_to(owned)? }
+    fn release(connection: Connection) { give_back(owned, connection.url) }
+    fn idle_left() -> Option<u64> { time_left(owned) }
+    fn stop_idle() { stop_unused(owned) }
+    fn stop() { stop_server(owned) }
+    fn came_up(url: str, password: str, pid: i32) { note_up(owned, url, password, pid) }
+    fn went_down(why: str) { note_down(owned, why) }
+}
+
+/// The task that stops an unused server counts from here on.
+fn give_back(owned: std.sync.Shared<std.sync.Mutex<Owned>>, of: str) needs { Work, std.sys.Clock } {
+    release_one(owned, of)
+    Work.nudge()
+}
+
+fn time_left(owned: std.sync.Shared<std.sync.Mutex<Owned>>) -> Option<u64> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    owned.with_mutex { mut now => if now.is_idle() { .Some(left(now.idle_from + IDLE_NS, now_ns)) } else { .None } }
+}
+
+fn stop_unused(owned: std.sync.Shared<std.sync.Mutex<Owned>>) needs { std.sys.Clock, intra.Processes } {
+    let now_ns = std.sys.Clock.now()
+    let pid = owned.with_mutex { mut now =>
+        let pid = if now.is_idle() && now.idle_from + IDLE_NS <= now_ns { now.pid() } else { Option<i32>.None }
+        // So whoever comes now waits for a new one and never gets the dying one.
+        if pid is .Some(number) { now.phase = .Ending { pid: number } }
+        pid
+    }
+    if pid is .Some(number) { end_server(owned, number) }
+}
+
+fn stop_server(owned: std.sync.Shared<std.sync.Mutex<Owned>>) needs { intra.Processes } {
+    let pid = owned.with_mutex { mut now =>
+        now.stopping = true
+        now.bell.wake()
+        now.pid()
+    }
+    if pid is .Some(number) { end_server(owned, number) }
+}
+
+fn note_up(owned: std.sync.Shared<std.sync.Mutex<Owned>>, url: str, password: str, pid: i32) needs { Work, std.sys.Clock, intra.Processes } {
+    let unwanted = owned.with_mutex { mut now =>
+        now.phase = .Up { url: url.clone(), password: password.clone(), pid, version: .None }
+        now.borrowers = 0
+        now.idle_from = std.sys.Clock.now()
+        now.bell.wake()
+        now.stopping
+    }
+    if unwanted { intra.Processes.signal(pid, 15) }
+    Work.nudge()
+}
+
+fn note_down(owned: std.sync.Shared<std.sync.Mutex<Owned>>, why: str) {
+    owned.with_mutex { mut now =>
+        if !why.is_empty() {
+            now.failures += 1
+            now.failure = why.clone()
+        }
+        now.phase = .Down
+        now.borrowers = 0
+        now.bell.wake()
+    }
+}
+
+fn connect_to(owned: std.sync.Shared<std.sync.Mutex<Owned>>) -> Connection needs { Work, Wire, std.sys.Clock } fails { Trouble } {
+    let before = owned.with_mutex { mut now => now.failures }
+    loop {
+        let (found, next) = owned.with_mutex { mut now => (now.look(before), now.bell.now.share()) }
+        defer drop_flag(move next)
+        match found {
+            .Ready { url, password, version } => {
+                let connection = Connection { url: url.clone(), password: password.clone(), version: version.clone() ?? "" }
+                if version is .Some(_) { return connection }
+                connection.version = try { verified(connection)? } catch {
+                    trouble => {
+                        give_back(owned, connection.url)
+                        fail trouble
+                    },
+                }
+                owned.with_mutex { mut now => now.keep_version(connection.url, connection.version) }
+                return connection
+            },
+            .Start => Work.give(.Keep),
+            .Wait => {},
+            .Stopping => fail Trouble { detail: "Intra is closing." },
+            .Failed { why } => fail Trouble { detail: why.clone() },
+        }
+        let _ = next.with { flag => flag.wait_timeout(START_NS) }
+    }
+}
+
+fn left(until: u64, now: u64) -> u64 { if until > now { until - now } else { 0 } }
+
+fn Owned.is_idle(owned: Owned) -> bool { owned.borrowers == 0 && owned.phase is .Up { .. } }
+fn Owned.pid(owned: Owned) -> Option<i32> { match owned.phase { .Up { pid, .. } | .Ending { pid } => .Some(pid), _ => .None } }
+
+fn Owned.keep_version(mut owned: Owned, of: str, version: str) {
+    if owned.phase is .Up { url, password, pid, .. } && url == of {
+        owned.phase = .Up { url: url.clone(), password: password.clone(), pid, version: .Some(version.clone()) }
+    }
+}
+
+/// A borrower of a server that died since gives back nothing.
+fn release_one(owned: std.sync.Shared<std.sync.Mutex<Owned>>, of: str) needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    owned.with_mutex { mut now =>
+        let same = match now.phase { .Up { url, .. } => url == of, _ => false }
+        if same && now.borrowers > 0 {
+            now.borrowers -= 1
+            now.idle_from = at
+        }
+    }
+}
+
+/// Asks the server to end, waits until its keeper says so, and kills it when it takes too long.
+fn end_server(owned: std.sync.Shared<std.sync.Mutex<Owned>>, pid: i32) needs { intra.Processes } {
+    for signal in [15i32, 9i32] {
+        let (gone, next) = owned.with_mutex { mut now => (now.pid() != .Some(pid), now.bell.now.share()) }
+        defer drop_flag(move next)
+        if gone { return }
+        intra.Processes.signal(pid, signal)
+        let _ = next.with { flag => flag.wait_timeout(GRACE_NS) }
+    }
+}
+
+/// Only its info proves that it is an OpenCode 2 server.
+fn verified(connection: Connection) -> str needs { Wire } fails { Trouble } {
+    let info = try { Wire.ask(connection, .Get, "/api/info", "", INFO_MS)? } catch {
+        refused => fail Trouble { detail: if refused.timed_out { "Timed out waiting for the OpenCode server." } else { "Could not reach the OpenCode server." } },
+    }
+    let version = text_at(info, "version") ?? { fail Trouble { detail: "The server is not an OpenCode 2 server." } }
+    if !at_least(version, "2.0.0") { fail Trouble { detail: TOO_OLD.clone() } }
+    version
+}
+
+/// Reads the password from its input, so that no list of processes shows it, and then is the server.
+const START: str = "IFS= read -r OPENCODE_PASSWORD; export OPENCODE_PASSWORD; export OPENCODE_FLAGS=\"$${OPENCODE_FLAGS:+$$OPENCODE_FLAGS,}$APPS\"; unset OPENCODE_SERVER_PASSWORD; exec \"$0\" serve --stdio --hostname=127.0.0.1 --port=0"
+
+fn new_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// One server's life, on a task of its own: it starts it, says where it answers, reads what it
+/// prints until it ends, and buries it. The server ends with its input, so with this program too.
+fn keep_server() needs { Server, Place, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let why = try { tend()? } catch {
+        std.sys.IoError { .. } => "Could not start OpenCode.",
+        std.os.Errno { .. } => "Could not start OpenCode.",
+    }
+    Server.went_down(why)
+}
+
+/// Why it never came up; empty for one that did.
+fn tend() -> str needs { Server, Place, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(binary) = Place.binary() else { return MISSING }
+    let password = new_password()?
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", START, binary]
+    command.cwd = Place.scratch()
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    let why = try { listen(mut child, password)? } catch { std.sys.IoError { .. } => "OpenCode's server broke off." }
+    child.close_stdin()
+    // Its output is over: it is ending, or has let go of it and must be ended.
+    let gone = try { child.wait_within(GRACE_NS)? is .Some(_) } catch { _ => false }
+    if gone { let _ = try std.sys.IoChild.wait(move child) } else { std.sys.IoChild.abort(move child) }
+    why
+}
+
+fn listen(mut child: std.sys.IoChild, password: str) -> str needs { Server, std.sys.Clock } fails { std.sys.IoError } {
+    child.write_all("$password\n")?
+    let until = std.sys.Clock.now() + START_NS
+    let said = std.bytes.Bytes.new()
+    let up = false
+    loop {
+        let read = if up { child.read_stdout_some(mut said)? } else {
+            try { child.read_stdout_within(mut said, left(until, std.sys.Clock.now()))? } catch {
+                error => if error.kind == .TimedOut { return "Timed out waiting for OpenCode's server to start." } else { fail error },
+            }
+        }
+        if read == 0 { break }
+        if up { said.clear(); continue }
+        if url_in(said.view_of()) is .Some(url) {
+            up = true
+            Server.came_up(url, password, child.pid().to_i32())
+        }
+    }
+    if up { return "" }
+    let from = if said.len() > LAST_WORDS { said.len() - LAST_WORDS } else { 0 }
+    "OpenCode's server ended before it was ready. ${std.text.from_utf8_lossy(said.view_of()[from..said.len()]).trim()}".trim()
+}
+
+/// The address, in the first whole line of JSON that has one.
+fn url_in(said: [u8]) -> Option<str> {
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find(said, start, said.len, "\n")
+        if end == said.len { return .None }
+        let url = try { text_at(std.json.Value.parse_bytes(said[start..end])?, "url") } catch { _ => .None }
+        if url is .Some(found) { return .Some(found) }
+        start = end + 1
+    }
+}

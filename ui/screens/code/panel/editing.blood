@@ -1,0 +1,218 @@
+/// Typing in the file open in the Files tab. It saves itself when the typing rests, against the hash it was read
+/// at, and never over a file that changed under it unasked.
+/// Ported from plugins/code/house/h-file-edit.ts, file-edits.ts and `fileEditorView` of ui/files-viewer.tsx.
+namespace panel
+
+const EDITOR: str = "file-editor"
+const SIZER: str = "file-editor-size"
+const SAVE_REST_MS: u64 = 500
+/// A file longer than this, or with a longer line, is left uncoloured.
+const COLOUR_MOST: u64 = 200000
+const COLOUR_LINE: u64 = 4096
+
+struct FileEdit {
+    text: str
+    /// What the disk held when the typing began, or when it was last saved.
+    base: str
+    hash: str
+    checkout: str
+    bom: bool
+    crlf: bool
+    rev: u64 = 0
+    saving: bool = false
+    /// Cmd-S while a save was on its way.
+    flush: bool = false
+    /// The disk holds something else now, and `theirs` is its hash.
+    changed: bool = false
+    theirs: str = ""
+    error: str = ""
+    sent: str = ""
+}
+
+fn FileEdit.dirty(e: FileEdit) -> bool { e.text != e.base }
+
+/// Puts the picked file's words in the editor: what was typed, else what the disk holds.
+fn Files.fill_editor(mut f: Files) {
+    if f.seen.path != f.picked || f.picked.is_empty() { return }
+    let want = if f.edits.get_cloned(f.picked) is .Some(e) { e.text.clone() } else { f.seen.text.clone() }
+    let same = f.editing == f.picked
+    if same && f.editor.text == want && f.editor.rules.wrap == f.seen.wrap { return }
+    f.editor.rules.wrap = f.seen.wrap
+    // A file opens at its top with the caret at its end, as today.
+    let caret = if same { std.num.min(f.editor.selected().1, want.len()) } else { want.len() }
+    f.editor.set(want, [], caret)
+    if !same { f.editor.reveal(std.u32.saturating_sub(f.line, 1).to_u64()) }
+    f.editing = f.picked.clone()
+    f.colour()
+    f.look()
+    f.place_comments()
+}
+
+/// The words in their language's colours, which the draw picks.
+fn Files.colour(mut f: Files) {
+    let words = f.editor.text.clone()
+    let inks: Vec<input.Tint> = []
+    let .Some(lang) = lexers.Lang.of_file(f.editing) else { f.editor.inks = []; return }
+    if words.len() <= COLOUR_MOST {
+        let session = lexers.Session.open(lang, words)
+        let at: u64 = 0
+        let n: u64 = 0
+        for line in words.split("\n") {
+            if line.len() <= COLOUR_LINE {
+                let start = at
+                session.paint(n, |a: u64, b: u64, tone: lexers.Tone| -> () {
+                    let own: input.Tone = match tone { .Base => .Own, .Keyword => .Keyword, .Function => .Function, .Type => .Type, .String => .String, .Number => .Number, .Comment => .Comment }
+                    if own != .Own { inks.push(input.Tint { from: start + a, to: start + b, tone: own }) }
+                })
+            }
+            at += line.len() + 1
+            n += 1
+        }
+    }
+    f.editor.inks = move inks
+}
+
+/// A read came: a clean edit gives way to the disk, a dirty one says that the disk moved.
+fn Files.take_read(mut f: Files, path: str, a: kit.Answer) {
+    f.seen.take(path, a)
+    if f.seen.path == path && !f.seen.unread && f.edits.get_cloned(path) is .Some(e) && !e.saving {
+        if e.text == f.seen.text || !e.dirty() {
+            f.edits.remove(path)
+        } else if f.seen.text != e.base {
+            f.edits.insert(path.clone(), FileEdit { changed: true, theirs: f.seen.hash.clone(), ..e.clone() })
+        }
+    }
+    f.fill_editor()
+}
+
+fn Files.file_typed(mut f: Files, mut out: kit.Out<FilesMsg>) {
+    let path = f.editing.clone()
+    if path.is_empty() || path != f.picked { return }
+    let text = f.editor.text.clone()
+    let was = f.edits.get_cloned(path)
+    let e = if was is .Some(e) {
+        if e.text == text { return }
+        FileEdit { text: text.clone(), rev: e.rev + 1, ..e.clone() }
+    } else {
+        if f.seen.path != path || !f.seen.editable || f.seen.text == text { return }
+        FileEdit { text: text.clone(), base: f.seen.text.clone(), hash: f.seen.hash.clone(), checkout: f.seen.checkout.clone(), bom: f.seen.bom, crlf: f.seen.crlf, rev: 1 }
+    }
+    f.colour()
+    f.look()
+    if !e.dirty() && !e.saving && !e.changed {
+        f.edits.remove(path)
+        return
+    }
+    let rev = e.rev
+    f.edits.insert(path.clone(), move e)
+    out.after(SAVE_REST_MS, .Due { thread: f.thread.clone(), path, rev })
+}
+
+/// Writes against the hash it was read at; `overwrite`, against the one the disk has now.
+fn Files.write(mut f: Files, path: str, overwrite: bool, mut out: kit.Out<FilesMsg>) {
+    let .Some(was) = f.edits.get_cloned(path) else { return }
+    let e = FileEdit { saving: true, flush: false, sent: was.text.clone(), ..was.clone() }
+    let asked = hub.FilesWriteInput {
+        thread_id: f.thread.clone(), path: path.clone(), text: e.text.clone()
+        expected_content_hash: if overwrite && !e.theirs.is_empty() { e.theirs.clone() } else { e.hash.clone() }
+        expected_checkout_id: e.checkout.clone()
+        encoding: .Some(if e.bom { .Utf8Bom } else { .Utf8 }), line_ending: .Some(if e.crlf { .Crlf } else { .Lf })
+    }
+    f.edits.insert(path.clone(), move e)
+    out.ask_for(path, hub.files_write(asked), FilesMsg.Wrote)
+}
+
+fn Files.save_due(mut f: Files, path: str, rev: u64, mut out: kit.Out<FilesMsg>) {
+    let .Some(e) = f.edits.get_cloned(path) else { return }
+    if e.rev != rev || e.saving || e.changed || !e.dirty() { return }
+    f.write(path, false, mut out)
+}
+
+/// Whether the file in view has words of the person's that the disk lacks.
+fn Files.edited(f: Files) -> bool { f.edits.get_view(f.picked) is .Some(_) }
+
+fn Files.save(mut f: Files, overwrite: bool, mut out: kit.Out<FilesMsg>) {
+    let path = f.picked.clone()
+    let .Some(e) = f.edits.get_cloned(path) else { return }
+    if e.changed && !overwrite { return }
+    if e.saving {
+        f.edits.insert(path.clone(), FileEdit { flush: true, ..e.clone() })
+        return
+    }
+    if e.dirty() || overwrite { f.write(path, overwrite, mut out) }
+}
+
+/// Discard mine: the disk's words come back.
+fn Files.revert(mut f: Files) {
+    f.edits.remove(f.picked)
+    f.fill_editor()
+    // The read behind may be older than the file that refused the save.
+    f.seen.unread = false
+}
+
+fn Files.wrote(mut f: Files, path: str, a: kit.Answer, mut out: kit.Out<FilesMsg>) {
+    let .Some(e) = f.edits.get_cloned(path) else { return }
+    if !e.saving { return }
+    let got = try a.read<hub.FilesWriteOutcome>()
+    let o = match move got {
+        .Ok(o) => o
+        .Err(err) => {
+            let again = e.flush
+            f.edits.insert(path.clone(), FileEdit { saving: false, error: err.message.clone(), ..e.clone() })
+            if again { f.write(path, false, mut out) }
+            return
+        }
+    }
+    if o.status != .Written {
+        f.edits.insert(path.clone(), FileEdit { saving: false, flush: false, changed: true, theirs: o.current_content_hash.clone() ?? "", ..e.clone() })
+        return
+    }
+    let hash = if o.file is .Some(w) { w.content_hash.clone() } else { "" }
+    if f.seen.path == path {
+        f.seen.text = e.sent.clone()
+        f.seen.hash = hash.clone()
+        f.seen.doc = kit.CodeDoc.file(path, e.sent)
+    }
+    let next = FileEdit { base: e.sent.clone(), hash, saving: false, changed: false, theirs: "", error: "", ..e.clone() }
+    let (dirty, flush, rev) = (next.dirty(), next.flush, next.rev)
+    f.edits.insert(path.clone(), move next)
+    if !dirty { return }
+    if flush { f.write(path, false, mut out) } else { out.after(SAVE_REST_MS, .Due { thread: f.thread.clone(), path: path.clone(), rev }) }
+}
+
+fn Files.editor_view(s: Files, cx: kit.Cx, mut v: ui.View<kit.Ev<FilesMsg>>) {
+    kit.col(mut v, cx, "edit", .{ h: .Fill }) { mut v =>
+        if s.edits.get_cloned(s.picked) is .Some(e) { problem_bar(mut v, cx, e) }
+        if s.editing == s.picked {
+            kit.col(mut v, cx, "page", .{ h: .Fill, pt: .Some(.S2), clip: true }) { mut v => s.editor_room(cx, mut v) }
+        }
+    }
+}
+
+fn problem_bar(mut v: ui.View<kit.Ev<FilesMsg>>, cx: kit.Cx, e: FileEdit) {
+    let problem = if !e.error.is_empty() { "Couldn't save: ${e.error}" } else if e.changed { "This file changed on disk since you started editing." } else { "" }
+    if problem.is_empty() { return }
+    kit.row(mut v, cx, "problem", .{ px: .Some(.S2), py: .Some(.S1), gap: .S2, align: .Center }) { mut v =>
+        kit.text(mut v, cx, "words", problem, .{ type: .Small, ink: .DestructiveInk, w: .Fill })
+        kit.button(mut v, cx, "discard", "Discard mine", .{ variant: .Ghost, size: .Sm }, .Revert)
+        if e.changed && !e.theirs.is_empty() { kit.button(mut v, cx, "overwrite", "Overwrite", .{ variant: .Secondary, size: .Sm }, .Save(true)) }
+    }
+}
+
+fn Files.editor_room(s: Files, cx: kit.Cx, mut v: ui.View<kit.Ev<FilesMsg>>) {
+    let t = cx.theme
+    let room = v.style(ui.Style {})
+    v.stack("$EDITOR-room", ui.Box { style: room, w: .Fill, h: .Fill }) { mut v =>
+        let size = s.editor.size()
+        let ink = input.Ink {
+            text: t.color(.Foreground), caret: t.color(.Foreground), mark: t.color(.IrisWash), pill: t.color(.ItemHighlightBg), pill_edge: t.color(.Border)
+            faint: t.color(.MutedForeground), line: t.color(if t.dark { .ItemHighlightBg } else { .Muted }), lit: t.color(.IrisWash), pair: t.color(.Border)
+            tones: input.Tones { keyword: t.color(.Keyword), function: t.color(.Function), kind: t.color(.Type), string: t.color(.String), number: t.color(.Number), comment: t.color(.MutedForeground), found: found_ink(t, false), now: found_ink(t, true) }
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: s.editor.side_rect(t.space(.S2)), fill: t.color(.SurfaceContainerLowest) })
+        s.editor.draw(mut v, EDITOR, size.w, size.h, ink, { mut v: ui.View<kit.Ev<FilesMsg>>, k: u64 => s.under_line(cx, mut v, k) }, { move e: ui.InputEvent => kit.field_event(cx, EDITOR, s.editor, e, .Write(e.clone())) }, "Edit ${s.picked}")
+        // What the kit measures the editor's room by.
+        v.rect(SIZER, ui.Box { w: .Fill, h: .Fill })
+        v.name(SIZER, .Group, "", 0)
+    }
+}

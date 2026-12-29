@@ -1,0 +1,88 @@
+/// @juicesharp/rpiv-ask-user-question asks over RPC in Pi's plain dialogs: a question with one answer as a select of
+/// "N. label — description" lines and a last one to type an answer of one's own, one with several as an input that takes
+/// their numbers. Both are rebuilt from the call's arguments: the first as T3 Code does, the second as Paseo does.
+namespace pi
+
+/// Typed words sent as the select's value are misread: they pick its last line, and answer the input that follows.
+struct Route {
+    lines: Vec<str>,
+    sentinel: str,
+    /// How the title of that input begins.
+    prefix: str,
+}
+
+/// Some models write a nested argument as JSON in a text.
+fn rpiv_decoded(value: std.json.Value) -> std.json.Value {
+    let .Some(text) = value.as_str() else { return value.clone() }
+    try { std.json.Value.parse(text)? } catch { _ => value.clone() }
+}
+
+fn rpiv_field(value: std.json.Value, key: str) -> str { (text_in(value, key) ?? "").replace("\r\n", "\n").replace("\r", "") }
+
+/// The card for a dialog of its, and for one with a single answer the way to send typed words. None for any other dialog.
+fn Session.rpiv_question(s: Session, id: str, method: str, title: str, said: std.json.Value) -> Option<(contracts.UserInputQuestion, Option<Route>)> {
+    let .Some(turn) = s.turn.clone() else { return .None }
+    if method != "select" && method != "input" { return .None }
+    let lines: Vec<str> = []
+    for line in items_in(said, "options") { let .Some(text) = line.as_str() else { return .None }; lines.push(text.clone()) }
+    for tool in turn.tools {
+        let questions = rpiv_decoded(in_it(tool.args, "questions"))
+        for i in 0..questions.len() {
+            let .Some(entry) = questions.at_view(i) else { continue }
+            let question = rpiv_decoded(entry.to_owned())
+            let text = rpiv_field(question, "question")
+            let header = rpiv_field(question, "header")
+            let several = is_true(question, "multiSelect")
+            if several != (method == "input") || text.trim().is_empty() { continue }
+            let encoded = rpiv_decoded(in_it(question, "options"))
+            if encoded.len() == 0 || (!several && encoded.len() + 1 != lines.len()) { continue }
+            let prefix = if header.is_empty() { "" } else { "[$header] " }
+            let options: Vec<contracts.UserInputQuestionOption> = []
+            let same = true
+            let previews = ""
+            for n in 0..encoded.len() {
+                let .Some(found) = encoded.at_view(n) else { same = false; break }
+                let option = rpiv_decoded(found.to_owned())
+                let label = rpiv_field(option, "label")
+                let line = "${n + 1}. $label — ${rpiv_field(option, "description")}"
+                if !several && lines[n] != line { same = false; break }
+                let preview = rpiv_field(option, "preview")
+                if !preview.is_empty() { previews.push("\n\n--- ${n + 1}. $label preview ---\n${preview[0..preview.floor_char_boundary(std.num.min(preview.len(), 600))]}") }
+                let name = if label.trim().is_empty() { "Option ${n + 1}" } else { label.trim().clone() }
+                let told = rpiv_field(option, "description").trim().clone()
+                let value = if several { "${n + 1}" } else { line }
+                options.push(contracts.UserInputQuestionOption { description: if told.is_empty() { name.clone() } else { told }, label: name, value: .Some(value), preview: .None })
+            }
+            let body = "$text$previews"
+            if !same || (!several && title != "$prefix$body") || (several && !title.starts_with("$prefix$text\n\n")) { continue }
+            let route: Option<Route> = if several { .None } else {
+                // The input repeats the question; what follows differs from version to version.
+                .Some(Route { lines: [lines[n].clone() for n in 0..lines.len() - 1], sentinel: lines[lines.len() - 1].clone(), prefix: "$prefix$text\n\n" })
+            }
+            let shown = contracts.UserInputQuestion {
+                id: id.clone(), header: if header.trim().is_empty() { "Question" } else { header.trim().clone() }, question: body.trim().clone(),
+                options, multi_select: if several { .Some(true) } else { .None }, min_selections: .None, allow_custom_answer: .None, initial_answer: .None, required: .None,
+            }
+            return .Some((shown, route))
+        }
+    }
+    .None
+}
+
+/// Answers the input that takes the typed words, without asking the person twice. False: it is another dialog.
+fn Session.rpiv_follows(mut s: Session, native: str, title: str, said: std.json.Value) -> bool {
+    if text_in(said, "method") != .Some("input") || text_in(said, "placeholder") != .Some("") { return false }
+    let best: Option<u64> = .None
+    for i in 0..s.follow_ups.len() {
+        if !title.starts_with(s.follow_ups[i].0) { continue }
+        if best is .Some(j) && s.follow_ups[j].0.len() >= s.follow_ups[i].0.len() { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return false }
+    let words = s.follow_ups[i].1.clone()
+    let _ = s.follow_ups.try_remove(i)
+    let o = answer(native)
+    o.put("value", words)
+    s.reply_ui(o)
+    true
+}

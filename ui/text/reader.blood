@@ -1,0 +1,225 @@
+/// Markdown's events as leaves: how far in each stands, what is written before it, and the room
+/// above it. Room is the larger of what the block above asks for under itself and the block below
+/// over itself, as margins collapse on a web page; under a heading only the heading's counts.
+namespace text
+
+/// What the blocks before ask for: room under them (`body`: at least a paragraph's), and whether the
+/// last was a heading.
+@derive(Copy)
+struct Under { room: f32 = 0.0, body: bool = false, head: bool = false, any: bool = false }
+
+@derive(Copy)
+enum Holder {
+    Quote
+    /// `child` counts its blocks; `mark` is how many letters its mark takes when copied.
+    Item { child: u64, mark: u64 }
+}
+
+struct Reader {
+    under: Under
+    /// Where the text being read starts in the whole source.
+    base: u64
+    holders: Vec<Holder> = []
+    /// Room the containers opened since the last leaf ask for over themselves.
+    over: f32 = 0.0
+    x: f32 = 0.0
+    bars: Vec<f32> = []
+    /// Quotes already drawn beside the leaf above.
+    held: u64 = 0
+    /// The mark of an item none of whose words were read yet.
+    mark: Mark = .None
+    /// The lists it is in: the first leaf of each, the quotes around it and its largest number.
+    lists: Vec<(u64, u64, u64)> = []
+    /// It opens a list that is in no other.
+    opens: bool = false
+    indent: u64 = 0
+    /// The leaf above has an item's mark.
+    marked: bool = false
+}
+
+const QUOTE_IN: f32 = 14.0
+const LIST_IN: f32 = 32.0
+
+@budget(max_heap_allocs: 0)
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn Reader.event(mut r: Reader, batch: md.Batch, i: u64, mut inlines: md.Inlines, mut d: Doc) {
+    // A list is read again whole: an item alone would start one of its own.
+    if r.holders.is_empty() && !(batch.events[i] is .EndQuote { .. } | .EndList { .. } | .EndItem | .Item { position: .Next, .. }) {
+        d.open_at = r.base + batch.sources[i].start
+        d.open_leaf = d.leaves.len()
+        d.open_under = r.under
+    }
+    match batch.events[i] {
+        .Quote { count } => {
+            for _ in 0..count {
+                r.over = larger(r.over, 16.0)
+                r.bars.push(r.x)
+                r.x += QUOTE_IN
+                r.holders.push(.Quote)
+            }
+        }
+        .EndQuote { count } => {
+            for _ in 0..count {
+                r.x -= QUOTE_IN
+                let _ = r.bars.pop() ?? 0.0
+                let _ = r.holders.pop() ?? Holder.Quote
+                r.under.room = larger(r.under.room, 16.0)
+            }
+            if r.held > r.bars.len() { r.held = r.bars.len() }
+        }
+        .Item { kind, position, task } => {
+            if position is .First { .. } {
+                r.over = larger(r.over, if r.in_item() { 4.0 } else { 8.0 })
+            } else {
+                r.over = larger(r.over, 4.0)
+            }
+            r.mark = if task != .None { .Task(task == .Checked) } else { match kind { .Bullet => .Bullet, .Ordered { start } => .Number(start) } }
+            if position is .First { .. } { r.lists.push((d.leaves.len(), r.bars.len(), 0)) }
+            if r.mark is .Number(n) && r.lists.len() > 0 { r.lists[r.lists.len() - 1].2 = n }
+            r.opens = position is .First { .. } && !r.in_item()
+            r.x += LIST_IN
+            let mark: u64 = if r.mark is .Number(n) { "$n. ".len() } else { 2 }
+            r.indent += mark
+            r.holders.push(.Item { child: 0, mark })
+        }
+        .EndItem => {
+            r.close_item()
+            r.under.room = larger(r.under.room, 4.0)
+        }
+        .EndList { count, .. } => {
+            for _ in 0..count {
+                r.close_item()
+                let list = r.lists.pop() ?? (0u64, 0u64, 0u64)
+                widen(list, r.lists.len() + 1, mut d)
+                r.under.room = larger(r.under.room, if r.in_item() { 4.0 } else { 12.0 })
+            }
+        }
+        .Heading { level, text } => {
+            let at = if level > 4 { 3u64 } else { level - 1 }
+            let rooms: [(f32, f32); 4] = [(28.0, 12.0), (24.0, 10.0), (20.0, 8.0), (20.0, 8.0)]
+            r.add(Leaf { base: .Head(at), words: sentence(text.slice(batch.text), mut inlines) }, rooms[at].0, Under { room: rooms[at].1, head: true }, true, mut d)
+        }
+        .Para { text, .. } => {
+            let (over, under): (f32, Under) = match r.child() { .None => (0.0, Under { body: true }), .Some(0) => (0.0, Under {}), _ => (8.0, Under { room: 12.0 }) }
+            r.add(Leaf { base: .Body, words: sentence(text.slice(batch.text), mut inlines) }, over, under, false, mut d)
+        }
+        .Rule => r.add(Leaf { base: .Rule, words: Words {} }, 32.0, Under { room: 32.0 }, true, mut d)
+        .Code { info, text } => {
+            let words = std.text.from_utf8_lossy(text.slice(batch.text))
+            let body = if std.text.ends_with(words, "\n") { words[..words.len() - 1].clone() } else { words.clone() }
+            let code = Code.read(std.text.from_utf8_lossy(info.slice(batch.text)), body)
+            r.add(Leaf { base: .Block, words: Words.plain(body), code: .Some(move code) }, 12.0, Under { room: 24.0 }, false, mut d)
+        }
+        .Table { text, layout } => r.table(text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut inlines, mut d)
+        .Raw { .. } => ()
+    }
+}
+
+/// Which block of its list item comes next, or none outside one.
+fn Reader.child(r: Reader) -> Option<u64> {
+    let n = r.holders.len()
+    if n > 0 && r.holders[n - 1] is .Item { child, .. } { .Some(child) } else { .None }
+}
+
+fn Reader.in_item(r: Reader) -> bool { r.child() is .Some(_) }
+
+fn Reader.close_item(mut r: Reader) {
+    if (r.holders.pop() ?? Holder.Quote) is .Item { mark, .. } { r.indent -= mark }
+    r.x -= LIST_IN
+    r.mark = .None
+}
+
+/// Tells the leaves of a list that ends how many digits its numbers take, when that is more than two.
+fn widen(list: (u64, u64, u64), depth: u64, mut d: Doc) {
+    if list.2 < 100 { return }
+    let digits = "${list.2}".len()
+    for i in list.0..d.leaves.len() { d.leaves[i].deep.push(WideList { digits, depth, bars: list.1 }) }
+}
+
+fn sentence(src: [u8], mut inlines: md.Inlines) -> Words {
+    let w = Words {}
+    let open = Open {}
+    inlines.parse(src, |e: md.Inline| -> () { Words.inline(e, mut w, mut open) })
+    w
+}
+
+/// Puts `leaf` under what was read. `over` is the room it asks for above itself, and `over_head`
+/// says a heading above it does not silence that.
+fn Reader.add(mut r: Reader, move leaf: Leaf, over: f32, under: Under, over_head: bool, mut d: Doc) {
+    r.over = larger(r.over, over)
+    leaf.gap = if !r.under.any { 0.0 } else if r.under.head && !over_head { r.under.room } else { larger(r.under.room, r.over) }
+    leaf.body_gap = r.under.any && r.under.body
+    leaf.x = r.x
+    leaf.bars = r.bars.clone()
+    leaf.held = r.held
+    leaf.lists = r.lists.len()
+    r.held = r.bars.len()
+    if r.mark != .None {
+        leaf.mark = r.mark
+        if r.marked && !r.opens && leaf.join == .Paragraph { leaf.join = .Line }
+        r.mark = .None
+    }
+    r.marked = leaf.mark != .None
+    let n = r.holders.len()
+    if n > 0 && r.holders[n - 1] is .Item { child, mark } {
+        if r.marked { leaf.indent = r.indent - mark }
+        r.holders[n - 1] = .Item { child: child + 1, mark }
+    }
+    r.under = Under { any: true, ..under }
+    r.over = 0.0
+    leaf.stamp = leaf.words.stamp() ^ leaf.base.code()
+    d.leaves.push(move leaf)
+}
+
+fn Base.code(b: Base) -> u64 {
+    match b { .Body => 0, .Head(n) => n + 1, .Block => 8, .Rule => 9, .Names => 10 }
+}
+
+/// A table's cells, row by row, the head first.
+fn Reader.table(mut r: Reader, src: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines, mut d: Doc) {
+    let cols = columns.len
+    let first = d.leaves.len()
+    for i in 0..cols { r.cell(columns[i].cell.slice(src), Cell { col: i, cols, row: 0, align: columns[i].align }, mut inlines, mut d) }
+    let at = body
+    let row: u64 = 1
+    let cells: Vec<md.Span> = []
+    while at < src.len {
+        let end = std.bytes.find_byte(src, at, src.len, '\n')
+        let line = src[at..end]
+        md.split_table_row(line, mut cells)
+        for i in 0..cols {
+            r.cell(if i < cells.len() { cells[i].slice(line) } else { line[0..0] }, Cell { col: i, cols, row, align: columns[i].align }, mut inlines, mut d)
+        }
+        at = end + 1
+        row += 1
+    }
+    if first < d.leaves.len() { d.leaves[first].table = std.text.from_utf8_lossy(src).trim() }
+}
+
+fn Reader.cell(mut r: Reader, src: [u8], cell: Cell, mut inlines: md.Inlines, mut d: Doc) {
+    let w = Words {}
+    let open = Open {}
+    inlines.parse_cell(src, |e: md.Inline| -> () { Words.inline(e, mut w, mut open) })
+    let first = cell.col == 0 && cell.row == 0
+    let join: Join = if first { .Paragraph } else if cell.col == 0 { .Line } else { .Tab }
+    r.add(Leaf { base: if cell.row == 0 { .Names } else { .Body }, words: move w, cell: .Some(cell), join }, if first { 12.0 } else { 0.0 }, Under { room: 16.0 }, false, mut d)
+}
+
+/// A code block and its colours.
+fn Code.read(info: str, body: str) -> Code {
+    let name = std.text.trim(info)
+    let lang = try { std.text.split_once(name, " ")?.before } catch { std.NotFound => name.clone() }
+    let code = Code { lang }
+    if lexers.Lang.named(code.lang) is .Some(l) {
+        let s = lexers.Session.open(l, body)
+        let start: u64 = 0
+        for ix in 0..s.lines() {
+            s.paint(ix, |a: u64, b: u64, tone: lexers.Tone| -> () {
+                code.tones.push(Toned { start: (start + a).to_u32(), end: (start + b).to_u32(), tone })
+            })
+            start = line_end(body, start) + 1
+        }
+    }
+    code
+}

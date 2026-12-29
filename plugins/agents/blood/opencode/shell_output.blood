@@ -1,0 +1,155 @@
+/// The output of a command while it runs. OpenCode's stream tells it only when the command is over, but its server
+/// gives what a shell printed so far, from any byte on: this asks for it until the command ends. T3's `readShellOutput`.
+namespace opencode
+
+const LOOK_MS: i64 = 250
+const PAGE_BYTES: u64 = 65_536
+/// So many answers in a row that can't be had, and the end of the command is waited for.
+const MISSES: u64 = 8
+
+/// The command of a tool has a shell of its own now. Nothing: that is known already, or it is no command.
+fn Open.shell_began(mut open: Open, at: u64, data: std.json.Value) -> Option<After> {
+    let shell = text(data, "metadata.shellID")
+    if shell.is_empty() { return .None }
+    let id = "${open.turns[at].scope}${text(data, "id")}"
+    let .Some(tool) = open.turns[at].tools.find_index({ one => one.id == id }) else { return .None }
+    if open.turns[at].tools[tool].name != "shell" || !open.turns[at].tools[tool].shell.is_empty() { return .None }
+    open.turns[at].tools[tool].shell = shell.clone()
+    .Some(.Output { tool: id, shell, directory: open.folder(open.turns[at].input.runtime_policy) })
+}
+
+/// Whether the command still runs, and the thread it is shown in.
+fn Open.runs_in(open: Open, tool: str, shell: str) -> Option<str> {
+    for turn in open.turns { if turn.tools.any({ one => one.id == tool && one.shell == shell }) { return .Some(turn.input.thread_id.clone()) } }
+    for one in open.left { if one.tool.id == tool && one.tool.shell == shell { return .Some(one.turn.input.thread_id.clone()) } }
+    .None
+}
+
+/// Keeps what a command printed: OpenCode says it whole only of one it waited for.
+fn Open.printed(mut open: Open, tool: str, chunk: str) {
+    for turn in mut open.turns { for one in mut turn.tools { if one.id == tool { one.keep(chunk) } } }
+    for one in mut open.left { if one.tool.id == tool { one.tool.keep(chunk) } }
+}
+
+const KEPT_BYTES: u64 = 262_144
+
+/// Its last words, when there are too many.
+fn Tool.keep(mut tool: Tool, chunk: str) {
+    tool.printed.push(chunk)
+    if tool.printed.len() <= KEPT_BYTES { return }
+    let from = tool.printed.len() - KEPT_BYTES
+    tool.printed = tool.printed[tool.printed.find_from("\n", from) catch { NotFound { .. } => return }..].clone()
+}
+
+/// A command that goes on once its call is answered, in the row of that call. `turn`: the turn it is shown in, as it was then.
+struct LeftCommand { tool: Tool, turn: Turn, awaited: bool = false }
+
+/// The call is answered because its command moved to the background: the answer is a note for the model, and
+/// the command still runs. Nothing: that is not so.
+fn Open.leaves_command(mut open: Open, at: u64, data: std.json.Value) -> Option<After> needs { std.sys.Clock } {
+    let facts = metadata_in(data)
+    let shell = text(facts, "shellID")
+    if shell.is_empty() || exit_of(facts) is .Some(_) || words_at(facts, "signal") is .Some(_) || is_on(facts, "timeout") || text(facts, "status") == "completed" { return .None }
+    let id = "${open.turns[at].scope}${text(data, "id")}"
+    let .Some(place) = open.turns[at].tools.find_index({ one => one.id == id }) else { return .None }
+    if open.turns[at].tools[place].name != "shell" { return .None }
+    let .Some(tool) = open.turns[at].tools.try_remove(place) else { return .None }
+    let followed = !tool.shell.is_empty()
+    tool.shell = shell.clone()
+    tool.can_background = false
+    let turn = open.turns[at].clone()
+    turn.tools = [tool.clone()]
+    turn.blocks = []
+    let session = turn.session.clone()
+    open.left.push(LeftCommand { tool, turn })
+    open.tell_background(session)
+    if followed { return .Some(.Nothing) }
+    .Some(.Output { tool: id, shell, directory: open.folder(open.turns[at].input.runtime_policy) })
+}
+
+/// The agent of a chat waits for these commands, or no longer does. Answers those that still run.
+fn Open.await_commands(mut open: Open, session: str, shells: Vec<str>, waiting: bool) -> Vec<str> needs { std.sys.Clock } {
+    let sessions = open.tree(session)
+    let found: Vec<str> = []
+    let told: Vec<str> = []
+    for one in mut open.left {
+        if !shells.contains(one.tool.shell) || !sessions.contains(one.turn.session) { continue }
+        one.awaited = waiting
+        found.push(one.tool.shell.clone())
+        told.push(one.turn.session.clone())
+    }
+    for one in told { open.tell_background(one) }
+    found
+}
+
+/// A command in the background is over. `said`: all it printed, when OpenCode told.
+fn Open.command_over(mut open: Open, shell: str, status: contracts.TurnItemStatus, said: Option<str>, facts: std.json.Value) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(at) = open.left.find_index({ one => one.tool.shell == shell }) else { return }
+    let .Some(one) = open.left.try_remove(at) else { return }
+    let turn = one.turn.clone()
+    let printed = if one.tool.printed.is_empty() { Option<str>.None } else { Option<str>.Some(one.tool.printed.clone()) }
+    show_tool(mut open.out, mut turn, 0, status, Given { output: if said is .Some(_) { said.clone() } else { printed }, metadata: facts.clone(), files: [] })
+    open.tell_background(turn.session)
+}
+
+/// What a command printed, out of the envelope of OpenCode's report.
+fn reported_output(words: str) -> Option<str> {
+    if !words.starts_with("<background-result ") { return .None }
+    let from = words.find(">\n") catch { NotFound { .. } => return .None }
+    let end = words.rfind("\n</background-result>") catch { NotFound { .. } => return .None }
+    if end < from + 2 { .Some("") } else { .Some(words[from + 2..end].clone()) }
+}
+
+/// Stops the commands the chats have in the background.
+fn stop_commands(desk: Desk, id: str, at: Connection, shells: Vec<(str, str)>) needs { Wire, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    for (shell, directory) in shells {
+        let gone = try { let _ = Wire.ask(at, .Delete, in_folder("/api/shell/${encoded(shell)}", directory), "", REPLY_MS)?; true } catch { refused => refused.is_gone() }
+        if gone { let _ = desk.on(id) { mut open => open.command_over(shell, .Interrupted, .None, .Null) } }
+    }
+}
+
+/// Ends the commands that ended while no one listened: their report went by unheard.
+fn commands_missed(desk: Desk, id: str, at: Connection) needs { Wire, contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let left = desk.with(id) { mut open => [(one.tool.shell.clone(), open.folder(one.turn.input.runtime_policy)) for one in open.left] } ?? []
+    for (shell, directory) in left {
+        let now = try { Wire.ask(at, .Get, in_folder("/api/shell/${encoded(shell)}", directory), "", CHECK_MS)? } catch {
+            refused => { if !refused.is_gone() { continue }; std.json.Value.Null },
+        }
+        if text(now, "status") == "running" { continue }
+        let status: contracts.TurnItemStatus = if exit_of(now) is .Some(_) { .Completed } else { .Interrupted }
+        let _ = desk.on(id) { mut open => open.command_over(shell, status, .None, now) }
+    }
+}
+
+fn follow_output(desk: Desk, id: str, tool: str, shell: str, directory: str) needs { Wire, contracts.AdapterEvents, std.sys.Clock } {
+    let path = in_folder("/api/shell/${encoded(shell)}/output", directory)
+    let cursor: u64 = 0
+    let missed: u64 = 0
+    loop {
+        let runs = desk.with(id) { mut open => open.runs_in(tool, shell) } ?? Option<str>.None
+        if runs is .None { return }
+        let .Some(at) = desk.at(id) else { return }
+        let page = try { Wire.ask(at, .Get, "$path&cursor=$cursor&limit=$PAGE_BYTES", "", REPLY_MS)? } catch {
+            refused => {
+                missed += 1
+                if refused.is_gone() || missed >= MISSES { return }
+                std.json.Value.Null
+            },
+        }
+        let next = (int_at(page, "cursor") ?? 0).to_u64()
+        if next > cursor {
+            missed = 0
+            let (chunk, first) = (text(page, "output"), cursor == 0)
+            cursor = next
+            // Its end may have been told meanwhile, with all it printed.
+            let _ = desk.on(id) { mut open =>
+                open.printed(tool, chunk)
+                if !chunk.is_empty() && open.runs_in(tool, shell) is .Some(thread_id) {
+                    open.out.tell(.CommandOutputDelta { driver: ID.clone(), thread_id, item_id: contracts.provider_item_id("turn-item", ID, tool), chunk: chunk.clone(), replace: if first { .Some(true) } else { .None } })
+                }
+            }
+            if next < (int_at(page, "size") ?? 0).to_u64() { continue }
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}

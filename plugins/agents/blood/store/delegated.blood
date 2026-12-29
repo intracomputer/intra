@@ -1,0 +1,72 @@
+/// What the core reads of a task given to a child thread.
+namespace store
+
+priv fn run_records_of(db: native.Db, id: str, run_id: str, node_id: str) -> Option<contracts.ThreadProjection> needs { native.Sqlite } fails { Broken } {
+    let .Some(thread) = row<contracts.AppThread>(db, THREADS, id)? else { return .None }
+    let head = records_of(db, thread, [.Runs, .Nodes], contracts.RecordFilter { run_ids: .Some([run_id.clone()]), node_ids: .Some([node_id.clone()]) })?
+    let attempts: Vec<str> = []
+    let provider_threads: Vec<str> = []
+    for run in head.runs {
+        if run.active_attempt_id is .Some(id) { attempts.push(id.clone()) }
+        if run.provider_thread_id is .Some(id) { provider_threads.push(id.clone()) }
+    }
+    let found = records_of(db, thread, [.ProviderThreads, .ProviderTurns, .Attempts], contracts.RecordFilter {
+        provider_thread_ids: .Some(provider_threads), provider_turn_attempt_ids: .Some(attempts.clone()), attempt_ids: .Some(attempts.clone()),
+    })?
+    if found.provider_turns.is_empty() && !found.attempts.is_empty() {
+        // The attempt of a steered run can be at a turn another attempt started.
+        if found.attempts[0].provider_turn_id is .Some(id) {
+            found.provider_turns = records_of(db, thread, [.ProviderTurns], contracts.RecordFilter { provider_turn_ids: .Some([id.clone()]) })?.provider_turns.clone()
+        }
+    }
+    found.runs = head.runs.clone()
+    found.nodes = head.nodes.clone()
+    .Some(found)
+}
+
+priv fn child_controls_of(db: native.Db, id: str, task_ids: Vec<str>, window: u64) -> Option<contracts.ChildControls> needs { native.Sqlite } fails { Broken } {
+    let .Some(thread) = row<contracts.AppThread>(db, THREADS, id)? else { return .None }
+    let records = records_of(db, thread, [.Messages, .Subagents, .ProviderThreads, .TurnItems], contracts.RecordFilter {
+        message_roles: .Some([.User]), delegated_task_messages_only: true, turn_item_types: .Some(["user_message"]), turn_item_statuses: .Some([.Pending]),
+    })?
+    // In the words of migration 84's index.
+    let last = words(db, "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND $BEGAN ORDER BY (completed_at IS NULL) DESC, completed_at DESC, ordinal DESC, run_id DESC LIMIT ?", [text(id), count(window)])?
+    let floor: Option<contracts.Run> = .None
+    let is_whole = last.len() < window
+    if !is_whole && window > 0 {
+        let oldest = row<contracts.Run>(db, RUNS, last[last.len() - 1])?
+        // A window whose oldest run hasn't ended bounds nothing: then the whole thread is read.
+        if oldest is .Some(run) && run.completed_at.is_some() { floor = .Some(run.clone()) }
+    }
+    let run_ids = if floor.is_none() && !is_whole { words(db, "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?", [text(id)])? } else {
+        let floor_id: Option<str> = match floor { .Some(run) => .Some(run.id.clone()), .None => .None }
+        words(db, r"SELECT value FROM json_each(?2)
+            UNION SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+            UNION SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND json_valid(payload_json)
+              AND json_extract(payload_json, '$.delegatedTaskId') IS NOT NULL AND json_extract(payload_json, '$.delegatedTaskId') IN (SELECT value FROM json_each(?3))
+            -- One cancelled before it began is outside the window's index.
+            UNION SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'cancelled'
+              AND (?4 IS NULL OR completed_at IS NULL OR completed_at >= (SELECT completed_at FROM orchestration_v2_projection_runs WHERE run_id = ?4))", [
+            text(id), list(last), list(task_ids), maybe(floor_id),
+        ])?
+    }
+    // A child's end starts a run of its own, and that one can end a child of its own.
+    loop {
+        let before = run_ids.len()
+        for message in records.messages {
+            if message.run_id is .Some(run_id) && message.delegated_completion is .Some(wake) && run_ids.contains(wake.parent_run_id) && !run_ids.contains(run_id) { run_ids.push(run_id.clone()) }
+        }
+        if run_ids.len() == before { break }
+    }
+    records.runs = records_of(db, thread, [.Runs], contracts.RecordFilter { run_ids: .Some(run_ids) })?.runs.clone()
+    .Some(contracts.ChildControls { records: move records, runs_floor: move floor })
+}
+
+/// A result given but not told yet counts while the parent's completion is open.
+priv const OWED: str = r"SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS task
+      LEFT JOIN orchestration_v2_projection_runs AS owner ON owner.run_id = task.run_id
+      WHERE task.child_thread_id = ? AND task.origin = 'app_owned'
+        AND (json_extract(task.payload_json, '$.result') IS NULL
+          OR (task.completion_delivery_state = 'claimed'
+            AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
+            AND json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object')))"

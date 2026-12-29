@@ -1,0 +1,200 @@
+/// Where the pages of the browser underneath lead. Each of them is ours, once: a person who goes to one, or whom the browser
+/// brings to one (a key, a menu, an extension, a tab that comes back), gets our page or box for it, and one nobody thought of
+/// is nowhere. What a page of the web is, an extension's own, a page's source or DevTools, is no door.
+namespace browser
+
+@derive(Eq, Show)
+pub enum Lead {
+    /// The Downloads sheet.
+    Downloads
+    /// The sidebar's bookmarks.
+    Marks
+    /// This page of our Settings.
+    Settings(str)
+    /// The dialog that clears what the browser kept.
+    Clear
+    /// The browser's own stays until ours is there (#2925).
+    Waits
+    Nowhere
+}
+
+/// By the name in the address, and what follows it. The first that fits is meant; any other name is `.Nowhere`.
+pub const DOORS: [(str, Lead); 11] = [
+    ("downloads", .Downloads)
+    ("bookmarks", .Marks)
+    ("settings/help", .Settings("About"))
+    ("settings/clearbrowserdata", .Clear)
+    ("settings", .Settings("Browsing"))
+    ("password-manager", .Waits)
+    ("extensions", .Waits)
+    // Security leads to it.
+    ("certificate-manager", .Waits)
+    // The licences of the browser, which have to be there to read.
+    ("credits", .Waits)
+    // No page: it ends the one that is shown, which our own walk of a crashed page does with it.
+    ("crash", .Waits)
+    ("help", .Settings("About"))
+]
+
+/// The pages of its Settings that wait: each does something, and there is nothing of ours for it yet. Not among them is what
+/// is Google's alone (its account, sync and AI) and what we have (import, the version, the search engine in use, downloads, the default browser).
+const SETTINGS_WAIT: [str; 22] = [
+    "accessibility", "appearance", "autofill", "contactinfo", "content", "cookies", "fonts", "handlers"
+    "identitydocs", "languages", "onstartup", "passkeys", "payments", "performance", "privacy", "reset", "resetprofilesettings", "safetycheck"
+    "searchengines", "security", "system", "travel"
+]
+
+/// Where an address leads instead of the page it names; `.None` when it is to be opened.
+pub fn door(url: str) -> Option<Lead> {
+    if is_blank(url) || own_page(url) is .Some(_) { return .None }
+    let s = trimmed(url).lower()
+    for home in [OURS, "chrome://", "helium://", "chrome-untrusted://", "about:"] {
+        if !s.starts_with(home) { continue }
+        let rest = s[home.len()..s.len()]
+        while rest.starts_with("/") { rest = rest[1..rest.len()] }
+        let name = rest[0..first_of(rest, "?#")]
+        if name.starts_with("settings/") {
+            for page in SETTINGS_WAIT { if name == "settings/$page" || name.starts_with("settings/$page/") { return .None } }
+        }
+        for d in DOORS {
+            if name == d.0 || name.starts_with("${d.0}/") { return if d.1 == .Waits { .None } else { .Some(d.1.clone()) } }
+        }
+        return .Some(.Nowhere)
+    }
+    .None
+}
+
+/// A tab that stands at such an address and is on its way from there. `on`: it goes forward, for there is nothing behind it.
+/// `waits`: how often it was looked at since it was turned away and was still under way.
+struct Led { tab: str, at: str, on: bool = false, turned: bool = false, waits: u64 = 0 }
+
+/// What a clock was started for. It means nothing once the tab is at something else, or was turned away since.
+fn Led.now(l: Led) -> str { "${l.at} ${if l.turned { "turned" } else { "loads" }}" }
+
+/// How long the browser has to take a tab away from there, before it is closed.
+const LED_MS: u64 = 1_500
+/// A Mac at its limit took up to 11 s to go back. One that is still under way is not closed: what is behind it would be lost.
+const LED_WAITS: u64 = 20
+/// How long one has to load: covered as it is, it often never ends.
+const LOADS_MS: u64 = 500
+const NO_PAGE: str = "no-such-page"
+
+/// Whether the shown tab stands at one: nothing of the browser's page is seen.
+fn Browser.on_door(s: Browser) -> bool { s.over == .None && (if s.shown() is .Some(t) { door(t.url) is .Some(_) } else { false }) }
+
+/// Our page in place of the browser's. `typed`: the person wrote the address, and it stays in its field.
+fn Browser.lead(mut s: Browser, to: Lead, mut out: kit.Out<Msg>, typed: bool = false) {
+    match to {
+        .Downloads => out.send(.Do(.Downloads))
+        .Marks => out.send(.Do(.Marks))
+        .Clear => out.send(.Clear(.Open))
+        .Settings(page) => out.send(.ToSettings(page.clone()))
+        .Nowhere => s.toasts.say(.{ id: NO_PAGE.clone(), title: "Intra has no such page", text: if typed { "Check the address. What you typed is still there." } else { "" } }, mut out, Msg.Toasts)
+        .Waits => ()
+    }
+}
+
+/// Takes the window's tabs away from such an address: back to the page before, on to the next one, or closed. One that is
+/// shown leads to ours, also of those a window starts with: the menu bar opens one for its item when there is none. Only the one
+/// Reopen Closed Tab brought does not: that goes on to the tab before it.
+fn Browser.follow_doors(mut s: Browser, before: Vec<hub.Tab>, mut out: kit.Out<Msg>) {
+    let all = s.tabs.clone()
+    let any = all.any(|t: hub.Tab| -> bool { !is_agents(t) && tab_at(before, t.id) is .None })
+    for t in all {
+        // An agent's own tab is the agent's. The browser lets none be driven there.
+        if t.window != s.own || is_agents(t) { continue }
+        let came = tab_at(before, t.id) is .None
+        let .Some(to) = door(t.url) else {
+            if s.passes && came {
+                s.passes = false
+                // The browser kept an empty one: the page closed before it is meant.
+                if !is_blank(t.url) { s.shut_stand_in(mut out) } else if before.any(|b: hub.Tab| -> bool { b.window == s.own }) {
+                    out.ask(hub.browser_native_closed_tabs(hub.BrowserNativeClosedTabsInput { private: OWN }), Msg.PassedOver)
+                    s.shut_door(t, mut out)
+                }
+            }
+            s.led.retain(|l: Led| -> bool { l.tab != t.id })
+            continue
+        }
+        let was = s.led.find_index(|l: Led| -> bool { l.tab == t.id })
+        if was is .None {
+            if s.passes && came { out.ask(hub.browser_native_closed_tabs(hub.BrowserNativeClosedTabsInput { private: OWN }), Msg.PassedOver) }
+            else if t.id == s.active { s.lead(to, mut out) }
+            if s.passes && came { s.passes = false }
+        }
+        let l = Led { tab: t.id.clone(), at: "${t.url} ${t.pinned}" }
+        if was is .Some(i) {
+            // What is behind it is known once it is there. It is turned away once.
+            if s.led[i].at == l.at && (s.led[i].turned || t.loading) { continue }
+            l.on = s.led[i].on
+        }
+        s.led.retain(|l: Led| -> bool { l.tab != t.id })
+        if !t.loading { l.on = s.turn(t, l.on, mut out) }
+        l.turned = !t.loading
+        out.after(if l.turned { LED_MS } else { LOADS_MS }, .LedLate(t.id.clone(), l.now()))
+        s.led.push(move l)
+    }
+    if any { s.passes = false }
+    let here = s.tabs.clone()
+    s.led.retain(|l: Led| -> bool { tab_at(here, l.tab) is .Some(_) })
+}
+
+/// One step away from there, and whether it was forward.
+fn Browser.turn(mut s: Browser, t: hub.Tab, on: bool, mut out: kit.Out<Msg>) -> bool {
+    // A pinned tab keeps its site, so it could not leave: its pin goes first.
+    if t.pinned {
+        out.tell(pin_call([t.id.clone()], false, .None))
+        return on
+    }
+    if !on && t.can_go_back == .Some(true) {
+        out.tell(travel_call(t.id, .Back))
+        return false
+    }
+    if t.can_go_forward == .Some(true) { out.tell(travel_call(t.id, .Forward)) } else { s.shut_door(t, mut out) }
+    true
+}
+
+/// Closes it, and it is not one of those the person closed. A pinned one would only sleep.
+fn Browser.shut_door(mut s: Browser, t: hub.Tab, mut out: kit.Out<Msg>) {
+    if t.pinned { return }
+    s.close([t.id.clone()], mut out)
+    s.went.retain(|w: ShutTab| -> bool { w.tab != t.id })
+}
+
+/// Nothing came of it for a while. One that still loads is turned away all the same; one that was turned away closes.
+fn Browser.led_late(mut s: Browser, tab: str, now: str, mut out: kit.Out<Msg>) {
+    let (.Some(k), .Some(i)) = (tab_at(s.tabs, tab), s.led.find_index(|l: Led| -> bool { l.tab == tab && l.now() == now })) else { return }
+    let t = s.tabs[k].clone()
+    if s.led[i].turned {
+        if !t.loading || s.led[i].waits == LED_WAITS { return s.shut_door(t, mut out) }
+        s.led[i].waits += 1
+        return out.after(LED_MS, .LedLate(tab.clone(), now.clone()))
+    }
+    let l = s.led[i].clone()
+    l.on = s.turn(t, l.on, mut out)
+    l.turned = true
+    out.after(LED_MS, .LedLate(tab.clone(), l.now()))
+    s.led.retain(|x: Led| -> bool { x.tab != tab })
+    s.led.push(move l)
+}
+
+/// Reopen Closed Tab came to such a page: the last one before it that is a page is meant.
+fn Browser.passed_over(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let all = closed_there(a).filter(|e: hub.ClosedTab| -> bool { door(e.url) is .None && !is_blank(e.url) })
+    if !all.is_empty() { s.brings_back(hub.browser_native_reopen_closed(hub.BrowserNativeReopenClosedInput { id: all[0].id.clone(), private: OWN }), mut out) }
+}
+
+/// Their ids are numbers that grow.
+fn newest_first(mut all: Vec<hub.ClosedTab>) {
+    all.sort_by(|x: hub.ClosedTab, y: hub.ClosedTab| -> std.Ordering {
+        let longer = y.id.len().cmp(x.id.len())
+        if longer == .Equal { y.id.cmp(x.id) } else { longer }
+    })
+}
+
+/// In place of the browser's page. A tab of the person's is gone in a moment; an agent's stays where the agent took it.
+fn Browser.draw_door(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.col(mut v, cx, "door-page", .{ h: .Fill, px: .Some(.S8), pt: .Some(.S8) }) { mut v =>
+        if s.shown() is .Some(t) && is_agents(t) { kit.empty(mut v, cx, "door-agents", .File, "Intra has no such page", "The agent opened an address Intra has no page for.") { mut v => } }
+    }
+}

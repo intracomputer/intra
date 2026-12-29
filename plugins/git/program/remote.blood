@@ -1,0 +1,110 @@
+/// git.remote, git.fetch, git.push and git.clone.
+namespace program
+
+@derive(std.Json)
+struct RemoteInput { cwd: str = "", branch: Option<str> }
+
+@derive(std.Json)
+struct Remote { root: str, url: Option<str>, oid: Option<str> }
+
+/// The full name of a branch, refusing anything a refspec would read as more than a name.
+fn head_ref(root: str, branch: str) -> str needs { Tools } fails { intra.Refusal } {
+    let full = "refs/heads/$branch"
+    if !is_ok(root, ["check-ref-format", full.clone()])? { fail intra.bad_input("branch: \"$branch\" is not a branch name") }
+    full
+}
+
+fn remote(input: RemoteInput) -> Remote needs { Tools } fails { intra.Refusal } {
+    let root = open_repo(input.cwd)?.root.clone()
+    let url = probe(root, ["remote", "get-url", "origin"])?
+    let oid: Option<str> = .None
+    if input.branch is .Some(branch) {
+        let _ = head_ref(root, branch)?
+        oid = probe(root, ["rev-parse", "-q", "--verify", "refs/remotes/origin/$branch"])?
+    }
+    Remote { root, url, oid }
+}
+
+@derive(std.Json)
+struct FetchInput { cwd: str = "", branches: Vec<str> = [] }
+
+fn fetch(input: FetchInput) -> Done needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(input.cwd)?
+    if input.branches.is_empty() { fail intra.bad_input("branches: say which to fetch") }
+    let args: Vec<str> = ["fetch", "--no-tags", "origin"]
+    for branch in input.branches { args.push("+${head_ref(repo.root, branch)?}:refs/remotes/origin/$branch") }
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    write(repo.root, args)?
+    Done {}
+}
+
+@derive(std.Json)
+struct PushInput { cwd: str = "", to: str = "" }
+
+fn push(input: PushInput) -> OnBranch needs { Tools } fails { intra.Refusal } {
+    let repo = open_repo(input.cwd)?
+    let root = repo.root
+    take_turn(repo.common)?
+    defer Turns.leave(repo.common)
+    if !input.to.is_empty() {
+        send(root, ["push", "--porcelain", "origin", "HEAD:${head_ref(root, input.to)?}"])?
+        return OnBranch { branch: input.to.clone() }
+    }
+    let .Some(branch) = probe(root, ["symbolic-ref", "-q", "--short", "HEAD"])? else { fail broke("detached: There's no branch to push: HEAD is a commit of its own") }
+    let tracks = probe(root, ["rev-parse", "-q", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])?.is_some()
+    send(root, if tracks { to_upstream(root, branch)? } else { to_new(root, branch)? })?
+    OnBranch { branch }
+}
+
+fn send(root: str, args: [str]) needs { Tools } fails { intra.Refusal } {
+    let ran = run(root, args)?
+    if ran.ok() { return }
+    // Porcelain marks a refused ref with "!", whatever the hooks printed.
+    for line in ran.text().lines() { if line.starts_with("!\t") { fail broke("rejected: ${tail(ran.all_words())}") } }
+    fail whole_of(ran)
+}
+
+/// A branch tracking one of another name is pushed there only when push.default says so. Otherwise
+/// "current" or "matching" would push a branch beside the tracked one and report success; "simple"
+/// makes git refuse.
+fn to_upstream(root: str, branch: str) -> Vec<str> needs { Tools } fails { intra.Refusal } {
+    let tracked = probe(root, ["config", "--get", "branch.$branch.merge"])? ?? ""
+    let mode = probe(root, ["config", "--get", "push.default"])? ?? ""
+    if tracked != "refs/heads/$branch" && mode != "upstream" && mode != "tracking" { return ["-c", "push.default=simple", "push", "--porcelain"] }
+    ["push", "--porcelain"]
+}
+
+fn to_new(root: str, branch: str) -> Vec<str> needs { Tools } fails { intra.Refusal } {
+    for key in ["branch.$branch.pushRemote", "remote.pushDefault"] {
+        if probe(root, ["config", "--get", key.clone()])? is .Some(chosen) { return ["push", "--porcelain", "-u", chosen.clone(), "HEAD"] }
+    }
+    let remotes = (probe(root, ["remote"])? ?? "").lines()
+    if remotes.is_empty() { fail broke("no_remote: This repository has nowhere to push to") }
+    ["push", "--porcelain", "-u", if remotes.contains("origin") { "origin" } else { remotes[0].clone() }, "HEAD"]
+}
+
+@derive(std.Json)
+struct CloneInput { url: str = "", parent: str = "", name: str = "" }
+
+@derive(std.Json)
+struct Cloned { path: str }
+
+fn clone(input: CloneInput) -> Cloned needs { Tools } fails { intra.Refusal } {
+    let parent = folder(input.parent)?
+    if input.url.is_empty() || input.url.starts_with("-") { fail intra.bad_input("url: not a repository address") }
+    let name = input.name
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." || name.starts_with("-") { fail intra.bad_input("name: not a folder name") }
+    let dest = std.path.join(parent, name)
+    // Claimed before git runs, so a failure only ever removes a folder made here.
+    try { std.sys.Fs.create_dir(dest)? } catch {
+        error => fail intra.bad_input(if error.kind is .Exists { "$dest already exists" } else { "$dest: ${std.text.show(error)}" }),
+    }
+    try { write(parent, ["clone", "--", input.url.clone(), dest.clone()])? } catch {
+        refusal => {
+            let _ = try std.sys.Fs.remove_tree(dest)
+            fail refusal
+        },
+    }
+    Cloned { path: dest }
+}

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+# search-guard: the grep/rg/find in scripts/quiet-bin are links to this. It refuses any
+# search path under /Volumes/IntraWork, $HOME, or / itself, and execs the real tool
+# otherwise. Why: an orphaned `grep -rn item_selected /Volumes/IntraWork/rust-targets`
+# from a lane ran 58 minutes in disk-wait over hundreds of GB of build artifacts and
+# helped push load to 270 (2026-12-17). AGENTS.md already limited searches to this
+# worktree and ~/.cargo/git/checkouts; this makes it mechanical for every process
+# ./dev launches (quiet PATH puts this dir first). Lane shells outside ./dev are
+# covered by opencode.json's deny rules for the same roots. What is searched for is
+# no path, whatever is in it: in a checkout on the work volume `mount | grep -q ' on
+# /Volumes/IntraWork '` was refused, and the app was built into an empty cache
+# (2026-12-25). Every other path-shaped argument is checked, resolved against the cwd.
+import os
+import sys
+
+INTRAWORK = "/Volumes/IntraWork"
+REAL = {
+    "grep": "/usr/bin/grep",
+    "rg": "/opt/homebrew/bin/rg",
+    "find": "/usr/bin/find",
+}
+SKIP_VALUE_FLAGS = {"-e", "--regexp", "--include", "--exclude", "--include-dir", "-g", "--glob", "-t", "--type"}
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+def forbidden(path: str) -> bool:
+    # Refuse: / itself, anything under the IntraWork volume, and home paths other
+    # than this checkout (cwd) and ~/.cargo/git/checkouts (the two places AGENTS.md
+    # allows searching; worktrees live under ~, so a blanket home ban would refuse
+    # every legitimate worktree search). Ancestors of cwd (~/Development/intra, ~)
+    # fall under "not cwd" and refuse, as does any sibling checkout.
+    resolved = os.path.realpath(os.path.expanduser(path))
+    # A single regular file is a read, never a walk: ship-rune.sh greps each House's
+    # plugin.json in a build checkout under ~, and refusing that made every deploy
+    # think the new engine carried no Houses (2026-12-17).
+    if os.path.isfile(resolved):
+        return False
+    if resolved == "/" or _under(resolved, INTRAWORK):
+        return True
+    cwd = os.path.realpath(os.getcwd())
+    if _under(resolved, cwd):
+        return False
+    home = os.path.expanduser("~")
+    if _under(resolved, os.path.join(home, ".cargo", "git", "checkouts")):
+        return False
+    return _under(resolved, home)
+
+
+def path_args(tool, args):
+    # The first word of grep and rg is what they look for, unless a flag says it or none is wanted.
+    said = tool == "find" or any(a in ("--files", "--file", "--type-list") or a.startswith(("--regexp", "--file=", "--files"))
+                                 or (a[:1] == "-" and a[1:2] != "-" and set(a[1:]) & set("ef")) for a in args)
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in SKIP_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-") and arg != "-":
+            continue
+        if not said:
+            said = True
+            continue
+        if "/" in arg or arg in (".", "..") or arg.startswith("~"):
+            yield arg
+
+
+def real_binary(tool: str) -> str:
+    direct = REAL.get(tool, "")
+    if direct and os.access(direct, os.X_OK):
+        return direct
+    shim_dir = os.path.dirname(os.path.abspath(__file__))
+    for d in os.environ.get("PATH", "").split(":"):
+        if d and os.path.abspath(d) != shim_dir:
+            cand = os.path.join(d, tool)
+            if os.access(cand, os.X_OK):
+                return cand
+    return tool
+
+
+def main() -> int:
+    tool = os.path.basename(sys.argv[0]) or "grep"
+    args = sys.argv[1:]
+    # Sanctioned bounded walkers opt out explicitly (scripts/reap.sh's maxdepth-1
+    # idle checks over the targets it owns).
+    if os.environ.get("INTRA_SEARCH_GUARD") == "off":
+        real = real_binary(tool)
+        os.execv(real, [real, *args])
+        return 127
+    for arg in path_args(tool, args):
+        if forbidden(arg):
+            print(
+                f"{tool}: refusing to search {arg!r}: searches never walk "
+                "/Volumes/IntraWork, ~ or / (they stall in disk-wait and starve "
+                "the machine). Search this worktree or ~/.cargo/git/checkouts "
+                "instead (engine/AGENTS.md).",
+                file=sys.stderr,
+            )
+            return 2
+    real = real_binary(tool)
+    os.execv(real, [real, *args])
+    return 127
+
+
+if __name__ == "__main__":
+    sys.exit(main())

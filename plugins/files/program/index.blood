@@ -1,0 +1,232 @@
+/// Every file and folder git does not ignore under one folder, walked once and then kept right by
+/// the folder's watcher, so a search never walks the tree again.
+namespace program
+
+const MOST_ENTRIES: u64 = 500_000
+
+/// The folder's own device and inode: one put in its place is another folder.
+@derive(Copy, Eq)
+pub struct Place { pub dev: u64, pub inode: u64 }
+
+pub fn place_of(path: str) -> Option<Place> needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        .Some(Place { dev: stat.dev, inode: stat.inode })
+    } catch { _ => .None }
+}
+
+/// What changed since the index last looked.
+priv struct Behind { busy: bool, all: bool, paths: Vec<str> }
+
+/// A handle: every holder shares one index.
+pub linear struct Index {
+    pub place: Option<Place>,
+    /// In path order once the first walk is done.
+    pub listing: Listing,
+    pub turns: std.sync.Shared<Turns>,
+    /// When it was last searched.
+    pub used: std.sync.Shared<std.sync.Atomic<u64>>,
+    behind: std.sync.Shared<Mutex<Behind>>,
+}
+
+/// An index whose first look is still to be made: `catch_up` makes it.
+pub fn Index.new(place: Option<Place>) -> Index {
+    Index {
+        place,
+        listing: Listing.new(),
+        turns: std.sync.Shared.new(Turns.new()),
+        used: std.sync.Shared.new_atomic<u64>(0),
+        behind: std.sync.Shared.new_mutex(Behind { busy: true, all: true, paths: [] }),
+    }
+}
+
+pub fn Index.share(index: Index) -> Index {
+    Index { place: index.place, listing: index.listing.share(), turns: index.turns.share(), used: index.used.share(), behind: index.behind.share() }
+}
+
+pub fn Index.drop(move index: Index) {
+    let Index { listing, turns, used, behind, .. } = move index
+    listing.drop()
+    turns.release()
+    used.release_atomic()
+    behind.release_mutex()
+}
+
+/// Notes what changed; `all`: look at the whole folder again. True: `catch_up` must be run, since
+/// nobody is at it.
+pub fn Index.note(index: Index, all: bool, paths: Vec<str>) -> bool {
+    index.behind.with_mutex { mut behind =>
+        if all { behind.all = true }
+        for path in paths { behind.paths.push(path.clone()) }
+        let idle = !behind.busy
+        behind.busy = true
+        idle
+    }
+}
+
+priv enum Next { Whole, These(Vec<str>), Nothing }
+
+fn Index.next(index: Index) -> Next {
+    index.behind.with_mutex { mut behind =>
+        let paths = std.mem.take(mut behind.paths)
+        if behind.all {
+            behind.all = false
+            return .Whole
+        }
+        if !paths.is_empty() { return .These(paths) }
+        behind.busy = false
+        .Nothing
+    }
+}
+
+/// Brings the index up with everything noted so far.
+pub fn Index.catch_up(index: Index, root: str) needs { std.sys.Fs, Person, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    while !index.listing.halted() {
+        match index.next() {
+            .Whole => index.look_at_all(root),
+            .These(paths) => index.look_at(root, paths),
+            .Nothing => return,
+        }
+    }
+}
+
+/// The first walk is searchable as it goes; a later one replaces the whole list when done.
+fn Index.look_at_all(index: Index, root: str) needs { std.sys.Fs, Person, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let order = Order { root: root.clone(), most: MOST_ENTRIES }
+    if index.listing.done() {
+        let found = tree(order)
+        found.sort_unstable_by { a, b => a.path.cmp(b.path) }
+        index.listing.found.with_mutex { mut all => all = move found }
+        return
+    }
+    walk_tree(order, index.listing)
+    index.listing.found.with_mutex { mut all => all.sort_unstable_by { a, b => a.path.cmp(b.path) } }
+    index.listing.finish()
+}
+
+/// The first entry at or after `path`.
+priv fn place_in(all: [Found], path: str) -> u64 {
+    let low: u64 = 0
+    let high: u64 = all.len
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].path.cmp(path) is .Less { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn id_in(all: [Found], path: str) -> Option<u64> {
+    let at = place_in(all, path)
+    if at < all.len && all[at].path == path { .Some(all[at].id) } else { .None }
+}
+
+/// Where everything under `folder` is: from, to.
+priv fn range_in(all: [Found], folder: str) -> (u64, u64) {
+    if folder.is_empty() { return (0, all.len) }
+    // '0' follows '/'.
+    (place_in(all, "$folder/"), place_in(all, "${folder}0"))
+}
+
+priv fn id_on_disk(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.lstat(path)?
+        .Some(if stat.kind is .Dir { stat.inode } else { 0 })
+    } catch { _ => .None }
+}
+
+/// Looks again at the folders that hold `paths`: what left goes with all under it, what came is walked.
+fn Index.look_at(index: Index, root: str, paths: Vec<str>) needs { std.sys.Fs, Person, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let once: Set<str> = Set.new()
+    let now: Vec<Found> = []
+    let gone: Vec<str> = []
+    for path in paths {
+        if !once.insert(path.clone()) { continue }
+        if id_on_disk("$root/$path") is .Some(id) { now.push(Found { path: path.clone(), id }) } else { gone.push(path.clone()) }
+    }
+    let stale: Set<str> = Set.new()
+    index.listing.found.with_mutex { mut all =>
+        for one in now {
+            if id_in(all, one.path) != Option<u64>.Some(one.id) { let _ = stale.insert(known_parent(all, one.path)) }
+        }
+        for path in gone {
+            if id_in(all, path).is_some() { let _ = stale.insert(known_parent(all, path)) }
+        }
+    }
+    let left: Vec<str> = []
+    let came: Vec<Found> = []
+    for folder in stale.items() {
+        let seen = level(under(root, folder)) catch { _ => continue }
+        let here: Map<str, u64> = Map.new()
+        for one in seen {
+            if one.ignored { continue }
+            let path = if folder.is_empty() { one.name.clone() } else { "$folder/${one.name}" }
+            if id_on_disk("$root/$path") is .Some(id) { here.insert(path, id) }
+        }
+        index.listing.found.with_mutex { mut all =>
+            let (from, to) = range_in(all, folder)
+            let at = from
+            while at < to {
+                let one = all[at].path.clone()
+                if parent_of(one) == folder {
+                    if here.get_cloned(one) == Option<u64>.Some(all[at].id) { let _ = here.remove(one) } else { left.push(one) }
+                }
+                at += 1
+            }
+        }
+        for path in here.keys() {
+            let id = here.get_cloned(path) ?? 0
+            came.push(Found { path: path.clone(), id })
+            if id != 0 { came.append_move(tree(Order { root: root.clone(), from: path.clone(), most: MOST_ENTRIES })) }
+        }
+    }
+    if left.is_empty() && came.is_empty() { return }
+    came.sort_unstable_by { a, b => a.path.cmp(b.path) }
+    came.dedup_by { a, b => a.path == b.path }
+    index.listing.found.with_mutex { mut all =>
+        let cut: Vec<(u64, u64)> = []
+        for path in left {
+            let at = place_in(all, path)
+            if at < all.len() && all[at].path == path { cut.push((at, at + 1)) }
+            cut.push(range_in(all, path))
+        }
+        cut.sort_unstable_by { a, b => a.0.cmp(b.0) }
+        all = merged(std.mem.take(mut all), cut, move came)
+    }
+}
+
+/// The nearest folder over `path` that the index holds; the root is always there.
+priv fn known_parent(all: [Found], path: str) -> str {
+    let folder = parent_of(path)
+    while !folder.is_empty() && id_in(all, folder).is_none() { folder = parent_of(folder) }
+    folder
+}
+
+/// `all` without what `cut` names, with `came` in its place; both are in path order.
+priv fn merged(move all: Vec<Found>, cut: Vec<(u64, u64)>, move came: Vec<Found>) -> Vec<Found> {
+    let whole: Vec<Found> = Vec.with_capacity(all.len() + came.len())
+    let next: u64 = 0
+    let cuts: u64 = 0
+    let gone_to: u64 = 0
+    let at: u64 = 0
+    for one in move all {
+        while cuts < cut.len() && cut[cuts].0 <= at {
+            gone_to = std.num.max<u64>(gone_to, cut[cuts].1)
+            cuts += 1
+        }
+        let kept = at >= gone_to
+        at += 1
+        if !kept { continue }
+        while next < came.len() && came[next].path.cmp(one.path) is .Less {
+            whole.push(Found { path: came[next].path.clone(), id: came[next].id })
+            next += 1
+        }
+        if next < came.len() && came[next].path == one.path { continue }
+        whole.push(move one)
+    }
+    while next < came.len() {
+        whole.push(Found { path: came[next].path.clone(), id: came[next].id })
+        next += 1
+    }
+    whole.truncate(MOST_ENTRIES)
+    whole
+}

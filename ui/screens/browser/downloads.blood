@@ -1,0 +1,258 @@
+/// Downloads: the page with what the browser downloaded, the newest first, what a press on each does, and what the header's
+/// button and the corner say of those under way.
+namespace browser
+
+@derive(Copy, Eq, Hash, Show)
+/// `Ask`: the browser holds it back, and its own question about it opens.
+pub enum DownloadAct { Pause, Resume, Cancel, Retry, Open, Reveal, Ask }
+
+/// Those under way, those that came down since the page was last open, and those that were told of. `since`: when this window
+/// began to hear of them, 0 until it knows the time.
+struct Falls { since: u64 = 0, going: Vec<str> = [], fresh: Vec<str> = [], told: Vec<str> = [] }
+
+/// How the message of a download is named.
+const FALL: str = "download-"
+
+fn downloads_read() -> kit.Route { hub.browser_downloads(hub.BrowserDownloadsInput { private: OWN }) }
+
+fn download_call(act: DownloadAct, id: str) -> kit.Route {
+    let id = id.clone()
+    match act {
+        .Pause => hub.browser_download_pause(hub.BrowserDownloadPauseInput { id, private: OWN })
+        .Resume => hub.browser_download_resume(hub.BrowserDownloadResumeInput { id, private: OWN })
+        .Cancel => hub.browser_download_cancel(hub.BrowserDownloadCancelInput { id, private: OWN })
+        // Straight to the browser, which then knows it for a person's press: the hub lets only this window call it so. By way
+        // of the program it is anybody's, and Chrome's limit on what a tab downloads by itself stops it.
+        .Retry => hub.browser_native_download_retry(hub.BrowserNativeDownloadRetryInput { id, private: OWN })
+        // The browser opens its question only for the person's own call.
+        .Ask => hub.browser_native_download_open(hub.BrowserNativeDownloadOpenInput { id, private: OWN })
+        .Open => hub.browser_download_open(hub.BrowserDownloadOpenInput { id, private: OWN })
+        .Reveal => hub.browser_download_reveal(hub.BrowserDownloadRevealInput { id, private: OWN })
+    }
+}
+
+/// A size as a person reads it: "10.0 MB".
+fn bytes(n: u64) -> str {
+    let units: [(u64, str); 3] = [(1073741824, "GB"), (1048576, "MB"), (1024, "KB")]
+    for (unit, name) in units {
+        if n < unit { continue }
+        let tenths = (n * 10 + unit / 2) / unit
+        return "${tenths / 10}.${tenths % 10} $name"
+    }
+    "$n B"
+}
+
+/// Where a download is, in words.
+fn download_words(d: hub.DownloadItem) -> str {
+    if held_back(d) { return if d.state == .Interrupted { "Blocked, press to see why" } else { "Held back, press to see why" } }
+    let got = bytes(d.received_bytes)
+    let known = d.total_bytes > 0
+    let all = bytes(d.total_bytes)
+    match d.state {
+        .Progressing => if known { "$got of $all · ${d.received_bytes * 100 / d.total_bytes}%" } else { got }
+        .Paused => if known { "Paused · $got of $all" } else { "Paused" }
+        .Completed => "Completed · ${if known { all } else { got }}"
+        .Cancelled => "Cancelled"
+        .Interrupted => "Failed"
+        .Unknown => got
+    }
+}
+
+/// Whether the browser holds it back: it waits for an answer, or it was blocked.
+fn held_back(d: hub.DownloadItem) -> bool { d.danger == .Dangerous && d.state != .Completed && d.state != .Cancelled }
+
+fn under_way(d: hub.DownloadItem) -> bool { d.state == .Progressing || d.state == .Paused }
+
+/// How much of a download under way is here, in thousandths. None: not under way, or nobody knows how big it is.
+fn share_of(d: hub.DownloadItem) -> Option<u64> {
+    if d.total_bytes == 0 || !under_way(d) || held_back(d) { return .None }
+    .Some(std.num.min(d.received_bytes, d.total_bytes) * 1000 / d.total_bytes)
+}
+
+/// What a press on its row does.
+fn press_of(state: hub.DownloadItemState, held: bool) -> DownloadAct {
+    if held { return .Ask }
+    match state { .Progressing => .Pause, .Paused => .Resume, .Completed | .Unknown => .Open, .Cancelled | .Interrupted => .Retry }
+}
+
+/// Opens a finished download in the viewer, with the others it can show beside it. None: no viewer shows it.
+fn viewer_call(all: Vec<hub.DownloadItem>, id: str) -> Option<kit.Route> {
+    let items: Vec<hub.ViewerItem> = []
+    let at: Option<u64> = .None
+    for d in all {
+        if d.state != .Completed || d.path.is_empty() { continue }
+        let .Some(kind) = hub.viewed_as(d.name, "") else { continue }
+        if d.id == id { at = .Some(items.len()) }
+        items.push(hub.ViewerItem { id: d.id.clone(), name: d.name.clone(), src: d.path.clone(), kind })
+    }
+    let .Some(index) = at else { return .None }
+    .Some(hub.viewer_open(hub.ViewerOpenInput { items, index }))
+}
+
+/// The downloads, the newest first.
+fn Browser.downloads(s: Browser) -> Vec<hub.DownloadItem> {
+    let .Some(all) = s.downloads_heard.value.clone() else { return [] }
+    let list = all.downloads.clone()
+    list.sort_by(|a: hub.DownloadItem, b: hub.DownloadItem| -> std.Ordering { b.started_at_ms.cmp(a.started_at_ms) })
+    list
+}
+
+fn Browser.hear_downloads(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    match hub.take(mut s.downloads_heard, a) {
+        .Whole => {
+            let .Some(all) = s.downloads_heard.value.clone() else { return }
+            for d in all.downloads { s.fell(d, mut out) }
+            // What went while nobody listened is under way no more.
+            s.falls.going.retain(|id: str| -> bool { all.downloads.any(|d: hub.DownloadItem| -> bool { d.id == id }) })
+        }
+        .Put(id) => {
+            let .Some(all) = s.downloads_heard.value else { return }
+            let .Some(i) = all.downloads.find_index(|d: hub.DownloadItem| -> bool { d.id == id }) else { return }
+            let d = all.downloads[i].clone()
+            s.fell(d, mut out)
+        }
+        .Gone(id) => s.falls.going.retain(|one: str| -> bool { one != id })
+        _ => ()
+    }
+}
+
+/// Where a download is now: the button shows that it runs, and its end is told once.
+fn Browser.fell(mut s: Browser, d: hub.DownloadItem, mut out: kit.Out<Msg>) {
+    let was = s.falls.going.contains(d.id)
+    if under_way(d) {
+        if !was {
+            s.falls.going.push(d.id.clone())
+            s.falls.fresh = []
+            // Tried again under its own name: the word that it failed is over.
+            s.falls.told.retain(|id: str| -> bool { id != d.id })
+            s.toasts.unsay("$FALL${d.id}")
+        }
+        return
+    }
+    s.falls.going.retain(|id: str| -> bool { id != d.id })
+    // A small one is done before it was ever seen to run. One of an earlier day comes too, as the browser reads its list.
+    let news = was || s.falls.since > 0 && d.started_at_ms >= s.falls.since
+    if !news || s.falls.told.contains(d.id) { return }
+    s.falls.told.push(d.id.clone())
+    // The open page shows it, and the browser itself tells of what it holds back.
+    if s.over == .Downloads || d.danger == .Dangerous { return }
+    let name = name_of(d)
+    match d.state {
+        .Completed => {
+            s.falls.fresh.push(name.clone())
+            s.toasts.say(.{ id: "$FALL${d.id}", note: .Success, title: "Downloaded ${kit.short(name, NAMED)}", opens: true }, mut out, Msg.Toasts)
+        }
+        .Interrupted => s.toasts.say(.{ id: "$FALL${d.id}", note: .Danger, title: "Couldn't download ${kit.short(name, NAMED)}", retries: true }, mut out, Msg.Toasts)
+        _ => ()
+    }
+}
+
+/// What it is called: its file, else where it comes from.
+fn name_of(d: hub.DownloadItem) -> str {
+    if !d.name.is_empty() { return d.name.clone() }
+    let host = hub.host_of(d.url)
+    if host.is_empty() { d.url.clone() } else { host }
+}
+
+fn some_files(names: Vec<str>) -> str { if names.len() == 1 { kit.short(names[0], NAMED) } else { "${names.len()} files" } }
+
+/// What the header's button shows of the downloads, and says of them.
+fn Browser.falling(s: Browser) -> (kit.Job, str) {
+    if s.falls.going.is_empty() {
+        return if s.falls.fresh.is_empty() { (.None, "") } else { (.Done, "Downloaded ${some_files(s.falls.fresh)}") }
+    }
+    let .Some(all) = s.downloads_heard.value else { return (.None, "") }
+    let (got, whole, known, rests): (u64, u64, bool, bool) = (0, 0, true, true)
+    let names: Vec<str> = []
+    let held: Vec<str> = []
+    for d in all.downloads {
+        if !under_way(d) { continue }
+        if held_back(d) { held.push(name_of(d)); continue }
+        names.push(name_of(d))
+        got += d.received_bytes
+        whole += d.total_bytes
+        if d.total_bytes == 0 { known = false }
+        if d.state == .Progressing { rests = false }
+    }
+    if !held.is_empty() { return (.Waits, "The browser holds back ${some_files(held)}") }
+    if names.is_empty() { return (.None, "") }
+    let share: Option<f32> = if known { .Some(std.num.min(got, whole).to_f32() / whole.to_f32()) } else { .None }
+    let at = if known { " · ${std.num.min(got, whole) * 100 / whole}%" } else { "" }
+    (.Going { share, rests }, "${if rests { "Paused" } else { "Downloading" }} ${some_files(names)}$at")
+}
+
+fn Browser.on_download(mut s: Browser, act: DownloadAct, id: str, mut out: kit.Out<Msg>) {
+    if act == .Open && viewer_call(s.downloads(), id) is .Some(shown) {
+        ask_told(shown, mut out)
+        return
+    }
+    // It begins again as another one, so the word that this one failed is over.
+    if act == .Retry { s.toasts.unsay("$FALL$id") }
+    ask_told(download_call(act, id), mut out)
+}
+
+/// A download's line.
+@derive(Hash)
+struct DownloadRow { id: str, title: str, icon: str, words: str, state: hub.DownloadItemState, danger: bool, held: bool, share: Option<u64> }
+
+impl kit.Part<Msg> for DownloadRow {
+    fn draw(d: DownloadRow, cx: kit.Cx, key: str, mut v: ui.View<kit.Ev<Msg>>) {
+        kit.row(mut v, cx, "$key-box", .{ px: .Some(.S8) }) { mut v =>
+            let look = kit.Item { lead: site_mark(d.title, d.icon), meta: d.words.clone(), danger: d.danger, role: .Button, acts: if d.held { if d.state == .Interrupted { 0 } else { 1 } } else { match d.state { .Progressing | .Paused => 2, .Cancelled | .Interrupted => 1, .Completed | .Unknown => 0 } } }
+            kit.item_with(mut v, cx, "$key-row", d.title, look, .Download(press_of(d.state, d.held), d.id.clone())) { mut v =>
+                if d.held {
+                    if d.state != .Interrupted { kit.acts(mut v, cx, "$key-acts", 1) { mut v => d.act(mut v, cx, "$key-cancel", .X, "Cancel", .Cancel) } }
+                    return
+                }
+                match d.state {
+                    .Progressing => kit.acts(mut v, cx, "$key-acts", 2) { mut v =>
+                        d.act(mut v, cx, "$key-pause", .PauseCircle, "Pause", .Pause)
+                        d.act(mut v, cx, "$key-cancel", .X, "Cancel", .Cancel)
+                    }
+                    .Paused => kit.acts(mut v, cx, "$key-acts", 2) { mut v =>
+                        d.act(mut v, cx, "$key-resume", .Play, "Resume", .Resume)
+                        d.act(mut v, cx, "$key-cancel", .X, "Cancel", .Cancel)
+                    }
+                    .Completed => kit.icon_button(mut v, cx, "$key-reveal", .FolderOpen, "Show in Finder", .{ size: .Xs, variant: .Ghost }, .Download(.Reveal, d.id.clone()))
+                    .Cancelled | .Interrupted => kit.acts(mut v, cx, "$key-acts", 1) { mut v => d.act(mut v, cx, "$key-retry", .Reload, "Retry", .Retry) }
+                    .Unknown => {}
+                }
+            }
+        }
+        if d.share is .Some(n) {
+            kit.row(mut v, cx, "$key-progress", .{ px: .Some(.S8), pt: .Some(.S0_5), pb: .Some(.S1) }) { mut v => kit.progress(mut v, cx, "$key-bar", "", .Some(n.to_f32() / 1000.0)) }
+        }
+    }
+}
+
+fn DownloadRow.act(d: DownloadRow, mut v: ui.View<kit.Ev<Msg>>, cx: kit.Cx, key: str, i: kit.Icon, label: str, act: DownloadAct) {
+    kit.act(mut v, cx, key, i, label, .Download(act, d.id.clone()))
+}
+
+fn Browser.draw_downloads(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.col(mut v, cx, "downloads-page", .{ h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Say(.Over(.None)))
+        kit.row(mut v, cx, "downloads-head", .{ px: .Some(.S8), pt: .Some(.S8), pb: .Some(.S2), gap: .S2 }) { mut v =>
+            kit.page_header(mut v, cx, "downloads-header", "Downloads", .{ text: "What the browser downloaded, the newest first." })
+            kit.icon_button(mut v, cx, "downloads-close", .X, "Close downloads", .{ variant: .Ghost }, .Over(.None))
+        }
+        let all = s.downloads()
+        if all.is_empty() {
+            kit.col(mut v, cx, "downloads-state-box", .{ px: .Some(.S8) }) { mut v =>
+                if s.downloads_heard.refused is .Some(r) {
+                    kit.empty(mut v, cx, "downloads-failed", .ShieldWarning, "Downloads could not be read", if r.message.is_empty() { "The browser did not answer." } else { r.message.clone() }) { mut v => }
+                } else if s.downloads_heard.waiting() {
+                    kit.quiet_line(mut v, cx, "downloads-loading", "Loading downloads")
+                } else {
+                    kit.empty(mut v, cx, "downloads-empty", .File, "No downloads yet", "What this browser downloads shows up here.") { mut v => }
+                }
+            }
+            return
+        }
+        let ids = all.map(|d: hub.DownloadItem| -> u64 { d.id.hash() })
+        kit.list(mut v, cx, "downloads-list-${s.downloads_opened}", all.len(), kit.List { rev: ids.hash() }, |i: u64| -> u64 { ids[i] }) { mut v, i =>
+            let d = all[i].clone()
+            kit.part(mut v, cx, "download-${d.id}", DownloadRow { title: name_of(d), icon: d.favicon.clone() ?? "", words: download_words(d), state: d.state, danger: d.danger == .Dangerous, held: held_back(d), share: share_of(d), id: d.id.clone() })
+        }
+    }
+}

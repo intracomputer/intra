@@ -1,0 +1,137 @@
+/// What a plug-in's program needs from the hub (plugins/README.md, "Programs"): `serve` (serve.blood)
+/// answers the plug-in's routes.json on INTRA_SOCKET with the program's `Routes`, and `Hub.call`
+/// calls the hub back as the plug-in.
+namespace intra
+
+/// The hub's word for who called: "person", "device", "agent" or "plugin", with its id.
+@derive(std.Json)
+pub struct Caller {
+    pub kind: str,
+    pub id: str = "",
+    /// The chat an agent the app runs works in; empty for any other caller.
+    pub thread: str = "",
+    /// The folder that chat works in, as the hub knows it. Said only with `browser.run`; empty when unknown.
+    pub folder: str = "",
+}
+
+/// One forwarded call: its route, its input as JSON text and who called.
+@derive(std.Json)
+pub struct Call {
+    pub method: str,
+    @std.Json(raw: true)
+    pub params: str = "{}",
+    pub caller: Option<Caller>,
+    /// The hub's handle to call back as this caller: `Hub.call_as`. Dies when this call is answered.
+    pub delegate: str = "",
+}
+
+/// A JSON-RPC error: what a route answers instead of a result, and what the hub answers a
+/// program that called it.
+@derive(std.Json)
+pub struct Refusal {
+    pub code: i64,
+    pub message: str,
+    /// What more there is to tell, as JSON text; empty for nothing.
+    @std.Json(raw: true, omit_empty: true)
+    pub data: str = "",
+}
+
+/// Input the route does not take.
+pub fn bad_input(message: str) -> Refusal {
+    Refusal { code: -32602, message: message.clone() }
+}
+
+/// A route the program does not serve.
+pub fn no_route(method: str) -> Refusal {
+    Refusal { code: -32601, message: "no route $method" }
+}
+
+priv fn broke(message: str) -> Refusal {
+    Refusal { code: -32603, message: message.clone() }
+}
+
+/// The call's input, decoded; input of another shape is refused.
+pub fn input<T: std.Json>(call: Call) -> T fails { Refusal } {
+    try {
+        std.json.decode<T>(call.params)?
+    } catch {
+        e => fail bad_input(e.format()),
+    }
+}
+
+/// The program's routes: one `call`, answering a result as JSON text. A route that streams tells its
+/// events through `out` first; after them, a result other than `null` is the stream's last line.
+pub shareable service Routes {
+    fn call(call: Call, mut out: Stream) -> str fails { Refusal };
+}
+
+/// The hub, called with the plug-in's own token.
+pub shareable service Hub {
+    /// Waits for as long as the hub takes.
+    fn call(method: str, params: str) -> str fails { Refusal };
+    /// Refuses when the hub hasn't answered in time.
+    fn call_within(method: str, params: str, limit_ms: u64) -> str fails { Refusal };
+    /// `call` as whoever made `call`, so what they may not do is refused; what the plug-in may not do
+    /// still is too. Only a plug-in that declares `uses` gets a caller to call as.
+    fn call_as(call: Call, method: str, params: str) -> str fails { Refusal };
+}
+
+@derive(std.Json)
+priv struct Answer {
+    @std.Json(raw: true)
+    result: str = "null",
+    error: Option<Refusal>,
+}
+
+/// JSON text to put into a message as it is. A `raw` field would send `null` for text nested past 128
+/// levels, and say nothing.
+priv fn or_null(json: str) -> view str { if json.is_empty() { "null" } else { json } }
+
+/// Where the hub is and the plug-in's token, as the hub hands them to the program: the token on its input.
+pub struct Door {
+    url: str,
+    token: str,
+}
+
+/// Once for a program: the token is read but once. One the hub did not start has none.
+pub fn door() -> Door needs { std.sys.Env, std.sys.Stdio } {
+    let said = std.bytes.Bytes.new()
+    if std.sys.Env.var("INTRA_SOCKET") is .Some(_) { let _ = try { while std.sys.Stdio.read_in(mut said)? > 0 {} } }
+    Door { url: std.sys.Env.var("INTRA_HUB_URL") ?? "", token: said.to_str() ?? "" }
+}
+
+pub layer Hub.Live(door: Door): Hub needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn call(method: str, params: str) -> str fails { Refusal } { ask(door, "", method, params, 0)? }
+    fn call_within(method: str, params: str, limit_ms: u64) -> str fails { Refusal } { ask(door, "", method, params, limit_ms)? }
+    fn call_as(call: Call, method: str, params: str) -> str fails { Refusal } {
+        if call.delegate.is_empty() {
+            fail Refusal { code: -32003, message: "this call carries no caller handle: the hub forwards one only to a plug-in that declares what it uses" }
+        }
+        ask(door, call.delegate, method, params, 0)?
+    }
+}
+
+/// The most the hub answers at once: a thread's whole history among it.
+priv const LONGEST_ANSWER: u64 = 268_435_456
+
+/// `delegate` empty: as the plug-in itself. `limit_ms` 0: no limit.
+priv fn ask(door: Door, delegate: str, method: str, params: str, limit_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Refusal } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method)},\"params\":${or_null(params)}}"
+    let answer = try {
+        let request = http.ClientRequest.post("${door.url}/rpc")
+            .with_header("authorization", "Bearer ${door.token}")?
+            .with_header("content-type", "application/json")?
+            .with_json_body(body)
+            .with_max_response_bytes(LONGEST_ANSWER)
+            .with_timeout(http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: limit_ms })
+        if !delegate.is_empty() { request = request.with_header("x-intra-delegate", delegate)? }
+        let response = provide { std.sys.TlsRoots.Live, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            http.Client.execute(request)?
+        }
+        std.json.decode_bytes<Answer>(response.body)?
+    } catch {
+        _ => fail broke("the hub did not answer $method"),
+    }
+    if answer.error is .Some(refusal) { fail refusal.clone() }
+    answer.result.clone()
+}

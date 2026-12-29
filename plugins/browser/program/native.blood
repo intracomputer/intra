@@ -1,0 +1,146 @@
+/// The verbs the shell serves itself, forwarded to it.
+namespace program
+
+const VERBS: str = " act activate autocomplete bookmark-add bookmark-move bookmark-remove bookmarks close closed-tabs context-menu download-cancel download-open download-pause download-resume download-retry download-reveal downloads extension extension-list find folder-add folder-remove folder-rename freeze history-delete history-query import-run keep-site move native navigate open pin pip reopen-closed selection snapshot split tabs tidy unpin "
+
+fn is_verb(verb: str) -> bool { !verb.contains(" ") && VERBS.contains(" $verb ") }
+
+/// A plain call is the shell's answer; a watch hands its events on, without private tabs for a
+/// caller that may not see them. Such a caller's tabs are numbered for it alone: a gap would say something was left out.
+fn forward(kept: Kept, asked: Asked, verb: str, input: std.json.Value, mut out: intra.Stream) -> std.json.Value needs { intra.Hub, Place, intra.Own, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { intra.Refusal } {
+    let method = "browser-native.$verb"
+    let listed = verb == "tabs" && !asked.sees
+    if !is_set(input, "watch") {
+        let answer = hub(method, input)?
+        if listed { return with(without(answer, "links"), "sequence", jn(1)) }
+        return match verb {
+            "history-query" => iconed(kept, answer, "rows", whose(asked)),
+            "autocomplete" => iconed(kept, if asked.sees { answer.clone() } else { with(answer, "suggestions", list_of(open_ones(kept, asked, items_at(answer, "suggestions"))?)) }, "suggestions", whose(asked)),
+            "closed-tabs" if !asked.person => {
+                let hosts = all_locked(kept, asked.route)?
+                with(answer, "entries", list_of(items_at(answer, "entries").filter { one => why_closed(hosts, text_at(one, "url"), true).is_none() }))
+            },
+            _ => answer,
+        }
+    }
+    let refused: Option<intra.Refusal> = .None
+    let last = Listed {}
+    follow(method, input, .Some(out.listener()), kept.icons_came, |said| match said {
+        .Refused { why } => {
+            refused = .Some(why.clone())
+            false
+        },
+        .Event { name, data } => {
+            if name.is_empty() { return true }
+            let heard = (name.clone(), data.clone())
+            let known: Option<std.json.Value> = .None
+            match try {
+                if listed { heard = left(kept, asked, name, without(data, "links"))? }
+                as_told(kept, asked, heard.1)?
+            } {
+                .Ok(found) => { known = found },
+                .Err(why) => {
+                    refused = .Some(why)
+                    return false
+                },
+            }
+            let .Some(shown) = known else { return true }
+            if listed {
+                if !news(mut last, heard.0, shown) { return true }
+                last.told += 1
+                shown = with(shown, "sequence", jn(last.told))
+            }
+            out.tell(heard.0, shown.encode())
+        },
+        _ => true,
+    })?
+    if refused is .Some(why) { fail why.clone() }
+    .Null
+}
+
+/// A change of a tab the caller may not know of, as it went to such a page, is told as a tab that is gone.
+fn left(kept: Kept, asked: Asked, name: str, data: std.json.Value) -> (str, std.json.Value) needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let kind = match name { "tab.updated" => "tab", "popup.updated" => "popup", _ => "" }
+    if asked.person || kind.is_empty() { return (name.clone(), data.clone()) }
+    let row = under(data, kind)
+    if is_known(all_locked(kept, asked.route)?, row) { return (name.clone(), data.clone()) }
+    ("$kind.removed", object([("sequence", under(data, "sequence")), (kind, js(text_at(row, "id")))]))
+}
+
+/// The tabs and popups a watcher was last given, and how often it was told.
+struct Listed { told: i64 = 0, rows: Map<str, str> = Map.new() }
+
+/// Whether an event, private tabs taken out, tells this watcher anything: one that does not would say that a private
+/// tab changed. It is taken into `last` as it goes.
+fn news(mut last: Listed, name: str, data: std.json.Value) -> bool {
+    match name {
+        "snapshot" => {
+            let rows: Map<str, str> = Map.new()
+            for kind in ["tab", "popup"] {
+                for row in items_at(data, "${kind}s") { rows.insert("$kind ${text_at(row, "id")}", row.encode()) }
+            }
+            let same = last.told > 0 && same_rows(rows, last.rows)
+            last = Listed { told: last.told, rows }
+            !same
+        },
+        "tab.updated" | "popup.updated" => {
+            let kind = if name == "tab.updated" { "tab" } else { "popup" }
+            let .Some(row) = at(data, kind) else { return false }
+            last.rows.insert("$kind ${text_at(row, "id")}", row.encode())
+            true
+        },
+        "tab.removed" => last.rows.remove("tab ${text_at(data, "tab")}").is_some(),
+        "popup.removed" => last.rows.remove("popup ${text_at(data, "popup")}").is_some(),
+        _ => true,
+    }
+}
+
+fn same_rows(one: Map<str, str>, other: Map<str, str>) -> bool {
+    if one.len() != other.len() { return false }
+    for key in one.keys_view() {
+        if one.lookup(key) != other.lookup(key) { return false }
+    }
+    true
+}
+
+/// A change of one bookmark, and of all in `also` after it: the browser takes one at a time. It stops at the first that fails.
+fn bookmarked(verb: str, input: std.json.Value) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let more = items_at(input, "also")
+    let method = "browser-native.$verb"
+    let folder = text_at(input, "folderId")
+    let first: Vec<(str, std.json.Value)> = []
+    for key in ["bookmarkId", "folderId", "index", "title", "url", "private"] { if at(input, key) is .Some(value) { first.push((key.clone(), value.to_owned())) } }
+    let out = hub(method, object(first))?
+    if more.is_empty() { return out }
+    let done = verb == "bookmark-add"
+    let word = if verb == "bookmark-move" { "moved" } else { "removed" }
+    let all = is_set(out, word)
+    let saved: Vec<std.json.Value> = []
+    for one in more {
+        let ask: Vec<(str, std.json.Value)> = if verb == "bookmark-remove" { [("bookmarkId", one.clone())] } else { [("folderId", js(if done { text_at(out, "folderId") } else { folder.clone() }))] }
+        for key in ["bookmarkId", "index", "title", "url"] { if at(one, key) is .Some(value) { ask.push((key.clone(), value.to_owned())) } }
+        if at(input, "private") is .Some(own) { ask.push(("private", own.to_owned())) }
+        let next = hub(method, object(ask))?
+        if done { if at(next, "bookmark") is .Some(mark) { saved.push(mark.to_owned()) } } else if !is_set(next, word) { all = false }
+    }
+    if done { object([("bookmark", under(out, "bookmark")), ("folderId", js(text_at(out, "folderId"))), ("also", list_of(saved))]) } else { object([(word, jb(all))]) }
+}
+
+/// The browser says which suggestions are open tabs, but not of the tab in the window that was in front last. For a caller
+/// that may not see the private window it is told from the list of the person's own tabs; one that is not the person hears
+/// of no page they may not read.
+fn open_ones(kept: Kept, asked: Asked, suggestions: Vec<std.json.Value>) -> Vec<std.json.Value> needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let hosts = if asked.person { [] } else { all_locked(kept, asked.route)? }
+    let open = keyed<bool>()
+    for tab in items_at(read_tabs(kept, TABS_MS) ?? .Null, "tabs") {
+        let counts = if asked.person { or_else(profile_of(tab), WORK) == WORK } else { is_known(hosts, tab) }
+        if counts { open.insert(text_at(tab, "url"), true) }
+    }
+    let out: Vec<std.json.Value> = []
+    for row in suggestions {
+        let kind = text_at(row, "kind")
+        if !asked.person && kind != "search" && why_closed(hosts, text_at(row, "url"), true).is_some() { continue }
+        if kind == "search" { out.push(row.clone()) } else { out.push(with(row, "kind", js(if open.contains(text_at(row, "url")) { "tab" } else { "url" }))) }
+    }
+    out
+}

@@ -1,0 +1,225 @@
+/// What went wrong at a provider, as a person may read it: short, and with no secret in it.
+namespace contracts
+
+const LONGEST_MESSAGE: u64 = 4096
+const LONGEST_CODE: u64 = 128
+
+const TOO_LARGE: str = "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread."
+
+/// How long a provider may go on trying again before its turn is ended.
+pub const PROVIDER_RETRY_BUDGET_MS: i64 = 600_000
+
+/// `reset_at` is kept for a usage limit only.
+pub fn provider_failure(message: Option<str>, code: Option<str>, class: ProviderFailureClass, retryable: Option<bool>, reset_at: Option<str>) -> ProviderFailure {
+    let said = message ?? "Provider turn failed."
+    let too_large = is_too_large(said)
+    let shown = cut(without_secrets(if too_large { TOO_LARGE } else { said.clone() }), LONGEST_MESSAGE)
+    let named = cut(without_secrets(code ?? ""), LONGEST_CODE)
+    ProviderFailure {
+        class,
+        message: if shown.is_empty() { "Provider turn failed." } else { shown },
+        code: if named.is_empty() { .None } else { .Some(named) },
+        retryable: if too_large { .Some(false) } else { retryable },
+        reset_at: if class == .UsageLimit { reset_time(reset_at) } else { .None },
+        verification_url: .None,
+    }
+}
+
+/// What the row of a provider that tries again is called.
+pub fn retry_title(status: TurnItemStatus, class: ProviderFailureClass) -> str {
+    match status {
+        .Completed => "Provider recovered",
+        .Failed => if class == .UsageLimit { "Usage limit reached" } else { "Provider error" },
+        .Interrupted | .Cancelled => "Provider retry stopped",
+        _ => "Provider retry",
+    }
+}
+
+fn reset_time(at: Option<str>) -> Option<Option<str>> {
+    let .Some(at) = at else { return .None }
+    try { .Some(.Some(later(at, 0)?)) } catch { _ => .None }
+}
+
+/// Gateways answer a body that is too large with a page of their own.
+fn is_too_large(message: str) -> bool {
+    for reason in ["Request Entity Too Large", "Payload Too Large", "Content Too Large"] { if message.contains(reason) { return true } }
+    let rest = std.text.ascii_lower_str(message.trim())
+    for word in ["api error", "error", "http", "status"] {
+        if rest.starts_with(word) {
+            rest = rest[word.len()..rest.len()].trim()
+            if rest.starts_with(":") { rest = rest[1..rest.len()].trim() }
+            break
+        }
+    }
+    rest.starts_with("413") && !is_word(byte_at(rest, 3))
+}
+
+/// The text with every login, token and key in it hidden.
+pub fn without_secrets(text: str) -> str {
+    let plain = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        plain.push_byte(if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { 32 } else { b })
+    }
+    let safe = hide_urls(plain.to_str() ?? "")
+    safe = hide_logins(safe)
+    safe = hide_quoted(safe)
+    safe = hide_values(safe)
+    hide_keys(safe).trim()
+}
+
+fn hide_urls(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let web = !is_word(byte_before(text, at)) && (says(text, at, "https://") || says(text, at, "http://"))
+        if !web { out.push_byte(text.byte(at)); at += 1; continue }
+        let end = at
+        while end < text.len() && !is_space(text.byte(end)) && !is_one_of(text.byte(end), "<>\"'") { end += 1 }
+        let next = end
+        while is_one_of(byte_before(text, end), "),.;!?") { end -= 1 }
+        out.push_str(bare_url(text[at..end].clone()))
+        out.push_str(text[end..next])
+        at = next
+    }
+    out.to_str() ?? ""
+}
+
+/// A web address with no login, query or fragment.
+fn bare_url(url: str) -> str {
+    let start: u64 = if says(url, 0, "https") { 8 } else { 7 }
+    if start >= url.len() { return "[REDACTED_URL]" }
+    let end = start
+    while end < url.len() && !is_one_of(url.byte(end), "?#") { end += 1 }
+    let slash = start
+    while slash < end && url.byte(slash) != '/' { slash += 1 }
+    let host = start
+    for i in start..slash { if url.byte(i) == '@' { host = i + 1 } }
+    if host == slash { return "[REDACTED_URL]" }
+    let path = if slash == end { "/" } else { url[slash..end].clone() }
+    "${std.text.ascii_lower_str(url[0..start].clone())}${std.text.ascii_lower_str(url[host..slash].clone())}$path"
+}
+
+/// `Bearer x` and `Basic x`.
+fn hide_logins(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let word: u64 = if is_word(byte_before(text, at)) { 0 } else if says(text, at, "bearer") { 6 } else if says(text, at, "basic") { 5 } else { 0 }
+        // Looking ahead from every character would take the length squared, here and below.
+        if word == 0 { out.push_byte(text.byte(at)); at += 1; continue }
+        let value = skip_spaces(text, at + word)
+        let end = value_end(text, value)
+        if value == at + word || end == value { out.push_byte(text.byte(at)); at += 1; continue }
+        out.push_str(text[at..at + word])
+        out.push_str(" [REDACTED]")
+        at = end
+    }
+    out.to_str() ?? ""
+}
+
+/// `"token": "x"`, as JSON has it.
+fn hide_quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        if !is_quote(text.byte(at)) { out.push_byte(text.byte(at)); at += 1; continue }
+        let end = name_end(text, at + 1)
+        if !is_quote(byte_at(text, end)) || !names_secret(text[at + 1..end].clone()) { out.push_byte(text.byte(at)); at += 1; continue }
+        let colon = skip_spaces(text, end + 1)
+        let open = skip_spaces(text, colon + 1)
+        let close = open + 1
+        while close < text.len() && !is_quote(text.byte(close)) { close += 1 }
+        if byte_at(text, colon) != ':' || !is_quote(byte_at(text, open)) || close >= text.len() { out.push_byte(text.byte(at)); at += 1; continue }
+        out.push_str(text[at..open + 1])
+        out.push_str("[REDACTED]")
+        at = close
+        out.push_byte(text.byte(at))
+        at += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// `token=x` and `X-Token: x`.
+fn hide_values(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = name_end(text, at)
+        if end == at { out.push_byte(text.byte(at)); at += 1; continue }
+        if !names_secret(text[at..end].clone()) { out.push_str(text[at..end]); at = end; continue }
+        let sign = skip_spaces(text, end)
+        let value = skip_spaces(text, sign + 1)
+        let stop = quoted_end(text, value) ?? value_end(text, value)
+        let secret = (byte_at(text, sign) == ':' || byte_at(text, sign) == '=') && stop > value
+        if secret { out.push_str(text[at..value]); out.push_str("[REDACTED]"); at = stop } else { out.push_str(text[at..end]); at = end }
+    }
+    out.to_str() ?? ""
+}
+
+/// `sk-…`, the shape of a provider's key.
+fn hide_keys(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        if is_word(byte_before(text, at)) || text.byte(at) != 's' || !says(text, at, "sk-") { out.push_byte(text.byte(at)); at += 1; continue }
+        let end = name_end(text, at)
+        while end > at && text.byte(end - 1) == '-' { end -= 1 }
+        if end < at + 19 { out.push_byte(text.byte(at)); at += 1; continue }
+        out.push_str("[REDACTED]")
+        at = end
+    }
+    out.to_str() ?? ""
+}
+
+fn names_secret(name: str) -> bool {
+    let name = std.text.ascii_lower_str(name)
+    for word in ["token", "apikey", "api_key", "api-key", "authorization", "credential", "password", "secret"] { if name.ends_with(word) { return true } }
+    false
+}
+
+/// Whether the text says a word there, in any case.
+fn says(text: str, at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(text.byte(at + i)) != word.byte(i) { return false } }
+    true
+}
+
+fn byte_at(text: str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0 } }
+fn byte_before(text: str, at: u64) -> u8 { if at > 0 { byte_at(text, at - 1) } else { 0 } }
+fn is_quote(b: u8) -> bool { b == '"' || b == '\'' }
+fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+fn is_one_of(b: u8, marks: str) -> bool {
+    for i in 0..marks.len() { if marks.byte(i) == b { return true } }
+    false
+}
+
+fn name_end(text: str, from: u64) -> u64 {
+    let end = from
+    while is_word(byte_at(text, end)) || byte_at(text, end) == '-' { end += 1 }
+    end
+}
+
+fn skip_spaces(text: str, from: u64) -> u64 {
+    let at = from
+    while is_space(byte_at(text, at)) { at += 1 }
+    at
+}
+
+fn value_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && !is_space(text.byte(end)) && !is_one_of(text.byte(end), ",;") { end += 1 }
+    end
+}
+
+fn quoted_end(text: str, from: u64) -> Option<u64> {
+    if !is_quote(byte_at(text, from)) { return .None }
+    for i in from + 1..text.len() { if text.byte(i) == text.byte(from) { return .Some(i + 1) } }
+    .None
+}
+
+/// At most that many characters, as JavaScript counts them, an ellipsis among them.
+fn cut(text: str, most: u64) -> str {
+    if utf16_len(text) <= most { text.clone() } else { "${first_units(text, most - 1)}…" }
+}

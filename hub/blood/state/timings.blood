@@ -1,0 +1,282 @@
+/// How long every call took: counters for each route, and the waterfalls of calls over their budget and of one in 64.
+namespace state
+
+const KEPT_CALLS: u64 = 4096
+const SAMPLED: u64 = 64
+/// Unknown routes counted by name: anybody can ask for any name, so the ones after these are counted together.
+const UNKNOWN_NAMES: u64 = 32
+
+@derive(std.Json)
+pub struct SpanOut {
+    pub kind: str,
+    pub name: str,
+    @std.Json(rename: "startMs") pub start_ms: f64,
+    @std.Json(rename: "durationMs") pub duration_ms: f64,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct CallOut {
+    @std.Json(rename: "spanId") pub span_id: str,
+    @std.Json(rename: "parentId") pub parent_id: Option<str>,
+    pub route: str,
+    pub plugin: str,
+    @std.Json(rename: "startedAt") pub started_at: str,
+    @std.Json(rename: "durationMs") pub duration_ms: f64,
+    @std.Json(rename: "budgetMs") pub budget_ms: u64,
+    pub error: Option<str>,
+    @std.Json(rename: "bytesIn") pub bytes_in: u64,
+    @std.Json(rename: "bytesOut") pub bytes_out: u64,
+    pub spans: Vec<SpanOut>,
+}
+
+/// A call and the calls it made.
+pub struct Waterfall { pub trace: str, pub over: bool, pub calls: Vec<CallOut> }
+
+/// A call not yet over: what other parts of the hub add to it meanwhile.
+priv struct Flying { trace: str, parent: str, arrived_ns: i64, spans: Vec<contracts.Span> = [], nested: Vec<CallOut> = [], over: bool = false }
+
+pub struct RouteTimes {
+    pub route: str,
+    pub set: str,
+    pub budget_ms: u64,
+    pub calls: u64 = 0,
+    pub errors: u64 = 0,
+    pub over: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    pub most_ns: i64 = 0,
+    /// In all, for each kind.
+    pub spans_ns: Vec<i64>,
+    pub times: Histogram,
+}
+
+@derive(std.Json)
+pub struct Measure {
+    pub name: str = "",
+    pub ms: f64 = 0.0,
+    @std.Json(rename: "traceId", omit_empty: true) pub trace: Option<str> = .None,
+    @std.Json(omit_empty: true) pub route: Option<str> = .None,
+}
+
+pub struct ReportTimes { pub source: str, pub plugin: str, pub name: str, pub count: u64 = 0, pub most_ms: f64 = 0.0, pub times: Histogram }
+
+priv struct Book {
+    flying: Map<str, Flying>,
+    routes: Map<str, RouteTimes>,
+    /// Asked for, though nobody has them.
+    unknown: Vec<RouteTimes> = [],
+    /// Oldest first, once `next` has gone round.
+    kept: Vec<Waterfall> = [],
+    next: u64 = 0,
+    seen: u64 = 0,
+    reports: Vec<ReportTimes> = [],
+    traced: Vec<Measure> = [],
+    traced_next: u64 = 0,
+}
+
+pub shareable service Timings {
+    fn begin(route: str, traceparent: str) -> str;
+    /// Work for the call whose own header is `traceparent`, that ended now.
+    fn feed(traceparent: str, name: str, ns: u64, bytes: u64);
+    fn finish(timed: contracts.Timed);
+    fn unknown(route: str, bytes: u64);
+    fn report(source: str, plugin: str, measure: Measure);
+    fn routes() -> Vec<RouteTimes>;
+    fn reports() -> Vec<ReportTimes>;
+    /// Newest first.
+    fn waterfalls() -> Vec<Waterfall>;
+    fn traced(trace: str) -> Vec<Measure>;
+    fn calls() -> u64;
+}
+
+layer Timings.Kept: Timings needs { std.sys.Clock, std.sys.Random } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(empty_book())
+    fn begin(route: str, traceparent: str) -> str {
+        let (own, id, call) = fly(traceparent)
+        book.with_mutex { mut it => it.flying.insert(id.clone(), call.clone()) }
+        own
+    }
+    fn feed(traceparent: str, name: str, ns: u64, bytes: u64) {
+        let now = std.sys.Clock.now().to_i64()
+        book.with_mutex { mut it => feed_call(mut it, traceparent, contracts.Span { kind: .Storage, name: name.clone(), start_ns: now - ns.to_i64(), end_ns: now, bytes }) }
+    }
+    fn finish(timed: contracts.Timed) {
+        let started = std.sys.Clock.wall().ns - (std.sys.Clock.now().to_i64() - timed.arrived_ns)
+        book.with_mutex { mut it => finish_call(mut it, timed, started) }
+    }
+    fn unknown(route: str, bytes: u64) { book.with_mutex { mut it => count_unknown(mut it, route, bytes) } }
+    fn report(source: str, plugin: str, measure: Measure) { book.with_mutex { mut it => add_report(mut it, source, plugin, measure) } }
+    fn routes() -> Vec<RouteTimes> { book.with_mutex { mut it => all_routes(it) } }
+    fn reports() -> Vec<ReportTimes> { book.with_mutex { mut it => it.reports.clone() } }
+    fn waterfalls() -> Vec<Waterfall> { book.with_mutex { mut it => newest_first(it) } }
+    fn traced(trace: str) -> Vec<Measure> { book.with_mutex { mut it => traced_in(it, trace) } }
+    fn calls() -> u64 { book.with_mutex { mut it => it.seen } }
+}
+
+/// A new call: its header, its span's id, and what it starts with.
+priv fn fly(traceparent: str) -> (str, str, Flying) needs { std.sys.Clock, std.sys.Random } {
+    let id = random_hex(8) ?? "0000000000000001"
+    let call = Flying { trace: "", parent: "", arrived_ns: std.sys.Clock.now().to_i64() }
+    if trace_of(traceparent) is .Some(from) {
+        call.trace = from.0.clone()
+        call.parent = from.1.clone()
+    } else { call.trace = random_hex(16) ?? "00000000000000000000000000000001" }
+    ("00-${call.trace}-$id-01", id, call)
+}
+
+priv fn feed_call(mut book: Book, traceparent: str, span: contracts.Span) {
+    let .Some((_, id)) = trace_of(traceparent) else { return }
+    if book.flying.remove(id) is .Some(call) {
+        let more = call.clone()
+        more.spans.push(span.clone())
+        book.flying.insert(id.clone(), move more)
+    }
+}
+
+priv fn all_routes(book: Book) -> Vec<RouteTimes> {
+    let all: Vec<RouteTimes> = []
+    for one in book.routes.values_view() { all.push(one.clone()) }
+    for one in book.unknown { all.push(one.clone()) }
+    all
+}
+
+priv fn traced_in(book: Book, trace: str) -> Vec<Measure> {
+    let all: Vec<Measure> = []
+    for one in book.traced { if (one.trace ?? "") == trace { all.push(one.clone()) } }
+    all
+}
+
+/// The trace and the span a W3C traceparent names.
+fn trace_of(header: str) -> Option<(str, str)> {
+    if header.len() < 55 || header.byte(2) != '-' || header.byte(35) != '-' || header.byte(52) != '-' { return .None }
+    let trace = header[3..35].clone()
+    let span = header[36..52].clone()
+    if !some_hex(trace) || !some_hex(span) { return .None }
+    .Some((trace, span))
+}
+
+/// Hex, and not all zeros.
+fn some_hex(text: str) -> bool {
+    let some = false
+    for i in 0..text.len() {
+        if !contracts.is_hex(text.byte(i)) { return false }
+        if text.byte(i) != '0' { some = true }
+    }
+    some
+}
+
+fn ms_of(ns: i64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+fn kind_name(kind: contracts.SpanKind) -> str {
+    match kind { .Wait => "wait", .Permission => "permission", .Handler => "handler", .Program => "program", .Storage => "storage", .Call => "call", .Encode => "encode" }
+}
+
+fn kind_index(kind: contracts.SpanKind) -> u64 {
+    match kind { .Wait => 0, .Permission => 1, .Handler => 2, .Program => 3, .Storage => 4, .Call => 5, .Encode => 6 }
+}
+
+/// To the answer or the first event; to the end when neither came.
+fn took(timed: contracts.Timed) -> i64 { (if timed.first_ns > 0 { timed.first_ns } else { timed.ended_ns }) - timed.arrived_ns }
+
+fn over_budget(timed: contracts.Timed) -> bool { took(timed) > timed.budget_ms.to_i64() * 1_000_000 }
+
+priv fn finish_call(mut book: Book, timed: contracts.Timed, started: i64) {
+    let (_, id) = trace_of(timed.traceparent) ?? ("", "")
+    let .Some(flown) = book.flying.remove(id) else { return }
+    let first = took(timed)
+    let over = over_budget(timed)
+    let spans = timed.spans.clone()
+    for span in flown.spans { spans.push(span.clone()) }
+    count_route(mut book, timed, spans, first, over)
+    book.seen += 1
+    if !over && !flown.over && book.seen % SAMPLED != 0 && !book.flying.contains(flown.parent) { return }
+
+    spans.sort_by { a, b => a.start_ns.cmp(b.start_ns) }
+    let own = CallOut {
+        span_id: id.clone(),
+        parent_id: if flown.parent == "" { .None } else { .Some(flown.parent.clone()) },
+        route: timed.route.clone(),
+        plugin: timed.plugin.clone(),
+        started_at: std.time.format_rfc3339(std.time.Timestamp { ns: started }),
+        duration_ms: ms_of(first),
+        budget_ms: timed.budget_ms,
+        error: if timed.error == "" { .None } else { .Some(timed.error.clone()) },
+        bytes_in: timed.bytes_in,
+        bytes_out: timed.bytes_out,
+        spans: [SpanOut { kind: kind_name(it.kind), name: it.name.clone(), start_ms: ms_of(it.start_ns - timed.arrived_ns), duration_ms: ms_of(it.end_ns - it.start_ns), bytes: it.bytes } for it in spans],
+    }
+    let calls: Vec<CallOut> = [own]
+    for one in flown.nested { calls.push(one.clone()) }
+    // A call made by one still going joins that one's waterfall.
+    if book.flying.remove(flown.parent) is .Some(parent) {
+        let more = parent.clone()
+        more.spans.push(contracts.Span { kind: .Call, name: timed.route.clone(), start_ns: timed.arrived_ns, end_ns: timed.arrived_ns + first, bytes: timed.bytes_out })
+        more.nested.append_move(move calls)
+        more.over = more.over || over || flown.over
+        book.flying.insert(flown.parent.clone(), move more)
+        return
+    }
+    let kept = Waterfall { trace: flown.trace.clone(), over: over || flown.over, calls }
+    if book.kept.len() < KEPT_CALLS { book.kept.push(move kept) } else { book.kept[book.next % KEPT_CALLS] = move kept }
+    book.next += 1
+}
+
+priv fn count_route(mut book: Book, timed: contracts.Timed, spans: Vec<contracts.Span>, first: i64, over: bool) {
+    let it = book.routes.remove(timed.route) ?? RouteTimes { route: timed.route.clone(), set: timed.set.clone(), budget_ms: timed.budget_ms, spans_ns: [0, 0, 0, 0, 0, 0, 0], times: Histogram {} }
+    it.calls += 1
+    if timed.error != "" { it.errors += 1 }
+    if over { it.over += 1 }
+    it.bytes_in += timed.bytes_in
+    it.bytes_out += timed.bytes_out
+    it.most_ns = std.num.max(it.most_ns, first)
+    for span in spans { it.spans_ns[kind_index(span.kind)] += span.end_ns - span.start_ns }
+    it.times.add(first)
+    book.routes.insert(timed.route.clone(), move it)
+}
+
+/// One line for each name, in the set `unknown`: whoever asks for a route that is gone, again and again, is seen.
+priv fn count_unknown(mut book: Book, route: str, bytes: u64) {
+    let name = safe_name(route)
+    let at = book.unknown.find_index { one => one.route == name }
+    if at is .None {
+        if book.unknown.len() >= UNKNOWN_NAMES {
+            name = "others"
+            at = book.unknown.find_index { one => one.route == name }
+        }
+        if at is .None {
+            book.unknown.push(RouteTimes { route: name.clone(), set: "unknown", budget_ms: 0, spans_ns: [0, 0, 0, 0, 0, 0, 0], times: Histogram {} })
+            at = .Some(book.unknown.len() - 1)
+        }
+    }
+    let i = at ?? return
+    book.unknown[i].calls += 1
+    book.unknown[i].errors += 1
+    book.unknown[i].bytes_in += bytes
+}
+
+priv fn newest_first(book: Book) -> Vec<Waterfall> {
+    let all: Vec<Waterfall> = []
+    for back in 1..=book.kept.len() { all.push(book.kept[(book.next - back) % KEPT_CALLS].clone()) }
+    all
+}
+
+priv fn add_report(mut book: Book, source: str, plugin: str, measure: Measure) {
+    if measure.trace.is_some() {
+        if book.traced.len() < KEPT_CALLS { book.traced.push(measure.clone()) } else { book.traced[book.traced_next % KEPT_CALLS] = measure.clone() }
+        book.traced_next += 1
+    }
+    let ns = (measure.ms * 1_000_000.0).to_i64()
+    for it in mut book.reports {
+        if it.name != measure.name || it.plugin != plugin || it.source != source { continue }
+        it.count += 1
+        if measure.ms > it.most_ms { it.most_ms = measure.ms }
+        it.times.add(ns)
+        return
+    }
+    let it = ReportTimes { source: source.clone(), plugin: plugin.clone(), name: measure.name.clone(), count: 1, most_ms: measure.ms, times: Histogram {} }
+    it.times.add(ns)
+    book.reports.push(move it)
+}
+
+priv fn empty_book() -> Book { Book { flying: Map.new(), routes: Map.new() } }

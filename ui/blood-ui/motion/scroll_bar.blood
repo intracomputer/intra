@@ -1,0 +1,277 @@
+/// The thin thumb over what scrolls (`Scene.scroll_bar`), as macOS shows one: while a hand scrolls, and while the pointer is at
+/// the edge it runs along. It lies over the content and takes no room. A press on it holds it, and beside it brings it there.
+namespace ui.engine
+
+/// The strip at the right edge that the thumb runs in, the thumb in it, and how far it stays from the edges.
+const BAR_STRIP: f32 = 10.0
+const BAR_W: f32 = 7.0
+const BAR_EDGE: f32 = 1.0
+const BAR_LEAST: f32 = 16.0
+
+/// How long it stays after the last turn of the wheel, and how long it takes to come and to go.
+const BAR_STAYS_NS: u64 = 700_000_000
+const BAR_COMES_NS: u64 = 100_000_000
+const BAR_GOES_NS: u64 = 200_000_000
+
+/// More thumbs than this at once and the one that was used longest ago is gone.
+const BARS: u64 = 4
+/// And past this many places that scroll in a frame, the rest have none.
+const SCROLLERS: u64 = 32
+
+/// One thumb that shows. It came from `from` at `since`, and what it is for was last used at `used`.
+@derive(Copy)
+struct BarLit { id: ui.Id, from: f32, since: u64, used: u64 }
+
+/// The thumb a press holds: how far under its top, how far its content was brought, and the frame that was in.
+@derive(Copy)
+struct BarHeld { id: ui.Id, grab: f32, serial: u64, at: f32, frame: u64 }
+
+/// What scrolls in this frame and does not fit: its rows are `node..end`, and `k` of its thumb shows.
+@derive(Copy)
+struct Scroller { id: ui.Id, node: u32, end: u32, track: ui.Rect, thumb: ui.Rect, offset: f32, most: f32, k: f32 }
+
+/// The thumb's top for `offset`, and back.
+@budget(max_heap_allocs: 0)
+priv fn Scroller.free(s: Scroller) -> f32 { ui.nonneg_f32(s.track.h - s.thumb.h) }
+
+@budget(max_heap_allocs: 0)
+priv fn Scroller.offset_at(s: Scroller, top: f32) -> f32 { if s.free() > 0.0 { ui.engine.clamp((top - s.track.y) / s.free(), 1.0) * s.most } else { 0.0 } }
+
+@budget(max_heap_allocs: 0)
+priv fn BarLit.shows(b: BarLit, now: u64, stays: bool) -> f32 {
+    let came = b.from + (1.0 - b.from) * std.f32.min(now.saturating_sub(b.since).to_f32() / BAR_COMES_NS.to_f32(), 1.0)
+    if stays { return came }
+    came * (1.0 - std.f32.min(now.saturating_sub(b.used + BAR_STAYS_NS).to_f32() / BAR_GOES_NS.to_f32(), 1.0))
+}
+
+/// Whether the pointer is at the edge of `id`, or holds its thumb.
+@budget(max_heap_allocs: 0)
+priv fn Ephemera.bar_stays(e: Ephemera, id: ui.Id) -> bool { e.bar_near == id || (e.bar_held is .Some(h) && h.id == id) }
+
+@budget(max_heap_allocs: 0)
+priv fn Ephemera.bar_shows(e: Ephemera, id: ui.Id, now: u64, still: bool) -> f32 {
+    for b in e.bars {
+        if b.id != id { continue }
+        if still { return if e.bar_stays(id) || now < b.used + BAR_STAYS_NS { 1.0 } else { 0.0 } }
+        return b.shows(now, e.bar_stays(id))
+    }
+    0.0
+}
+
+@budget(max_heap_allocs: 0)
+fn Ephemera.light_bar(mut e: Ephemera, id: ui.Id, now: u64) {
+    let oldest: u64 = 0
+    for i in 0..e.bars.len() {
+        if e.bars[i].id == id {
+            let k = e.bars[i].shows(now, false)
+            // Under way out or gone: it comes back from what is left of it.
+            if now >= e.bars[i].used + BAR_STAYS_NS { e.bars[i].from = k; e.bars[i].since = now }
+            e.bars[i].used = now
+            return
+        }
+        if e.bars[i].used < e.bars[oldest].used { oldest = i }
+    }
+    let lit = BarLit { id, from: 0.0, since: now, used: now }
+    if e.bars.len() < BARS { e.bars.push(lit) } else { e.bars[oldest] = lit }
+}
+
+/// Whether a thumb is coming or going, so the next frame shows another.
+@budget(max_heap_allocs: 0)
+fn Ephemera.bars_move(e: Ephemera, now: u64) -> bool {
+    for b in e.bars {
+        if now < b.since + BAR_COMES_NS { return true }
+        if !e.bar_stays(b.id) && now >= b.used + BAR_STAYS_NS { return true }
+    }
+    false
+}
+
+/// Whether a thumb will be gone with nobody doing anything.
+@budget(max_heap_allocs: 0)
+fn Ephemera.bars_go(e: Ephemera) -> bool {
+    for b in e.bars { if !e.bar_stays(b.id) { return true } }
+    false
+}
+
+/// When the first thumb that rests now starts to go.
+@budget(max_heap_allocs: 0)
+fn Ephemera.bars_due(e: Ephemera) -> u64 {
+    let due = std.u64.MAX
+    for b in e.bars { if !e.bar_stays(b.id) { due = std.num.min<u64>(due, b.used + BAR_STAYS_NS) } }
+    due
+}
+
+/// Forgets those that are gone.
+@budget(max_heap_allocs: 0)
+fn Ephemera.bars_land(mut e: Ephemera, now: u64) {
+    let kept: u64 = 0
+    for i in 0..e.bars.len() {
+        if e.bar_stays(e.bars[i].id) || now < e.bars[i].used + BAR_STAYS_NS + BAR_GOES_NS { e.bars[kept] = e.bars[i]; kept += 1 }
+    }
+    e.bars.truncate(kept)
+}
+
+/// Every place in this frame whose content does not fit, and where its thumb is. `still`: motion is off, and one comes and goes at once.
+@budget(max_heap_allocs: 0)
+fn note_scrollers(decl: Decl, laid: Laid, eph: Ephemera, t_ns: u64, still: bool, mut shown: Shown) {
+    if shown.bar is .None { return }
+    let n = std.num.min<u64>(decl.len(), shown.presented.len())
+    for i in 0..n {
+        if shown.scrollers.len() >= SCROLLERS { return }
+        let (offset, total, height): (f32, f32, f32) = match decl.kind[i] {
+            ui.engine.Kind.Scroll => (eph.scroll_at(decl.id[i], t_ns).x, content_h_laid(decl, i, laid.target), scroll_viewport_h(decl, i, laid.target[i]))
+            ui.engine.Kind.List { at } => (decl.lists[at.to_u64()].offset, decl.lists[at.to_u64()].total, scroll_viewport_h(decl, i, laid.target[i]))
+            _ => continue
+        }
+        let most = total - height
+        if shown.style[i].no_bar || !(height > 2.0 * BAR_EDGE) || !(most > 0.5) || !std.f32.is_finite(offset) { continue }
+        let (room, _) = inner_clip_box(shown.style[i], shown.presented[i])
+        // A sheet of code is as wide as its longest line: its edge is where it is cut, if anything cuts it.
+        let cut = shown.clip[i]
+        let right = if ui.engine.is_no_clip(cut) { room.right() } else { std.f32.min(room.right(), cut.right()) }
+        if !(right - room.x > BAR_STRIP) { continue }
+        let track = ui.Rect { x: right - BAR_EDGE - BAR_W, y: room.y + BAR_EDGE, w: BAR_W, h: room.h - 2.0 * BAR_EDGE }
+        let tall = std.f32.min(std.f32.max(track.h * height / total, BAR_LEAST), track.h)
+        let thumb = ui.Rect { y: track.y + (track.h - tall) * ui.clamp01(offset / most), h: tall, ..track }
+        let id = decl.id[i]
+        let k: f32 = if shown.bars_stay { 1.0 } else { eph.bar_shows(id, t_ns, still) }
+        if k > 0.0 { shown.bars_seen = true }
+        shown.scrollers.push(Scroller { id, node: i.to_u32(), end: decl.end[i], track, thumb, offset, most, k })
+    }
+}
+
+/// The place whose edge `x`, `y` is at, unless something lies over it there.
+@budget(max_heap_allocs: 0)
+priv fn Shown.scroller_at(s: Shown, x: f32, y: f32, edge: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.scrollers.len() {
+        let c = s.scrollers[i]
+        let clip = s.clip[c.node.to_u64()]
+        let left = if edge { c.track.right() + BAR_EDGE - BAR_STRIP } else { s.presented[c.node.to_u64()].x }
+        if x < left || x >= c.track.right() + BAR_EDGE || y < c.track.y - BAR_EDGE || y >= c.track.bottom() + BAR_EDGE { continue }
+        if !ui.engine.is_no_clip(clip) && (y < clip.y || y >= clip.bottom()) { continue }
+        found = .Some(i)
+    }
+    let at = found?
+    for i in s.scrollers[at].end.to_u64()..s.exiting_from.to_u64() {
+        let r = s.presented[i]
+        if x < r.x || x >= r.right() || y < r.y || y >= r.bottom() || !(s.alpha[i] > 0.0) { continue }
+        let cut = s.clip[i]
+        if !ui.engine.is_no_clip(cut) && (x < cut.x || x >= cut.right() || y < cut.y || y >= cut.bottom()) { continue }
+        if s.style[i].blocks_input || s.style[i].bg is .Some(c) && c.a > 0.0 { return .None }
+    }
+    .Some(at)
+}
+
+/// What the thumbs make of `ev`: a turn of the wheel in its place while one is held, or `Taken`, or nothing.
+@derive(Copy)
+enum BarTurn { Not, Taken, Wheel { x: f32, y: f32, dy: f32 } }
+
+/// Brings the held thumb to `y`, by as much wheel as that is.
+@budget(max_heap_allocs: 0)
+priv fn bar_to<Msg>(mut w: ui.Scene<Msg>, h: BarHeld, y: f32) -> BarTurn {
+    for s in w.slab.shown.scrollers {
+        if s.id != h.id { continue }
+        // Moves come faster than frames: what the last one brought about shows in none yet.
+        let from = if h.frame == w.frames { h.at } else { s.offset }
+        let to = s.offset_at(y - h.grab)
+        w.eph.bar_held = .Some(BarHeld { at: to, frame: w.frames, ..h })
+        if to == from { return .Taken }
+        return .Wheel { x: s.track.x + BAR_W * 0.5, y: ui.engine.clamp(y - s.track.y, s.track.h) + s.track.y, dy: to - from }
+    }
+    .Taken
+}
+
+@budget(max_heap_allocs: 0)
+fn steer_bars<Msg>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, left: bool) -> BarTurn {
+    if w.slab.shown.bar is .None { return .Not }
+    match ev {
+        ui.Input.Move { x, y } => {
+            if w.eph.bar_held is .Some(h) { return if std.f32.is_finite(y) { bar_to(mut w, h, y) } else { .Taken } }
+            let near = if w.eph.drag is .None && w.eph.input_grip is .None && w.slab.shown.scroller_at(x, y, true) is .Some(i) { w.slab.shown.scrollers[i].id } else { ui.Id.none() }
+            if near == w.eph.bar_near { return .Not }
+            // The one it leaves stays as long as after a turn of the wheel.
+            let was = w.eph.bar_near
+            if !was.is_none() { w.eph.light_bar(was, w.now_ns) }
+            w.eph.bar_near = near
+            if !near.is_none() { w.eph.light_bar(near, w.now_ns) }
+            w.repaint()
+            .Not
+        }
+        ui.Input.Down { x, y } => {
+            if !left || w.eph.bar_held is .Some(_) { return .Not }
+            let .Some(i) = w.slab.shown.scroller_at(x, y, true) else { return .Not }
+            let s = w.slab.shown.scrollers[i]
+            // Beside the thumb: its middle comes under the pointer.
+            let on = y >= s.thumb.y && y < s.thumb.bottom()
+            w.eph.light_bar(s.id, w.now_ns)
+            let h = BarHeld { id: s.id, grab: if on { y - s.thumb.y } else { s.thumb.h * 0.5 }, serial, at: s.offset, frame: w.frames }
+            w.eph.bar_held = .Some(h)
+            w.repaint()
+            if on { .Taken } else { bar_to(mut w, h, y) }
+        }
+        ui.Input.Up { .. } => {
+            let .Some(h) = w.eph.bar_held else { return .Not }
+            if h.serial != serial { return .Not }
+            w.eph.bar_held = .None
+            w.eph.light_bar(h.id, w.now_ns)
+            w.repaint()
+            .Taken
+        }
+        ui.Input.Cancel => {
+            w.eph.bar_held = .None
+            w.eph.bar_near = ui.Id.none()
+            .Not
+        }
+        ui.Input.Wheel { x, y, dy } => { wheel_lights(mut w, x, y, dy); .Not }
+        ui.Input.Pan { x, y, dy } => { wheel_lights(mut w, x, y, dy); .Not }
+        _ => .Not
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wheel_lights<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32, dy: f32) {
+    if dy == 0.0 || w.eph.bar_held is .Some(_) { return }
+    let .Some(at) = w.slab.shown.scroller_at(x, y, false) else { return }
+    // The innermost one that still goes that way is the one that scrolls.
+    let inner = w.slab.shown.scrollers[at]
+    let i = at + 1
+    while i > 0 {
+        i -= 1
+        let s = w.slab.shown.scrollers[i]
+        if s.end < inner.end || s.node > inner.node { continue }
+        if (dy > 0.0 && s.offset < s.most - 0.5) || (dy < 0.0 && s.offset > 0.5) {
+            w.eph.light_bar(s.id, w.now_ns)
+            w.repaint()
+            return
+        }
+    }
+}
+
+/// Draws the thumbs of the places among the rows `from..below` that end by `row`, over all that is in them.
+@budget(max_heap_allocs: 0)
+fn end_bars(shown: Shown, row: u64, from: u64, below: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    let .Some(ink) = shown.bar else { return }
+    let i = shown.scrollers.len()
+    while i > 0 {
+        i -= 1
+        let s = shown.scrollers[i]
+        let end = s.end.to_u64()
+        if s.k <= 0.0 || end > row || end <= bands.bar_done { continue }
+        let n = s.node.to_u64()
+        if n < from || n >= below { continue }
+        let (inner, own_r) = inner_clip_box(shown.style[n], shown.presented[n])
+        let (clip, clip_r) = clip_rounded_to(shown.clip[n], shown.clip_radii_at(n), inner, own_r)
+        if !touches_clip(s.thumb, clip, 1.5) { continue }
+        let flags = quad_band_flags(mut bands, shown.style[n].overlay, s.thumb, clip, true)
+        let q = quad(s.thumb, clip, QUAD_RECT, flags, BAR_W * 0.5, 0.0, ink, ink, 0.0, 0.0, 0.0, shown.alpha[n] * s.k)
+        fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
+    }
+}
+
+/// The next row after `row` where a place with a thumb ends, or `end`.
+@budget(max_heap_allocs: 0)
+fn next_bar(shown: Shown, row: u64, end: u64) -> u64 {
+    let stop = end
+    for s in shown.scrollers { if s.k > 0.0 && s.end.to_u64() > row { stop = std.num.min<u64>(stop, s.end.to_u64()) } }
+    stop
+}

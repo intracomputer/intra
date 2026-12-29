@@ -1,0 +1,332 @@
+/// The middle of the header: the address at rest with what can be done to the page, and the extensions.
+namespace browser
+
+/// How many pinned extensions stand in the header; the rest are in the menu.
+const EXTENSIONS_SHOWN: u64 = 5
+const EXTENSIONS: str = "ext-menu"
+const EXTENSION: str = "ext-ctx"
+
+/// The page's zoom, in percent, and whose it is.
+pub struct Zoom { pub percent: u64 = 100, page: str = "" }
+
+/// How an extension's button went wrong.
+@derive(Eq)
+pub struct ExtensionFail { title: str, why: str }
+
+/// A press in the header.
+pub enum HeadAct {
+    /// Keeps agents out of the shown site, or lets them in again.
+    Lock
+    OpenExtensions
+    Extension(str, hub.ExtensionAction)
+    ExtensionMenu(str)
+    /// Takes away why an extension did not do what was asked.
+    DropFail
+    PageInfo
+    Split
+    Ask
+    /// The new chat is there: Code comes to the front.
+    ToCode
+}
+
+fn Browser.on_head(mut s: Browser, act: HeadAct, mut out: kit.Out<Msg>) {
+    match act {
+        .Lock => {
+            let host = lock_host(s.address())
+            if host.is_empty() { return }
+            out.ask(if is_locked(s.address(), s.locked) { hub.browser_agent_lock_remove(hub.BrowserAgentLockRemoveInput { host, private: OWN }) } else { hub.browser_agent_lock_add(hub.BrowserAgentLockAddInput { host, private: OWN }) }, Msg.Locks)
+        }
+        .OpenExtensions => if s.extensions().is_empty() { ask_told(native_call(.Extensions, s.own), mut out) } else { out.open(EXTENSIONS, "") }
+        .Extension(id, action) => {
+            s.extension_fail = .None
+            if action == .OpenPopup { out.close(EXTENSIONS) }
+            let call = hub.browser_extension(hub.BrowserExtensionInput { id: id.clone(), action, window: .Some(s.own.clone()), private: OWN })
+            let under = if s.in_header().any(|x: hub.InstalledExtension| -> bool { x.id == id }) { "ext-$id" } else { "ext-menu-button" }
+            if action == .OpenPopup { out.ask_under(under, "${verb(action)}\n$id", move call, Msg.ExtensionDone) } else { out.ask_for("${verb(action)}\n$id", move call, Msg.ExtensionDone) }
+        }
+        .DropFail => { s.extension_fail = .None }
+        .ExtensionMenu(id) => out.open(EXTENSION, id)
+        .PageInfo => ask_told(native_call(.PageInfo, s.own, if s.shown() is .Some(t) { t.id.clone() } else { "" }), mut out)
+        .Split => s.split(mut out)
+        .Ask => s.ask_about(mut out)
+        .ToCode => ()
+    }
+}
+
+fn Browser.zoomed(mut s: Browser, tab: str, a: kit.Answer) {
+    let got = a.read<hub.BrowserNativeOutput>() catch { _ => return }
+    if s.shown() is .Some(t) && t.id == tab && got.zoom is .Some(z) && z > 0.0 { s.zoom.percent = std.f64.round(z).to_u64() }
+}
+
+/// Opens the menu with why an extension did not do what was asked.
+fn Browser.extension_done(mut s: Browser, said: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let .Failed { message, .. } = a else { return }
+    let parts = said.split("\n")
+    let name = "The extension"
+    for x in s.extensions() { if x.id == parts[1] { name = x.name.clone() } }
+    s.extension_fail = .Some(ExtensionFail { title: "$name ${parts[0]}", why: sentence(message) })
+    out.open(EXTENSIONS, "")
+}
+
+fn verb(a: hub.ExtensionAction) -> str {
+    match a { .OpenPopup => "didn't open", .Manage => "didn't open its page", .Pin => "couldn't be pinned", .Unpin => "couldn't be unpinned", .Unknown => "didn't answer" }
+}
+
+/// What the hub said, as a sentence.
+fn sentence(why: str) -> str {
+    let s = trimmed(why)
+    if s.is_empty() { return "The browser refused the request." }
+    let said = if s.byte(0) < 128 { "${std.text.upper(s[0..1].clone())}${s[1..s.len()]}" } else { s.clone() }
+    if said.ends_with(".") || said.ends_with("!") || said.ends_with("?") { said } else { "$said." }
+}
+
+/// The zoom of the page now shown, asked for once for each site a tab is on.
+fn Browser.sync_zoom(mut s: Browser, mut out: kit.Out<Msg>) {
+    let (tab, page): (str, str) = if s.shown() is .Some(t) { (t.id.clone(), "${t.id}|${hub.host_of(t.url)}") } else { ("", "|") }
+    if s.zoom.page == page { return }
+    s.zoom = Zoom { page }
+    if !tab.is_empty() { s.ask_zoom(.ZoomGet, tab, mut out) }
+}
+
+fn Browser.ask_zoom(s: Browser, action: hub.NativeAction, tab: str, mut out: kit.Out<Msg>) {
+    // Reading the level back is nothing the person asked for: only a refused step is told.
+    let at = native_call(action, s.own, tab)
+    if action == .ZoomGet { out.ask_for(tab, move at, Msg.Zoomed) } else { out.ask_for("$tab\n${std.json.encode(at)}", move at, Msg.ZoomSet) }
+}
+
+/// `asked` is the tab, then the ask itself, to make it again.
+fn Browser.zoom_set(mut s: Browser, asked: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let cut = asked.find("\n") catch { _ => return }
+    s.answered(asked[cut + 1..asked.len()], a, mut out)
+    s.zoomed(asked[0..cut], a)
+}
+
+const ZOOM_STEPS: [u64; 17] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500]
+
+/// Zooms the shown page a step, or back; the browser's own number comes after.
+fn Browser.zoom_by(mut s: Browser, action: hub.NativeAction, mut out: kit.Out<Msg>) {
+    let tab = if s.shown() is .Some(t) { t.id.clone() } else { return }
+    let at = 7
+    for i in 0..ZOOM_STEPS.len() { if ZOOM_STEPS[i] == s.zoom.percent { at = i } }
+    s.zoom.percent = match action {
+        .ZoomIn => ZOOM_STEPS[std.num.min(at + 1, ZOOM_STEPS.len() - 1)]
+        .ZoomOut => ZOOM_STEPS[at.saturating_sub(1)]
+        _ => 100
+    }
+    s.ask_zoom(action, tab, mut out)
+}
+
+/// Those two share the page, or with none `own`'s two no longer do.
+fn split_call(tabs: Vec<str>, own: str) -> kit.Route {
+    let window: Option<str> = if tabs.is_empty() { .Some(own.clone()) } else { .None }
+    hub.browser_native_split(hub.BrowserNativeSplitInput { tabs: tabs.clone(), window, private: OWN })
+}
+
+/// Whether the shown tab shares the page with another.
+fn Browser.is_split(s: Browser) -> bool { if s.shown() is .Some(t) { t.split is .Some(_) } else { false } }
+
+/// The tab that would come beside the shown one: the next of its strip that is awake, else the next.
+fn Browser.other_half(s: Browser) -> Option<u64> {
+    let .Some(at) = s.shown_place() else { return .None }
+    let t = s.tabs[at].clone()
+    if is_whole(t.url) { return .None }
+    let near: Vec<(u64, u64)> = []
+    for i in 0..s.tabs.len() { if s.tabs[i].window == t.window { near.push((s.tabs[i].index, i)) } }
+    near.sort()
+    let mine = near.find_index(|n: (u64, u64)| -> bool { n.1 == at }) ?? 0
+    for asleep in [false, true] {
+        for step in 1..near.len() {
+            let i = near[(mine + step) % near.len()].1
+            let c = s.tabs[i].clone()
+            if is_agents(c) || is_whole(c.url) || (!asleep && c.frozen == .Some(true)) { continue }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Browser.split(mut s: Browser, mut out: kit.Out<Msg>) {
+    if s.is_split() { return ask_told(split_call([], s.own), mut out) }
+    let (at, other) = if s.shown_place() is .Some(a) && s.other_half() is .Some(o) { (a, o) } else { return }
+    s.pair(s.tabs[at].clone(), s.tabs[other].clone(), s.tabs[other].id, mut out)
+}
+
+/// Puts two tabs on the page together, `left` on the left. The browser has that half there which comes first in its strip:
+/// where the strip reads the other way round, `comes` goes to the other one's side first. A tile leaves the pinned ones for it.
+fn Browser.pair(mut s: Browser, left: hub.Tab, right: hub.Tab, comes: str, mut out: kit.Out<Msg>) {
+    s.hold_pins(left, right)
+    s.joining = [left.id.clone(), right.id.clone()]
+    if left.window != right.window || left.index < right.index { return ask_told(split_call([left.id.clone(), right.id.clone()], s.own), mut out) }
+    let first = if right.pinned && !left.pinned { pin_call([right.id.clone()], false, .Some(left.index)) } else { move_call([comes.clone()], if comes == left.id { right.index } else { left.index }) }
+    out.ask_for("${left.id}\n${right.id}", move first, Msg.Halves)
+}
+
+/// They stand side by side in the strip now, or could not. `pair` is empty once they were asked to share the page.
+fn Browser.halves(mut s: Browser, pair: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    s.failed(if pair.is_empty() { "browser-native.split" } else { "browser-native.move" }, a, mut out)
+    if a is .Failed { .. } {
+        s.joining = []
+        // A tile that left the pinned ones for it goes back.
+        for h in s.held_pins { if h.pinned && !h.joined { ask_told(pin_call([h.tab.clone()], true, .Some(h.index)), mut out) } }
+        s.held_pins.retain(|h: HeldPin| -> bool { h.joined })
+        return
+    }
+    if !pair.is_empty() { out.ask_for("", split_call(pair.split("\n"), s.own), Msg.Halves) }
+}
+
+/// The browser unpins a pinned half while they are together.
+fn Browser.hold_pins(mut s: Browser, t: hub.Tab, o: hub.Tab) {
+    if t.pinned == o.pinned { return }
+    for x in [t.clone(), o.clone()] { if !s.held_pins.any(|p: HeldPin| -> bool { p.tab == x.id }) { s.held_pins.push(HeldPin { tab: x.id.clone(), pinned: x.pinned, index: x.index, joined: false }) } }
+}
+
+/// Whether a tab was pinned, and where, before it shared the page. `joined`: it did share it since.
+@derive(Eq)
+pub struct HeldPin { tab: str, pinned: bool, index: u64, joined: bool }
+
+/// Shows the halves pinned as they were, and pins them so again once they are apart.
+fn Browser.keep_pins(mut s: Browser, mut out: kit.Out<Msg>) {
+    if s.held_pins.is_empty() { return }
+    let left: Vec<HeldPin> = []
+    let back: Vec<HeldPin> = []
+    for h in s.held_pins {
+        let .Some(i) = tab_at(s.tabs, h.tab) else { continue }
+        if s.tabs[i].split is .None && h.joined {
+            if s.tabs[i].pinned != h.pinned { back.push(h.clone()) }
+            continue
+        }
+        left.push(HeldPin { joined: h.joined || s.tabs[i].split is .Some(_), ..h.clone() })
+        s.tabs[i].pinned = h.pinned
+    }
+    s.held_pins = move left
+    for h in back { s.pin([h.tab.clone()], h.pinned, if h.pinned { .Some(h.index) } else { .None }, mut out) }
+}
+
+/// Gives the picked tabs, or the shown one, to a new chat.
+fn Browser.ask_about(s: Browser, mut out: kit.Out<Msg>) {
+    if s.profile == PRIVATE { return }
+    let input = hub.BrowserAskInput { private: OWN }
+    let picked = s.tabs.filter(|t: hub.Tab| -> bool { s.picks.has(shell.TAB, t.id) && !is_blank(t.url) })
+    if picked.len() > 1 {
+        input.tabs = .Some(picked.map(|t: hub.Tab| -> hub.AskTab { hub.AskTab { url: t.url.clone(), title: .Some(t.title.clone()) } }))
+    } else if picked.len() == 1 {
+        input.tab = .Some(picked[0].id.clone())
+    } else {
+        let .Some(t) = s.shown() else { return }
+        if is_blank(t.url) { return }
+        input.tab = .Some(t.id.clone())
+    }
+    let ask = hub.browser_ask(input)
+    out.ask_for(std.json.encode(ask), move ask, Msg.Asked)
+}
+
+fn Browser.can_ask(s: Browser) -> bool { s.picks.kind == shell.TAB || !s.address().is_empty() }
+
+fn Browser.extensions(s: Browser) -> Vec<hub.InstalledExtension> { if s.extensions_heard.value is .Some(all) { all.extensions.clone() } else { [] } }
+
+/// Those with a button of their own.
+fn Browser.in_header(s: Browser) -> Vec<hub.InstalledExtension> {
+    let out: Vec<hub.InstalledExtension> = []
+    for x in s.extensions() { if x.pinned && out.len() < EXTENSIONS_SHOWN { out.push(x.clone()) } }
+    out
+}
+
+fn Browser.draw_header(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let edge: (kit.Space, kit.Space) = if s.in_sidebar { (.S0, .S0) } else { (.S1, .S0) }
+    kit.row(mut v, cx, "browser-header", .{ h: .Fill, pl: .Some(edge.0), pr: .Some(edge.1), gap: .S1_5, align: .Center }) { mut v =>
+        kit.row(mut v, cx, "address-events", .{}) { mut v =>
+            kit.row(mut v, cx, "address-slot", .{ h: .Pt(cx.theme.sizes.s_control), gap: .S1, align: .Center }) { mut v => if s.field.at != .Some(.Address) { s.draw_address(cx, mut v) } }
+        }
+        s.draw_agent_pill(cx, mut v)
+        if !s.in_sidebar { s.draw_extensions(cx, mut v) }
+    }
+}
+
+fn Browser.draw_address(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    let at = if s.shown() is .Some(t) && !is_blank(t.url) { t.clone() } else {
+        kit.row(mut v, cx, "address-blank", .{ px: .Some(.S2), align: .Center }) { mut v =>
+            if s.profile == PRIVATE { private_mark(cx, mut v) } else { kit.text(mut v, cx, "address-blank-title", "New tab", .{})
+                v.name("address-blank-title", .Navigation, "Breadcrumb", 0) }
+        }
+        return
+    }
+    let a = if own_page(at.url) is .Some(p) { kit.Address { host: p.1.clone(), url: told_address(at.url), own: true, inset: s.in_sidebar } } else {
+        let host = hub.host_of(at.url)
+        // A title that only says the address again is none.
+        let title = s.page_title(at)
+        kit.Address { title: if hub.short_address(at.url).starts_with(title) { "" } else { title }, host, url: at.url.clone(), secure: is_secure(at), inset: s.in_sidebar }
+    }
+    kit.address(mut v, cx, "address-display", a, ADDRESS, .Edit(.Address), .Head(.PageInfo))
+    if s.in_sidebar { return }
+    let locked = is_locked(at.url, s.locked)
+    let lockable = !lock_host(at.url).is_empty() && own_page(at.url) is .None
+    let audible = at.audible == .Some(true)
+    kit.row(mut v, cx, "address-marks", .{ w: .Hug, gap: .S0_5, align: .Center }) { mut v =>
+        if s.profile == PRIVATE { private_mark(cx, mut v) }
+        if s.zoom.percent != 100 { kit.chip(mut v, cx, "zoom-chip", if s.zoom.percent > 100 { .ZoomIn } else { .ZoomOut }, "${s.zoom.percent}%", .Do(.Native(.ZoomReset))) }
+        if audible { mark(cx, mut v, "pip-button", .Play, "Picture in Picture", false, .Do(.Pip)) }
+        mark(cx, mut v, "find-button", .Search, "Find in page", false, .Find(.Open))
+        if lockable {
+            mark(cx, mut v, "agent-lock-toggle", if locked { .RobotOff } else { .Robot }, if locked { "Agents are locked out of this site; press to allow agents again" } else { "No agents on this site" }, locked, .Head(.Lock))
+        }
+        let kept = s.keeps(at)
+        kit.icon_button(mut v, cx, "bookmark-toggle", .Bookmark, if kept { "Edit bookmark" } else { "Bookmark this tab" }, .{ ink: .Some(if kept { .Foreground } else { .MutedForeground }), size: .Sm, filled: kept }, .Do(.Native(.Bookmark)))
+    }
+}
+
+/// A quiet button after the address.
+fn mark(cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>, key: str, i: kit.Icon, label: str, on: bool, move msg: Msg) {
+    kit.icon_button(mut v, cx, key, i, label, .{ ink: .Some(if on { .Foreground } else { .MutedForeground }), size: .Sm }, move msg)
+}
+
+fn private_mark(cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.row(mut v, cx, "private-mark", .{ w: .Hug, h: .Pt(cx.theme.sizes.s_knob), pl: .Some(.S1_5), pr: .Some(.S2), gap: .S1, radius: .Full, fill: .Muted, align: .Center }) { mut v =>
+        kit.icon(mut v, cx, "private-mark-icon", .EyeOff, .{ size: cx.theme.sizes.s_icon_xs, ink: .Foreground })
+        kit.text(mut v, cx, "private-mark-text", "Private", .{ type: .Small, weight: .Medium })
+    }
+}
+
+fn Browser.draw_extensions(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    kit.row(mut v, cx, "ext-cluster", .{ w: .Hug, align: .Center }) { mut v =>
+        for x in s.in_header() {
+            let badge = x.badge ?? ""
+            kit.counted(mut v, cx, "ext-${x.id}-badge", badge, .S8) { mut v =>
+                kit.icon_button(mut v, cx, "ext-${x.id}", .Puzzle, if badge.is_empty() { x.name.clone() } else { "${x.name}, $badge" }, .{ picture: x.icon.clone(), stopped: x.stopped ?? false }, .Head(.Extension(x.id.clone(), .OpenPopup)))
+                kit.on_right(mut v, .Head(.ExtensionMenu(x.id.clone())))
+            }
+        }
+        kit.icon_button(mut v, cx, "ext-menu-button", .Puzzle, "Extensions", .{ selected: cx.open(EXTENSIONS) is .Some(_) }, .Head(.OpenExtensions))
+    }
+}
+
+fn Browser.draw_extension_menus(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
+    if cx.open(EXTENSION) is .Some(id) {
+        kit.menu_at(mut v, cx, EXTENSION, "Extension", kit.MenuPlace { at: .Key("ext-$id"), place: .BottomEnd }) { mut v =>
+            kit.menu_item(mut v, cx, "unpin", "Unpin", .{ icon: .Some(.PinOff) }, .Head(.Extension(id.clone(), .Unpin)))
+            kit.menu_item(mut v, cx, "manage", "Manage extension", .{ icon: .Some(.Gear) }, .Head(.Extension(id.clone(), .Manage)))
+        }
+    }
+    if cx.open(EXTENSIONS) is .Some(_) {
+        kit.float(mut v, cx, EXTENSIONS, "Extensions", .{ at: .Key("ext-menu-button"), place: .BottomEnd, offset: .S1_5, w: .Pt(300.0), gap: .S2 }) { mut v =>
+            kit.col(mut v, cx, "ext-menu-rows", .{ gap: .S0_5 }) { mut v =>
+                if s.extension_fail is .Some(f) { 
+                    kit.col(mut v, cx, "ext-menu-fail-box", .{ px: .Some(.S2), py: .Some(.S0_5) }) { mut v =>
+                        kit.alert_with(mut v, cx, "ext-menu-fail", f.title, .{ variant: .Destructive, icon: .Some(.XCircle), text: f.why.clone() }) { mut v =>
+                            kit.icon_button(mut v, cx, "ext-menu-fail-x", .X, "Dismiss", .{ ink: .Some(.MutedForeground), size: .Xs }, .Head(.DropFail))
+                        }
+                    }
+                }
+                for x in s.extensions() { extension_row(cx, mut v, x) }
+            }
+        }
+    }
+}
+
+fn extension_row(cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>, x: hub.InstalledExtension) {
+    let key = "ext-row-${x.id}"
+    let own = kit.letter_of(x.name)
+    kit.item_with(mut v, cx, key, x.name, kit.Item { lead: .Changing(x.icon.clone(), own.0, own.1), count: x.badge.clone() ?? "" }, .Head(.Extension(x.id.clone(), .OpenPopup))) { mut v =>
+        let label = if x.pinned { "Unpin ${x.name}" } else { "Pin ${x.name}" }
+        kit.act_shown(mut v, cx, "$key-acts") { mut v => kit.icon_button(mut v, cx, "$key-act-pin", if x.pinned { .Pin } else { .PinOff }, label, .{ size: .Xs, filled: x.pinned }, .Head(.Extension(x.id.clone(), if x.pinned { .Unpin } else { .Pin }))) }
+    }
+}

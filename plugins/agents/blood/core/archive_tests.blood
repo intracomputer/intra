@@ -1,0 +1,115 @@
+/// Putting threads away, on the real store with a scripted provider.
+namespace core
+
+fn archive(command_id: str, thread_id: str) -> contracts.Command { .ThreadArchive(contracts.ThreadArchiveCommand { command_id: command_id.clone(), thread_id: thread_id.clone() }) }
+fn unarchive(command_id: str, thread_id: str) -> contracts.Command { .ThreadUnarchive(contracts.ThreadUnarchiveCommand { command_id: command_id.clone(), thread_id: thread_id.clone() }) }
+
+test "archiving ends the turn and the session and holds what waits, which a thread taken back sends when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "work", "fake"), .None)?
+        let _ = once("t1", { p => has_command(p) })?
+        let queued = message("c2", "t1", "hello")
+        if queued is .MessageDispatch(c) { queued = .MessageDispatch(contracts.MessageDispatchCommand { dispatch_mode: .QueueAfterActive, ..c.clone() }) }
+        let _ = contracts.Orchestrator.dispatch(queued, .None)?
+        assert refusal(unarchive("c3", "t1"), .None) == "Thread t1 is not archived."
+        let _ = contracts.Orchestrator.dispatch(archive("c4", "t1"), .None)?
+        assert refusal(archive("c5", "t1"), .None) == "Thread t1 is already archived."
+        let away = once("t1", { p => over(p, 0) && p.provider_sessions.all({ s => s.status is .Stopped | .Error }) })?
+        assert away.thread.archived_at is .Some(_)
+        // The person put it away: its turn was stopped, and nothing failed.
+        assert away.runs[0].status is .Interrupted
+        assert !away.turn_items.any({ i => i.kind is .Error(_) })
+        // What the person wrote waits for them, and nothing sends it by itself.
+        assert waits_held(away) == ["message-c2"]
+        assert refusal(resume("c5b", "t1"), .None) == "Thread t1 is not active."
+        assert Script.calls() == ["open", "ensure", "start work", "close"]
+        assert refusal(message("c6", "t1", "hello"), .None) == "Thread t1 is archived."
+        let _ = contracts.Orchestrator.dispatch(unarchive("c7", "t1"), .None)?
+        assert waits_held(once("t1", { p => p.thread.archived_at.is_none() })?) == ["message-c2"]
+        assert Script.calls() == ["open", "ensure", "start work", "close"]
+        let _ = contracts.Orchestrator.dispatch(resume("c8", "t1"), .None)?
+        let back = once("t1", { p => over(p, 1) })?
+        assert back.runs[1].status is .Completed && back.messages.any({ m => m.id == "message-c2" && m.text == "hello" })
+        assert Script.calls() == ["open", "ensure", "start work", "close", "open", "resume", "start hello"]
+    } } }
+}
+
+/// The messages that wait and that only the person sends, in their order.
+fn waits_held(p: contracts.ThreadProjection) -> Vec<str> { [r.user_message_id.clone() for r in queued_in_order(p.runs) if r.queue_held ?? false] }
+
+test "archiving takes back the question the thread waits with" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "question", "fake"), .None)?
+        let _ = once("t1", { p => asks(p) })?
+        let _ = contracts.Orchestrator.dispatch(archive("c2", "t1"), .None)?
+        let away = once("t1", { p => over(p, 0) && is_all_over(p) })?
+        assert away.runtime_requests[0].status is .Cancelled
+        assert away.runtime_requests[0].response_capability == contracts.RuntimeRequestResponseCapability.NotResumable { reason: "The thread was archived." }
+        for i in away.turn_items { if i.kind is .UserInputRequest(_) { assert i.base.status is .Cancelled } }
+    } } }
+}
+
+fn remove_it(command_id: str, thread_ids: Vec<str>) -> contracts.Command { .ProjectArchive(contracts.ProjectArchiveCommand { command_id: command_id.clone(), project_id: "project", thread_ids: thread_ids.clone() }) }
+
+fn away_now(ids: [str]) -> Vec<bool> needs { contracts.Threads } fails { contracts.StoreError } {
+    let all: Vec<bool> = []
+    for id in ids { all.push(contracts.Threads.thread(id)? is .Some(t) && t.archived_at is .Some(_)) }
+    all
+}
+
+test "a project and its threads are archived together or not at all, and a thread at work keeps every one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        for one in [("c1", "rests", "hello"), ("c2", "rests too", "hello"), ("c3", "works", "work")] { let _ = contracts.Orchestrator.dispatch(create(one.0, one.1, one.2, "fake"), .None)? }
+        for id in ["rests", "rests too"] { let _ = once(id, { p => over(p, 0) && is_all_over(p) })? }
+        let _ = once("works", { p => has_command(p) })?
+        // One more stopped with a message that waits: it goes with its project, and keeps the message.
+        let _ = contracts.Orchestrator.dispatch(create("c3a", "stopped", "work", "fake"), .None)?
+        let run = once("stopped", { p => has_command(p) })?.runs[0].id.clone()
+        let _ = contracts.Orchestrator.dispatch(message("c3b", "stopped", "hello"), .None)?
+        let _ = contracts.Orchestrator.dispatch(stop_and_hold("c3c", "stopped", run), .None)?
+        let _ = once("stopped", { p => over(p, 0) })?
+        assert refusal(remove_it("c4", ["rests", "works", "rests too"]), .None).ends_with("is still at work. Stop it first.")
+        assert away_now(["rests", "works", "rests too"])? == [false, false, false]
+        assert contracts.Projects.project("project", false)? is .Some(p) && p.archived_at.is_none()
+        // One that is not there stops the others too.
+        assert !refusal(remove_it("c5", ["rests", "nowhere"]), .None).is_empty()
+        assert away_now(["rests"])? == [false]
+        let _ = contracts.Orchestrator.dispatch(remove_it("c6", ["rests", "rests too", "stopped"]), .None)?
+        assert away_now(["rests", "works", "rests too", "stopped"])? == [true, false, true, true]
+        assert waits_held(once("stopped", { _ => true })?) == ["message-c3b"]
+        assert contracts.Projects.project("project", false)? is .Some(p) && p.archived_at.is_some()
+        // Each has let go of its own session.
+        for id in ["rests", "rests too"] { let _ = once(id, { p => p.provider_sessions.all({ s => s.status is .Stopped | .Error }) })? }
+        // The same command again changes nothing.
+        let _ = contracts.Orchestrator.dispatch(unarchive("c7", "rests"), .None)?
+        let _ = contracts.Orchestrator.dispatch(remove_it("c6", ["rests", "rests too", "stopped"]), .None)?
+        assert away_now(["rests"])? == [false]
+    } } }
+}

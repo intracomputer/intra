@@ -1,0 +1,99 @@
+namespace core
+
+@derive(Copy)
+enum Ending { Completed, Interrupted, Failed, Cancelled }
+
+fn Ending.run(e: Ending) -> contracts.RunStatus { match e { .Completed => .Completed, .Interrupted => .Interrupted, .Failed => .Failed, .Cancelled => .Cancelled } }
+fn Ending.attempt(e: Ending) -> contracts.RunAttemptStatus { match e { .Completed => .Completed, .Interrupted => .Interrupted, .Failed => .Failed, .Cancelled => .Cancelled } }
+fn Ending.node(e: Ending) -> contracts.ExecutionNodeStatus { match e { .Completed => .Completed, .Interrupted => .Interrupted, .Failed => .Failed, .Cancelled => .Cancelled } }
+fn Ending.turn(e: Ending) -> contracts.ProviderTurnStatus { match e { .Completed => .Completed, .Interrupted => .Interrupted, .Failed => .Failed, .Cancelled => .Cancelled } }
+fn Ending.item(e: Ending) -> contracts.TurnItemStatus { match e { .Completed => .Completed, .Interrupted => .Interrupted, .Failed => .Failed, .Cancelled => .Cancelled } }
+fn Ending.task(e: Ending) -> contracts.SubagentStatus { match e { .Completed => .Completed, .Interrupted => .Interrupted, .Failed => .Failed, .Cancelled => .Cancelled } }
+
+fn is_turn_open(status: contracts.ProviderTurnStatus) -> bool { status is .Pending | .Running }
+
+/// How a run's root turn ended.
+struct Terminal {
+    ending: Ending,
+    reason: Option<str> = .None,
+    /// Whether the provider thread is no longer usable.
+    broken: bool = false,
+    prompt_dropped: bool = false,
+    /// It ended on a call its provider blocked.
+    permission_denied: bool = false,
+    /// The row that says why it failed, unless the events already stored it.
+    failure_item: Option<contracts.TurnItem> = .None,
+    /// The provider's process is gone, and with it what its tool calls were doing.
+    lost: bool = false,
+}
+
+/// Ends a run: every row of it in one write, and the effect that takes its checkpoint. Answers false
+/// when it had ended already; whoever came first wins.
+fn settle_run(live: LiveRun, terminal: Terminal) -> bool needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let now = contracts.now()
+    let run = live.run
+    let about = about_run(run)
+    let plan = Plan.new()
+    if terminal.lost { interrupt_lost_calls(live, now, mut plan)? }
+    if terminal.lost && live.root_turn is .Some(turn) && is_turn_open(turn.status) {
+        plan.add(run.thread_id, about, now, .ProviderTurnUpdated(contracts.ProviderTurn { status: .Interrupted, completed_at: .Some(now.clone()), ..turn.clone() }))?
+    }
+    plan.add(run.thread_id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: terminal.ending.attempt(), completed_at: .Some(now.clone()), ..live.attempt.clone() }))?
+    if terminal.ending is .Interrupted {
+        let asked = stop_reason(run.thread_id, run.id)?
+        let item = interrupt_result(run, terminal.reason ?? (asked ?? "Stopped by the provider"), now)
+        plan.add(run.thread_id, about, now, .TurnItemUpdated(item))?
+    }
+    // A hook can stop a turn that counts as completed; its reason stays in sight.
+    if terminal.ending is .Completed && terminal.reason is .Some(reason) {
+        let kind: contracts.TurnItemKind = .SystemNotice(contracts.SystemNoticeItem { message: reason.clone(), level: .Some(.Warning), mcp_sign_in: .None })
+        plan.add(run.thread_id, about, now, .TurnItemUpdated(run_item(run, contracts.run_signal_turn_item_id(run.id, "provider-stop-reason"), run.ordinal * 100 + 98, .Completed, .Some("Stopped by the provider"), now, kind)))?
+    }
+    if terminal.failure_item is .Some(item) { plan.add(run.thread_id, about, now, .TurnItemUpdated(item.clone()))? }
+    // The stored delegated completion may be newer than this snapshot's.
+    plan.add(run.thread_id, about, now, .RunUpdated(contracts.Run { status: terminal.ending.run(), completed_at: .Some(now.clone()), delegated_completion: .None, permission_denied: if terminal.permission_denied { .Some(true) } else { .None }, ..run.clone() }))?
+    plan.add(run.thread_id, about, now, .NodeUpdated(contracts.ExecutionNode { status: terminal.ending.node(), completed_at: .Some(now.clone()), checkpoint_scope_id: .Some(live.scope_id.clone()), ..live.root_node.clone() }))?
+    plan.add(run.thread_id, about_instance(run.provider_instance_id), now, .ProviderThreadUpdated(contracts.ProviderThread { status: if terminal.broken { .Error } else { .Idle }, updated_at: now.clone(), ..live.provider_thread.clone() }))?
+    let failed = terminal.ending is .Failed
+    let written = contracts.Events.write(contracts.Write {
+        events: plan.events,
+        effects: [capture_effect(run, live.scope_id)],
+        guards: [.RunCurrent { thread_id: run.thread_id.clone(), run_id: run.id.clone(), attempt_id: live.attempt.id.clone(), status: .Running, unless_interrupted: false }],
+        // A steer would wait for a turn that is gone, ahead of the checkpoint.
+        cancel_effects: if failed { .Some(contracts.EffectCancellation { thread_ids: [run.thread_id.clone()], effect_types: ["provider-turn.steer"], reason: "Run ${run.id} failed during steer delivery." }) } else { .None },
+        keep_stored_context_usage: true,
+    })?
+    written.committed
+}
+
+/// Tool calls still open when their process died: nothing else would end them.
+fn interrupt_lost_calls(live: LiveRun, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let open = contracts.Threads.records(live.run.thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(live.run.id.clone()), turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?
+    for item in open.turn_items {
+        if !(item.kind is .CommandExecution(_) | .DynamicTool(_) | .FileChange(_) | .FileSearch(_) | .WebSearch(_)) { continue }
+        let base = contracts.TurnItemBase { status: .Interrupted, completed_at: .Some(now.clone()), updated_at: now.clone(), ..item.base.clone() }
+        plan.add(live.run.thread_id, About { run_id: item.base.run_id.clone(), node_id: item.base.node_id.clone(), instance_id: .Some(live.run.provider_instance_id.clone()) }, now, .TurnItemUpdated(contracts.TurnItem { base, kind: item.kind.clone() }))?
+    }
+}
+
+/// The row of a run that failed. `id` None: the turn's one failure row.
+fn failure_item(live: LiveRun, id: Option<str>, turn_id: str, ordinal: u64, move failure: contracts.ProviderFailure, retry: Option<contracts.ProviderRetry>, started_at: Option<str>, now: str) -> contracts.TurnItem {
+    let title = if failure.class is .UsageLimit { "Usage limit reached" } else { "Provider error" }
+    let own_id = id ?? contracts.provider_item_id("turn-item", live.provider_thread.driver, "terminal-failure:$turn_id")
+    let item = run_item(live.run, own_id, ordinal, .Failed, .Some(title), now, .Error(contracts.ErrorItem { failure, retry: retry.clone() }))
+    item.base.provider_turn_id = .Some(turn_id.clone())
+    item.base.started_at = .Some((started_at ?? now).clone())
+    item
+}
+
+/// A failure the core raises itself, in the words the provider gave when it gave some.
+fn core_failure(class: contracts.ProviderFailureClass, error: contracts.AdapterError) -> contracts.ProviderFailure {
+    contracts.provider_failure(.Some((error.cause ?? error.message()).clone()), .None, class, .None, .None)
+}
+
+/// Fails a run no terminal event will end.
+fn fail_live_run(live: LiveRun, error: contracts.AdapterError, lost: bool) -> bool needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let turn_id = contracts.provider_turn_id(live.provider_thread.driver, "failed:${live.attempt.id}")
+    let item = failure_item(live, .None, turn_id, live.last_item + 1, core_failure(.Unknown, error), .None, .None, contracts.now())
+    settle_run(live, Terminal { ending: .Failed, failure_item: .Some(item), lost, broken: false })?
+}

@@ -1,0 +1,133 @@
+namespace trust
+
+/// Connects to the port it is given, says its own, and holds on until its input ends. With "-run" it starts the
+/// rest as a program and waits for it. With "-left" it first waits until whoever started it is gone. With "-give" it
+/// connects and then becomes the program that is the rest, which has the connection from it: "-hold".
+priv const CALLER: str = """
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static int hold(char *port) {
+    char c;
+    dprintf(1, "%s\\n", port);
+    while (read(0, &c, 1) > 0) {}
+    return 0;
+}
+int main(int n, char **v) {
+    if (!strcmp(v[1], "-left")) {
+        while (getppid() != 1) usleep(1000);
+        v++;
+    }
+    if (!strcmp(v[1], "-run")) {
+        int pid = fork(), status;
+        if (!pid) { execv(v[2], v + 2); _exit(127); }
+        waitpid(pid, &status, 0);
+        return 0;
+    }
+    if (!strcmp(v[1], "-hold")) return hold(v[2]);
+    int give = !strcmp(v[1], "-give");
+    v += give;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(atoi(v[1]))};
+    a.sin_addr.s_addr = htonl(0x7f000001);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(s, (struct sockaddr *)&a, sizeof a)) return 1;
+    socklen_t l = sizeof a;
+    getsockname(s, (struct sockaddr *)&a, &l);
+    char port[8];
+    snprintf(port, sizeof port, "%d", ntohs(a.sin_port));
+    if (give) return execv(v[2], (char *[]){v[2], "-hold", port, 0});
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+    return hold(port);
+}
+"""
+
+priv fn ran(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 60_000_000_000 }
+    let out = std.sys.run_bytes(command, 1000) catch { _ => return false }
+    out.status is .Code { code } && code == 0
+}
+
+/// A program of our own at `path`, signed by nobody. `name` makes its code differ from another's.
+priv fn build(path: str, name: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    std.sys.write_text("$path.c", CALLER) catch { _ => return false }
+    ran("/usr/bin/clang", ["-o", path.clone(), "$path.c"]) && ran("/usr/bin/codesign", ["-f", "-s", "-", "-i", name.clone(), path.clone()])
+}
+
+/// The same, but its signature says it is of `team`. The Mac doesn't run such a program, but its file can lie.
+priv fn forge(path: str, team: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    build(path, "forged") && ran("/usr/bin/codesign", ["-f", "-s", "-", "--team-identifier", team.clone(), path.clone()])
+}
+
+/// What `codesign` says of `path` after `name=`.
+priv fn codesign(path: str, name: str) -> str needs { std.sys.Process } {
+    let command = std.sys.Command { program: "/usr/bin/codesign", args: ["-dvvv", path.clone()], cwd: "/", stdout: .Null, stderr: .Capture, timeout_ns: 60_000_000_000 }
+    let out = std.sys.run_bytes(command, 100_000) catch { _ => return "" }
+    let said = std.text.from_utf8_slice(out.stderr) ?? ""
+    for line in said.lines() { if line.starts_with("$name=") { return line[name.len() + 1..line.len()].clone() } }
+    ""
+}
+
+test "a team counts only when Apple vouches for it, and only for the code that was asked about" {
+    provide { std.sys.Host, Security, Signatures } {
+        let dir = std.r#test.TempDir.with_prefix("signer")?
+        defer std.r#test.TempDir.close(move dir)?
+        let forged = "${dir.path()}/forged"
+        assert forge(forged, "ABCDE12345") && codesign(forged, "TeamIdentifier") == "ABCDE12345"
+        assert signer_of(forged, codesign(forged, "CDHash")) == .Some("")
+        assert signer_of(forged, "0000000000000000000000000000000000000000").is_none()
+        assert signer_of("$forged.c", codesign(forged, "CDHash")).is_none() && signer_of("$forged-none", codesign(forged, "CDHash")).is_none()
+        for wrong in ["", "ABCDE1234", "ABCDE123456", "ABCDE1234\"", "abcde12345", "ABCDE 1234"] { assert !is_team(wrong) }
+    }
+}
+
+test "a hub is signed ad hoc only when the kernel names no team and the file is the code that runs" {
+    provide { std.sys.Host, Security, Signatures } {
+        let dir = std.r#test.TempDir.with_prefix("hub-signer")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (hub, other, forged) = ("${dir.path()}/hub", "${dir.path()}/other", "${dir.path()}/forged")
+        assert build(hub, "hub") && build(other, "other") && forge(forged, "ABCDE12345")
+        let runs = codesign(hub, "CDHash")
+        assert signer_told(team_failed(2), hub, runs) == .Some("-")
+        // Another ad-hoc program, or nothing, is at its path by now.
+        assert signer_told(.Nobody, other, runs).is_none() && signer_told(.Nobody, "$hub-gone", runs).is_none()
+        assert signer_told(.Nobody, forged, codesign(forged, "CDHash")).is_none()
+        // EPERM, ESRCH, EINVAL, ERANGE
+        for code in [1i32, 3, 22, 34] { assert signer_told(team_failed(code), hub, runs).is_none() }
+        assert signer_told(.Named { name: "ABCDE12345" }, hub, runs) == .Some("ABCDE12345")
+        for name in ["", "-"] { assert signer_told(.Named { name: name.clone() }, hub, runs).is_none() }
+    }
+}
+
+/// Starts it, and answers with the address its call comes from.
+priv fn calls_by(program: str, args: Vec<str>) -> (intra.Child, str) needs { intra.Processes, std.sys.Net } fails { intra.SpawnError, std.sys.IoError, std.Malformed } {
+    let child = intra.Processes.start(intra.Start { program: program.clone(), args: args.clone(), cwd: "/", env: [] })?
+    errdefer { let _ = intra.Processes.reap(move child) }
+    let said = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(child.io, mut said, 100)?
+    let address = "127.0.0.1:${said.to_str()?.trim()}"
+    (move child, address)
+}
+
+/// As the door notes when it takes a connection.
+priv fn now_us() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000 }
+
+test "what Intra's own programs connect with is closed to the programs they start" {
+    provide { std.sys.Host, Kernel } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let to = std.sys.Net.local_port(listener)?
+        let files: Vec<u8> = Vec.filled(65_536, 0)
+        let made = std.sys.Net.connect(std.sys.SocketAddr.localhost(to), .None)?
+        defer std.sys.Net.close_quiet(move made)
+        assert connection_of(Kernel.getpid(), std.sys.Net.local_port(made)?, to, mut files) == .Some(true)
+        // The window's way (ui/link/line.blood).
+        let begun = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(to))?
+        let fd = match move begun { .Connected { fd } => fd, .InProgress { fd } => fd }
+        defer std.sys.Net.close_quiet(move fd)
+        assert connection_of(Kernel.getpid(), std.sys.Net.local_port(fd)?, to, mut files) == .Some(true)
+    }
+}

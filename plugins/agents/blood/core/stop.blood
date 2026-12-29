@@ -1,0 +1,187 @@
+namespace core
+
+fn is_item_open(status: contracts.TurnItemStatus) -> bool { status is .Pending | .Running | .Waiting }
+fn is_node_open(status: contracts.ExecutionNodeStatus) -> bool { status is .Pending | .Running | .Waiting }
+
+/// A task the app itself gave another thread: that thread ends it, not this one.
+fn is_app_owned(item: contracts.TurnItem) -> bool { item.kind is .Subagent(s) && s.origin is .AppOwned }
+
+/// An open row as it ends, with nothing in it still being written.
+fn ended_item(item: contracts.TurnItem, status: contracts.TurnItemStatus, now: str) -> contracts.TurnItem {
+    let kind: contracts.TurnItemKind = match item.kind {
+        .AssistantMessage(m) => .AssistantMessage(contracts.AssistantMessageItem { streaming: false, ..m.clone() }),
+        .Reasoning(r) => .Reasoning(contracts.ReasoningItem { streaming: false, ..r.clone() }),
+        .SecretRequest(s) => .SecretRequest(contracts.SecretRequestItem { secret_status: if s.secret_status is .Pending { .Cancelled } else { s.secret_status }, ..s.clone() }),
+        other => other.clone(),
+    }
+    contracts.TurnItem { base: contracts.TurnItemBase { status, completed_at: .Some(now.clone()), updated_at: now.clone(), ..item.base.clone() }, kind }
+}
+
+fn about_item(item: contracts.TurnItem, instance_id: str) -> About {
+    About { run_id: item.base.run_id.clone(), node_id: item.base.node_id.clone(), instance_id: .Some(instance_id.clone()) }
+}
+
+/// Why the run was asked to stop, in the words of who asked. None: nobody did.
+fn stop_reason(thread_id: str, run_id: str) -> Option<str> needs { contracts.Threads } fails { contracts.StoreError } {
+    let asked = contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(run_id.clone()), turn_item_types: .Some(["run_interrupt_request"]) })?
+    for item in asked.turn_items { if item.kind is .RunInterruptRequest(r) { return .Some(r.message.clone()) } }
+    .None
+}
+
+/// Whether the chat rests on this run, and something it started still runs.
+fn has_left_work(thread_id: str, run_id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    let .Some(shell) = contracts.Threads.shell(thread_id)? else { return false }
+    shell.active_run_id.is_none() && shell.latest_run_id == Option.Some(run_id.clone()) && !shell.pending_background_tasks.is_empty()
+}
+
+/// `run.interrupt`. A turn the provider has is stopped there and ends by its own last word; a run
+/// that never got one, or whose session is gone, ends here. One that is over is stopped for what it
+/// left running in the background.
+fn plan_interrupt(c: contracts.RunInterruptCommand, mut plan: Plan) needs { contracts.Threads, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .Attempts, .Nodes, .ProviderThreads, .ProviderTurns], contracts.RecordFilter { run_ids: .Some([c.run_id.clone()]), node_run_id: .Some(c.run_id.clone()) })?
+    let cannot = refused("Run ${c.run_id} is not interruptible.")
+    let .Some(run) = seen.runs.find({ r => r.id == c.run_id }) else { fail cannot }
+    let .Some(root) = seen.nodes.find({ n => Option.Some(n.id.clone()) == run.root_node_id }) else { fail cannot }
+    let .Some(owner) = seen.provider_threads.find({ t => Option.Some(t.id.clone()) == run.provider_thread_id }) else { fail cannot }
+    let left = is_run_over(run.status) && has_left_work(c.thread_id, run.id)?
+    let turn = seen.provider_turns.find({ t => t.run_attempt_id is .Some(a) && run.active_attempt_id is .Some(b) && a == b && (run.status is .Running || t.status is .Running || left) })
+
+    let now = contracts.now()
+    let about = about_run(run)
+    let ordinal = contracts.Threads.next_turn_item_ordinal(c.thread_id)?
+    let request_id = contracts.run_signal_turn_item_id(run.id, "interrupt-request")
+    let reason = (c.reason ?? "Stopped by user").clone()
+    let request = run_item(run, request_id, ordinal, .Completed, .Some("Interrupt requested"), now, .RunInterruptRequest(contracts.RunInterruptRequestItem { message: reason.clone(), unresponsive_at: .None }))
+
+    let .Some(turn) = turn else {
+        if !(run.status is .Preparing | .Starting | .Running) { fail cannot }
+        let .Some(attempt) = seen.attempts.find({ a => Option.Some(a.id.clone()) == run.active_attempt_id }) else { fail refused("Run ${c.run_id} has no active attempt to interrupt.") }
+        let result = run_item(run, contracts.run_signal_turn_item_id(run.id, "interrupt-result"), ordinal + 1, .Interrupted, .Some("Interrupted"), now, .RunInterruptResult(contracts.RunInterruptResultItem { message: "Run interrupted before provider start" }))
+        result.base.parent_item_id = .Some(request_id.clone())
+        plan.add(c.thread_id, about, now, .TurnItemUpdated(request))?
+        plan.add(c.thread_id, about, now, .TurnItemUpdated(result))?
+        plan.add(c.thread_id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Interrupted, completed_at: .Some(now.clone()), ..attempt.clone() }))?
+        plan.add(c.thread_id, about, now, .NodeUpdated(contracts.ExecutionNode { status: .Interrupted, completed_at: .Some(now.clone()), ..root.clone() }))?
+        plan.add(c.thread_id, about, now, .RunUpdated(contracts.Run { status: .Interrupted, completed_at: .Some(now.clone()), ..run.clone() }))?
+        if root.checkpoint_scope_id is .Some(scope) { plan.effects.push(capture_effect(run, scope)) }
+        plan.cancel = .Some(contracts.EffectCancellation { thread_ids: [c.thread_id.clone()], effect_types: ["provider-turn.start", "provider-turn.restart"], reason: "Run ${run.id} was interrupted before its provider turn started." })
+        return
+    }
+    request.base.provider_turn_id = .Some(turn.id.clone())
+    let live: Option<contracts.AdapterSession> = match owner.provider_session_id { .Some(id) => LiveRuns.session(id), .None => .None }
+    plan.add(c.thread_id, about, now, .TurnItemUpdated(request))?
+    let .Some(session) = live else {
+        if !left { return plan_settle_stopped(run, turn, reason, now, mut plan)? }
+        plan.add(c.thread_id, about, now, .ProviderThreadUpdated(contracts.ProviderThread { pending_background_tasks: [], updated_at: now.clone(), ..owner.clone() }))?
+        return plan_end_leftovers(run, owner.id, now, mut plan)?
+    }
+    if !session.provider_session.capabilities.turns.supports_interrupt { fail refused("providerInstanceId does not support turn interrupts") }
+    plan.leave(c.command_id, c.thread_id, ":${turn.id}", .ProviderTurnInterrupt { provider_session_id: session.provider_session.id.clone(), provider_thread_id: owner.id.clone(), provider_turn_id: turn.id.clone(), subagent: .None })
+}
+
+/// The effect that takes a run's checkpoint: one row, however the run ended.
+fn capture_effect(run: contracts.Run, scope_id: str) -> contracts.PendingEffect {
+    let id = "effect:checkpoint.capture:${run.id}"
+    contracts.PendingEffect { command_id: "command:$id", thread_id: run.thread_id.clone(), request: .CheckpointCapture { run_id: run.id.clone(), scope_id: scope_id.clone() }, id }
+}
+
+/// `thread.background-work.settle`: after a Stop, what the provider never ended itself.
+fn plan_stop_settled(c: contracts.ThreadBackgroundWorkSettleCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, std.os.Errno } {
+    if c.subagent is .Some(ended) { return plan_agent_ended(c.thread_id, ended, mut plan)? }
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .ProviderTurns], contracts.RecordFilter { provider_turn_ids: .Some([c.provider_turn_id.clone()]) })?
+    let .Some(turn) = seen.provider_turns.find({ t => t.id == c.provider_turn_id }) else { return }
+    let .Some(run) = seen.runs.find({ r => r.active_attempt_id is .Some(a) && turn.run_attempt_id is .Some(b) && a == b }) else { return }
+    let now = contracts.now()
+    if run.status is .Running {
+        let asked = stop_reason(c.thread_id, run.id)?
+        plan_settle_stopped(run, turn, (c.reason ?? (asked ?? "Stopped by the provider")).clone(), now, mut plan)?
+    }
+    // A new turn may have started since the Stop; its work isn't this Stop's.
+    if seen.runs.any({ r => r.id != run.id && is_active(r.status) }) { return }
+    plan_end_leftovers(run, c.provider_thread_id, now, mut plan)?
+}
+
+/// The rows that turns up to a stopped one left open on its provider thread: the provider ended the
+/// turn and never spoke of them again.
+fn plan_end_leftovers(stopped: contracts.Run, provider_thread_id: str, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(stopped.thread_id, [.Runs, .TurnItems], contracts.RecordFilter { turn_item_types: .Some(["command_execution", "dynamic_tool", "subagent", "assistant_message", "reasoning"]), turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?
+    let was_running = stopped.status is .Running
+    let agents: Vec<str> = []
+    for item in seen.turn_items {
+        if is_app_owned(item) || !(item.base.provider_thread_id is .None || item.base.provider_thread_id == Option.Some(provider_thread_id.clone())) { continue }
+        let owner = seen.runs.find({ r => item.base.run_id is .Some(id) && id == r.id })
+        // The running one's own were ended with it.
+        if owner is .Some(r) && (r.ordinal > stopped.ordinal || (was_running && r.id == stopped.id)) { continue }
+        plan.add(stopped.thread_id, about_item(item, stopped.provider_instance_id), now, .TurnItemUpdated(ended_item(item, .Interrupted, now)))?
+        if item.kind is .Subagent(s) { agents.push(s.subagent_id.clone()) }
+    }
+    plan_end_agents(stopped.thread_id, agents, .Interrupted, now, .None, now, mut plan)?
+}
+
+/// Ends a running run that no last word of its provider will end, with every row it left open.
+fn plan_settle_stopped(run: contracts.Run, turn: contracts.ProviderTurn, reason: str, now: str, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    if !(run.status is .Running) { return }
+    let about = about_run(run)
+    let seen = contracts.Threads.records(run.thread_id, [.Attempts, .Nodes, .ProviderThreads, .RuntimeRequests, .Messages, .TurnItems], contracts.RecordFilter {
+        node_run_id: .Some(run.id.clone()), message_run_ids: .Some([run.id.clone()]), runtime_request_statuses: .Some([.Pending]),
+        turn_item_run_id: .Some(run.id.clone()), turn_item_statuses: .Some([.Pending, .Running, .Waiting]),
+    })?
+    if turn.status is .Running { plan.add(run.thread_id, about, now, .ProviderTurnUpdated(contracts.ProviderTurn { status: .Interrupted, completed_at: .Some(now.clone()), ..turn.clone() }))? }
+    for a in seen.attempts {
+        if run.active_attempt_id is .Some(id) && id == a.id && a.status is .Running { plan.add(run.thread_id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Interrupted, completed_at: .Some(now.clone()), ..a.clone() }))? }
+    }
+    for t in seen.provider_threads {
+        if t.id == turn.provider_thread_id && t.status is .Active && t.last_run_ordinal is .Some(last) && last == run.ordinal { plan.add(run.thread_id, about, now, .ProviderThreadUpdated(contracts.ProviderThread { status: .Idle, updated_at: now.clone(), ..t.clone() }))? }
+    }
+    for m in seen.messages {
+        if m.streaming && m.run_id is .Some(id) && id == run.id { plan.add(run.thread_id, About { node_id: m.node_id.clone(), ..about_run(run) }, now, .MessageUpdated(contracts.ConversationMessage { streaming: false, updated_at: now.clone(), ..m.clone() }))? }
+    }
+    let delegated: Set<str> = Set.new()
+    for item in seen.turn_items { if is_app_owned(item) && item.base.node_id is .Some(id) { delegated.insert(id.clone()) } }
+    for item in seen.turn_items {
+        if is_app_owned(item) || item.kind is .UserMessage(_) { continue }
+        plan.add(run.thread_id, about_item(item, run.provider_instance_id), now, .TurnItemUpdated(ended_item(item, .Interrupted, now)))?
+    }
+    let scope: Option<str> = .None
+    let nodes: Set<str> = Set.new()
+    for n in seen.nodes {
+        if !(n.run_id is .Some(id) && id == run.id) { continue }
+        nodes.insert(n.id.clone())
+        if run.root_node_id is .Some(root) && root == n.id { scope = n.checkpoint_scope_id.clone() }
+        if is_node_open(n.status) && !delegated.contains(n.id) { plan.add(run.thread_id, About { node_id: .Some(n.id.clone()), ..about_run(run) }, now, .NodeUpdated(contracts.ExecutionNode { status: .Interrupted, completed_at: .Some(now.clone()), ..n.clone() }))? }
+    }
+    plan_end_agents(run.thread_id, agents_of(run.thread_id, run.id)?, .Interrupted, now, .None, now, mut plan)?
+    for r in seen.runtime_requests {
+        if !nodes.contains(r.node_id) { continue }
+        plan.add(run.thread_id, About { node_id: .Some(r.node_id.clone()), ..about_run(run) }, now, .RuntimeRequestUpdated(contracts.RuntimeRequest { status: .Cancelled, resolved_at: .Some(now.clone()), response_capability: .NotResumable { reason: "The run was interrupted." }, ..r.clone() }))?
+    }
+    plan.add(run.thread_id, about, now, .TurnItemUpdated(interrupt_result(run, reason, now)))?
+    plan.add(run.thread_id, about, now, .RunUpdated(contracts.Run { status: .Interrupted, completed_at: .Some(now.clone()), delegated_completion: .None, ..run.clone() }))?
+    if scope is .Some(id) { plan.effects.push(capture_effect(run, id)) }
+    // A provider that never said the end may never answer its steers either.
+    plan.cancel = .Some(contracts.EffectCancellation { thread_ids: [run.thread_id.clone()], effect_types: ["provider-turn.steer"], reason: "Run ${run.id} was interrupted during steer delivery." })
+}
+
+fn interrupt_result(run: contracts.Run, reason: str, now: str) -> contracts.TurnItem {
+    let item = run_item(run, contracts.run_signal_turn_item_id(run.id, "interrupt-result"), run.ordinal * 100 + 98, .Interrupted, .Some("Interrupted"), now, .RunInterruptResult(contracts.RunInterruptResultItem { message: reason.clone() }))
+    item.base.parent_item_id = .Some(contracts.run_signal_turn_item_id(run.id, "interrupt-request"))
+    item
+}
+
+/// `thread.interrupt.unresponsive`: the provider didn't confirm the stop, and Force stop is offered.
+fn plan_unresponsive(c: contracts.ThreadInterruptUnresponsiveCommand, mut plan: Plan) needs { contracts.Threads, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = contracts.Threads.records(c.thread_id, [.Runs, .ProviderTurns], contracts.RecordFilter { provider_turn_ids: .Some([c.provider_turn_id.clone()]) })?
+    let .Some(turn) = seen.provider_turns.find({ t => t.id == c.provider_turn_id }) else { return }
+    let .Some(run) = seen.runs.find({ r => r.active_attempt_id is .Some(a) && turn.run_attempt_id is .Some(b) && a == b }) else { return }
+    let signals = contracts.Threads.records(c.thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_id: .Some(run.id.clone()), turn_item_types: .Some(["run_interrupt_request", "run_interrupt_result"]) })?.turn_items
+    // One that stopped late already said so.
+    if signals.any({ i => i.kind is .RunInterruptResult(_) }) { return }
+    for item in signals {
+        if item.kind is .RunInterruptRequest(r) && r.unresponsive_at is .None {
+            let now = contracts.now()
+            let kind: contracts.TurnItemKind = .RunInterruptRequest(contracts.RunInterruptRequestItem { message: r.message.clone(), unresponsive_at: .Some(now.clone()) })
+            plan.add(c.thread_id, about_item(item, run.provider_instance_id), now, .TurnItemUpdated(contracts.TurnItem { base: contracts.TurnItemBase { updated_at: now.clone(), ..item.base.clone() }, kind }))?
+            return
+        }
+    }
+}

@@ -1,0 +1,113 @@
+/// Asking an agent and taking no for an answer.
+namespace acp
+
+/// How long a request may take. One it leaves unanswered means it serves nothing any more.
+pub const ANSWER_MS: u64 = 120_000
+/// How long an agent may take to stop. The person waits for it, and one that is ended goes on with its chat.
+const STOP_MS: u64 = 5_000
+const HELLO_MS: u64 = 60_000
+
+fn answered(driver: str, session: str, method: str, reply: Reply) -> std.json.Value needs { Connections, Agent } fails { Trouble } {
+    match reply {
+        .Result { value } => value.clone(),
+        .Refused { code, message } => fail Trouble { words: message.clone(), code },
+        .Gone => fail Trouble { words: "${Agent.about(driver).name} stopped unexpectedly." },
+        .Silent => {
+            let words = "${Agent.about(driver).name} did not answer $method in time."
+            Connections.end(session, .Some(words.clone()))
+            fail Trouble { words }
+        },
+    }
+}
+
+pub fn ask(driver: str, session: str, method: str, params: str) -> std.json.Value needs { Connections, Agent } fails { Trouble } {
+    answered(driver, session, method, Connections.ask(session, method, params, ANSWER_MS))?
+}
+
+pub fn note(session: str, step: Step) needs { Connections } { let _ = Connections.step(session, step) }
+
+/// What it is, what it said when greeted, and its chat.
+struct Seen { instance_id: str, native: str, hello: std.json.Value }
+
+fn look(session: str) -> Option<Seen> needs { Connections } {
+    match Connections.step(session, .Look) { .Some(.Seen { instance_id, native, hello }) => .Some(Seen { instance_id: instance_id.clone(), native: native.clone(), hello: hello.clone() }), _ => .None }
+}
+
+pub fn instance_of(session: str) -> Option<str> needs { Connections } { match look(session) { .Some(seen) => .Some(seen.instance_id.clone()), .None => .None } }
+
+/// Asks for a chat. An agent may want to be told first to use the sign-in it has, and then names it in its greeting; one
+/// it doesn't name could open a page, which only a person may start.
+fn ask_for_chat(driver: str, session: str, method: str, params: str) -> std.json.Value needs { Connections, Agent } fails { Trouble } {
+    try { ask(driver, session, method, params)? } catch {
+        trouble => {
+            let hello = match look(session) { .Some(seen) => seen.hello.clone(), .None => std.json.Value.Null }
+            let .Some(kept) = text_in(in_it(hello, "_meta"), "defaultAuthMethodId") else { fail trouble.clone() }
+            if trouble.code != NEEDS_SIGN_IN || !items_in(hello, "authMethods").any({ one => text_in(one, "id") == .Some(kept.clone()) && (text_in(one, "type") ?? "agent") == "agent" }) { fail trouble.clone() }
+            let _ = ask(driver, session, "authenticate", "{\"methodId\":${std.json.encode(kept)}}")?
+            ask(driver, session, method, params)?
+        },
+    }
+}
+
+/// Starts an agent, greets it and has it use the sign-in it has. It is ended when that fails. `apart`:
+/// it answers a question of ours, and the core never hears of it.
+pub fn launch(driver: str, session: str, instance_id: str, cwd: str, apart: bool) -> std.json.Value needs { Connections, Agent } fails { Trouble } {
+    let said = greet(driver, session, instance_id, Agent.start(driver, instance_id, cwd)?, apart)?
+    let .Some(method) = Agent.about(driver).sign_in_method else { return said }
+    try { let _ = ask(driver, session, "authenticate", "{\"methodId\":${std.json.encode(method)}}")? } catch {
+        trouble => { Connections.end(session, .None); fail trouble.clone() },
+    }
+    said
+}
+
+/// Starts an agent and greets it, and no more.
+pub fn greet(driver: str, session: str, instance_id: str, start: intra.Start, apart: bool) -> std.json.Value needs { Connections, Agent } fails { Trouble } {
+    try { Connections.start(driver, session, instance_id, start, apart)? } catch {
+        intra.SpawnError { code, .. } => fail Trouble { words: "${Agent.about(driver).name} could not be started: error $code." },
+        _ => fail Trouble { words: "${Agent.about(driver).name} could not be started." },
+    }
+    let hello = "{\"protocolVersion\":2,\"clientInfo\":{\"name\":\"Intra\",\"title\":\"Intra\",\"version\":\"1.0.0\"},\"clientCapabilities\":${Agent.about(driver).client}}"
+    let said = try { answered(driver, session, "initialize", Connections.ask(session, "initialize", hello, HELLO_MS))? } catch {
+        trouble => { Connections.end(session, .None); fail trouble.clone() },
+    }
+    note(session, .Greeted { hello: said.clone() })
+    said
+}
+
+/// Ends every agent of an account, and returns once they are gone. `why`: what a chat it answers in is told.
+pub fn end_all(instance_id: str, why: str) needs { Connections, std.sys.Clock } {
+    for one in Connections.sessions(instance_id) { Connections.end(one.0, if one.1 { .Some(why.clone()) } else { .None }) }
+    // One that doesn't end by itself is killed after two seconds.
+    for _ in 0..200 {
+        if Connections.sessions(instance_id).is_empty() { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+/// Waits until a session that was ended is gone. One that doesn't end by itself is killed after two seconds.
+fn wait_gone(session: str) needs { Connections, std.sys.Clock } {
+    for _ in 0..200 {
+        if Connections.step(session, .Busy) is .None { return }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+/// Asks for a new chat in a folder, and answers its id.
+pub fn new_chat(driver: str, session: str, cwd: str, given: Given) -> str needs { Connections, Agent } fails { Trouble } {
+    let said = ask_for_chat(driver, session, "session/new", chat_params(driver, session, cwd, given).done())?
+    let .Some(native) = contracts.unless_blank(text_in(said, "sessionId")) else { fail Trouble { words: "${Agent.about(driver).name} answered with no session." } }
+    note(session, .Loaded { native: native.clone(), said })
+    native
+}
+
+fn chat_params(driver: str, session: str, cwd: str, given: Given) -> Obj needs { Connections, Agent } {
+    let params = Obj {}
+    params.put("cwd", cwd)
+    params.raw("mcpServers", json_list(given.servers))
+    let hello = match look(session) { .Some(seen) => seen.hello.clone(), .None => std.json.Value.Null }
+    if Agent.chat_meta(driver, hello, given.own) is .Some(meta) { params.raw("_meta", meta) }
+    params
+}
+
+/// What the agent offers for the chat it has.
+pub fn offered(session: str) -> Vec<std.json.Value> needs { Connections } fails { Trouble } { settings_now(session)?.options }

@@ -1,0 +1,243 @@
+/// The browser keeps the one history, Chromium's own, and every list reads that. What was visited
+/// elsewhere is put in there: an import, and once the list an earlier Browser kept beside it.
+namespace program
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Visit { url: str = "", title: str = "", visited_at_ms: i64 = 0, visits: i64 = 0 }
+
+@derive(std.Json)
+struct HistoryFile { entries: Vec<Visit> = [] }
+
+/// What became of pages put in the browser: new or visited later than it knew, there already, or none
+/// it can keep (an address it never keeps, or no time of a visit).
+@derive(Copy)
+struct Put { added: i64, known: i64, refused: i64 }
+
+/// The browser reads at most 64 KB a call.
+const PAGES_BYTES: u64 = 48_000
+/// Typing never waits longer than this for the history.
+const HISTORY_MS: u64 = 400
+
+/// How far one call's pages reach from `from`, and those pages as JSON. A page too long for any call is
+/// left out of them.
+fn pages_from(visits: Vec<Visit>, from: u64) -> (u64, str) {
+    let out = ""
+    let i = from
+    while i < visits.len() {
+        let page = std.json.encode(visits[i])
+        if page.len() > PAGES_BYTES { i += 1; continue }
+        if out.len() + page.len() > PAGES_BYTES { break }
+        if !out.is_empty() { out.push(",") }
+        out.push(page)
+        i += 1
+    }
+    (i, out)
+}
+
+/// One call's pages. The browser answers when they are on the disk, and puts a page it has only once.
+fn put_pages(pages: str, sent: u64, profile: str) -> Put needs { intra.Hub } fails { intra.Refusal } {
+    if pages.is_empty() { return Put { added: 0, known: 0, refused: sent.to_i64() } }
+    let answer = parsed(intra.Hub.call("browser-native.history-add", "{\"profile\":${std.json.encode(profile)},\"pages\":[$pages]}")?)
+    let put = Put { added: int_at(answer, "added"), known: int_at(answer, "known"), refused: 0 }
+    put.refused = sent.to_i64() - put.added - put.known
+    put
+}
+
+fn put_visits(visits: Vec<Visit>, profile: str) -> Put needs { intra.Hub } fails { intra.Refusal } {
+    let all = Put { added: 0, known: 0, refused: 0 }
+    let from: u64 = 0
+    while from < visits.len() {
+        let (to, pages) = pages_from(visits, from)
+        let put = put_pages(pages, to - from, profile)?
+        all.added += put.added
+        all.known += put.known
+        all.refused += put.refused
+        from = to
+    }
+    all
+}
+
+/// Pages of the browser's history, newest first, those that match when something is typed.
+fn past_pages(typed: str, limit: u64, profile: str, limit_ms: u64) -> Vec<std.json.Value> needs { intra.Hub } fails { intra.Refusal } {
+    let ask = object([("query", js(typed)), ("limit", jn(limit.to_i64()))])
+    if !profile.is_empty() { ask = with(ask, "profile", js(profile)) }
+    items_at(hub_within("browser-native.history-query", ask, limit_ms)?, "rows")
+}
+
+// --- the list an earlier Browser kept ----------------------------------------------------------
+
+const OLD_HISTORY: str = "history.json"
+/// How many of its pages are in the browser, so that a carry cut short goes on where it was.
+const CARRIED: str = "history-carried.json"
+
+/// Puts the old list in the browser's history, then deletes it. True when there is nothing to try again.
+fn carry_history(kept: Kept) -> bool needs { intra.Hub, Place, std.sys.Fs, std.sys.Stdio } {
+    let dir = Place.data()
+    let path = std.path.join(dir, OLD_HISTORY)
+    if !is_there(path) { return true }
+    let bytes = std.sys.Fs.read(path) catch { _ => { std.sys.Stdio.eprintln("browser: $path could not be read; it is left in place"); return true } }
+    let file = std.json.decode_bytes<HistoryFile>(bytes) catch { _ => { std.sys.Stdio.eprintln("browser: $path is not readable; it is left in place"); return true } }
+    let total = file.entries.len()
+    let done = (read_doc(std.path.join(dir, CARRIED), "") ?? .None) ?? nothing()
+    let (from, refused) = (std.num.clamp<i64>(int_at(done, "pages"), 0, total.to_i64()).to_u64(), int_at(done, "refused"))
+    while from < total {
+        let (to, pages) = pages_from(file.entries, from)
+        // Under the hold, so what the person clears meanwhile does not come back.
+        let landed = try { kept.history.with_mutex { mut _held => carry_pages(dir, pages, from, to, refused)? } }
+        match landed {
+            .Ok(now) => { refused = now },
+            .Err(why) => {
+                std.sys.Stdio.eprintln("browser: the old history waits at $from of $total: ${why.message}")
+                return why.code == -32601
+            },
+        }
+        from = to
+    }
+    if refused > 0 { std.sys.Stdio.eprintln("browser: $refused of $total old pages are none a browser keeps") }
+    kept.history.with_mutex { mut _held => forget_old_history(dir) }
+    true
+}
+
+/// Puts these pages of the old list in the browser and notes how far it got; the refused so far.
+fn carry_pages(dir: str, pages: str, from: u64, to: u64, refused: i64) -> i64 needs { intra.Hub, std.sys.Fs } fails { intra.Refusal } {
+    // Cleared meanwhile.
+    if !is_there(std.path.join(dir, OLD_HISTORY)) { return refused }
+    let now = refused + put_pages(pages, to - from, "work")?.refused
+    let mark = std.path.join(dir, CARRIED)
+    write_doc(mark, object([("pages", jn(to.to_i64())), ("refused", jn(now))]), "$mark.tmp", "browser.history")?
+    now
+}
+
+/// The list first: without it the mark says nothing.
+fn forget_old_history(dir: str) needs { std.sys.Fs } {
+    for name in [OLD_HISTORY, CARRIED] { let _ = try std.sys.Fs.remove(std.path.join(dir, name)) }
+}
+
+/// What no browser keeps in its history.
+const NO_PAGE: str = "about:blank"
+
+/// How far back each range of a clearing goes, as the browser itself counts it.
+const HOUR_MS: i64 = 3_600_000
+
+fn range_from(range: str) -> i64 needs { std.sys.Clock } fails { intra.Refusal } {
+    let back = match range { "hour" => HOUR_MS, "day" => 24 * HOUR_MS, "week" => 7 * 24 * HOUR_MS, "month" => 28 * 24 * HOUR_MS, "all" => { return 0 }, _ => fail intra.bad_input("browser.history-forget: a range is hour, day, week, month or all") }
+    now_ms() - back
+}
+
+/// Before the browser clears its history: what is remembered of it here goes, so that nothing brings a page back. What has no
+/// time of its own goes whole, and comes back by itself.
+fn history_forget(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let from = range_from(text_at(asked.input, "range"))?
+    kept.history.with_mutex { mut gone => {
+        drop_old_pages(Place.data(), from)?
+        gone.clear()
+    } }
+    forget_icon_homes("")
+    kept.icons.with_mutex { mut it => { it.known.clear() } }
+    kept.suggestions.with_mutex { mut it => { it.lists = keyed() } }
+    object([("done", jb(true))])
+}
+
+/// The pages of an earlier Browser's list that are still on their way into the history. Those visited since `from` never get there.
+fn drop_old_pages(dir: str, from: i64) needs { std.sys.Fs } fails { intra.Refusal } {
+    let path = std.path.join(dir, OLD_HISTORY)
+    if !is_there(path) { return }
+    if from == 0 { return forget_old_history(dir) }
+    let bytes = std.sys.Fs.read(path) catch { _ => { fail refuse(STEP_FAILED, "an earlier Browser's history could not be read") } }
+    // One that can't be read is never carried either.
+    let file = std.json.decode_bytes<HistoryFile>(bytes) catch { _ => { return } }
+    // It is carried on from a place in the list, so a page that goes leaves its place behind.
+    let changed = false
+    for page in mut file.entries { if page.visited_at_ms >= from && page.url != NO_PAGE { page.url = NO_PAGE; page.title = ""; changed = true } }
+    if changed { write_doc(path, parsed(std.json.encode(file)), "$path.tmp", "browser.history")? }
+}
+
+// --- what the person deletes, and its way back -----------------------------------------------------
+
+/// One deletion: its pages as they were, in memory alone.
+struct Gone { id: str, profile: str, pages: Vec<Visit> }
+
+const GONE_KEPT: u64 = 20
+/// The browser lists as many at once, and deletes as many.
+const ROWS_ASKED: i64 = 500
+/// It reads at most 768 KB of a call that deletes.
+const DELETE_BYTES: u64 = 700_000
+
+fn visit_of(row: std.json.Value) -> Visit { Visit { url: text_at(row, "url"), title: text_at(row, "title"), visited_at_ms: int_at(row, "visitedAtMs"), visits: int_at(row, "visits") } }
+
+fn past_rows(profile: str, query: str, before: Option<i64>) -> Vec<Visit> needs { intra.Hub } fails { intra.Refusal } {
+    let ask = object([("query", js(query)), ("limit", jn(ROWS_ASKED)), ("profile", js(profile))])
+    if before is .Some(ms) { ask = with(ask, "beforeMs", jn(ms)) }
+    items_at(hub("browser-native.history-query", ask)?, "rows").map { row => visit_of(row) }
+}
+
+/// Deletes one page, or all that were last visited in a time. What goes is noted first, to be brought back.
+fn history_delete(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let (url, named) = (text_at(asked.input, "url"), text_at(asked.input, "profile"))
+    let profile = if named.is_empty() { "work" } else { named }
+    let (from, to) = (int_at(asked.input, "fromMs"), int_at(asked.input, "toMs"))
+    if url.is_empty() && to <= from { fail intra.bad_input("browser.history-delete: give a url, or fromMs and a later toMs") }
+    kept.history.with_mutex { mut gone => {
+        let pages: Vec<Visit> = []
+        if !url.is_empty() {
+            // One that is not listed goes all the same, with nothing to bring back.
+            pages = past_rows(profile, url, .None)?.filter { page => page.url == url }
+            let _ = delete_pages(profile, [url])?
+        } else {
+            let done = try { delete_between(profile, from, to, mut pages)? }
+            if done is .Err(why) {
+                // All of it or nothing.
+                let _ = try put_visits(pages, profile)
+                fail why
+            }
+        }
+        if pages.is_empty() { return object([("done", jb(true))]) }
+        let id = "${now_ms()}-${pages.len()}"
+        gone.push(Gone { id: id.clone(), profile, pages: move pages })
+        while gone.len() > GONE_KEPT { let _ = gone.try_remove(0) }
+        object([("done", jb(true)), ("undo", js(id))])
+    } }
+}
+
+/// Takes these pages out of the browser's history, all of them or none.
+fn delete_pages(profile: str, urls: Vec<str>) -> std.json.Value needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    let answer = hub("browser-native.history-delete", object([("urls", texts(urls)), ("profile", js(profile))]))?
+    let hosts: Set<str> = Set.new<str>()
+    for url in urls { if hosts.insert(site_host(url)) { forget_icon_homes(site_host(url)) } }
+    answer
+}
+
+/// How many of these, from the first, the browser takes in one call.
+fn at_one_go(pages: Vec<Visit>) -> u64 {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    for page in pages {
+        bytes += page.url.len()
+        if n > 0 && bytes > DELETE_BYTES { break }
+        n += 1
+    }
+    n
+}
+
+/// The newest of what is left goes, until none of the time is. `went` has those that are gone.
+fn delete_between(profile: str, from: i64, to: i64, mut went: Vec<Visit>) needs { intra.Hub, Place, std.sys.Fs } fails { intra.Refusal } {
+    loop {
+        let these = past_rows(profile, "", .Some(to))?.filter { page => page.visited_at_ms >= from }
+        if these.is_empty() { return }
+        if went.any({ page => page.url == these[0].url }) { fail refuse(STEP_FAILED, "the browser did not delete ${these[0].url}") }
+        let now = these.slice(0, at_one_go(these))
+        let _ = delete_pages(profile, now.map { page => page.url.clone() })?
+        for page in now { went.push(page.clone()) }
+    }
+}
+
+fn history_restore(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub } fails { intra.Refusal } {
+    let id = text_at(asked.input, "undo")
+    kept.history.with_mutex { mut gone => {
+        let .Some(i) = gone.find_index { one => one.id == id } else { fail intra.bad_input("these pages are not kept any more") }
+        let _ = put_visits(gone[i].pages, gone[i].profile)?
+        let _ = gone.try_remove(i)
+        object([("done", jb(true))])
+    } }
+}

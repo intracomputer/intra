@@ -1,0 +1,76 @@
+/// The models: what a manifest says, and which manifest counts.
+namespace claude
+
+/// A manifest with one model of its own.
+fn manifest_of(updated: str, slug: str, min: str) -> str {
+    "{\"version\":1,\"updatedAt\":\"$updated\",\"providers\":{\"claudeAgent\":{\"defaults\":{\"chat\":\"$slug\"},\"profiles\":{\"p\":{\"capabilities\":{\"optionDescriptors\":[{\"id\":\"effort\",\"options\":[{\"id\":\"low\"},{\"id\":\"high\",\"isDefault\":true}]}]},\"adapter\":{\"claudeCode\":{\"effortMap\":{\"high\":\"max\"},\"fixedContextWindowTokens\":5000}}}},\"models\":[{\"slug\":\"$slug\",\"name\":\"New\",\"aliases\":[\"opus\"],\"status\":\"current\",\"profile\":\"p\",\"adapter\":{\"claudeCode\":{\"minVersion\":\"$min\"}}}]}}}"
+}
+
+fn catalog_of(text: str) -> Option<Catalog> { read_catalog(std.json.Value.parse(text) catch { _ => return .None }) }
+
+fn asks(model: str, options: Vec<(str, str)>) -> contracts.ModelSelection {
+    let all: Vec<contracts.OptionSelection> = []
+    for one in options { all.push(contracts.OptionSelection { id: one.0.clone(), value: .Text(one.1.clone()) }) }
+    contracts.ModelSelection { instance_id: "claudeAgent", model: model.clone(), options: .Some(all) }
+}
+
+test "the manifest built in lists its models, the default first and the old ones last" {
+    let all = bundled().shown(.None)
+    assert all.len() == 16 && all[0].id == "claude-opus-5-6" && all[5].id == "claude-haiku-5-5" && !all[5].legacy && all[6].legacy
+    assert std.text.join(all[0].levels, " ") == "low medium high xhigh max ultracode ultrathink" && all[2].fast && !all[0].fast
+    assert all[15].id == "claude-haiku-4-5" && all[15].levels.is_empty()
+}
+
+test "a model has the name, the level and the window the CLI knows" {
+    let c = bundled()
+    assert c.slug("opus") == "claude-opus-5-6" && c.slug("claude-opus-4-6-20251117") == "claude-opus-4-6" && c.slug("claude-sonnet-5-20260630") == "claude-sonnet-5" && c.slug("mine[1m]") == "mine"
+    let ultra = c.choice(asks("opus", [("effort", "ultracode")]))
+    assert ultra.effort == Option<str>.Some("xhigh") && ultra.ultracode == Option<bool>.Some(true)
+    let think = c.choice(asks("opus", [("effort", "ultrathink")]))
+    assert think.effort.is_none() && think.ultrathink
+    assert c.choice(asks("claude-opus-4-7", [("effort", "xhigh")])).effort == Option<str>.Some("max")
+    assert c.choice(asks("claude-sonnet-4-6", [("effort", "max")])).effort == Option<str>.Some("high")
+    assert c.choice(asks("claude-opus-4-6", [])).model == "claude-opus-4-6[1m]" && c.window(asks("claude-opus-4-6", [])) == Option<u64>.Some(1000000)
+    assert c.choice(asks("claude-opus-4-6", [("contextWindow", "200k")])).model == "claude-opus-4-6" && c.window(asks("claude-sonnet-4-6", [])) == Option<u64>.Some(200000)
+    assert c.choice(asks("mine", [("effort", "high")])).model == "mine" && c.window(asks("mine", [])).is_none()
+}
+
+test "a manifest that could be more than names is refused whole" {
+    assert catalog_of(manifest_of("2027-01-01T00:00:00Z", "claude-new", "2.1.0")).is_some()
+    assert catalog_of(manifest_of("2027-01-01T00:00:00Z", "--dangerously", "2.1.0")).is_none()
+    assert catalog_of(manifest_of("2027-01-01T00:00:00Z", "a b", "2.1.0")).is_none()
+    assert catalog_of(manifest_of("2027-01-01T00:00:00Z", "claude-new", "soon")).is_none()
+    assert catalog_of(manifest_of("2027-01-01T00:00:00Z", "claude-new", "2.1.0").replace("\"high\":\"max\"", "\"high\":\"--x\"")).is_none()
+    assert catalog_of(manifest_of("2027-01-01T00:00:00Z", "claude-new", "2.1.0").replace("\"version\":1", "\"version\":2")).is_none()
+    assert catalog_of("{}").is_none()
+}
+
+test "a newer manifest is fetched, told of and kept; an older one is not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        let env: Vec<(str, str)> = [("INTRA_CLAUDE_BINARY", "/usr/bin/true"), ("INTRA_CLAUDE_MANIFEST_URL", "file://$at/served")]
+        std.sys.write_text("$at/served", manifest_of("2020-01-01T00:00:00Z", "claude-old", "2.1.0"))?
+        assert model_after_look(at, env) == "claude-opus-5-6" && !std.sys.Fs.exists("$at/claude-models.json")?
+        std.sys.write_text("$at/served", manifest_of("2099-01-01T00:00:00Z", "claude-new", "2.1.0"))?
+        assert model_after_look(at, env) == "claude-new"
+        // The next run has it at once, and asks nobody for an hour.
+        std.sys.write_text("$at/served", manifest_of("2099-02-01T00:00:00Z", "claude-newer", "2.1.0"))?
+        assert model_after_look(at, env) == "claude-new"
+        let kept = std.sys.Fs.read_text("$at/claude-models.json")?
+        std.sys.write_text("$at/claude-models.json", "{\"fetchedAtMs\":1${kept[kept.find(",")?..kept.len()]}")?
+        assert model_after_look(at, env) == "claude-newer"
+    }
+}
+
+/// One look by a run of its own, to its end.
+fn model_after_look(at: str, env: Vec<(str, str)>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    provide { contracts.Environment.At(env), contracts.Folders.At(at), NoNews, Models.Kept } {
+        // The look waits in the bell, which is closed after it.
+        let _ = Models.now()
+        Models.close()
+        keep_models()
+        Models.now().models[0].slug.clone()
+    }
+}

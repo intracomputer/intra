@@ -1,0 +1,327 @@
+/// What the CLI asks of us: leave to use a tool, an answer from the person, a plan to look at.
+namespace claude
+
+priv const PLAN_CAPTURED: str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn."
+priv const PLAN_NEVER: str = "This tool requires approval in Plan mode, but approvals are disabled for this thread."
+priv const NO_TURN: str = "Claude V2 adapter has no active turn for this tool request."
+
+fn reply_ok(mut s: Session, ask: str, json: str) {
+    s.send("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${quoted(ask)},\"response\":$json}}")
+}
+fn reply_error(mut s: Session, ask: str, why: str) {
+    s.send("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${quoted(ask)},\"error\":${quoted(why)}}}")
+}
+
+fn deny(mut s: Session, ask: str, tool: str, message: str) {
+    let o = Obj {}
+    o.text("behavior", "deny")
+    o.text("message", message)
+    o.text("toolUseID", tool)
+    reply_ok(mut s, ask, o.done())
+}
+
+fn allow(mut s: Session, ask: str, tool: str, input: str, class: str, permissions: str) {
+    let o = Obj {}
+    o.text("behavior", "allow")
+    o.raw("updatedInput", input)
+    o.text("toolUseID", tool)
+    if !class.is_empty() { o.text("decisionClassification", class) }
+    if !permissions.is_empty() { o.raw("updatedPermissions", permissions) }
+    reply_ok(mut s, ask, o.done())
+}
+
+fn on_request(mut s: Session, v: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let ask = text_or(v, "request_id")
+    let .Some(request) = v.get_view("request") else { return }
+    match text_or(request, "subtype") {
+        "can_use_tool" => if request.get_view("checked_call_ask_only").is_some() { on_app_permission(mut s, ask, request) } else { match std.mem.replace(mut s.turn, .None) {
+            .Some(t) => {
+                if s.active { on_permission(mut s, mut t, ask, request) } else { deny(mut s, ask, text_or(request, "tool_use_id"), NO_TURN) }
+                s.turn = .Some(t)
+            },
+            .None => deny(mut s, ask, text_or(request, "tool_use_id"), NO_TURN),
+        } },
+        "elicitation" => match std.mem.replace(mut s.turn, .None) {
+            .Some(t) => { on_elicitation(mut s, mut t, ask, request); s.turn = .Some(t) },
+            .None => reply_ok(mut s, ask, "{\"action\":\"cancel\"}"),
+        },
+        // The dialog a resumed session may open: go on with the whole conversation.
+        "request_user_dialog" => reply_ok(mut s, ask, if text_or(request, "dialog_kind") == "resume_return" { "{\"behavior\":\"completed\",\"result\":\"continue\"}" } else { "{\"behavior\":\"cancelled\"}" }),
+        "hook_callback" => reply_ok(mut s, ask, "{}"),
+        "mcp_message" => reply_error(mut s, ask, "SDK MCP server not found: ${text_or(request, "server_name")}"),
+        other => reply_error(mut s, ask, "Unsupported control request subtype: $other"),
+    }
+}
+
+fn on_permission(mut s: Session, mut t: Turn, ask: str, request: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let tool = text_or(request, "tool_use_id")
+    let name = text_or(request, "tool_name")
+    let input = if request.get_view("input") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+    if name == "Agent" {
+        if !s.launches.contains(tool) { s.launches.insert(tool.clone(), AgentCall { input: input.clone(), owner: "" }) }
+    } else { start_tool(mut s, mut t, tool, name, input, .None, .None) }
+    if name == "AskUserQuestion" {
+        let row = request_row(s, mut t, tool, .UserInput)
+        let item = contracts.TurnItemKind.UserInputRequest(contracts.UserInputRequestItem { request_id: row.id.clone(), questions: questions_of(input), question_answer: .None, response_mode: .None })
+        wait_for_person(mut s, mut t, ask, tool, name, input, .None, row, item)
+        return
+    }
+    if name == "ExitPlanMode" {
+        let plan = text_or(input, "plan").trim().clone()
+        if !plan.is_empty() { tell_proposal(mut s, mut t, tool, plan) }
+        deny(mut s, ask, tool, PLAN_CAPTURED)
+        return
+    }
+    let policy = t.input.runtime_policy
+    let mode = if s.live is .Some(live) { live.mode.clone() } else { permission_mode(policy) }
+    if policy.interaction_mode is .Plan && approval_word(policy) == .Some("never") { deny(mut s, ask, tool, PLAN_NEVER); return }
+    if !needs_person(policy, mode) { allow(mut s, ask, tool, input.encode(), "", ""); return }
+    let reason = without_colors(text_or(request, "decision_reason")).trim().clone()
+    let by_rule = json_at(request, "matched_ask_rule").is_some()
+    let bypass = mode == "bypassPermissions"
+    if name == "Bash" && bypass && !by_rule && dangerous(reason) { deny(mut s, ask, tool, removal_words(reason)); return }
+    let command = text_or(input, "command")
+    let prompt = if !command.trim().is_empty() { command } else { first_text(request, ["title", "description", "decision_reason"]) ?? request_summary(name, input) }
+    let kind = request_kind(name)
+    let row = request_row(s, mut t, tool, match kind { .Command => .Command, .FileRead => .FileRead, .FileChange => .FileChange, .McpElicitation => .McpElicitation, .Permission => .Permission })
+    let item = contracts.TurnItemKind.ApprovalRequest(contracts.ApprovalRequestItem {
+        request_id: row.id.clone(),
+        request_kind: kind,
+        prompt: .Some(prompt.clone()),
+        reason: if reason.is_empty() || reason == prompt { .None } else { .Some(reason) },
+        full_access_override: if !bypass { .None } else if by_rule { .Some(.AskRule) } else { .Some(.ProviderCheck) },
+        app_name: .None,
+        push_hooks: .None,
+        options: if flag_at(request, "suppress_always_allow_rule") { .Some([choice(.Decline, "Decline"), choice(.Accept, "Approve")]) } else { .None },
+    })
+    wait_for_person(mut s, mut t, ask, tool, name, input, json_at(request, "permission_suggestions"), row, item)
+}
+
+fn choice(decision: contracts.ProviderApprovalDecision, label: str) -> contracts.ProviderApprovalOption {
+    contracts.ProviderApprovalOption { decision, label: label.clone(), warning: .None, r#scope: .None }
+}
+
+/// A server asks the person something. One it can answer with a yes is shown; a form is declined.
+fn on_elicitation(mut s: Session, mut t: Turn, ask: str, request: std.json.Value) needs { contracts.AdapterEvents, std.sys.Clock, std.sys.Random } {
+    let schema = request.get_view("requested_schema")
+    let fields: u64 = if schema is .Some(found) && found.get_view("properties") is .Some(all) { all.len() } else { 0 }
+    if !s.active || text_or(request, "mode") == "url" || schema.is_none() || fields > 0 {
+        reply_ok(mut s, ask, "{\"action\":\"cancel\"}")
+        return
+    }
+    let server = text_or(request, "mcp_server_name")
+    let item = "mcp-elicitation:$ask"
+    let row = request_row(s, mut t, item, .McpElicitation)
+    let kind = contracts.TurnItemKind.ApprovalRequest(contracts.ApprovalRequestItem {
+        request_id: row.id.clone(),
+        request_kind: .McpElicitation,
+        prompt: .Some(text_or(request, "message")),
+        reason: .None,
+        full_access_override: .None,
+        app_name: .Some(first_text(request, ["display_name", "title"]) ?? server),
+        push_hooks: .None,
+        options: .Some([choice(.Cancel, "Cancel"), choice(.Decline, "Decline"), choice(.Accept, "Approve")]),
+    })
+    wait_for_person(mut s, mut t, ask, item, "", std.json.Value.Null, .None, row, kind)
+}
+
+fn request_row(s: Session, mut t: Turn, native: str, kind: contracts.RuntimeRequestKind) -> contracts.RuntimeRequest needs { std.sys.Clock, std.sys.Random } {
+    let id = contracts.new_id("runtime-request", ["provider", DRIVER, "provider-turn", t.id.clone(), "native-request", native.clone()]) catch { _ => "runtime-request:$native" }
+    let plain = !(kind is .UserInput) && !(kind is .McpElicitation)
+    contracts.RuntimeRequest {
+        id: id.clone(),
+        node_id: contracts.approval_node_id(id),
+        provider_turn_id: .Some(t.id.clone()),
+        native_request_ref: .Some(native_ref(native, .Strong)),
+        kind,
+        status: .Pending,
+        response_capability: .Live { provider_session_id: s.id.clone(), supports_feedback: if plain { .Some(true) } else { .None } },
+        created_at: contracts.now(),
+        resolved_at: .None,
+        decision: .None,
+        feedback: .None,
+        answers: .None,
+    }
+}
+
+fn wait_for_person(mut s: Session, mut t: Turn, ask: str, tool: str, name: str, input: std.json.Value, suggestions: Option<str>, row: contracts.RuntimeRequest, kind: contracts.TurnItemKind) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let span = Span { started_at: row.created_at.clone(), now: row.created_at.clone(), done: false }
+    let place = t.place()
+    place.parent = node_id(tool)
+    let node = node_of(place, tool, if row.kind is .UserInput { .UserInputRequest } else { .ApprovalRequest }, .Waiting, span)
+    node.id = row.node_id.clone()
+    node.runtime_request_id = .Some(row.id.clone())
+    let base = base_of(place, tool, t.ordinal("$tool:approval:$tool"), .Waiting, .None, span)
+    base.id = contracts.approval_turn_item_id(row.id)
+    base.node_id = .Some(row.node_id.clone())
+    let item = contracts.TurnItem { base, kind: kind.clone() }
+    tell_node(s, node)
+    tell(s, .RuntimeRequestUpdated { driver: DRIVER, thread_id: .None, runtime_request: row.clone() })
+    tell_turn_item(s, item)
+    s.requests.push(Request { ask: ask.clone(), tool: tool.clone(), name: name.clone(), input: input.clone(), suggestions: suggestions.clone(), ceiling: t.input.runtime_policy.max_runtime_mode.is_some(), node, request: row.clone(), item })
+}
+
+/// The CLI doesn't want the answer any more, or can't hear it.
+fn withdraw(mut s: Session, ask: str) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let kept: Vec<Request> = []
+    for request in std.mem.replace(mut s.requests, []) {
+        if !ask.is_empty() && request.ask != ask { kept.push(request.clone()); continue }
+        let now = contracts.now()
+        let row = request.request.clone()
+        row.status = .Cancelled
+        row.resolved_at = .Some(now.clone())
+        tell(s, .RuntimeRequestUpdated { driver: DRIVER, thread_id: .None, runtime_request: row })
+        let node = request.node.clone()
+        node.status = .Cancelled
+        node.completed_at = .Some(now.clone())
+        tell_node(s, node)
+        let item = request.item.clone()
+        item.base.status = .Cancelled
+        item.base.completed_at = .Some(now.clone())
+        item.base.updated_at = now
+        tell_turn_item(s, item)
+    }
+    s.requests = kept
+}
+
+/// The person's word goes to the CLI. The core has already written it down.
+fn respond(mut s: Session, ask: u64, input: contracts.AdapterRuntimeRequestResponseInput) {
+    let fault = contracts.AdapterFault.RuntimeRequestResponse { request_id: input.request_id.clone() }
+    let .Some(at) = s.requests.find_index { request => request.request.id == input.request_id } else {
+        s.answer(ask, .Refused { error: refused(fault, .Some("No pending Claude runtime request ${input.request_id}.")) })
+        return
+    }
+    let request = s.requests[at].clone()
+    let asked_person = request.request.kind is .UserInput
+    if !asked_person && input.decision.is_none() {
+        let kind = std.json.encode(request.request.kind).replace("\"", "")
+        s.answer(ask, .Refused { error: refused(fault, .Some("Claude $kind request ${input.request_id} requires an approval decision.")) })
+        return
+    }
+    let _ = try s.requests.remove(at)
+    if asked_person {
+        let answers = Obj {}
+        if input.answers is .Some(given) { given.for_each { question, answer => answers.text(question, answer_text(answer.text)) } }
+        let o = Obj {}
+        if json_at(request.input, "questions") is .Some(questions) { o.raw("questions", questions) }
+        o.raw("answers", answers.done())
+        allow(mut s, request.ask, request.tool, o.done(), "", "")
+    } else if request.request.kind is .McpElicitation {
+        reply_ok(mut s, request.ask, match input.decision {
+            .Some(.Accept) => "{\"action\":\"accept\",\"content\":{}}",
+            .Some(.AcceptForSession) => "{\"action\":\"accept\",\"content\":{}}",
+            .Some(.Cancel) => "{\"action\":\"cancel\"}",
+            _ => "{\"action\":\"decline\"}",
+        })
+    } else { decide(mut s, request, input) }
+    s.answer(ask, .Done { answer: .Done })
+}
+
+fn decide(mut s: Session, request: Request, input: contracts.AdapterRuntimeRequestResponseInput) {
+    match input.decision {
+        .Some(.Accept) => allow(mut s, request.ask, request.tool, request.input.encode(), "user_temporary", ""),
+        .Some(.AcceptForSession) => allow(mut s, request.ask, request.tool, request.input.encode(), "user_permanent", session_rules(request)),
+        other => {
+            let words = (input.feedback ?? "").trim().clone()
+            let stops = other == .Some(.Cancel)
+            let o = Obj {}
+            o.text("behavior", "deny")
+            o.text("message", if !words.is_empty() { "The user declined this tool call and said:\n$words" } else if stops { "User cancelled tool execution." } else { "User declined tool execution." })
+            o.text("toolUseID", request.tool)
+            o.text("decisionClassification", "user_reject")
+            if stops { o.flag("interrupt", true) }
+            reply_ok(mut s, request.ask, o.done())
+        },
+    }
+}
+
+/// What the CLI suggests to always allow, for this session only; the tool itself when it suggests nothing.
+fn session_rules(request: Request) -> str {
+    let rules: Vec<str> = []
+    if request.suggestions is .Some(text) {
+        let all = std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+        for i in 0..all.len() {
+            let .Some(one) = all.at_view(i) else { continue }
+            if request.ceiling && text_or(one, "type") == "setMode" { continue }
+            rules.push(with_field(one, "destination", "\"session\""))
+        }
+    }
+    if rules.is_empty() { rules.push("{\"type\":\"addRules\",\"rules\":[{\"toolName\":${quoted(request.name)}}],\"behavior\":\"allow\",\"destination\":\"session\"}") }
+    list_json(rules)
+}
+
+fn answer_text(json: str) -> str {
+    let value = std.json.Value.parse(json) catch { _ => return "" }
+    if value.is_null() { return "" }
+    if value.as_str() is .Some(text) { return text }
+    if !value.is_array() { return value.encode() }
+    let words: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(one) && one.as_str() is .Some(word) { words.push(word) } }
+    std.text.join(words, ", ")
+}
+
+fn questions_of(input: std.json.Value) -> Vec<contracts.UserInputQuestion> {
+    let out: Vec<contracts.UserInputQuestion> = []
+    let .Some(all) = input.get_view("questions") else { return out }
+    for i in 0..all.len() {
+        let .Some(one) = all.at_view(i) else { continue }
+        let question = text_or(one, "question").trim().clone()
+        if question.is_empty() { continue }
+        let header = text_or(one, "header").trim().clone()
+        let options: Vec<contracts.UserInputQuestionOption> = []
+        if one.get_view("options") is .Some(given) {
+            for n in 0..given.len() {
+                let .Some(option) = given.at_view(n) else { continue }
+                let label = text_or(option, "label").trim().clone()
+                if label.is_empty() { continue }
+                let words = text_or(option, "description").trim().clone()
+                options.push(contracts.UserInputQuestionOption { label: label.clone(), description: if words.is_empty() { label } else { words }, value: .None, preview: text_at(option, "preview") })
+            }
+        }
+        out.push(contracts.UserInputQuestion {
+            id: question.clone(),
+            header: if header.is_empty() { "Question ${i + 1}" } else { header },
+            question,
+            options,
+            multi_select: .Some(flag_at(one, "multiSelect")),
+            min_selections: .None,
+            allow_custom_answer: .None,
+            initial_answer: .None,
+            required: .None,
+        })
+    }
+    out
+}
+
+/// Whether the CLI refused a removal for its own safety: not a thing to wave through.
+fn dangerous(reason: str) -> bool {
+    let words = std.text.ascii_lower_str(reason)
+    (words.starts_with("dangerous rm") && (words.len() == 12 || words[12..words.len()].starts_with(" ") || words[12..words.len()].starts_with("dir") || words[12..words.len()].starts_with(":")))
+        || words.contains("dangerous removal")
+        || reason == "This shell -c script runs rm and could not be checked"
+        || reason == "A permission rule denies a command in this shell -c script"
+}
+
+fn removal_words(reason: str) -> str {
+    "Claude Code's removal safety check denied this command; the user did not reject it. The command did not run. Do not bypass the check by splitting the removal, putting it in a script, or using another tool or shell. If the warning below supplies a safe rewrite, use it and let the same check evaluate it. Otherwise continue the rest of the task without the removal and tell the user what you needed to delete and why. Warning: $reason"
+}
+
+/// A text without the marks that colour a terminal.
+fn without_colors(text: str) -> str {
+    if !text.contains("\u{1b}") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != 27 { out.push_byte(b); at += 1; continue }
+        at += 1
+        if at < text.len() && text.byte(at) == '[' {
+            at += 1
+            while at < text.len() && (text.byte(at) < 64 || text.byte(at) > 126) { at += 1 }
+        } else if at < text.len() && text.byte(at) == ']' {
+            while at < text.len() && text.byte(at) != 7 && !(text.byte(at) == '\\' && text.byte(at - 1) == 27) { at += 1 }
+        }
+        at += 1
+    }
+    out.to_str() ?? ""
+}

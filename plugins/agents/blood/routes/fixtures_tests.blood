@@ -1,0 +1,173 @@
+/// Records as the store keeps them, written as their JSON, and a caller on a real socket.
+namespace routes
+
+/// Fails the test, with what was not as it should be.
+fn broken<T>(what: str) -> T {
+    assert what == ""
+    broken(what)
+}
+
+fn text_of(id: str) -> str { std.json.encode(id) }
+
+const THREAD: str = "{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":ID,\"projectId\":\"p1\",\"title\":\"A chat\",\"providerInstanceId\":\"claudeAgent\",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"opus\",\"options\":[]},\"runtimeMode\":\"MODE\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":null,\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null,\"rootThreadId\":ID},\"forkedFrom\":null,\"activeProviderThreadId\":null,\"latestRunId\":ACTIVE,\"activeRunId\":ACTIVE,\"status\":\"STATUS\",\"pendingRuntimeRequest\":null,\"latestVisibleMessage\":null,\"latestUserMessageAt\":null,\"hasActionableProposedPlan\":false,\"itemCount\":0,\"visibleItemCount\":0,\"createdAt\":\"2026-01-02T03:04:05.000Z\",\"updatedAt\":\"2026-01-02T03:04:05.000Z\",\"archivedAt\":null,\"settledOverride\":null,\"settledAt\":null,\"lastVisitedAt\":null,\"deletedAt\":null}"
+
+fn thread_json(id: str, status: str, active: str, mode: str) -> str {
+    THREAD.replace("ID", text_of(id)).replace("STATUS", status).replace("ACTIVE", active).replace("MODE", mode)
+}
+
+/// `active`: the running run's id as JSON, or null.
+fn shell(id: str, status: str, active: str) -> contracts.ThreadShell {
+    decoded<contracts.ThreadShell>(thread_json(id, status, active, "full-access"))
+}
+
+fn decoded<T: std.Json>(json: str) -> T {
+    try { std.json.decode<T>(json)? } catch { error => return broken("fixture: ${error.format()} in $json") }
+}
+
+fn records(id: str, status: str, move runs: Vec<contracts.Run>, move items: Vec<contracts.TurnItem>) -> contracts.ThreadProjection {
+    contracts.ThreadProjection {
+        thread: decoded<contracts.AppThread>(thread_json(id, status, "null", "full-access")),
+        runs, attempts: [], nodes: [], subagents: [], provider_sessions: [], provider_threads: [], provider_turns: [], runtime_requests: [],
+        messages: [], plans: [], turn_items: items, checkpoint_scopes: [], checkpoints: [], context_handoffs: [], context_transfers: [],
+        visible_turn_items: [], updated_at: AT,
+    }
+}
+
+const RUN: str = "{\"id\":\"r1\",\"threadId\":\"t1\",\"ordinal\":1,\"providerInstanceId\":\"claudeAgent\",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"opus\",\"options\":[]},\"providerThreadId\":null,\"userMessageId\":\"m1\",\"rootNodeId\":null,\"activeAttemptId\":null,\"status\":\"STATUS\",\"requestedAt\":\"2026-01-02T03:04:05.000Z\",\"startedAt\":null,\"completedAt\":null,\"checkpointId\":null,\"contextHandoffId\":null}"
+
+fn reply_run(status: str) -> contracts.Run { decoded<contracts.Run>(RUN.replace("STATUS", status)) }
+
+const ITEM: str = "{\"id\":ID,\"threadId\":\"t1\",\"runId\":null,\"nodeId\":null,\"providerThreadId\":null,\"providerTurnId\":null,\"nativeItemRef\":null,\"parentItemId\":null,\"ordinal\":ORDINAL,\"status\":\"running\",\"title\":null,\"startedAt\":null,\"completedAt\":null,\"updatedAt\":\"2026-01-02T03:04:05.000Z\",KIND}"
+
+fn item(id: str, ordinal: u64, kind: str) -> contracts.TurnItem {
+    decoded<contracts.TurnItem>(ITEM.replace("ID", text_of(id)).replace("ORDINAL", "$ordinal").replace("KIND", kind))
+}
+
+fn said(id: str, ordinal: u64, text: str) -> contracts.TurnItem {
+    item(id, ordinal, "\"type\":\"assistant_message\",\"messageId\":\"a\",\"streaming\":true,\"text\":TEXT".replace("TEXT", text_of(text)))
+}
+
+/// Chat t1 as it is while a reply runs, with these items.
+fn put_running(move items: Vec<contracts.TurnItem>) needs { World } {
+    World.put(shell("t1", "running", "\"r1\""), records("t1", "running", [reply_run("running")], move items))
+}
+
+fn put_idle(move items: Vec<contracts.TurnItem>) needs { World } {
+    World.put(shell("t1", "completed", "null"), records("t1", "completed", [reply_run("completed")], move items))
+}
+
+const PERSON: str = "{\"kind\":\"person\",\"id\":\"owner\"}"
+const AGENT: str = "{\"kind\":\"agent\",\"id\":\"claude-code\",\"thread\":\"asker\"}"
+
+/// The agent's own chat, with this permission.
+fn put_asker(mode: str) needs { World } {
+    World.put(decoded<contracts.ThreadShell>(thread_json("asker", "running", "null", mode)), records("asker", "running", [], []))
+}
+
+fn send_call(io: std.os.Fd, method: str, params: str, caller: str) needs { std.sys.Net } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":METHOD,\"params\":PARAMS,\"caller\":CALLER}".replace("METHOD", text_of(method)).replace("PARAMS", params).replace("CALLER", caller)
+    let _ = try std.sys.Net.send(io, std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+}
+
+/// What the caller has read and not yet used.
+struct Heard { bytes: std.bytes.Bytes, headed: bool }
+
+fn Heard.new() -> Heard { Heard { bytes: std.bytes.Bytes.new(), headed: false } }
+
+/// False: the connection is over.
+fn Heard.more(mut heard: Heard, io: std.os.Fd) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.recv_upto(io, mut heard.bytes, 65_536)? > 0 } catch { std.sys.IoError { .. } => false }
+}
+
+/// The next line of a stream, its head and its empty lines passed over. None: it ended.
+fn Heard.line(mut heard: Heard, io: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let text = heard.bytes.to_str() catch { _ => "" }
+        let mark = if heard.headed { "\n" } else { "\r\n\r\n" }
+        let at = text.find(mark) catch { _ => {
+            if !heard.more(io) { return .None }
+            continue
+        } }
+        let rest = text[at + mark.len()..text.len()].clone()
+        heard.bytes.clear()
+        heard.bytes.push_str(rest)
+        if !heard.headed {
+            heard.headed = true
+            continue
+        }
+        if at > 0 { return .Some(text[0..at].clone()) }
+    }
+}
+
+/// A connection to the program: the caller's end, with the other left in `door` for `served`.
+fn connect(door: std.sync.Channel<std.os.Fd>) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (ours, theirs) = std.sys.Unix.pair()?
+    match door.send(move theirs) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { let _ = try std.sys.Net.close(move item) },
+        .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) },
+    }
+    ours
+}
+
+fn shut(move door: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.into_vec(move door).drain_with { move io => { let _ = try std.sys.Net.close(move io) } }
+}
+
+/// Answers the connection that waits in `door`, until it is over.
+fn served(door: std.sync.Channel<std.os.Fd>) needs { intra.Routes, std.sys.Fs, std.sys.Net } {
+    if door.try_recv().ok() is .Some(io) { intra.attend(move io) }
+}
+
+/// One call answered at once, by whoever calls: its whole reply.
+fn ask(method: str, params: str, caller: str) -> str needs { intra.Routes, std.tasks.Tasks, std.sys.Unix, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let door: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    defer shut(move door)
+    let ours = connect(door)?
+    let reply = ""
+    scope {
+        let serving = fork { served(door) }
+        send_call(ours, method, params, caller)
+        let heard = Heard.new()
+        while !whole(heard.bytes) { if !heard.more(ours) { break } }
+        let text = heard.bytes.to_str() catch { _ => "" }
+        let at = text.find("\r\n\r\n") catch { _ => 0 }
+        reply = text[at..text.len()].trim().clone()
+        let _ = try std.sys.Net.close(move ours)
+        std.tasks.Task.join_ok(move serving)
+    }
+    reply
+}
+
+/// Whether the reply has all its head promised.
+fn whole(heard: std.bytes.Bytes) -> bool {
+    let text = heard.to_str() catch { _ => return false }
+    let at = text.find("\r\n\r\n") catch { _ => return false }
+    for line in text[0..at].lines() {
+        if line.starts_with("Content-Length: ") { return text.len() - at - 4 >= (std.num.parse_u64(line[16..line.len()].trim()) ?? 0) }
+    }
+    false
+}
+
+@derive(std.Json)
+struct HeardEvent { event: str, data: contracts.Any }
+
+@derive(std.Json)
+struct HeardLine { params: Option<HeardEvent>, result: Option<contracts.Any> }
+
+fn heard_line(line: Option<str>) -> HeardLine {
+    let .Some(text) = line else { return broken("the stream ended") }
+    decoded<HeardLine>(text)
+}
+
+/// The line's event and its data: "name data".
+fn event_of(line: Option<str>) -> str {
+    let .Some(told) = heard_line(line).params else { return broken("not an event") }
+    "${told.event} ${told.data.text}"
+}
+
+/// The answer that ends a stream.
+fn result_of(line: Option<str>) -> str {
+    let .Some(result) = heard_line(line).result else { return broken("no result") }
+    result.text.clone()
+}

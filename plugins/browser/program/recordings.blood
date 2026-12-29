@@ -1,0 +1,192 @@
+/// A run in an agent's tab as a movie. The browser takes the pictures and writes the file
+/// (intra_page_recording.cc); here is who asked for it, what the moments are called and where the file
+/// goes: a folder of this plug-in's data for each chat, named only to that chat, kept thirty days. The pictures
+/// a script takes are kept there too, for the chat to show.
+namespace program
+
+const RECORDINGS: str = "recordings"
+const KEPT_MS: i64 = 2_592_000_000
+/// The browser ends one by itself after these: ten minutes, and two without a step.
+const LONGEST_RECORDING_MS: u64 = 600_000
+const IDLE_RECORDING_MS: u64 = 120_000
+const MARKS_KEPT: u64 = 200
+const THEIRS: str = "the person has this tab: it is not recorded"
+
+struct Recording {
+    tab: str,
+    holder: str,
+    path: str,
+    /// Its first picture, in ms since 1970.
+    started: i64,
+    /// The program's own clock then, and at the last step in the tab.
+    from: u64,
+    touched: u64,
+    marks: Vec<std.json.Value>,
+    /// What the browser said once it was over.
+    over: Option<std.json.Value>,
+}
+
+/// Whether the browser may still take pictures of it.
+fn is_running(one: Recording, now: u64) -> bool { one.over.is_none() && now - one.from < LONGEST_RECORDING_MS && now - one.touched < IDLE_RECORDING_MS }
+
+fn recording_folder(holder: str) -> str needs { Place } fails { intra.Refusal } {
+    let digest = std.crypto.sha256(std.bytes.of_str(holder).view_of())
+    let name = ""
+    for i in 0..8 { name.push(hex_of(digest[i]).lower()) }
+    std.path.join(std.path.join(data_dir()?, RECORDINGS), name)
+}
+
+/// The picture as a file of the chat's own; "" when there is none or it could not be kept, and then the chat shows none.
+fn keep_picture(asked: Asked, data: str) -> str needs { Place, std.sys.Clock, std.sys.Fs } {
+    try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?
+        if bytes.is_empty() { return "" }
+        let _ = try drop_old_recordings()
+        let path = std.path.join(own_folder(holder_of(asked.call))?, "picture-${now_ms()}.jpg")
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move file)
+        // Whatever the umask took from it.
+        std.sys.set_file_mode(file, 0o600)?
+        std.sys.Fs.write_all(file, bytes)?
+        path
+    } catch { _ => "" }
+}
+
+/// The chat's folder, there for the person's account alone, and so is the one that holds them all.
+fn own_folder(holder: str) -> str needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    let folder = recording_folder(holder)?
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        for one in [std.path.join(data_dir()?, RECORDINGS), folder.clone()] {
+            let held = std.sys.Fs.open(one, .Read)?
+            defer std.sys.Fs.close_quiet(move held)
+            std.sys.set_file_mode(held, 0o700)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail broke("the folder for recordings could not be made"),
+        _ => ?,
+    }
+    folder
+}
+
+/// This caller's recording of a tab. Another's is as if there were none.
+fn recording_of(kept: Kept, asked: Asked, tab: str) -> Option<Recording> {
+    let holder = holder_of(asked.call)
+    let found = kept.control.with_mutex { mut ctl => ctl.recordings.get_cloned(tab) }
+    if found is .Some(one) && one.holder == holder { .Some(one.clone()) } else { .None }
+}
+
+fn change_recording(kept: Kept, tab: str, change: |mut Recording|) {
+    kept.control.with_mutex { mut ctl => {
+        if ctl.recordings.get_cloned(tab) is .Some(found) {
+            let one = found.clone()
+            change(mut one)
+            ctl.recordings.insert(tab.clone(), one)
+        }
+    } }
+}
+
+fn touch_recording(kept: Kept, tab: str) needs { std.sys.Clock } {
+    let now = tick()
+    change_recording(kept, tab, { mut one => { one.touched = now } })
+}
+
+/// Starts a movie of a tab, behind the same guards as any read of it. The path is never the caller's.
+fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let tab = tab_in(asked.input)
+    if tab.is_empty() { fail intra.bad_input("${asked.route}: tab is empty") }
+    guard_tab(kept, asked, tab)?
+    if is_taken_over(kept, tab) { fail refuse(STEP_FAILED, THEIRS) }
+    let there = kept.control.with_mutex { mut ctl => ctl.recordings.get_cloned(tab) }
+    if there is .Some(one) && is_running(one, tick()) { fail refuse(STEP_FAILED, "this tab is recorded already: page.stopRecording() ends it") }
+    drop_old_recordings()?
+    let holder = holder_of(asked.call)
+    let path = std.path.join(own_folder(holder)?, "recording-${now_ms()}.mp4")
+    let locked = texts(all_locked(kept, asked.route)?)
+    let answer = shell("record-page", object([("tab", js(tab)), ("action", js("start")), ("path", js(path)), ("locked", locked.clone()), ("awake", jb(true))])) catch { why => {
+        if why.code == -32601 { fail refuse(STEP_FAILED, "this browser cannot record a page yet") }
+        fail why.clone()
+    } }
+    if at(answer, "error").is_some() { fail refuse(STEP_FAILED, text_at(answer, "error")) }
+    let now = tick()
+    let started = (number_at(answer, "startedAtMs") ?? 0.0).to_i64()
+    kept.control.with_mutex { mut ctl => {
+        ctl.recordings.insert(tab.clone(), Recording { tab: tab.clone(), holder: holder.clone(), path: path.clone(), started, from: now, touched: now, marks: [], over: .None })
+    } }
+    // What came while the browser began: a takeover or a new lock ended only the ones it saw.
+    let now_locked = texts(all_locked(kept, asked.route)?)
+    if is_taken_over(kept, tab) || std.json.encode(now_locked) != std.json.encode(locked) {
+        end_recording(kept, tab, "")
+        fail refuse(STEP_FAILED, "the person took the tab or locked a site meanwhile: nothing is recorded")
+    }
+    mark_active(kept, asked, tab)
+    nothing()
+}
+
+/// Names this moment of the movie.
+fn mark_step(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { intra.Refusal } {
+    let tab = tab_in(input)
+    let one = recording_of(kept, asked, tab)
+    if one.is_none() || (one is .Some(found) && !is_running(found, tick())) { fail refuse(STEP_FAILED, "nothing is recorded in this tab now: page.record() starts") }
+    let now = now_ms()
+    let label = cap_text(text_at(input, "label"), STEP_WORDS)
+    change_recording(kept, tab, { mut one => {
+        if one.marks.len() < MARKS_KEPT { one.marks.push(object([("label", js(label)), ("ms", jn(std.num.max<i64>(now - one.started, 0)))])) }
+    } })
+    nothing()
+}
+
+/// Ends all of one chat's, when its scripts' room is gone.
+fn end_recordings_of(kept: Kept, holder: str) needs { intra.Hub } { end_recordings(kept, { one => one.holder == holder }, "The script's session ended.") }
+
+/// Ends it, unless it is over, and tells of the file. Needs no guard but whose it is: the page may be
+/// closed or locked since.
+fn stop_recording(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let tab = tab_in(input)
+    if recording_of(kept, asked, tab).is_none() { fail refuse(STEP_FAILED, "nothing was recorded in this tab: page.record() starts") }
+    end_recording(kept, tab, "")
+    let .Some(one) = recording_of(kept, asked, tab) else { fail refuse(STEP_FAILED, "nothing was recorded in this tab") }
+    kept.control.with_mutex { mut ctl => { let _ = ctl.recordings.remove(tab) } }
+    let over = one.over ?? nothing()
+    if at(over, "error").is_some() { fail refuse(STEP_FAILED, text_at(over, "error")) }
+    let length = (number_at(over, "ms") ?? 0.0).to_i64()
+    // One that ended by itself has no moment after its end.
+    let marks = one.marks.filter { mark => int_at(mark, "ms") <= length }
+    let told = object([("path", js(one.path)), ("ms", jn(length)), ("width", jn(int_at(over, "width"))), ("height", jn(int_at(over, "height"))), ("marks", list_of(marks))])
+    if (number_at(over, "pausedMs") ?? 0.0) >= 1.0 { told = with(told, "pausedMs", jn((number_at(over, "pausedMs") ?? 0.0).to_i64())) }
+    if !text_at(over, "ended").is_empty() { told = with(told, "ended", js(text_at(over, "ended"))) }
+    told
+}
+
+/// Ends a tab's recording if it is not over, whoever asks, and keeps what the browser says of the file.
+fn end_recording(kept: Kept, tab: str, why: str) needs { intra.Hub } {
+    let found = kept.control.with_mutex { mut ctl => ctl.recordings.get_cloned(tab) }
+    if found.is_none() || (found is .Some(one) && one.over.is_some()) { return }
+    let over = match (try hub_within("browser-native.record-page", object([("tab", js(tab)), ("action", js("stop"))]), TABS_MS)) {
+        .Ok(answer) => if why.is_empty() { answer.clone() } else { with(answer, "ended", js(why)) },
+        .Err(broken) => object([("error", js(broken.message))]),
+    }
+    change_recording(kept, tab, { mut one => { one.over = .Some(over.clone()) } })
+}
+
+/// Ends those that `which` names.
+fn end_recordings(kept: Kept, which: |Recording| -> bool, why: str) needs { intra.Hub } {
+    let tabs = kept.control.with_mutex { mut ctl => ctl.recordings.keys() }
+    for tab in tabs {
+        let found = kept.control.with_mutex { mut ctl => ctl.recordings.get_cloned(tab) }
+        if found is .Some(one) && which(one) { end_recording(kept, tab, why) }
+    }
+}
+
+/// Runs at the program's start too: a person who never records again keeps none for longer.
+fn drop_old_recordings() needs { Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let all = std.path.join(data_dir()?, RECORDINGS)
+    let oldest = now_ms() - KEPT_MS
+    for folder in std.sys.Fs.list(all) ?? [] {
+        let inside = std.path.join(all, folder.name)
+        for file in std.sys.Fs.list(inside) ?? [] {
+            let made = std.text.parse_i64(file.name.replace("recording-", "").replace(".mp4", "").replace("picture-", "").replace(".jpg", "")) ?? oldest
+            if made < oldest { let _ = try std.sys.Fs.remove(std.path.join(inside, file.name)) }
+        }
+    }
+}

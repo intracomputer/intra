@@ -1,0 +1,332 @@
+/// One window's scene and the screen it shows. Every call comes from mac/host.m on the main thread,
+/// and none calls back into it: a step answers what changed, and host.m acts on that afterwards.
+namespace host
+
+/// Whose a point is.
+pub const AT_PAGE: u32 = 0
+pub const AT_OURS: u32 = 1
+pub const AT_STRIP: u32 = 2
+
+pub struct Live {
+    stage: kit.Stage<welcome.First<house.Code, house.Msg, browser.Browser, browser.Msg, settings.Settings, settings.Msg>, welcome.FirstMsg<house.Msg, browser.Msg, settings.Msg>>
+    scene: ui.Scene<kit.Ev<welcome.FirstMsg<house.Msg, browser.Msg, settings.Msg>>>
+    window: ui.Window
+    link: link.Link
+    /// The person's Appearance choices, as the hub last said them.
+    look: kit.Look
+    /// The computer is in dark mode.
+    night: bool
+    files: Files = Files {}
+    apps: kit.Apps = kit.Apps.new()
+    kind: ui.engine.FrameKind
+    moving: bool = false
+    /// Nobody can see the window: it is behind others or away.
+    unseen: bool = false
+    /// A page fills the screen, over all of ours.
+    under: bool = false
+}
+
+/// `fonts` is the folder the app keeps the kit's fonts in, `still` says Reduce Motion is on, `night` that the computer is in dark mode, `fresh` that
+/// nothing of the person's is on this Mac yet: its first frame has the welcome's petals. `root` is
+/// the folder Intra keeps everything in, or "": the hub's own file there says where the window was left before the hub does.
+pub fn Live.open(surface: u64, w: f32, h: f32, fonts: str, still: bool, night: bool, fresh: bool, root: str) -> Live needs { ui.WindowHost, std.os.KqueueSys, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let window = ui.Window.adopt(surface, if night { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }, ui.SurfaceMode.Standard {})
+    let stage = app.stage(kit.Theme.new(night), kit.Frame { w, h })
+    let _ = stage.open_fonts(mut window, fonts)
+    stage.light_first(mut window, fresh)
+    stage.still = still
+    stage.slot.screen.waits = true
+    stage.slot.screen.fresh = fresh
+    stage.slot.screen.window.screen.frame.starts = !fresh
+    let scene = ui.Scene.new<kit.Ev<welcome.FirstMsg<house.Msg, browser.Msg, settings.Msg>>>(w, h)
+    if still { scene.prefer(.Reduced) }
+    if left_in(root) is .Some(json) { ui.dispatch(mut scene, mut stage, .Say(.Window(.Say(.WasLeft(.Ok { json }))))) }
+    let hub = link.Link.new()
+    hub.ask(kit.Ask { id: LOOK, what: .Follow { route: "theme.get", input: "{}" } })
+    Live { stage: move stage, scene: move scene, window: move window, link: move hub, kind: .Idle, look: kit.Look.read(""), night }
+}
+
+/// What `shell.get` will say.
+priv fn left_in(root: str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    try { .Some(std.sys.Fs.read_text(std.path.join(root, "shell.json"))?) } catch { _ => .None }
+}
+
+/// The app it runs in, for `intra state`.
+pub fn Live.about(mut l: Live, engine: str, browser: str) { l.stage.slot.screen.window.screen.frame.about = shell.About { engine: engine.clone(), browser: browser.clone() } }
+
+/// What the browser calls the window, and whether it is a private one.
+pub fn Live.called(mut l: Live, name: str, is_private: bool) needs { ui.WindowHost } {
+    for at in [shell.At.Browser, shell.At.Code] { l.tell(.Say(.Window(.Say(.Tell(at, .Named(name.clone(), is_private)))))) }
+}
+
+/// The window closes. What the person did last is read, and their words are with the hub before this returns, or it was too
+/// slow for `LAST` twice over.
+pub fn Live.leave(mut l: Live) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.os.KqueueSys } {
+    // A letter that came since the last step is still on its way to its field.
+    l.step()
+    // A write that goes already is answered first, or it could end after the last one.
+    l.settle()
+    l.tell(.Say(.Window(.Say(.Tell(.Code, .Leaves)))))
+    for ask in l.stage.take_asks() { if ask.what is .Call { .. } && !ask.standing { l.link.ask(ask.clone()) } }
+    l.settle()
+}
+
+/// Waits until what was asked is on its way whole, and what is to be kept is answered for.
+fn Live.settle(mut l: Live) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.os.KqueueSys } {
+    let came = l.link.finish(LAST)
+    for r in move came {
+        let link.Reply { id, answer } = move r
+        if id != LOOK { l.tell(.Back { id, answer: move answer }) }
+    }
+}
+
+/// The most milliseconds a hub that doesn't answer may hold a window that closes, each time.
+const LAST: u64 = 1000
+
+/// The window's own ask, for the look: no screen's ask has this id.
+const LOOK: u64 = std.u64.MAX
+
+/// The computer went to dark mode, or left it.
+pub fn Live.dusk(mut l: Live, night: bool) needs { ui.WindowHost } {
+    l.night = night
+    l.paint()
+}
+
+/// macOS shows scroll bars always, or only while something scrolls.
+pub fn Live.bars(mut l: Live, stay: bool) { l.scene.scroll_bars_stay(stay) }
+
+/// The window fills the screen, or no longer does.
+pub fn Live.fill(mut l: Live, full: bool) {
+    if l.stage.frame.full == full { return }
+    l.stage.frame.full = full
+    l.scene.invalidate()
+}
+
+/// The developer tools take `w` of the page's right side.
+pub fn Live.tools(mut l: Live, w: f32) {
+    if l.stage.frame.tools == w { return }
+    l.stage.frame.tools = w
+    l.scene.invalidate()
+}
+
+/// Whether what is painted now is dark: the glass under it is too.
+pub fn Live.dark(l: Live) -> bool { l.stage.theme.dark }
+
+/// The frame round the cards, laid over the glass: solid in dark, a trace of the desktop through it in light.
+pub fn Live.tint(l: Live) -> ui.Color { l.stage.theme.color(.SurfaceContainerLow) }
+
+priv fn Live.paint(mut l: Live) needs { ui.WindowHost } {
+    let theme = l.look.theme(l.night)
+    if theme.rev == l.stage.theme.rev { return }
+    let _ = l.window.set_theme(if theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+    l.stage.turn(mut l.scene, move theme)
+}
+
+/// Takes the waiting events and the hub's answers and lays out what they changed. The frame waits for
+/// `present`, so host.m can move the page in the same screen update.
+pub fn Live.step(mut l: Live) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.os.KqueueSys } {
+    let events: [ui.engine.HostEvent; 256] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 256]
+    let n = l.window.poll_window(0, mut events, mut l.scene, ui.OutlineText {})
+    for i in 0..n {
+        if !ui.engine.route_event_step(mut l.window, events[i], mut l.scene, mut l.stage) { break }
+        // The next letter is for the field this one opened: it has to stand there first.
+        if i + 1 < n && l.stage.owes_keys() { l.kind = l.kind.join(l.stage.frame(mut l.scene, mut l.window)) }
+    }
+    let replies = l.link.turn()
+    for r in mut replies {
+        let answer = std.mem.replace(mut r.answer, .Ok { json: "" })
+        if r.id == LOOK {
+            if answer is .Event { json, .. } {
+                l.look = kit.Look.read(json)
+                l.paint()
+            }
+            continue
+        }
+        l.tell(.Back { id: r.id, answer: move answer })
+    }
+    let size = l.scene.vp()
+    l.stage.frame.w = size.w
+    l.stage.frame.h = size.h
+    l.kind = l.kind.join(l.stage.frame(mut l.scene, mut l.window))
+    for ask in l.stage.take_asks() {
+        if ask.what is .Do { name, input } {
+            if l.files.take(ask.id, name, input) { continue }
+            if l.apps.take(ask.id, name, input) { continue }
+            let answer = l.outside(name, input)
+            l.tell(.Back { id: ask.id, answer: move answer })
+        } else {
+            if ask.what == .Stop && l.files.carrying == .Some(ask.id) { l.files.carrying = .None; continue }
+            if ask.what == .Stop && l.apps.stop(ask.id) { continue }
+            l.link.ask(ask.clone())
+        }
+    }
+    l.stage.look_at_apps(l.scene, mut l.apps)
+    l.tell_of_apps()
+}
+
+/// Tells the window something that no event of its own brought.
+fn Live.tell(mut l: Live, ev: kit.Ev<welcome.FirstMsg<house.Msg, browser.Msg, settings.Msg>>) needs { ui.WindowHost } {
+    l.comes_now()
+    ui.dispatch(mut l.scene, mut l.stage, ev)
+}
+
+/// What is told next comes now: the scene's time stands at its last frame, which a still window drew long ago, and a note timed
+/// from there would leave at once.
+fn Live.comes_now(mut l: Live) needs { ui.WindowHost } {
+    let now = ui.WindowHost.now_ns()
+    if now <= l.scene.clock().now_ns() { return }
+    l.scene.rebase_clock(now)
+    l.scene.input(mut l.stage, .Tick { now_ns: now })
+}
+
+/// Nanoseconds until the next step that nothing outside asks for: the scene's timer, what moves by the clock where someone can
+/// see it, or the hub's.
+pub fn Live.wait(l: Live) -> Option<u64> needs { ui.WindowHost, std.sys.Clock } {
+    let hub = l.link.wait()
+    let due = l.scene.next_deadline_ns() ?? std.u64.MAX
+    // While something else moves the display's own ticks draw it all.
+    if !l.unseen && !l.under && !l.scene.wants_frame_now() { due = std.num.min(due, l.scene.next_step_ns() ?? due) }
+    if due == std.u64.MAX { return hub }
+    let now = ui.WindowHost.now_ns()
+    let ours = if due <= now { 0 } else { due - now }
+    .Some(std.num.min(ours, hub ?? ours))
+}
+
+@derive(std.Json)
+struct Copied { text: str, html: str = "" }
+
+/// What the screens want of the Mac, by name.
+priv fn Live.outside(l: Live, name: str, input: str) -> kit.Answer needs { ui.WindowHost } {
+    if name == "clipboard.write" {
+        let copied = std.json.decode<Copied>(input) catch { std.json.Bad { .. } => Copied { text: "" } }
+        if l.window.clipboard_write(copied.text, copied.html) { return .Ok { json: "null" } }
+    }
+    .Failed { code: "unavailable", message: "The window cannot do this yet" }
+}
+
+/// Hands over a frame when there is one, and nothing otherwise: an empty frame right after one drawn
+/// inside a resize takes that one off the screen. Answers whether a frame is still waiting to be shown.
+pub fn Live.present(mut l: Live) -> bool needs { ui.WindowHost } {
+    let moving = l.scene.wants_frame_now()
+    if !(l.kind is .Idle) || l.window.has_pending_submit() || moving != l.moving {
+        let _ = l.window.present(mut l.scene, l.kind, moving)
+        l.moving = moving
+    }
+    let _ = l.window.set_cursor(l.scene.cursor())
+    l.kind = .Idle
+    l.window.has_pending_submit()
+}
+
+/// Where the page shows, or an empty rect, how round its corners are, and how wide it is laid out, 0 when just as wide.
+pub fn Live.page(l: Live) -> (ui.Rect, f32, f32) {
+    let .Some(p) = l.scene.surface(kit.SLOT_PAGE) else { return (ui.Rect.zero(), 0.0, 0.0) }
+    let at = seen(p)
+    (at, p.radii.tl, if l.scene.surface(kit.SLOT_LAID) is .Some(laid) { laid.rect.w } else { 0.0 })
+}
+
+/// How many numbers `webs` tells of each page.
+pub const WEB_ROW: u64 = 15
+
+/// The pages in the chat that are not ours (kit/web.blood): slot, what changes with the page, all of it (x, y, w, h), what
+/// shows of it, its corners at the bottom, how large its page is laid out, and how a diagram in it is drawn: how large, and how far its
+/// middle is moved (x, y). Answers how many; those past the end of `out` are left out.
+pub fn Live.webs(l: Live, mut out: [f64]) -> u64 { l.told(l.stage.webs(l.scene), mut out) }
+
+/// The same of the sites this Mac serves that Code's Preview shows.
+pub fn Live.sites(l: Live, mut out: [f64]) -> u64 { l.told(l.stage.sites(l.scene), mut out) }
+
+fn Live.told(l: Live, all: Vec<kit.WebAt>, mut out: [f64]) -> u64 {
+    let n: u64 = 0
+    for w in all {
+        let .Some(p) = l.scene.surface(w.slot) else { continue }
+        if (n + 1) * WEB_ROW > out.len() { break }
+        let at = seen(p)
+        // A C double holds 53 bits.
+        let row: [f64; 15] = [w.slot.to_f64(), (w.rev & 0xf_ffff_ffff_ffff).to_f64(), p.rect.x.to_f64(), p.rect.y.to_f64(), p.rect.w.to_f64(), p.rect.h.to_f64(), at.x.to_f64(), at.y.to_f64(), at.w.to_f64(), at.h.to_f64(), p.radii.bl.to_f64(), w.page.to_f64(), w.by.to_f64(), w.x.to_f64(), w.y.to_f64()]
+        for i in 0..row.len() { out[n * WEB_ROW + i] = row[i] }
+        n += 1
+    }
+    n
+}
+
+/// The part of a surface a person sees.
+priv fn seen(p: ui.engine.SurfacePlacement) -> ui.Rect {
+    if !p.visible { return ui.Rect.zero() }
+    if ui.engine.is_no_clip(p.clip) { p.rect } else { ui.engine.clip_to(p.clip, p.rect) }
+}
+
+priv fn holds(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// Whose a point is, in the words of host.m.
+pub fn Live.at(l: Live, x: f32, y: f32) -> u32 {
+    match l.slot_at(x, y) { .None => AT_OURS, .Some(slot) => if slot == kit.SLOT_STRIP { AT_STRIP } else { AT_PAGE } }
+}
+
+/// The slot under a point, unless something of ours that takes input is over it. The last drawn is on
+/// top, and a screen may draw the strip in several places.
+priv fn Live.slot_at(l: Live, x: f32, y: f32) -> Option<u32> {
+    for hit in l.scene.slab.out.hits { if hit.blocks { return .None } }
+    let placed = l.scene.surfaces()
+    let drawn = l.scene.slab.v.decl.surfaces
+    if placed.len != drawn.len() { return .None }
+    for back in 0..placed.len {
+        let i = placed.len - 1 - back
+        if !holds(seen(placed[i]), x, y) { continue }
+        let s = drawn[i]
+        for hit in l.scene.slab.out.hits {
+            if hit.node > s.node && holds(hit.at, x, y) { return .None }
+        }
+        if s.slot_id == kit.SLOT_PAGE || s.slot_id == kit.SLOT_STRIP || kit.is_web(s.slot_id) { return .Some(s.slot_id) }
+    }
+    .None
+}
+
+pub fn Live.chord(mut l: Live, key: ui.KeyIn, mods: ui.Mods, repeat: bool, run: bool) -> bool needs { ui.WindowHost } {
+    if run { l.comes_now() }
+    app.chord(mut l.stage, mut l.scene, key, mods, repeat, run)
+}
+
+/// An item of the menu bar (`app.picks`).
+pub fn Live.menu(mut l: Live, tag: i64, run: bool) -> bool needs { ui.WindowHost } {
+    if run { l.comes_now() }
+    app.picks(mut l.stage, mut l.scene, tag, run)
+}
+
+/// Who has the window's keys: the view in this slot, or our own with 0. It is what has the focus in the scene, and
+/// nothing else is asked. A press on something of ours has them until it is let go.
+pub fn Live.keys(l: Live) -> u32 { if l.scene.pressing() { 0 } else { l.scene.focused_surface() ?? 0 } }
+
+/// The person pressed in a page, or typed in it.
+pub fn Live.page_used(mut l: Live) needs { ui.WindowHost } {
+    if l.stage.slot.screen.page_used() is .Some(msg) { l.tell(.Say(msg.clone())) }
+}
+
+/// Tab went past the page's last field, or with `back` before its first: the focus goes on to our own parts from there. False when the
+/// page has it still, which is all there is.
+pub fn Live.tab(mut l: Live, back: bool) -> bool needs { ui.WindowHost } {
+    if l.keys() != kit.SLOT_PAGE { return false }
+    l.comes_now()
+    l.scene.input(mut l.stage, .Key { key: .Tab, mods: ui.Mods { shift: back } })
+    l.keys() != kit.SLOT_PAGE
+}
+
+/// A press went to the page at this point: it has the focus now. False when it had it, or no page is there.
+pub fn Live.page_pressed(mut l: Live, x: f32, y: f32) -> bool needs { ui.WindowHost } {
+    let .Some(slot) = l.slot_at(x, y) else { return false }
+    if slot == kit.SLOT_STRIP { return false }
+    l.page_used()
+    if l.scene.focused_surface() == .Some(slot) && !l.stage.picking() { return false }
+    if l.stage.picking() { l.stage.unpick(); l.scene.invalidate() }
+    l.scene.input(mut l.stage, .Focus { id: l.scene.surface_id(slot) })
+    true
+}
+
+/// The mouse has no button down, and AppKit kept the release of the press we still hold.
+pub fn Live.let_go(mut l: Live) -> bool {
+    if !l.scene.pressing() { return false }
+    l.scene.input(mut l.stage, .Cancel)
+    true
+}

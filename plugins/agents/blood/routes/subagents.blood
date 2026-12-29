@@ -1,0 +1,181 @@
+/// The agents a thread's own agent started: where each stands, and stopping one.
+namespace routes
+
+/// One on the parent's list.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+struct Line {
+    id: str,
+    agent: str,
+    title: str,
+    state: str,
+    @std.Json(omit_empty: true)
+    model: Option<str>,
+    @std.Json(omit_empty: true)
+    reasoning: Option<str>,
+    thread_id: Option<str>,
+    started_at: str,
+    updated_at: str,
+    @std.Json(omit_empty: true)
+    detail: Option<str>,
+    @std.Json(omit_empty: true)
+    ask: Option<Card>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SubagentsInput { thread_id: Option<str>, watch: Option<bool>, subagent_id: Option<str>, idempotency_key: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Lines { sequence: u64, thread_id: str, subagents: Vec<Line> }
+
+@derive(std.Json)
+struct LineUpdated { sequence: u64, subagent: Line }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct LineRemoved { sequence: u64, subagent_id: str }
+
+fn started_by(thread_id: str) -> Vec<contracts.Subagent> needs { contracts.DelegatedTasks } fails { intra.Refusal } {
+    try { contracts.DelegatedTasks.under(thread_id)? } catch { error => fail refused_task(error) }
+}
+
+fn state_of(subagent: contracts.Subagent) -> str {
+    match subagent.status {
+        .Pending | .Running => "working",
+        .Waiting => "waiting",
+        .Failed => "failed",
+        .Cancelled | .Interrupted => "stopped",
+        .Completed => "done",
+        // One set aside goes on later.
+        .Idle => if subagent.parked ?? false { "waiting" } else { "done" },
+    }
+}
+
+/// What it asks the person in its own thread and waits for.
+fn asked_by(shell: contracts.ThreadShell) -> Option<Card> needs { contracts.Threads, contracts.Attachments, contracts.Folders, contracts.Providers } fails { intra.Refusal } {
+    if shell.pending_runtime_request.is_none() { return .None }
+    let kept = try { contracts.Threads.records(shell.id, [.TurnItems, .RuntimeRequests], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
+    for request in kept.runtime_requests {
+        if !(request.status is .Pending) { continue }
+        for item in kept.turn_items {
+            if request_id(item) != Option<str>.Some(request.id.clone()) { continue }
+            if row_of(item, .None, .Some(request.clone())) is .Some(row) { return row.request.clone() }
+        }
+    }
+    .None
+}
+
+fn line_of(subagent: contracts.Subagent, providers: Vec<contracts.Provider>) -> Line needs { contracts.Threads, contracts.Attachments, contracts.Folders, contracts.Providers } fails { intra.Refusal } {
+    let ask: Option<Card> = .None
+    let model: Option<str> = .None
+    let reasoning: Option<str> = .None
+    if subagent.child_thread_id is .Some(id) {
+        if find_shell(id)? is .Some(child) {
+            ask = asked_by(child)?
+            model = .Some(child.model_selection.model.clone())
+            reasoning = effort_of(child.model_selection)
+        }
+    }
+    let state = state_of(subagent)
+    if ask is .Some(card) { state = if card.kind == "question" { "input" } else { "approval" } }
+    let words = first_line(or_else(subagent.progress, or_else(subagent.result, "")))
+    Line {
+        id: subagent.id.clone(),
+        agent: provider_id(providers, subagent.provider_instance_id),
+        title: or_else(subagent.title, first_line(subagent.prompt)),
+        state,
+        model,
+        reasoning,
+        thread_id: subagent.child_thread_id.clone(),
+        started_at: or_else(subagent.started_at, subagent.updated_at),
+        updated_at: subagent.updated_at.clone(),
+        detail: if words.is_empty() { .None } else { .Some(words) },
+        ask,
+    }
+}
+
+fn line_rank(line: Line) -> u64 {
+    match line.state { "approval" | "input" => 0, "working" | "waiting" => 1, _ => 2 }
+}
+
+fn by_standing(a: Line, b: Line) -> Ordering {
+    let (first, second) = (line_rank(a), line_rank(b))
+    if first < second { return .Less }
+    if first > second { return .Greater }
+    std.text.cmp(a.started_at, b.started_at)
+}
+
+/// Every one as the app draws it: who waits on the person first, then who works, then who is
+/// finished, each in the order they were started.
+fn standing(thread_id: str) -> Vec<Line> needs { contracts.Threads, contracts.DelegatedTasks, contracts.Attachments, contracts.Folders, contracts.Providers } fails { intra.Refusal } {
+    let providers = contracts.Providers.all()
+    let lines: Vec<Line> = []
+    for subagent in started_by(thread_id)? { lines.push(line_of(subagent, providers)?) }
+    lines.sort_by(by_standing)
+    lines
+}
+
+/// Whether an event may change a line: the parent's own record of it, or how its thread stands, since
+/// what a child asks the person shows here.
+fn touches_a_line(stored: contracts.StoredEvent, thread_id: str, shown: Vec<Line>) -> bool {
+    let on = stored.event.base.thread_id.clone()
+    if stored.event.event is .SubagentUpdated(_) { return on == thread_id }
+    for line in shown { if line.thread_id == Option<str>.Some(on.clone()) { return true } }
+    false
+}
+
+fn list_subagents(call: intra.Call, mut out: intra.Stream) -> str needs { Reading } fails { intra.Refusal } {
+    let input = read<SubagentsInput>(call)?
+    let thread_id = need(input.thread_id, "threadId")?
+    let _ = shell_of(thread_id)?
+    let sequence = latest(.None)?
+    let shown = standing(thread_id)?
+    let snapshot = std.json.encode(Lines { sequence, thread_id: thread_id.clone(), subagents: shown.clone() })
+    if !(input.watch ?? false) { return snapshot }
+    if !out.tell("snapshot", snapshot) { return "null" }
+    let places = Places { last: sequence }
+    loop {
+        let .Some(events) = next_events(sequence, out)? else { return "null" }
+        sequence = end_of(events, sequence)
+        let at: Option<u64> = .None
+        for stored in events {
+            if stored.event.event is .ThreadDeleted(_) { if stored.event.base.thread_id == thread_id { return "null" } }
+            if touches_a_line(stored, thread_id, shown) { at = .Some(stored.sequence) }
+        }
+        let .Some(stored) = at else { continue }
+        let now = standing(thread_id)?
+        for line in now {
+            if shown.contains(line) { continue }
+            if !out.tell("subagent.updated", std.json.encode(LineUpdated { sequence: places.next(stored), subagent: line.clone() })) { return "null" }
+        }
+        for line in shown {
+            if now.find_index({ one => one.id == line.id }).is_some() { continue }
+            if !out.tell("subagent.removed", std.json.encode(LineRemoved { sequence: places.next(stored), subagent_id: line.id.clone() })) { return "null" }
+        }
+        shown = now
+    }
+}
+
+fn stop_subagent(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<SubagentsInput>(call)?
+    let thread_id = need(input.thread_id, "threadId")?
+    let id = need(input.subagent_id, "subagentId")?
+    let _ = shell_of(thread_id)?
+    let key = key_of(input.idempotency_key)?
+    for one in started_by(thread_id)? {
+        if one.id != id { continue }
+        let works = one.status is .Pending | .Running | .Waiting
+        if works && one.origin is .AppOwned {
+            // Its chat stops with all it started, and the chat that delegated it hears of it.
+            let _ = try { contracts.DelegatedTasks.cancel(thread_id, id, key, .None, .Person, who.limit)? } catch { error => fail refused_task(error) }
+            return std.json.encode(Stopped { stopped: true })
+        }
+        let .Some(run_id) = one.run_id else { return std.json.encode(Stopped { stopped: false }) }
+        if !works { return std.json.encode(Stopped { stopped: false }) }
+        run(.SubagentStop(contracts.SubagentStopCommand { command_id: command_id(key, "stop-subagent"), thread_id: thread_id.clone(), run_id: run_id.clone(), subagent_id: id.clone() }), who)?
+        return std.json.encode(Stopped { stopped: true })
+    }
+    fail invalid("no sub-agent $id in this thread")
+}

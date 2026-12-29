@@ -1,0 +1,189 @@
+/// Signing in to a server with OAuth: what it publishes, the browser's way there and back, and the tokens. Every address
+/// on the way is one a sign-in may travel to (`safe_address`).
+namespace trust
+
+priv struct Published { authorize: str, token: str, register: str, scopes: Vec<str> }
+
+priv fn members_of(body: str) -> Vec<contracts.Member> { contracts.members(contracts.compact(std.bytes.of_str(body)) ?? "") ?? [] }
+priv fn text_member(all: Vec<contracts.Member>, name: str) -> str { std.json.decode<str>(contracts.member(all, name) ?? "\"\"") ?? "" }
+priv fn texts_member(all: Vec<contracts.Member>, name: str) -> Vec<str> { [std.json.decode<str>(one) ?? "" for one in contracts.items(contracts.member(all, name) ?? "[]")] }
+
+bundle Web = { intra.Processes, contracts.Here, std.sys.Net }
+
+/// Where a server signs in: at the one it names, or at itself.
+priv fn discover(url: str) -> Published needs { Web } fails { WebError } {
+    let not_safe = WebError { what: "the server signs in at an address that is not https" }
+    let .Some(at) = safe_address(url) else { fail not_safe }
+    let base = at.origin.clone()
+    let named = try ask_web(Asking { url: "${at.origin}/.well-known/oauth-protected-resource${at.path}" })
+    if named is .Ok(reply) && reply.status == 200 {
+        let servers = texts_member(members_of(reply.body), "authorization_servers")
+        if !servers.is_empty() && !servers[0].is_empty() { base = std.text.trim_matches(servers[0], "/") }
+    }
+    let reply = ask_web(Asking { url: "$base/.well-known/oauth-authorization-server" })?
+    if reply.status != 200 { fail WebError { what: "it answered ${reply.status}" } }
+    let all = members_of(reply.body)
+    let out = Published { authorize: text_member(all, "authorization_endpoint"), token: text_member(all, "token_endpoint"), register: text_member(all, "registration_endpoint"), scopes: texts_member(all, "scopes_supported") }
+    if out.authorize.is_empty() || out.token.is_empty() { fail WebError { what: "the server published no OAuth endpoints" } }
+    if safe_address(out.authorize).is_none() || safe_address(out.token).is_none() || !out.register.is_empty() && safe_address(out.register).is_none() { fail not_safe }
+    out
+}
+
+priv fn random_text(n: u64) -> str needs { Mac } fails { contracts.Refusal } {
+    let bytes = Mac.random(n) catch { MacError { what } => fail contracts.unavailable(what) }
+    url_text(bytes)
+}
+priv fn url_text(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len, .UrlNoPad), 0)
+    let _ = std.enc.base64_encode_into(bytes, .UrlNoPad, mut out)
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// The app a server knows us by: the person's own, the one it knew before, or a new one when it takes any.
+priv fn client_of(server: McpServer, id: str, secret: str, at: Published, redirect: str) -> (str, str) needs { Web } {
+    if !id.is_empty() { return (id.clone(), if secret.is_empty() && id == server.oauthClientId { server.oauthClientSecret.clone() } else { secret.clone() }) }
+    if !server.oauthClientId.is_empty() { return (server.oauthClientId.clone(), server.oauthClientSecret.clone()) }
+    if at.register.is_empty() { return ("", "") }
+    let body = "{\"client_name\":\"Intra\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"redirect_uris\":[${contracts.quoted(redirect)}],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"client_secret_post\"}"
+    let reply = ask_web(Asking { url: at.register.clone(), kind: "application/json", body }) catch { _ => return ("", "") }
+    if reply.status >= 300 { return ("", "") }
+    let all = members_of(reply.body)
+    (text_member(all, "client_id"), text_member(all, "client_secret"))
+}
+
+/// Where the browser goes, and the flow that waits for it.
+fn start_sign_in(server_id: str, account_id: str, id: str, secret: str, scopes: Vec<str>) -> (Flow, str) needs { McpBook, Mac, Web } fails { contracts.Refusal } {
+    let server = McpBook.read()?.0.server(server_id)?
+    if server.kind != "remote" || server.url.is_empty() { fail contracts.bad_input("only a remote server signs in with OAuth") }
+    let .Some(account) = server.account(account_id) else { fail contracts.bad_input("no such account on this server") }
+    let redirect = "${contracts.Here.setup().url}/mcp/oauth/callback"
+    let at = discover(server.url) catch { WebError { what } => fail contracts.unavailable("couldn't reach the server to sign in: $what") }
+    let (client_id, client_secret) = client_of(server, id, secret, at, redirect)
+    if client_id.is_empty() { fail contracts.bad_input("this server needs your own OAuth app to sign in (mcp_client_required)") }
+    change_servers { mut file =>
+        let now = file.server(server_id)?
+        now.oauthClientId = client_id.clone()
+        now.oauthClientSecret = client_secret.clone()
+        file.put(now)
+    }?
+    let flow = Flow { id: new_id("f")?, server: server.id.clone(), account: account.id, state: random_text(24)?, verifier: random_text(48)?, client_id: client_id.clone(), client_secret, token_url: at.token.clone(), redirect: redirect.clone() }
+    let asked: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", client_id), ("redirect_uri", redirect), ("state", flow.state.clone()),
+        ("code_challenge", url_text(std.crypto.sha256(std.bytes.of_str(flow.verifier)))), ("code_challenge_method", "S256"),
+    ]
+    let wanted = if scopes.is_empty() { at.scopes.clone() } else { scopes.clone() }
+    if !wanted.is_empty() { asked.push(("scope", std.text.join(wanted, " "))) }
+    McpBook.begin(flow)
+    (flow, "${at.authorize}${if at.authorize.contains("?") { "&" } else { "?" }}${form_of(asked)}")
+}
+
+priv struct SignIn { access: str, refresh: str, expires: str }
+/// `over`: the server says this sign-in is no more, so only a new one helps. A busy or broken server is not that.
+priv struct NoSignIn { what: str, over: bool = false }
+
+/// RFC 6749, 5.2, and GitHub's own.
+priv const OVER: [str; 4] = ["invalid_grant", "invalid_client", "unauthorized_client", "bad_refresh_token"]
+priv const TEN_YEARS: f64 = 315_360_000.0
+
+priv fn ask_tokens(url: str, form: Vec<(str, str)>) -> SignIn needs { Web, std.sys.Clock } fails { NoSignIn } {
+    let reply = ask_web(Asking { url: url.clone(), kind: "application/x-www-form-urlencoded", body: form_of(form), seconds: 15 }) catch { WebError { what } => fail NoSignIn { what } }
+    let all = members_of(reply.body)
+    let error = text_member(all, "error")
+    if one_of(OVER, error) { fail NoSignIn { what: "the server refused the sign-in ($error)", over: true } }
+    if !error.is_empty() { fail NoSignIn { what: "the server answered ${reply.status} with an error" } }
+    if reply.status >= 300 { fail NoSignIn { what: "the server answered ${reply.status}" } }
+    let access = text_member(all, "access_token")
+    if access.is_empty() { fail NoSignIn { what: "the server answered without a sign-in" } }
+    let seconds = std.num.parse_f64(contracts.member(all, "expires_in") ?? "0") ?? 0.0
+    let expires = if seconds > 0.0 && seconds < TEN_YEARS { std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns + seconds.to_i64() * 1_000_000_000 }) } else { "" }
+    SignIn { access, refresh: text_member(all, "refresh_token"), expires }
+}
+
+priv fn keep_sign_in(server: str, account: str, it: SignIn) -> McpServer needs { McpBook } fails { contracts.Refusal } {
+    change_servers { mut file =>
+        let now = file.server(server)?
+        let .Some(kept) = now.account(account) else { fail contracts.bad_input("no such MCP server or account") }
+        kept.accessToken = it.access.clone()
+        kept.expiresAt = it.expires.clone()
+        if !it.refresh.is_empty() { kept.refreshToken = it.refresh.clone() }
+        kept.status = "connected"
+        now.put(kept)
+        file.put(now)
+        now
+    }?
+}
+
+/// How far the sign-in is: "pending", "done" or "error", why, and the server once it is signed in.
+fn poll_sign_in(id: str) -> (str, str, Option<McpServer>) needs { McpBook, Web, std.sys.Clock } {
+    let .Some(flow) = McpBook.flow(id) else { return ("error", "that sign-in is gone. Start it again.", .None) }
+    if !flow.failed.is_empty() { return ("error", flow.failed, .None) }
+    if flow.code.is_empty() || flow.busy { return ("pending", "", .None) }
+    let .Some(flow) = McpBook.claim(id) else { return ("pending", "", .None) }
+    let form: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", flow.code.clone()), ("redirect_uri", flow.redirect.clone()), ("client_id", flow.client_id.clone()), ("code_verifier", flow.verifier.clone())]
+    if !flow.client_secret.is_empty() { form.push(("client_secret", flow.client_secret.clone())) }
+    let why = try {
+        let it = ask_tokens(flow.token_url, form)?
+        let server = keep_sign_in(flow.server, flow.account, it)?
+        let _ = McpBook.end(id)
+        return ("done", "", .Some(server))
+    } catch {
+        NoSignIn { what, .. } => "couldn't finish signing in: $what",
+        contracts.Refusal { message, .. } => "the sign-in finished but couldn't be kept: $message",
+    }
+    McpBook.failed(id, why)
+    ("error", why, .None)
+}
+
+/// GET /mcp/oauth/callback: anybody can open it, so it does something only for the browser that left with its state.
+fn sign_in_page(get: contracts.Get) -> contracts.Page needs { McpBook } {
+    if get.method != "GET" { return contracts.Page.text(405, "Method Not Allowed") }
+    let state = query_value(get.query, "state")
+    let code = query_value(get.query, "code")
+    let error = query_value(get.query, "error")
+    let why = if !error.is_empty() { "sign-in was refused: ${plain(error, 100)}" } else if code.is_empty() { "the sign-in came back without a code" } else { "" }
+    if state.is_empty() || !McpBook.returned(state, if why.is_empty() { code } else { "" }, why) {
+        return contracts.Page.text(404, "that sign-in isn't waiting any more. Start it again in Intra → Settings → MCP.")
+    }
+    let said = if why.is_empty() { "You're signed in. You can close this tab and go back to Intra." } else { "You're not signed in. You can close this tab and go back to Intra." }
+    contracts.Page { headers: [contracts.Header { name: "Content-Type", value: "text/html; charset=utf-8" }], body: .Bytes { bytes: std.bytes.of_str("<title>Intra sign-in</title><p>$said</p>") } }
+}
+
+/// A sign-in is renewed this long before its end: a reply may run for a while.
+priv const EARLY_NS: i64 = 600_000_000_000
+
+/// One renewal at a time, for a refresh token is often good once.
+pub shareable service Renewing {
+    /// The account, with a sign-in that is good for a while when there can be one. None: it is gone.
+    fn renew(server: str, account: str) -> Option<McpAccount>;
+}
+
+pub layer Renewing.Live: Renewing needs { McpBook, intra.Processes, contracts.Here, std.sys.Clock, std.sys.Net } {
+    let one: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    fn renew(server: str, account: str) -> Option<McpAccount> { one.with_mutex { mut _n => renewed(server, account) } }
+}
+
+/// An account whose sign-in is good for a while. One its server won't renew is marked expired; one that couldn't be
+/// asked about keeps what it has.
+priv fn renewed(server_id: str, account_id: str) -> Option<McpAccount> needs { McpBook, Web, std.sys.Clock } {
+    let server = try { McpBook.read()?.0.server(server_id)? } catch { _ => return .None }
+    let .Some(account) = server.account(account_id) else { return .None }
+    if account.refreshToken.is_empty() || account.status == "expired" { return .Some(account) }
+    let ends = std.time.parse_rfc3339(account.expiresAt) catch { _ => return .Some(account) }
+    if ends.ns - std.sys.Clock.wall().ns > EARLY_NS { return .Some(account) }
+    let at = discover(server.url) catch { _ => return .Some(account) }
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", account.refreshToken.clone()), ("client_id", server.oauthClientId.clone())]
+    if !server.oauthClientSecret.is_empty() { form.push(("client_secret", server.oauthClientSecret.clone())) }
+    let it = ask_tokens(at.token, form) catch { NoSignIn { over, .. } => {
+        if !over { return .Some(account) }
+        let gone = McpAccount { status: "expired", ..account.clone() }
+        let _ = try change_servers { mut file =>
+            let now = file.server(server_id)?
+            now.put(gone)
+            file.put(now)
+        }
+        return .Some(gone)
+    } }
+    let kept = try keep_sign_in(server_id, account_id, it)
+    // What can't be kept is still good for now.
+    if kept is .Ok(now) { now.account(account_id) } else { .Some(McpAccount { accessToken: it.access.clone(), ..account }) }
+}

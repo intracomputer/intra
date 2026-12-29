@@ -1,0 +1,263 @@
+/// The helpers an agent starts itself. Each has a chat of its own beside the one that started it. The
+/// agent says only that it started one; how that goes on is in the agent's own files.
+namespace acp
+
+/// Marks the call that starts one, with its `title` and `prompt` where the call says them.
+pub const HELPER: str = "helper"
+
+/// In the mark, for a helper that is over when the call is, with what the call gave back as its result.
+pub const WAITS: str = "waits"
+/// On an update that a helper made: the call that started it.
+pub const OF_HELPER: str = "ofHelper"
+
+/// How long after its start the files may still say nothing of one.
+const MOST_UNSEEN_MS: i64 = 3_000
+
+struct Helper {
+    call: str,
+    item: str,
+    /// The call as it was told.
+    tool: Tool,
+    row: contracts.Subagent,
+    /// Where it stands in the thread that started it, and where its own rows go.
+    from: Where,
+    place: Position,
+    chat: Where,
+    parent: contracts.AppThread,
+    /// Which of its parent's it is.
+    number: u64,
+    /// When the call that started it was over.
+    started_ms: Option<i64> = .None,
+    asked: bool = false,
+    rows: std.SecureMap<str, HelperRow>,
+    /// It is over when the call is.
+    waits: bool = false,
+    /// What it says now, for one whose words come with the chat's: told once it does something else.
+    saying: Option<(bool, str)> = .None,
+    /// Its tool calls that are not over, as they stand.
+    doing: Vec<(str, std.json.Value)> = [],
+}
+
+struct HelperRow { place: Position, entry: HelperEntry }
+
+fn Session.helper_at(s: Session, call: str) -> Option<u64> { s.helpers.find_index { one => one.call == call } }
+
+fn Session.helpers_work(s: Session) -> bool { s.helpers.any({ one => one.row.status == .Running }) }
+
+/// Takes in an update of a call that starts helpers. False: it is another call.
+fn Session.helper_told(mut s: Session, update: std.json.Value) -> bool {
+    let .Some(call) = said_in(update, "toolCallId") else { return false }
+    let marked = in_it(update, HELPER)
+    if s.helper_at(call) is .None {
+        if !marked.is_object() || s.turns.is_empty() { return false }
+        s.pause_text(0)
+        s.helper_begun(call)
+    }
+    let .Some(i) = s.helper_at(call) else { return false }
+    s.helpers[i].tool.merge(update)
+    if is_true(marked, WAITS) { s.helpers[i].waits = true }
+    if marked.is_object() { s.helper_named(i, text_in(marked, "title") ?? "", text_in(marked, "prompt") ?? "") }
+    if !s.helpers[i].tool.is_over() || s.helpers[i].started_ms is .Some(_) { return true }
+    s.helpers[i].started_ms = .Some(s.now_ms)
+    if s.helpers[i].waits {
+        s.helper_stops(i)
+        s.helpers[i].row.result = s.helpers[i].tool.words()
+        let cut = !s.turns.is_empty() && s.turns[0].interrupting
+        let done = s.helpers[i].tool.status != "failed"
+        // One that said nothing itself: what the call gave back is its answer.
+        if done && s.helpers[i].rows.is_empty() && s.helpers[i].row.result is .Some(words) {
+            let at = s.now.clone()
+            s.tell_entry(i, HelperEntry { id: "answer", at, kind: .Said { text: words.clone() } })
+        }
+        s.helper_stands(i, if done { .Completed } else if cut { .Interrupted } else { .Failed })
+        return true
+    }
+    if s.helpers[i].tool.status == "failed" {
+        let stopped = !s.turns.is_empty() && s.turns[0].interrupting
+        s.helpers[i].row.result = s.helpers[i].tool.words()
+        s.helper_stands(i, if stopped { .Interrupted } else { .Failed })
+    }
+    s.polls = 0
+    s.helpers_at = .Some(s.now_ms)
+    true
+}
+
+fn Session.helper_begun(mut s: Session, call: str) {
+    let item = "${s.native}:task:$call"
+    let from = s.in_turn(0)
+    let place = s.place(0, item)
+    let input = s.turns[0].input.clone()
+    let child = contracts.subagent_thread_id(s.driver, "${s.native}:$call", .None)
+    let row = contracts.Subagent {
+        id: contracts.provider_item_id("node", s.driver, item), thread_id: input.thread_id.clone(), run_id: .Some(input.run_id.clone()), parent_node_id: input.root_node_id.clone(),
+        origin: .ProviderNative, created_by: .Agent, driver: s.driver.clone(), provider_instance_id: input.model_selection.instance_id.clone(), provider_thread_id: .None,
+        child_thread_id: .Some(child.clone()), remote_child: .None, native_task_ref: .Some(native_ref(s.driver, call, .Strong)), prompt: "", title: .None, model: .None,
+        model_selection: .Some(input.model_selection.clone()), executed_model: .None, completion_wake: .None, completion_delivery: .None, cancelled_run_id: .None,
+        status: .Running, parked: .None, progress: .None, workflow: .None, result: .None, started_at: .Some(s.now.clone()), completed_at: .None, updated_at: s.now.clone(),
+        prompt_omitted: .None, result_omitted: .None,
+    }
+    let chat = Where { thread_id: child, run_id: .None, root: contracts.provider_item_id("node", s.driver, "$item:thread-root"), provider_thread_id: .None, provider_turn_id: .None }
+    let number = s.helpers.len() + 1
+    s.helpers.push(Helper { call: call.clone(), item: item.clone(), tool: Tool { id: call.clone(), item }, row, from, place, chat, parent: input.app_thread.clone(), number, rows: std.SecureMap.with_key(s.key) })
+    let i = s.helpers.len() - 1
+    s.tell_helper_chat(i)
+    s.tell_helper(i)
+    s.polls = 0
+    if s.about.goes_on { s.helpers_at = .Some(s.now_ms + 1_000) }
+}
+
+/// What a helper says or does, for an agent that tells it with the chat's own.
+fn Session.helper_spoke(mut s: Session, i: u64, kind: str, update: std.json.Value) {
+    match kind {
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            let thinks = kind == "agent_thought_chunk"
+            let text = text_in(in_it(update, "content"), "text") ?? ""
+            if s.helpers[i].saying is .Some(one) && one.0 == thinks { s.helpers[i].saying = .Some((thinks, "${one.1}$text")); return }
+            s.helper_said(i)
+            s.helpers[i].saying = .Some((thinks, text))
+        },
+        "tool_call" | "tool_call_update" => {
+            let .Some(id) = said_in(update, "toolCallId") else { return }
+            s.helper_said(i)
+            let whole = update.clone()
+            let at = s.helpers[i].doing.find_index({ one => one.0 == id })
+            if at is .Some(n) { whole = laid_over(s.helpers[i].doing[n].1, update); s.helpers[i].doing[n].1 = whole.clone() } else { s.helpers[i].doing.push((id.clone(), whole.clone())) }
+            let status = text_in(update, "status") ?? ""
+            // A turn that is stopped fails what its helpers run.
+            s.helper_did(i, id, whole, status == "failed" && !s.turns.is_empty() && s.turns[0].interrupting)
+            match status { "completed" | "failed" | "cancelled" => { s.helpers[i].doing = [one.clone() for one in s.helpers[i].doing if one.0 != id] }, _ => {} }
+        },
+        _ => {},
+    }
+}
+
+fn Session.helper_did(mut s: Session, i: u64, id: str, update: std.json.Value, stopped: bool) {
+    let at = s.now.clone()
+    s.tell_entry(i, HelperEntry { id: id.clone(), at, kind: .Did { update: update.clone(), stopped } })
+}
+
+/// Its words are whole now.
+fn Session.helper_said(mut s: Session, i: u64) {
+    let .Some(one) = std.mem.replace(mut s.helpers[i].saying, .None) else { return }
+    if contracts.is_blank(one.1) { return }
+    let id = "words:${s.helpers[i].rows.len()}"
+    let at = s.now.clone()
+    s.tell_entry(i, HelperEntry { id, at, kind: if one.0 { .Thought { text: one.1.clone(), over: true } } else { .Said { text: one.1.clone() } } })
+}
+
+/// It says and does nothing more.
+fn Session.helper_stops(mut s: Session, i: u64) {
+    s.helper_said(i)
+    for one in std.mem.replace(mut s.helpers[i].doing, []) { s.helper_did(i, one.0, one.1, true) }
+}
+
+fn Session.tell_helper_chat(mut s: Session, i: u64) {
+    let one = s.helpers[i].clone()
+    let driver = s.driver.clone()
+    s.tell(.AppThreadCreated { driver, app_thread: contracts.agent_chat(one.parent, one.row, one.chat.thread_id, contracts.agent_chat_title(one.parent.title, one.row.title, one.row.prompt, one.number)), create_only: .None })
+}
+
+/// Its name and what it was asked, which may come after its start.
+fn Session.helper_named(mut s: Session, i: u64, title: str, prompt: str) {
+    let news = false
+    if s.helpers[i].row.title is .None && !contracts.is_blank(title) { s.helpers[i].row.title = .Some(title.trim()); news = true }
+    if s.helpers[i].row.prompt.is_empty() && !contracts.is_blank(prompt) { s.helpers[i].row.prompt = prompt.clone(); news = true }
+    if !news { return }
+    s.tell_helper_chat(i)
+    s.tell_helper(i)
+    if s.helpers[i].asked || s.helpers[i].row.prompt.is_empty() { return }
+    s.helpers[i].asked = true
+    let item = "${s.helpers[i].item}:prompt"
+    s.tell_asked(i, item, Position { ordinal: 100, started_at: s.helpers[i].place.started_at.clone() }, prompt)
+}
+
+/// Its row, its entry in the thread that started it, and the root of its own chat.
+fn Session.tell_helper(mut s: Session, i: u64) {
+    s.helpers[i].row.updated_at = s.now.clone()
+    let one = s.helpers[i].clone()
+    let driver = s.driver.clone()
+    let status = contracts.agent_item_status(one.row.status)
+    s.tell(.SubagentUpdated { driver: driver.clone(), subagent: one.row.clone(), session_scoped: .None })
+    s.tell_row_at(one.from, one.place, one.item, .Subagent, status, one.row.title, .Subagent(contracts.SubagentItem {
+        subagent_id: one.row.id.clone(), origin: .ProviderNative, driver: driver.clone(), provider_instance_id: one.row.provider_instance_id.clone(), child_thread_id: one.row.child_thread_id.clone(),
+        remote_child: .None, prompt: one.row.prompt.clone(), progress: .None, result: one.row.result.clone(), prompt_omitted: .None, result_omitted: .None,
+    }))
+    s.tell(.NodeUpdated { driver, node: contracts.ExecutionNode {
+        id: one.chat.root.clone(), thread_id: one.chat.thread_id.clone(), run_id: .None, parent_node_id: .None, root_node_id: one.chat.root.clone(),
+        kind: .RootTurn, status: node_status(status), counts_for_run: false, provider_thread_id: .None, provider_turn_id: .None, native_item_ref: one.row.native_task_ref.clone(),
+        runtime_request_id: .None, checkpoint_scope_id: .None, started_at: .Some(one.place.started_at.clone()), completed_at: one.row.completed_at.clone(),
+    } })
+}
+
+fn Session.helper_stands(mut s: Session, i: u64, status: contracts.SubagentStatus) {
+    if s.helpers[i].row.status == status { return }
+    s.helpers[i].row.status = status
+    s.helpers[i].row.completed_at = if status == .Running { .None } else { .Some(s.now.clone()) }
+    s.tell_helper(i)
+}
+
+/// They have nothing more to say.
+fn Session.helpers_rest(mut s: Session) { for i in 0..s.helpers.len() { if s.helpers[i].row.status == .Running { s.helper_stops(i); s.helper_stands(i, .Idle) } } }
+
+/// They were stopped with the turn, or ended with the process.
+fn Session.helpers_over(mut s: Session) { for i in 0..s.helpers.len() { if s.helpers[i].row.status == .Running { s.helper_stops(i); s.helper_stands(i, .Interrupted) } } }
+
+/// What the agent's files say of them.
+fn Session.helpers_seen(mut s: Session, all: Vec<HelperNews>) {
+    for i in 0..s.helpers.len() {
+        let known: Option<HelperNews> = .None
+        for one in all { if one.call == s.helpers[i].call { known = .Some(one.clone()) } }
+        let status = s.helpers[i].row.status
+        let .Some(news) = known else {
+            if status == .Running && s.helpers[i].started_ms is .Some(at) && s.now_ms - at >= MOST_UNSEEN_MS { s.helper_stands(i, .Idle) }
+            continue
+        }
+        s.helper_named(i, news.title, news.prompt)
+        if news.model is .Some(_) && news.model != s.helpers[i].row.executed_model { s.helpers[i].row.executed_model = news.model.clone(); s.tell_helper(i) }
+        for entry in news.entries { s.tell_entry(i, entry) }
+        if status == .Running && !news.works && s.helpers[i].started_ms is .Some(_) { s.helper_stands(i, .Idle) }
+        // Its parent wrote to it again.
+        if status == .Idle && news.works { s.helper_stands(i, .Running) }
+    }
+    s.helpers_at = if s.helpers_work() { .Some(s.now_ms + if s.polls == 0 { 1_000 } else if s.polls < 4 { 2_000 } else { 5_000 }) } else { .None }
+    s.polls += 1
+}
+
+fn Session.tell_entry(mut s: Session, i: u64, entry: HelperEntry) {
+    let place = Position { ordinal: 101 + s.helpers[i].rows.len(), started_at: contracts.unless_blank(.Some(entry.at.clone())) ?? s.now.clone() }
+    if s.helpers[i].rows.get_cloned(entry.id) is .Some(old) {
+        if old.entry == entry { return }
+        place = old.place.clone()
+    }
+    s.helpers[i].rows.insert(entry.id.clone(), HelperRow { place: place.clone(), entry: entry.clone() })
+    s.polls = 0
+    let item = "${s.helpers[i].item}:${entry.id}"
+    let chat = s.helpers[i].chat.clone()
+    match entry.kind {
+        .Asked { text } => s.tell_asked(i, item, place, text),
+        .Said { text } => s.tell_text_at(chat, place, item, .Answer, text, .Completed, false),
+        .Thought { text, over } => s.tell_text_at(chat, place, item, .Thought, text, if over { .Completed } else { .Running }, false),
+        .Did { update, stopped } => {
+            let tool = Tool { id: entry.id.clone(), item: item.clone() }
+            tool.merge(update)
+            let status: contracts.TurnItemStatus = if stopped { .Interrupted } else { match tool.status { "completed" => .Completed, "failed" => .Failed, _ => .Running } }
+            let shown = tool.row(is_over(status))
+            s.tell_row_at(chat, place, item, .ToolCall, status, shown.title, shown.kind)
+        },
+        .Trouble { text } => s.tell_row_at(chat, place, item, .System, .Failed, .None, .Error(contracts.ErrorItem { failure: contracts.provider_failure(.Some(text.clone()), .None, .ProviderError, .None, .None), retry: .None })),
+    }
+}
+
+/// Something it was asked, as a message from the thread that started it.
+fn Session.tell_asked(mut s: Session, i: u64, item: str, place: Position, text: str) {
+    let chat = s.helpers[i].chat.clone()
+    let sender: Option<str> = .Some(s.helpers[i].from.thread_id.clone())
+    let message_id = contracts.provider_item_id("message", s.driver, item)
+    s.tell_message(chat, message_id, chat.root, .User, sender, text, place.started_at)
+    let base = s.item_base(chat, place, item, chat.root, .Completed, .None)
+    let driver = s.driver.clone()
+    s.tell(.TurnItemUpdated { driver, turn_item: contracts.TurnItem { base, kind: .UserMessage(contracts.UserMessageItem {
+        created_by: .Agent, creation_source: .Provider, message_id, scheduled_task_id: .None, sender_thread_id: sender, linked_sender: .None, idle_compaction: .None,
+        workflow_script: .None, fresh_context: .None, input_intent: .TurnStart, text: text.clone(), text_omitted: .None, context: .None, attachments: [], model_switch: .None,
+    }) }, rate_limited: .None, retry_model: .None, session_scoped: .None })
+}

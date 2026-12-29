@@ -1,0 +1,376 @@
+/// A call from its first byte to its last: what a caller says, what a worker made of it, what a program
+/// or a follower answers.
+namespace door
+
+/// Everything whole that a caller has sent.
+fn Door.caller_said(mut door: Door, token: u64) needs { Needs } {
+    loop {
+        let place = door.at(token) ?? return
+        if door.conns[place].ending { return }
+        let more = match door.conns[place].use_ {
+            .Http => door.request(token, place),
+            .Socket => door.frame(token, place),
+            // Its next request waits for this one's answer.
+            _ => false,
+        }
+        if !more { return }
+    }
+}
+
+/// One HTTP request, once it is whole. True: there may be another.
+fn Door.request(mut door: Door, token: u64, place: u64) -> bool needs { Needs } {
+    if door.conns[place].head is .None {
+        match read_head(mut door.conns[place].rx) {
+            .More => return false,
+            .Bad => {
+                door.say_no(token, 400, "bad request")
+                return false
+            },
+            .Whole { head } => {
+                let body = body_of(head.headers, .Done) ?? {
+                    door.say_no(token, 400, "bad request")
+                    return false
+                }
+                door.conns[place].head = .Some(head)
+                door.conns[place].body = body
+            },
+        }
+    }
+    let conn = std.mem.replace(mut door.conns[place], Conn.new())
+    let fine = take_body(mut conn.body, mut conn.rx, mut conn.got)
+    door.conns[place] = conn
+    let long = door.conns[place].got.len() > LONGEST
+    if !fine || long {
+        if long {
+            door.put_last(place, 200, "application/json", "${refusal_message("", contracts.refusal(contracts.INVALID_REQUEST, "request is larger than the hub accepts"))}\n")
+            door.flush(token)
+        } else {
+            door.say_no(token, 400, "bad request")
+        }
+        return false
+    }
+    if !(door.conns[place].body is .Done) { return false }
+    let head = std.mem.replace(mut door.conns[place].head, .None) ?? return false
+    let body = std.bytes.Bytes.into_vec(std.mem.replace(mut door.conns[place].got, std.bytes.Bytes.new()))
+    if door.conns[place].rx.is_empty() { door.conns[place].rx = std.bytes.Bytes.new() }
+    door.conns[place].once = has_token(header(head.headers, "connection"), "close") || head.line.ends_with(" HTTP/1.0")
+    door.asked(token, place, head, move body)
+    door.at(token) is .Some(_)
+}
+
+fn Door.put(mut door: Door, place: u64, status: u16, kind: str, body: str) { put_answer(mut door.conns[place].tx, status, kind, body) }
+
+fn Door.put_last(mut door: Door, place: u64, status: u16, kind: str, body: str) {
+    put_answer(mut door.conns[place].tx, status, kind, body, true)
+    door.conns[place].ending = true
+}
+
+fn Door.say_no(mut door: Door, token: u64, status: u16, why: str) needs { Needs } {
+    let place = door.at(token) ?? return
+    door.put_last(place, status, "text/plain; charset=utf-8", "$why\n")
+    door.flush(token)
+}
+
+fn Door.asked(mut door: Door, token: u64, place: u64, head: Head, move body: Vec<u8>) needs { Needs } {
+    let words = head.line.split(" ")
+    if words.len() != 3 {
+        door.say_no(token, 400, "bad request")
+        return
+    }
+    let adopted = door.conns[place].adopted
+    if !adopted && door.conns[place].by.peer.is_empty() { door.conns[place].by.peer = Callers.address(door.conns[place].fd) }
+    let was = door.conns[place].by.clone()
+    // This door is this machine's alone, whatever address it listens on: others have the network's.
+    if !adopted && !is_here(was.peer) {
+        if words[0] == "POST" && words[1] == "/rpc" { door.answer_now(place, false, refusal_message("", contracts.forbidden("only from this machine"))) } else { door.say_no(token, 403, "only from this machine") }
+        return
+    }
+    if !adopted && !is_asked_as_ours(head.headers) {
+        door.say_no(token, 403, "this page may not ask here")
+        return
+    }
+    let by = if adopted { was.clone() } else { contracts.Presented {
+        entry: was.entry,
+        peer: was.peer.clone(),
+        since: was.since,
+        authorization: header(head.headers, "authorization"),
+        delegate: header(head.headers, "x-intra-delegate"),
+    } }
+    let (path, query) = cut(words[1], "?")
+    // The network's door has a way in of its own, and that one alone.
+    if path == (if adopted { "/remote" } else { "/socket" }) && words[0] == "GET" {
+        door.open_socket(token, place, head, by)
+        return
+    }
+    if adopted {
+        door.say_no(token, 404, "404 page not found")
+        return
+    }
+    door.conns[place].use_ = .Asked
+    if path == "/rpc" && words[0] == "POST" {
+        door.message(token, by, move body, header(head.headers, "traceparent"), false)
+        return
+    }
+    let get = contracts.Get { method: words[0].clone(), path, query, headers: head.headers.clone(), body: move body, by: by.clone() }
+    let number = door.start(token, "", false)
+    if get.path.starts_with("/files/") { let _ = door.time(number, contracts.Route { name: "files.get", set: "files", budget_ms: 50 }, header(head.headers, "traceparent"), 0) }
+    door.decide(Job { number, by, page: .Some(get) })
+}
+
+/// One JSON-RPC message, from either door.
+fn Door.message(mut door: Door, token: u64, by: contracts.Presented, move body: Vec<u8>, traceparent: str, socket: bool) needs { Needs } {
+    let place = door.at(token) ?? return
+    let .Some(envelope) = envelope_of(body) else {
+        door.answer_now(place, socket, refusal_message("", contracts.refusal(contracts.PARSE_ERROR, "not JSON")))
+        return
+    }
+    if socket && envelope.method == "cancel" {
+        let which = try { std.json.decode<Cancel>(envelope.params)?.call.clone() } catch { _ => "" }
+        for number in door.conns[place].calls.clone() {
+            if door.live(number) is .Some(live) { if door.lives[live].id == which { door.over(number) } }
+        }
+        return
+    }
+    if socket && envelope.id.is_empty() {
+        door.answer_now(place, true, refusal_message("", contracts.refusal(contracts.INVALID_REQUEST, "a call needs an id")))
+        return
+    }
+    let .Some(route) = Router.route(envelope.method) else {
+        contracts.Perf.unknown(envelope.method, body.len())
+        door.answer_now(place, socket, refusal_message(envelope.id, contracts.refusal(contracts.NO_ROUTE, "no route ${std.json.encode(envelope.method)}")))
+        return
+    }
+    let number = door.start(token, envelope.id, socket)
+    let trace = door.time(number, route, if traceparent.is_empty() { envelope.traceparent.clone() } else { traceparent.clone() }, body.len())
+    door.decide(Job { number, by: by.clone(), route: .Some(route), id: envelope.id.clone(), params: envelope.params.clone(), traceparent: trace })
+}
+
+fn Door.decide(mut door: Door, move job: Job) needs { Needs } {
+    let number = job.number
+    let decided = Router.at_once(job)
+    match move decided {
+        .Now { taken } => door.done(Done { number, taken }),
+        .Later { job } => {
+            door.judged(number)
+            Desk.give(move job)
+        },
+    }
+}
+
+/// A message that no call stands behind.
+fn Door.answer_now(mut door: Door, place: u64, socket: bool, text: str) needs { Needs } {
+    let token = door.conns[place].token
+    if socket { put_frame(mut door.conns[place].tx, text) } else {
+        door.put(place, 200, "application/json", "$text\n")
+        door.conns[place].use_ = .Http
+    }
+    door.flush(token)
+}
+
+/// Keeps a new call.
+fn Door.start(mut door: Door, token: u64, id: str, socket: bool) -> u64 {
+    let place = door.free_lives.pop() catch { _ => {
+        door.lives.push(Live {})
+        door.lives.len() - 1
+    } }
+    let number = door.next_serial() * PLACES + place
+    door.lives[place] = Live { number, conn: token, id: id.clone(), socket }
+    if door.at(token) is .Some(at) { door.conns[at].calls.push(number) }
+    number
+}
+
+/// Drops a call: whoever still works for it is told or ended.
+fn Door.forget(mut door: Door, number: u64) needs { Needs } {
+    let place = door.live(number) ?? return
+    let live = std.mem.replace(mut door.lives[place], Live {})
+    door.free_lives.push(place)
+    if live.following || live.held is .Some(_) { Router.left(number) }
+    if live.program != 0 { door.close(live.program) }
+    if live.sending is .Some(sending) { let_go(sending) }
+    if live.timed is .Some(timed) && !timed.error.is_empty() { door.log_refusal("hub: ${timed.route} refused: ${contracts.quoted(timed.error)}") }
+    if live.timed is .Some(timed) { contracts.Perf.finish(contracts.Timed { ended_ns: std.sys.Clock.now().to_i64(), ..timed.clone() }) }
+}
+
+/// The screens say in words of their own what did not happen: these are for who mends Intra.
+fn Door.log_refusal(mut door: Door, line: str) needs { Needs } {
+    if door.refusals.contains(line) { return }
+    if door.refusals.len() == MOST_REFUSALS { let _ = door.refusals.try_remove(0) }
+    door.refusals.push(line.clone())
+    contracts.Log.line(line)
+}
+
+/// The call is over and its caller stays.
+fn Door.over(mut door: Door, number: u64) needs { Needs } {
+    let live = door.live(number) ?? return
+    let token = door.lives[live].conn
+    let socket = door.lives[live].socket
+    door.forget(number)
+    let place = door.at(token) ?? return
+    door.conns[place].calls = door.conns[place].calls.filter { one => one != number }
+    if !socket {
+        door.conns[place].use_ = .Http
+        // Its answer is laid out: the flush that follows closes.
+        if door.conns[place].once { door.conns[place].ending = true }
+    }
+}
+
+/// Lays one message out for a call's caller; `flush_caller` sends all of them.
+fn Door.put_message(mut door: Door, number: u64, text: str, streaming: bool) needs { Needs } {
+    let live = door.live(number) ?? return
+    if door.lives[live].asker != 0 {
+        door.lives[live].heard = text.clone()
+        return
+    }
+    let started = std.sys.Clock.now().to_i64()
+    if door.lives[live].tool is .Some(_) {
+        // Its events are not the answer.
+        if top_key(text) != "method" { door.lives[live].heard = text.clone() }
+        door.wrote(live, started, text.len())
+        return
+    }
+    let place = door.at(door.lives[live].conn) ?? return
+    if door.lives[live].socket {
+        put_frame(mut door.conns[place].tx, text)
+    } else if streaming || door.lives[live].begun {
+        if !door.lives[live].begun { door.conns[place].tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n") }
+        put_chunk(mut door.conns[place].tx, std.bytes.of_str("$text\n"))
+    } else {
+        door.put(place, 200, "application/json", "$text\n")
+    }
+    if streaming { door.lives[live].begun = true }
+    door.wrote(live, started, text.len())
+}
+
+fn Door.flush_caller(mut door: Door, number: u64) needs { Needs } {
+    if door.live(number) is .Some(live) { door.flush(door.lives[live].conn) }
+}
+
+/// One message to a call's caller. `last`: the call is over with it.
+fn Door.say(mut door: Door, number: u64, text: str, streaming: bool, last: bool) needs { Needs } {
+    let live = door.live(number) ?? return
+    door.put_message(number, text, streaming)
+    if door.lives[live].asker != 0 {
+        if last { door.answer_hub(number, .Answer { text: text.clone() }) }
+        return
+    }
+    if door.lives[live].tool is .Some(_) {
+        if last { door.tool_said(number) }
+        return
+    }
+    let token = door.lives[live].conn
+    let place = door.at(token) ?? return
+    if last {
+        if door.lives[live].begun && !door.lives[live].socket { door.conns[place].tx.push_str("0\r\n\r\n") }
+        door.over(number)
+    }
+    door.flush(token)
+    // The caller may have sent its next request already.
+    if last { door.caller_said(token) }
+}
+
+/// The stream is over with nothing more to say.
+fn Door.hush(mut door: Door, number: u64) needs { Needs } {
+    let live = door.live(number) ?? return
+    if door.lives[live].asker != 0 {
+        let heard = door.lives[live].heard.clone()
+        door.answer_hub(number, if heard.is_empty() { .Dropped { cause: "it answered nothing" } } else { .Answer { text: heard } })
+        return
+    }
+    if door.lives[live].tool is .Some(_) {
+        door.tool_said(number)
+        return
+    }
+    let token = door.lives[live].conn
+    let socket = door.lives[live].socket
+    door.over(number)
+    let place = door.at(token) ?? return
+    if !socket {
+        door.conns[place].tx.push_str("0\r\n\r\n")
+        door.flush(token)
+        door.caller_said(token)
+    }
+}
+
+fn Door.refuse(mut door: Door, number: u64, refusal: contracts.Refusal) needs { Needs } {
+    let live = door.live(number) ?? return
+    if door.lives[live].asker != 0 {
+        door.answer_hub(number, .Refused { refusal: refusal.clone() })
+        return
+    }
+    if door.lives[live].timed is .Some(timed) { door.lives[live].timed = .Some(contracts.Timed { error: refusal.message.clone(), ..timed.clone() }) }
+    let text = refusal_message(door.lives[live].id, refusal)
+    door.say(number, text, false, true)
+}
+
+/// What a worker made of a call.
+fn Door.done(mut door: Door, move done: Done) needs { Needs } {
+    let Done { number, taken } = move done
+    let live = door.live(number) ?? {
+        // Its caller left meanwhile.
+        if taken is .Follow { .. } | .Held { .. } { Router.left(number) }
+        if taken is .Program { sending } { contracts.Trust.close_handle(sending.handle) }
+        if taken is .Sheet { sheet } && sheet.file >= 0 { close_file(sheet.file) }
+        if taken is .Page { page } && !page.lent.is_empty() { contracts.Tokens.withdraw(page.lent) }
+        return
+    }
+    if !(taken is .Again { .. }) { door.judged(number) }
+    match move taken {
+        .Result { json } => door.say(number, result_message(door.lives[live].id, json), false, true),
+        .Refused { refusal } => door.refuse(number, refusal),
+        .Follow { first } => {
+            door.lives[live].following = true
+            door.say(number, event_message(door.lives[live].id, first), true, false)
+            if door.live(number) is .Some(live) { if door.lives[live].rung { door.follow(number) } }
+        },
+        .Held { job } => {
+            door.expect(live, programs.Programs.limits().shell_ns)
+            door.lives[live].held = .Some(job)
+            if door.lives[live].rung { door.rung(number) }
+        },
+        .Again { job } => door.decide(move job),
+        .Program { sending } => door.send(number, sending),
+        .Page { page } => door.page(number, page),
+        .Sheet { sheet } => door.sheet(number, sheet),
+        .Tool { tool, job } => door.call_tool(number, tool, job),
+    }
+}
+
+/// A call's bell: a follower has changes, the shell is there, or its program is up.
+fn Door.rung(mut door: Door, number: u64) needs { Needs } {
+    let live = door.live(number) ?? return
+    door.lives[live].rung = true
+    if door.lives[live].following { door.follow(number) }
+    if door.lives[live].sending is .Some(_) && door.lives[live].program == 0 {
+        door.go(number)
+        return
+    }
+    if std.mem.replace(mut door.lives[live].held, .None) is .Some(job) {
+        door.lives[live].rung = false
+        door.lives[live].late_at = 0
+        door.decide(move job)
+    }
+}
+
+/// Asks a follower's changes, unless its caller still has to read the last ones.
+fn Door.follow(mut door: Door, number: u64) needs { Needs } {
+    let live = door.live(number) ?? return
+    let place = door.at(door.lives[live].conn) ?? return
+    if door.conns[place].waiting() > 0 { return }
+    door.lives[live].rung = false
+    let id = door.lives[live].id.clone()
+    let changes = Router.changes(number)
+    for event in changes.events { door.put_message(number, event_message(id, event), true) }
+    if changes.events.len() > 0 { door.flush_caller(number) }
+    if changes.ended is .Some(refusal) { door.say(number, refusal_message(id, refusal), true, true) }
+}
+
+/// A short page of the hub's own.
+fn Door.page(mut door: Door, number: u64, page: contracts.Page) needs { Needs } {
+    if !page.lent.is_empty() {
+        let live = door.live(number) ?? return
+        let place = door.at(door.lives[live].conn) ?? return
+        door.conns[place].lent.push(page.lent.clone())
+    }
+    let sheet = laid_out(page, "GET", [])
+    door.sheet(number, sheet)
+}

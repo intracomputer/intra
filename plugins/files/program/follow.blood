@@ -1,0 +1,204 @@
+/// Watches one folder for as long as somebody reads or searches it: what happens is gathered into
+/// batches, told to the readers and noted for the index.
+namespace program
+
+const QUIET_NS: u64 = 100_000_000
+const LONGEST_BURST_NS: u64 = 1_000_000_000
+const REPAIR_NS: u64 = 120_000_000_000
+const MOST_CHANGES: u64 = 2000
+/// How soon a folder nobody wants any more is let go.
+const IDLE_MS: u64 = 1000
+
+priv struct Batch { kinds: Map<str, str>, moved_git: bool, lost: bool, started: u64, last: u64, since: i64 }
+
+/// A batch on its way to be told.
+priv linear struct Heard { folder: Folder, batch: Batch }
+
+fn Heard.drop(move heard: Heard) {
+    let Heard { folder, .. } = move heard
+    folder.drop()
+}
+
+/// `since`: when the batch before was closed, as the person's clock has it.
+priv fn Batch.new(since: i64) -> Batch { Batch { kinds: Map.new(), moved_git: false, lost: false, started: 0, last: 0, since } }
+
+priv fn Batch.empty(batch: Batch) -> bool { batch.kinds.len() == 0 && !batch.moved_git && !batch.lost }
+
+priv fn Batch.over_at(batch: Batch) -> u64 { std.num.min<u64>(batch.last + QUIET_NS, batch.started + LONGEST_BURST_NS) }
+
+/// Where the folder's git keeps HEAD and the index; a linked worktree's is outside the folder.
+priv fn git_folder(root: str) -> str needs { std.sys.Fs } {
+    let dot = "$root/.git"
+    try {
+        if std.sys.Fs.stat(dot)?.kind is .Dir { return std.sys.Fs.resolve(dot)? }
+        let text = std.sys.Fs.read_text(dot)?.trim()
+        if !text.starts_with("gitdir:") { return "" }
+        let named = text[7..text.len()].trim()
+        std.sys.Fs.resolve(if named.starts_with("/") { named } else { "$root/$named" })?
+    } catch { _ => "" }
+}
+
+/// A commit, stage, checkout or reset: no file changed, but what git says of them did.
+priv fn moves_git(git: str, path: str) -> bool {
+    !git.is_empty() && (path == "$git/index" || path == "$git/HEAD" || path == "$git/logs/HEAD")
+}
+
+pub fn follow(folders: std.sync.Shared<Mutex<Vec<Folder>>>, jobs: std.sync.Sink<Job>, folder: Folder) needs { git.Command, Person, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys } {
+    while !let_go(folders, folder) {
+        if folder.watched && watch_folder(jobs, folder) { continue }
+        folder.opened()
+        if !pause(folders, folder) { return }
+        look_again(jobs, folder)
+    }
+}
+
+/// Waits until readers of a folder that can't be watched are to look again. False: it was let go.
+priv fn pause(folders: std.sync.Shared<Mutex<Vec<Folder>>>, folder: Folder) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + REPAIR_NS
+    while std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(IDLE_MS.to_i64()))
+        if let_go(folders, folder) { return false }
+    }
+    true
+}
+
+priv fn look_again(jobs: std.sync.Sink<Job>, folder: Folder) {
+    folder.publish(true, [])
+    note(jobs, folder, true, [])
+}
+
+/// False: the folder can't be watched. True: another took its place, or nobody wants it.
+priv fn watch_folder(jobs: std.sync.Sink<Job>, folder: Folder) -> bool needs { git.Command, Person, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys } {
+    let root = folder.root.clone()
+    let git = git_folder(root)
+    let place = place_of(folder.root)
+    let w = try { watch.Watch.open(watch.Config { ignore: [], coalesce_ms: 0, gitignore: false })? } catch { _ => return false }
+    defer watch.Watch.close(move w)
+    if w.attach(folder.root).is_none() { return false }
+    if !git.is_empty() && !git.starts_with("${folder.root}/") { let _ = w.attach(git) }
+    let again = folder.is_open()
+    folder.opened()
+    if again { look_again(jobs, folder) }
+    let batches: std.sync.Channel<Heard> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.into_vec(move batches).drain_with { move heard => heard.drop() }
+    let ignored = Mutex.new(Ignored {})
+    let over = false
+    scope {
+        // Git is asked beside, or what happens meanwhile would not fit the watcher's buffer.
+        let teller = fork { tell_all(jobs, root, place, batches, ignored) }
+        over = gather(mut w, folder, git, batches, ignored)
+        batches.close()
+        std.tasks.Task.join_ok(move teller)
+    }
+    let _ = Mutex.into_inner(move ignored)
+    over
+}
+
+/// Gathers what happens until the watch must end: see `watch_folder`.
+priv fn gather(mut w: watch.Watch, folder: Folder, git: str, batches: std.sync.Channel<Heard>, ignored: Mutex<Ignored>) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let batch = Batch.new(std.sys.Clock.wall().ns)
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    while !batches.is_closed() {
+        let now = std.sys.Clock.now()
+        let wait = if batch.empty() { IDLE_MS } else { batch.over_at().saturating_sub(now) / 1_000_000 }
+        let _ = try { w.next_batch(mut events, wait)? } catch { _ => return false }
+        now = std.sys.Clock.now()
+        let idle = batch.empty()
+        let more = w.take_overflow(mut lost) > 0
+        if more { lost.clear(); batch.lost = true }
+        ignored.with { mut known => for event in events { if batch.hear(folder.root, git, known, event) { more = true } } }
+        events.clear()
+        if more {
+            batch.last = now
+            if idle { batch.started = now }
+        }
+        if batch.empty() {
+            if is_unwanted(folder) { return true }
+            continue
+        }
+        if now >= batch.over_at() {
+            let sent = batches.send(Heard { folder: folder.share(), batch: std.mem.replace(mut batch, Batch.new(std.sys.Clock.wall().ns)) })
+            match move sent {
+                .Ok(_) => {},
+                .Err(.Full { item }) => item.drop(),
+                .Err(.Closed { item }) => item.drop(),
+            }
+        }
+    }
+    true
+}
+
+/// How late the system may tell of what happened.
+priv const LATE_NS: i64 = 2_000_000_000
+
+/// Events were lost, most often to an install in an ignored folder: looks on disk for what changed since
+/// the batch before. False: a folder's own list changed, so what left it can't be told.
+fn Batch.recover(mut batch: Batch, root: str, top: Vec<str>) -> bool needs { Person, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys } {
+    for one in tree(Order { root: root.clone(), most: MOST_CHANGES + 1, since: batch.since - LATE_NS }) {
+        if one.id != 0 { return false }
+        if !batch.kinds.contains(one.path) { batch.kinds.insert(one.path.clone(), "modified") }
+    }
+    let now = top_of(root)
+    for name in top { if !now.contains(name) { batch.kinds.insert(name.clone(), "removed") } }
+    for name in now { if !top.contains(name) { batch.kinds.insert(name.clone(), "created") } }
+    true
+}
+
+fn Batch.touches_top(batch: Batch) -> bool {
+    for path in batch.kinds.keys() { if !path.contains("/") { return true } }
+    false
+}
+
+/// What the folder itself holds, without what git ignores.
+priv fn top_of(root: str) -> Vec<str> needs { Person, std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    let seen = level(root) catch { _ => return [] }
+    [one.name.clone() for one in seen if !one.ignored]
+}
+
+/// Tells of each batch. Closes the line once another folder took this one's place.
+priv fn tell_all(jobs: std.sync.Sink<Job>, root: str, place: Option<Place>, batches: std.sync.Channel<Heard>, ignored: Mutex<Ignored>) needs { git.Command, Person, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys } {
+    let top = top_of(root)
+    loop {
+        let heard = batches.recv() catch { _ => return }
+        if heard.batch.lost && place_of(root) != place {
+            batches.close()
+        } else if heard.batch.lost && !heard.batch.recover(root, top) {
+            look_again(jobs, heard.folder)
+        } else {
+            let learnt = ignored.with { mut known => known.clone() }
+            tell_of(jobs, heard.folder, heard.batch, mut learnt)
+            ignored.with { mut known => known = move learnt }
+        }
+        if heard.batch.lost || heard.batch.touches_top() { top = top_of(root) }
+        heard.drop()
+    }
+}
+
+/// True: it is something to tell.
+fn Batch.hear(mut batch: Batch, root: str, git: str, ignored: Ignored, event: watch.Event) -> bool {
+    if moves_git(git, event.path) { batch.moved_git = true; return true }
+    if !event.path.starts_with("$root/") { return false }
+    let path = event.path[root.len() + 1..event.path.len()].clone()
+    if ignored.known(path) { return false }
+    let kind = if event.kind is .Create { "created" } else if event.kind is .Delete { "removed" } else { "modified" }
+    if kind != "modified" || !batch.kinds.contains(path) { batch.kinds.insert(path, kind) }
+    true
+}
+
+priv fn tell_of(jobs: std.sync.Sink<Job>, folder: Folder, batch: Batch, mut ignored: Ignored) needs { git.Command, std.sys.Fs } {
+    let root = folder.root
+    let paths = ignored.keep(root, batch.kinds.keys(), MOST_CHANGES)
+    if paths.len() > MOST_CHANGES { look_again(jobs, folder); return }
+    paths.sort()
+    paths.retain { path => !is_temp(path) }
+    if paths.is_empty() && !batch.moved_git { return }
+    let changes: Vec<Change> = []
+    for path in paths {
+        let there = try { let _ = std.sys.Fs.lstat("$root/$path")?; true } catch { _ => false }
+        let heard = batch.kinds.get_cloned(path) ?? "modified"
+        changes.push(Change { kind: if !there { "removed" } else if heard == "removed" { "modified" } else { heard }, path: path.clone() })
+    }
+    folder.publish(false, changes)
+    if batch.lost || !paths.is_empty() { note(jobs, folder, batch.lost, paths) }
+}

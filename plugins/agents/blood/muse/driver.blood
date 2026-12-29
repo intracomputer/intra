@@ -1,0 +1,403 @@
+/// The driver the core speaks to.
+namespace muse
+
+/// How long a request to the host may go unanswered before the host is closed.
+const ASK_MS: u64 = 30_000
+const START_MS: u64 = 20_000
+const MISSING: str = "Muse Code isn't installed. Install the Muse Code CLI (`muse`), then run `muse login`."
+
+/// The program to run: the one named in the environment, or `muse` on PATH.
+fn find_muse() -> Option<str> needs { contracts.Environment, std.sys.Fs } {
+    let command = contracts.Environment.var("INTRA_MUSE_BINARY") ?? "muse"
+    if command.contains("/") { return if is_there(command) { .Some(command) } else { .None } }
+    for folder in (contracts.Environment.var("PATH") ?? "").split(":") {
+        let path = std.path.join(folder, command)
+        if !folder.is_empty() && is_there(path) { return .Some(path) }
+    }
+    .None
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+
+/// Muse checks a path's case against the disk, so it is told the real one.
+fn real_path(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() } }
+
+fn home_folder() -> str needs { contracts.Environment } { contracts.Environment.var("HOME") ?? "/" }
+
+/// What a host runs in. It signs in by `muse login`, never by a key left in the environment, and
+/// never updates itself under us.
+fn environment(thread_id: str) -> Vec<str> needs { contracts.Environment } {
+    let env = ["${pair.0}=${pair.1}" for pair in contracts.Environment.all() if std.text.ascii_upper_str(pair.0) != "META_API_KEY" && pair.0 != "MUSE_NO_AUTO_UPDATE" && pair.0 != "INTRA_MCP_THREAD"]
+    env.push("MUSE_NO_AUTO_UPDATE=1")
+    if !thread_id.is_empty() { env.push("INTRA_MCP_THREAD=$thread_id") }
+    env
+}
+
+fn approval_mode(mode: contracts.RuntimeMode) -> str { if mode == .FullAccess { "allowAll" } else { "promptUnmatched" } }
+
+fn permission_profile(mode: contracts.RuntimeMode) -> str {
+    match mode { .FullAccess => ":unrestricted", .Auto => ":auto-review", _ => ":ask-me" }
+}
+
+/// Starts a host and says hello. True: it takes MCP servers for a session.
+fn launch(session: str, thread_id: str, cwd: str, args: Vec<str>) -> bool needs { Hosts, contracts.Environment, std.sys.Fs } fails { Trouble } {
+    let .Some(program) = find_muse() else { fail Trouble { words: MISSING } }
+    let start = intra.Start { program, args: args.clone(), cwd: cwd.clone(), env: environment(thread_id) }
+    try { Hosts.start(session, start)? } catch { _ => fail Trouble { words: "Muse Code could not be started." } }
+    let abilities = if args.contains("--disable-write") { "[]" } else { "[\"sessionMcp\"]" }
+    let hello = "{\"clientInfo\":{\"name\":\"intra\",\"title\":\"Intra\",\"version\":\"1.0.0\"},\"capabilities\":{\"requestedCapabilities\":$abilities}}"
+    let answer = answered("initialize", Hosts.send(session, .Ask { method: "initialize", params: hello, command: "" }, START_MS))?
+    Hosts.say(session, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}")
+    if whole_in(in_it(answer, "schema"), "version") != .Some(1) { fail Trouble { words: "This Muse Code speaks a protocol Intra doesn't. Update Muse Code or Intra." } }
+    for one in items_in(answer, "grantedCapabilities") { if one.as_str() == .Some("sessionMcp") { return true } }
+    false
+}
+
+fn answered(method: str, reply: Reply) -> std.json.Value fails { Trouble } {
+    match reply {
+        .Result { value } => value.clone(),
+        .Refused { message } => fail Trouble { words: "Muse $method failed: $message" },
+        .No { words } => fail Trouble { words: words.clone() },
+        .Silent => fail Trouble { words: "Muse $method timed out; its host was closed" },
+        .Gone => fail Trouble { words: "Muse exited unexpectedly" },
+    }
+}
+
+/// A command of the session's. One that is not answered closes the host.
+fn command(session: str, method: str, params: Obj, id: str) -> std.json.Value needs { Hosts } fails { Trouble } {
+    let reply = Hosts.send(session, .Ask { method: method.clone(), params: params.done(), command: id.clone() }, ASK_MS)
+    if reply is .Silent {
+        let _ = Hosts.step(session, .Fail { words: "Muse $method timed out; its host was closed" })
+        Hosts.end(session)
+    }
+    answered(method, reply)?
+}
+
+fn look(session: str) -> Now needs { Hosts } fails { contracts.AdapterError } {
+    match Hosts.step(session, .Look) {
+        .Some(.Seen { seen }) => seen.clone(),
+        _ => fail contracts.AdapterError { driver: DRIVER, fault: .SessionStopped },
+    }
+}
+
+fn failed(fault: contracts.AdapterFault, trouble: Trouble) -> contracts.AdapterError {
+    contracts.AdapterError { driver: DRIVER, fault: fault.clone(), cause: .Some(trouble.words.clone()) }
+}
+
+fn refusal(words: str) -> contracts.AdapterError {
+    contracts.AdapterError { driver: DRIVER, fault: .Protocol { detail: words.clone(), reason: .None }, cause: .Some(words.clone()) }
+}
+
+pub layer MuseDriver: contracts.MuseDriver needs { Hosts, Catalog, contracts.AgentTools, contracts.Attachments, contracts.Environment, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn capabilities(instance_id: str) -> contracts.ProviderCapabilities fails { contracts.AdapterError } { capabilities_of_muse() }
+
+    /// A turn says its own model and effort.
+    fn transition(instance_id: str, current: contracts.ModelSelection, target: contracts.ModelSelection) -> contracts.SelectionTransition fails { contracts.AdapterError } { .ApplyOnNextTurn }
+
+    fn needs_own_turn(instance_id: str, text: str, provider_thread_id: str) -> bool { false }
+
+    fn open(instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        let id = input.provider_session_id.clone()
+        let fault: contracts.AdapterFault = .OpenSession { provider_session_id: id.clone(), requires_sign_in: false }
+        if find_muse() is .None { fail failed(fault, Trouble { words: MISSING }) }
+        if input.runtime_policy.interaction_mode == .Plan { fail failed(fault, Trouble { words: "Muse Code does not support dedicated Plan mode" }) }
+        let now = contracts.now()
+        let row = contracts.ProviderSession {
+            id: id.clone(), driver: DRIVER, provider_instance_id: instance_id.clone(), status: .Ready, cwd: real_path(input.runtime_policy.cwd ?? home_folder()),
+            model: .Some(input.model_selection.model.clone()), capabilities: capabilities_of_muse(), extension_statuses: [], startup_phase: .None,
+            startup_phase_thread_id: .None, created_at: now.clone(), updated_at: now.clone(), last_error: .None,
+        }
+        Hosts.open_session(id, instance_id, row, input.runtime_policy.runtime_mode, false)
+        // A running workflow or a turn Muse began keeps the host: the core asks before it lets go.
+        contracts.AdapterSession { provider_session: row, idle_timeout_ms: .None, background_tasks_end_with_process: true, supports_restart_steer_receipts: false }
+    }
+
+    fn call(provider_session_id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } { answer_call(provider_session_id, call)? }
+
+    fn close(provider_session_id: str) { Hosts.end(provider_session_id) }
+}
+
+fn answer_call(session: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer needs { Hosts, Catalog, contracts.AgentTools, contracts.Attachments, std.sys.Clock, std.sys.Fs, std.sys.Random, contracts.Environment } fails { contracts.AdapterError } {
+    match call {
+        .EnsureThread { input } => {
+            let provider_thread = try {
+                register(session, input.thread_id, input.model_selection, input.runtime_policy, input.existing_provider_thread)?
+            } catch { trouble => fail failed(.EnsureThread { thread_id: input.thread_id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .ResumeThread { input } => {
+            let seen = look(session)?
+            let thread_id = input.thread_id ?? input.provider_thread.app_thread_id.clone() ?? seen.thread_id.clone()
+            let selection = input.model_selection ?? contracts.ModelSelection { instance_id: input.provider_thread.provider_instance_id.clone(), model: seen.row.model.clone() ?? "", options: .None }
+            let policy = input.runtime_policy ?? contracts.AdapterRuntimePolicy {
+                runtime_mode: seen.mode, interaction_mode: .Default, cwd: .Some(seen.row.cwd.clone()), approval_policy: .None, sandbox_policy: .None, max_runtime_mode: .None, workspace: .None,
+            }
+            let provider_thread = try { register(session, thread_id, selection, policy, .Some(input.provider_thread.clone()))? } catch {
+                trouble => fail failed(.ResumeThread { provider_thread_id: input.provider_thread.id.clone() }, trouble),
+            }
+            .Thread { provider_thread }
+        },
+        .StartTurn { input } | .ResumeTurn { input } => {
+            try { start_turn(session, input)? } catch { trouble => fail failed(.TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: false }, trouble) }
+            .Done
+        },
+        .CompactThread { input } => {
+            try { compact(session, input)? } catch { trouble => fail failed(.TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: false }, trouble) }
+            .Done
+        },
+        .SteerTurn { input } => {
+            try { steer(session, input)? } catch { trouble => fail failed(.Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: input.provider_turn_id.clone() }, trouble) }
+            .Done
+        },
+        .InterruptTurn { input } => { interrupt(session, input)?; .Done },
+        .Respond { input } => {
+            let reply = Hosts.send(session, .Respond { input: input.clone() }, ASK_MS)
+            try { let _ = answered("answer", reply)? } catch {
+                trouble => {
+                    let _ = Hosts.step(session, .NotTaken { request_id: input.request_id.clone() })
+                    fail failed(.RuntimeRequestResponse { request_id: input.request_id.clone() }, trouble)
+                },
+            }
+            .Done
+        },
+        .UnloadThread { .. } => .Done,
+        .RollbackThread { .. } => fail refusal("Muse Code does not support conversation rollback"),
+        .ForkThread { .. } => fail refusal("Muse Code does not support native forks"),
+        .InjectHistory { .. } => .Flag { on: false },
+        .ApplyModelSelection { .. } => .Done,
+        .ApplyThreadTitle { .. } => .Done,
+        .HasBackgroundWork { .. } => .Flag { on: look(session)?.busy },
+        .StopSubagent { .. } => fail refusal("Muse Code can't stop one agent alone"),
+        .App { .. } => fail refusal("Muse Code has no apps"),
+        .AwaitWork { .. } => fail refusal("Muse Code can't wait for a command"),
+        .EndRestartLoad { .. } | .RetryRestartLoad { .. } => .Done,
+        .ModelContextWindow { .. } => .Count { count: .None },
+        .DropWake { .. } => { let _ = Hosts.step(session, .DropWake); .Done },
+    }
+}
+
+/// The servers a session gets: Intra's own and the person's. It may hold their secrets, so it goes
+/// to the host's input and nowhere else.
+fn servers_of(thread_id: str) -> Option<str> needs { contracts.AgentTools } {
+    let servers = Obj {}
+    if contracts.AgentTools.server(thread_id) is .Some(server) {
+        let env = Obj {}
+        for name in server.env.keys_view() { env.put(name, server.env.lookup(name) ?? "") }
+        servers.raw(server.name, local_server(server.command, server.args, env))
+    }
+    for server in contracts.AgentTools.connected(thread_id) {
+        let written = match server.transport {
+            .Local { command, args, env } => local_server(command, args, secrets_of(env)),
+            // Muse's default fails a run when a required server is out of reach.
+            .Remote { url, headers } => "{\"transport\":\"streamableHttp\",\"mode\":\"optional\",\"url\":${std.json.encode(url)},\"headers\":${secrets_of(headers).done()}}",
+        }
+        servers.raw(server.name, written)
+    }
+    if servers.text.len() == 1 { .None } else { .Some("{\"mcpServers\":${servers.done()}}") }
+}
+
+fn local_server(command: str, args: Vec<str>, env: Obj) -> str {
+    "{\"transport\":\"stdio\",\"mode\":\"optional\",\"command\":${std.json.encode(command)},\"args\":${std.json.encode(args)},\"env\":${env.done()}}"
+}
+
+fn secrets_of(secrets: Vec<contracts.ServerSecret>) -> Obj {
+    let out = Obj {}
+    for one in secrets { out.put(one.name, one.value) }
+    out
+}
+
+fn register(session: str, thread_id: str, selection: contracts.ModelSelection, policy: contracts.AdapterRuntimePolicy, existing: Option<contracts.ProviderThread>) -> contracts.ProviderThread needs { Hosts, Catalog, contracts.AgentTools, contracts.Environment, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let seen = try { look(session)? } catch { _ => fail Trouble { words: "Muse host is unavailable; reopen the session" } }
+    if seen.turn is .Some(_) { fail Trouble { words: "Cannot change Muse sessions during an active turn" } }
+    let wanted: Option<str> = match existing { .Some(thread) => match thread.native_thread_ref { .Some(known) => known.native_id.clone(), .None => .None }, .None => .None }
+    if existing is .Some(thread) && (thread.driver != DRIVER || thread.provider_instance_id != seen.row.provider_instance_id) { fail Trouble { words: "Muse thread belongs to another provider instance" } }
+    if seen.thread is .Some(thread) {
+        if (wanted is .None || wanted == .Some(seen.native.clone())) && thread.app_thread_id == .Some(thread_id.clone()) { return thread.clone() }
+        fail Trouble { words: "Open a new host to attach another Muse session" }
+    }
+    let cwd = real_path(policy.cwd ?? seen.row.cwd.clone())
+    let mode = seen.mode
+    let args: Vec<str> = ["serve", "--trust-workspace"]
+    if mode == .FullAccess { args.push("--disable-sandbox") }
+    // One that could not take up a conversation still runs, and begins the next.
+    let takes_servers = seen.host ?? launch(session, thread_id, cwd, args)?
+    let _ = Hosts.step(session, .Hosted { takes_servers })
+    let servers = servers_of(thread_id)
+    if servers is .Some(_) && !takes_servers { fail Trouble { words: "Update Muse Code to a version that supports session MCP servers" } }
+    let native = match wanted { .Some(id) => id.clone(), .None => new_id()? }
+    let _ = Hosts.step(session, .Expect { thread_id: thread_id.clone(), native: native.clone() })
+    let params = Obj {}
+    if servers is .Some(config) { params.raw("config", config) }
+    let model = Catalog.model(selection.model)
+    params.put("permissionProfile", permission_profile(mode))
+    let answer = if wanted is .Some(_) {
+        params.raw("excludeItems", "true")
+        command(session, "session/resume", params, "new")?
+    } else {
+        params.put("workspaceRoot", cwd)
+        if model is .Some(name) { params.put("modelId", name) }
+        params.put("providerId", "meta")
+        params.put("approvalMode", approval_mode(mode))
+        command(session, "session/start", params, "new")?
+    }
+    let said = in_it(answer, "session")
+    if text_in(said, "sessionId") != .Some(native.clone()) { fail Trouble { words: "Muse returned a different session identity" } }
+    if text_in(in_it(answer, "history"), "noneReason") == .Some("projectionUnavailable") { fail Trouble { words: "Muse cannot stream this session because its live view is unavailable" } }
+    if wanted is .Some(_) {
+        let set = Obj {}
+        set.put("mode", approval_mode(mode))
+        let _ = command(session, "session/setApprovalMode", set, "new")?
+    }
+    let now = contracts.now()
+    let thread = match existing {
+        .Some(old) => {
+            let next = old.clone()
+            next.provider_session_id = .Some(session.clone())
+            next.native_thread_ref = .Some(native_ref(native))
+            next.status = .Idle
+            next.updated_at = now
+            next
+        },
+        .None => contracts.ProviderThread {
+            id: contracts.provider_thread_id(DRIVER, native, .Some(seen.row.provider_instance_id.clone())), driver: DRIVER,
+            provider_instance_id: seen.row.provider_instance_id.clone(), provider_session_id: .Some(session.clone()), app_thread_id: .Some(thread_id.clone()),
+            owner_node_id: .None, native_thread_ref: .Some(native_ref(native)), native_conversation_head_ref: .None, status: .Idle, first_run_ordinal: .None,
+            last_run_ordinal: .None, handoff_ids: [], forked_from: .None, pending_background_tasks: [], context_usage: .None, native_metadata: .None,
+            goal: .None, created_at: now.clone(), updated_at: now,
+        },
+    }
+    let _ = Hosts.step(session, .Attach { thread: thread.clone(), model: text_in(said, "modelId") ?? selection.model.clone() })
+    thread
+}
+
+fn new_id() -> str needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
+    try { std.Uuid.text(std.Uuid.v7()?) } catch { _ => fail Trouble { words: "No id could be made." } }
+}
+
+/// The text with where the files are, then the images themselves.
+fn input_of(message: contracts.AdapterTurnMessage) -> Vec<str> needs { contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let parts: Vec<str> = []
+    let text = contracts.message_with_attachments(message.text, message.attachments)
+    if !text.is_empty() { parts.push(text_part(text)) }
+    for one in message.attachments {
+        let mime = std.text.lower(one.mime_type)
+        if one.r#type != "image" || !(mime == "image/gif" || mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") { continue }
+        let .Some(path) = contracts.Attachments.path(one) else { fail Trouble { words: "Muse image attachment is missing" } }
+        let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Trouble { words: "Cannot read Muse image" } }
+        let kind = contracts.image_type(bytes.view_of()) ?? one.mime_type
+        parts.push("{\"type\":\"image\",\"base64Data\":\"${std.enc.base64_str(bytes, .Standard)}\",\"mediaType\":${std.json.encode(kind)}}")
+    }
+    if parts.is_empty() { fail Trouble { words: "Muse needs text or an image" } }
+    parts
+}
+
+fn text_part(text: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+fn effort_of(selection: contracts.ModelSelection) -> Option<str> {
+    let .Some(options) = selection.options else { return .None }
+    for one in options { if one.id == "reasoningEffort" && one.value is .Text(level) { return .Some(level.clone()) } }
+    .None
+}
+
+fn begin_turn(session: str, input: contracts.AdapterTurnInput, compact: bool) -> (str, bool) needs { Hosts, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if input.runtime_policy.interaction_mode == .Plan { fail Trouble { words: "Muse does not support dedicated Plan mode" } }
+    match Hosts.step(session, .Start { input: input.clone(), compact, fresh: new_id()? }) {
+        .Some(.Started { native, ask }) => (native.clone(), ask),
+        .Some(.Refused { words }) => fail Trouble { words: words.clone() },
+        _ => fail Trouble { words: "Muse host is unavailable; reopen the session" },
+    }
+}
+
+fn start_turn(session: str, input: contracts.AdapterTurnInput) needs { Hosts, Catalog, contracts.Attachments, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let continuation = input.message.created_by == .Agent && input.message.creation_source == .Provider
+    let parts: Vec<str> = if continuation { [] } else { input_of(input.message)? }
+    let effort: Option<str> = if continuation { .None } else { Catalog.effort(input.model_selection.model, effort_of(input.model_selection)) }
+    let seen = try { look(session)? } catch { _ => fail Trouble { words: "Muse host is unavailable; reopen the session" } }
+    if !continuation && Catalog.model(input.model_selection.model) is .Some(model) && seen.row.model != .Some(model.clone()) {
+        let params = Obj {}
+        params.raw("model", "{\"modelId\":${std.json.encode(model)},\"providerId\":\"meta\"}")
+        let _ = command(session, "session/setModel", params, "new")?
+        let _ = Hosts.step(session, .SetModel { model })
+    }
+    let (native, ask) = begin_turn(session, input, false)?
+    if !ask { return }
+    try {
+        let now = look(session) catch { _ => fail Trouble { words: "Muse exited unexpectedly" } }
+        let roots: Vec<str> = [now.row.cwd.clone()]
+        if input.runtime_policy.workspace is .Some(workspace) {
+            for root in workspace.extra_roots { let real = real_path(root); if !roots.contains(real) { roots.push(real) } }
+        }
+        let model = match now.row.model { .Some(name) => name.clone(), .None => "" }
+        let whole: Vec<str> = [text_part(contracts.runtime_instructions("Muse Code", model, input.runtime_policy))]
+        for part in parts { whole.push(part.clone()) }
+        let params = Obj {}
+        params.raw("input", json_list(whole))
+        params.put("displayText", if input.message.text.is_empty() { "Image attachment" } else { input.message.text.clone() })
+        params.raw("workspaceRoots", std.json.encode(roots))
+        params.put("ifBusy", "queue")
+        if effort is .Some(level) { params.put("reasoningEffort", level) }
+        let answer = command(session, "turn/start", params, native)?
+        if text_in(answer, "turnId") != .Some(native.clone()) {
+            let _ = Hosts.step(session, .Fail { words: "Muse admitted an unowned turn" })
+            Hosts.end(session)
+            fail Trouble { words: "Muse admitted the turn under an unexpected identity" }
+        }
+    } catch {
+        trouble => {
+            let _ = Hosts.step(session, .StartFailed { native: native.clone(), words: trouble.words.clone() })
+            fail trouble.clone()
+        },
+    }
+}
+
+/// The turn's end says a compaction that was declined; only a broken host fails the command.
+fn compact(session: str, input: contracts.AdapterTurnInput) needs { Hosts, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let (native, _) = begin_turn(session, input, true)?
+    let declined: Option<str> = try {
+        let answer = command(session, "session/compact", Obj {}, native)?
+        let status = text_in(answer, "status") ?? ""
+        Option<str>.Some(match status {
+            "accepted" => "",
+            "noop" => text_in(answer, "reason") ?? "Muse has no context to compact.",
+            _ => "Muse returned an unsupported compaction status: $status",
+        })
+    } catch { trouble => .Some(trouble.words.clone()) }
+    if declined is .Some(words) && !words.is_empty() { let _ = Hosts.step(session, .StartFailed { native, words: words.clone() }) }
+}
+
+fn steer(session: str, input: contracts.AdapterSteerInput) needs { Hosts, contracts.Attachments, std.sys.Fs } fails { Trouble } {
+    let seen = try { look(session)? } catch { _ => fail Trouble { words: "Muse host is unavailable; reopen the session" } }
+    let .Some(turn) = seen.turn else { fail Trouble { words: "This Muse turn cannot be steered" } }
+    if turn.1 != input.provider_turn_id || turn.2 { fail Trouble { words: "This Muse turn cannot be steered" } }
+    let params = Obj {}
+    params.put("expectedTurnId", turn.0)
+    params.raw("input", json_list(input_of(input.message)?))
+    let answer = command(session, "turn/steer", params, "new")?
+    if text_in(answer, "turnId") != .Some(turn.0.clone()) { fail Trouble { words: "Muse steering targeted a different turn" } }
+}
+
+fn interrupt(session: str, input: contracts.AdapterInterruptInput) needs { Hosts } fails { contracts.AdapterError } {
+    let id = input.provider_turn_id.clone()
+    let fault: contracts.AdapterFault = .Interrupt { provider_turn_id: id.clone() }
+    let seen = look(session)?
+    let .Some(turn) = seen.turn else {
+        // Recovering an ended turn is done unless Muse still runs work Stop cannot end.
+        if input.request_runtime_restart == .Some(true) && !seen.busy { return }
+        fail failed(fault, Trouble { words: "This Muse turn is no longer active" })
+    }
+    if turn.1 != id { fail failed(fault, Trouble { words: "This Muse turn is no longer active" }) }
+    if turn.2 {
+        let _ = Hosts.step(session, .StopCompaction { provider_turn_id: id })
+        Hosts.end(session)
+        return
+    }
+    let _ = Hosts.step(session, .Stopping)
+    let params = Obj {}
+    params.put("turnId", turn.0)
+    try { let _ = command(session, "turn/interrupt", params, "new")? } catch { trouble => fail failed(fault.clone(), trouble) }
+    if !Hosts.wait(session, "turn:${turn.0}", ASK_MS) {
+        let _ = Hosts.step(session, .Fail { words: "Muse did not confirm interruption" })
+        Hosts.end(session)
+        fail contracts.AdapterError { driver: DRIVER, fault: .InterruptTimeout { provider_turn_id: id, timeout_ms: ASK_MS } }
+    }
+}

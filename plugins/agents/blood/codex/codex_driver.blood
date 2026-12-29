@@ -1,0 +1,137 @@
+/// The driver the core speaks to.
+namespace codex
+
+/// How long a session nobody looks at stays open.
+const IDLE_MS: u64 = 480_000
+
+pub layer CodexDriver: contracts.CodexDriver needs { AppServers, Catalog, contracts.Homes, contracts.AgentTools, contracts.Attachments, std.sys.Clock, contracts.Environment, std.sys.Fs } {
+    fn capabilities(instance_id: str) -> contracts.ProviderCapabilities fails { contracts.AdapterError } { capabilities_of_codex() }
+
+    /// A turn says its own model and options.
+    fn transition(instance_id: str, current: contracts.ModelSelection, target: contracts.ModelSelection) -> contracts.SelectionTransition fails { contracts.AdapterError } { .ApplyOnNextTurn }
+
+    fn needs_own_turn(instance_id: str, text: str, provider_thread_id: str) -> bool { false }
+
+    fn open(instance_id: str, input: contracts.AdapterOpenSessionInput) -> contracts.AdapterSession fails { contracts.AdapterError } {
+        let id = input.provider_session_id.clone()
+        let cwd = (input.runtime_policy.cwd ?? home_folder()).clone()
+        let _ = try {
+            let .Some(home) = contracts.home_at(DRIVER, instance_id) else { fail Trouble { words: contracts.REMOVED_HOME } }
+            launch(id, home, cwd, false)?
+        } catch {
+            trouble => fail failed(.OpenSession { provider_session_id: id.clone(), requires_sign_in: false }, trouble),
+        }
+        let now = contracts.now()
+        let receipts = match AppServers.step(id, .Receipts) { .Some(.Flag { on }) => on, _ => false }
+        contracts.AdapterSession {
+            provider_session: contracts.ProviderSession {
+                id, driver: DRIVER, provider_instance_id: instance_id.clone(), status: .Ready, cwd, model: .Some(input.model_selection.model.clone()),
+                capabilities: capabilities_of_codex(), extension_statuses: [], startup_phase: .None, startup_phase_thread_id: .None,
+                created_at: now.clone(), updated_at: now, last_error: .None,
+            },
+            idle_timeout_ms: .Some(IDLE_MS), background_tasks_end_with_process: true, supports_restart_steer_receipts: receipts,
+        }
+    }
+
+    fn call(provider_session_id: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer fails { contracts.AdapterError } { answer_call(provider_session_id, call)? }
+
+    fn close(provider_session_id: str) { AppServers.end(provider_session_id, .None) }
+}
+
+fn answer_call(session: str, call: contracts.AdapterCall) -> contracts.AdapterAnswer needs { AppServers, contracts.Environment, Catalog, contracts.AgentTools, contracts.Attachments, std.sys.Clock, std.sys.Fs } fails { contracts.AdapterError } {
+    // A session is one instance's, whose threads and turns carry its name.
+    let instance = match AppServers.step(session, .Instance) { .Some(.Name { name }) => name.clone(), _ => fail contracts.AdapterError { driver: DRIVER, fault: .SessionStopped } }
+    match call {
+        .EnsureThread { input } => {
+            let provider_thread = try { ensure_thread(session, instance, input)? } catch { trouble => fail failed(.EnsureThread { thread_id: input.thread_id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .ResumeThread { input } => {
+            let id = input.provider_thread.id.clone()
+            let provider_thread = try { resume_thread(session, instance, input)? } catch {
+                trouble => fail failed(if is_in_use(trouble) { .ThreadInUse { detail: IN_USE } } else if trouble.is_unanswered { .ResumeUnanswered { provider_thread_id: id.clone() } } else { .ResumeThread { provider_thread_id: id.clone() } }, trouble),
+            }
+            .Thread { provider_thread }
+        },
+        .StartTurn { input } | .ResumeTurn { input } => {
+            try { start_turn(session, input)? } catch { trouble => fail turn_failed(input, trouble) }
+            .Done
+        },
+        .CompactThread { input } => {
+            try { compact(session, input)? } catch { trouble => fail turn_failed(input, trouble) }
+            .Done
+        },
+        .SteerTurn { input } => {
+            try { steer_turn(session, input)? } catch {
+                trouble => {
+                    let turn = input.provider_turn_id.clone()
+                    fail failed(if trouble.is_unanswered { .SteerUnanswered { provider_turn_id: turn } } else { .Steer { provider_thread_id: input.provider_thread.id.clone(), provider_turn_id: turn } }, trouble)
+                },
+            }
+            .Done
+        },
+        .InterruptTurn { input } => {
+            let id = input.provider_turn_id.clone()
+            let confirmed = try { interrupt_turn(session, input)? } catch { trouble => fail failed(.Interrupt { provider_turn_id: id.clone() }, trouble) }
+            if !confirmed { fail contracts.AdapterError { driver: DRIVER, fault: .InterruptTimeout { provider_turn_id: id, timeout_ms: SIDE_MS } } }
+            .Done
+        },
+        .Respond { input } => match AppServers.step(session, .Respond { input: input.clone() }) {
+            .Some(.Refused { reason }) => fail failed(.RuntimeRequestResponse { request_id: input.request_id.clone() }, Trouble { words: reason.clone() }),
+            .None => fail contracts.AdapterError { driver: DRIVER, fault: .SessionStopped },
+            _ => .Done,
+        },
+        .UnloadThread { provider_thread, await_closed, archive } => {
+            let detail = "Failed to unload Codex thread for provider thread ${provider_thread.id}"
+            try { unload_thread(session, native_of(provider_thread)?, archive, await_closed)? } catch { trouble => fail failed(.Protocol { detail, reason: .None }, trouble) }
+            .Done
+        },
+        .RollbackThread { input } => {
+            let snapshot = try { rollback(session, input)? } catch { trouble => fail failed(.RollbackThread { provider_thread_id: input.provider_thread.id.clone() }, trouble) }
+            .Snapshot { snapshot }
+        },
+        .ForkThread { input } => {
+            let provider_thread = try { fork_thread(session, instance, input)? } catch { trouble => fail failed(.ForkThread { provider_thread_id: input.source_provider_thread.id.clone() }, trouble) }
+            .Thread { provider_thread }
+        },
+        .InjectHistory { input } => {
+            let on = try { inject(session, input)? } catch { trouble => fail failed(.Protocol { detail: "Failed to inject historical context", reason: .None }, trouble) }
+            .Flag { on }
+        },
+        .ApplyModelSelection { provider_thread, model_selection } => {
+            if native_thread(provider_thread) is .Some(native) { set_tier(session, native, .Some(model_selection.clone())) }
+            .Done
+        },
+        .ApplyThreadTitle { provider_thread, title } => {
+            if native_thread(provider_thread) is .Some(native) { name_thread(session, native, title) }
+            .Done
+        },
+        .HasBackgroundWork { provider_thread, include_subagents } => {
+            let native: Option<str> = match provider_thread { .Some(thread) => .Some(native_thread(thread) ?? ""), .None => .None }
+            .Flag { on: match AppServers.step(session, .Background { native, agents: include_subagents }) { .Some(.Flag { on }) => on, _ => false } }
+        },
+        .StopSubagent { input } => {
+            // A turn of the agent's own is stopped, and its end settles the agent.
+            let confirmed = try { stop_all(session, AppServers.step(session, .StopAgent { input: input.clone() }))? } catch { trouble => fail failed(.Protocol { detail: trouble.words.clone(), reason: .None }, trouble) }
+            if !confirmed { fail contracts.AdapterError { driver: DRIVER, fault: .InterruptTimeout { provider_turn_id: input.native_task_id.clone(), timeout_ms: SIDE_MS } } }
+            .Subagent { outcome: .None }
+        },
+        .App { input } => {
+            let json = try { answer_app(session, instance, input)? } catch { trouble => fail failed(.Protocol { detail: trouble.words.clone(), reason: .None }, trouble) }
+            .App { json }
+        },
+        .AwaitWork { .. } => fail contracts.AdapterError.not_yet(DRIVER),
+        .EndRestartLoad { .. } => .Done,
+        .RetryRestartLoad { .. } => .Done,
+        // Codex says it with each count.
+        .ModelContextWindow { .. } => .Count { count: .None },
+        // It never goes on by itself, so it keeps nothing for a wake.
+        .DropWake { .. } => .Done,
+    }
+}
+
+fn turn_failed(input: contracts.AdapterTurnInput, trouble: Trouble) -> contracts.AdapterError {
+    // A file that can't be read is for the person to know, in those words.
+    if trouble.reason is .Some(_) { return failed(.Protocol { detail: trouble.words.clone(), reason: trouble.reason }, trouble) }
+    failed(.TurnStart { provider_thread_id: input.provider_thread.id.clone(), run_id: input.run_id.clone(), refused_before_prompt: false }, trouble)
+}

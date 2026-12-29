@@ -1,0 +1,105 @@
+/// How the program ends: asked to by the hub, or with it.
+namespace intra
+
+@repr(C) @derive(Copy)
+struct Kevent { ident: u64, filter: i16, flags: u16, fflags: u32, data: i64, udata: u64 }
+
+pub shareable extern service Own {
+    priv fn getppid() -> i32 = "getppid";
+    priv fn getpid() -> i32 = "getpid";
+    priv fn getpgrp() -> i32 = "getpgrp";
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    priv fn exit(code: i32) = "_exit";
+    fn peek(io: i32, @ptr mut into: [u8], len: u64, flags: i32) -> i64 = "recv";
+    priv fn socket_option(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut length: [u32]) -> i32 = "getsockopt";
+    priv fn kqueue() -> i32 = "kqueue";
+    // `wait` is a timespec pointer; 0 waits as long as it takes.
+    priv fn kevent(queue: i32, change: Kevent, changes: i32, mut seen: Kevent, room: i32, wait: u64) -> i32 = "kevent";
+}
+
+/// The program's own end. `Process` is what a `main` provides for it.
+pub shareable service Ending {
+    /// Waits until the hub that started this program is gone.
+    fn wait_until_alone();
+    /// Ends the program; `with_children`: and everything it started.
+    fn end(with_children: bool);
+}
+
+pub bundle Process = { Own, Ending.Mac, Callers.Hub }
+
+/// The hub that started this program: a call says who calls, and the hub's word for that is the one that counts.
+pub layer Callers.Hub: Callers needs { Own } {
+    fn may(io: i32) -> bool {
+        let peer: Vec<i32> = [0]
+        let length: Vec<u32> = [4]
+        // SOL_LOCAL, LOCAL_PEERPID.
+        Own.socket_option(io, 0, 2, mut peer.items.slice_mut(0, 1), mut length.items.slice_mut(0, 1)) == 0 && peer[0] > 1 && peer[0] == Own.getppid()
+    }
+}
+
+pub layer Ending.Mac: Ending needs { Own } {
+    fn wait_until_alone() {
+        let hub = Own.getppid()
+        // It went before anybody could look: launchd took this program over, and never ends.
+        if hub == 1 { return }
+        let queue = Own.kqueue()
+        // EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT.
+        let change = Kevent { ident: hub.to_u64(), filter: -5, flags: 0x11, fflags: 0x8000_0000, data: 0, udata: 0 }
+        let seen = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }
+        // A failure to watch means it is gone already; an interrupted wait is asked again.
+        while Own.getppid() == hub {
+            if Own.kevent(queue, change, 1, mut seen, 1, 0) > 0 { break }
+        }
+    }
+    fn end(with_children: bool) {
+        if with_children && Own.getpgrp() == Own.getpid() { let _ = Own.kill(0, 9) }
+        Own.exit(0)
+    }
+}
+
+/// Waits for the hub's SIGTERM, which then no longer ends the program by itself. One thread's: the
+/// one that called `serve`.
+priv fn wait_until_asked() needs { std.sys.Signals } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Term])?
+    defer std.sys.Signals.close(move watcher)?
+    while std.sys.Signals.wait(watcher, .None)? is .None {}
+}
+
+/// How far the program's end is: whether it is being stopped already, and whether its hub is gone.
+@derive(Copy)
+priv struct End { begun: bool, alone: bool }
+
+/// How long a program whose hub is gone may take to stop.
+priv const ALONE_NS: u64 = 2_000_000_000
+
+/// Stops the program, once: false when that began already.
+priv fn stop_once(end: std.sync.Shared<std.sync.Mutex<End>>) -> bool needs { Stopping } {
+    let first = end.with_mutex { mut now => {
+        let first = !now.begun
+        now.begun = true
+        first
+    } }
+    if first { Stopping.stop() }
+    first
+}
+
+priv fn stop_and_tell(end: std.sync.Shared<std.sync.Mutex<End>>, stopped: std.sync.Channel<bool>) needs { Stopping } {
+    // Being stopped already: whoever does that ends the program too, or the time runs out.
+    if stop_once(end) { let _ = stopped.send(true) }
+}
+
+/// A hub that closes stops its programs itself; one that is killed cannot, and they would run on
+/// for days. The program stops as when it is asked to, but not for longer than `within_ns`: what its
+/// stop waits for may have gone with the hub.
+priv fn end_with_the_hub(end: std.sync.Shared<std.sync.Mutex<End>>, within_ns: u64) needs { Ending, Stopping, std.tasks.Tasks } {
+    Ending.wait_until_alone()
+    end.with_mutex { mut now => { now.alone = true } }
+    let stopped: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move stopped)
+    scope {
+        let stopping = fork { stop_and_tell(end, stopped) }
+        let _ = stopped.recv_timeout(within_ns)
+        Ending.end(true)
+        std.tasks.Task.join_ok(move stopping)
+    }
+}

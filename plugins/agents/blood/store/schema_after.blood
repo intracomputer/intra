@@ -1,0 +1,556 @@
+/// What came after: columns, counts kept by triggers, and an index for each read.
+namespace store
+
+priv fn schema_after() -> Vec<SchemaStep> {
+    [
+        SchemaStep { id: 60, name: "ThreadSnapshotWindowIndexes", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_user_message_idx
+    ON orchestration_v2_projection_turn_items(thread_id, ordinal, turn_item_id)
+    WHERE type = 'user_message';
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_nodes_live_idx
+    ON orchestration_v2_projection_nodes(thread_id)
+    WHERE status IN ('pending', 'starting', 'running', 'waiting');
+" },
+        SchemaStep { id: 62, name: "ThreadFailureLookupIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_turn_items_failed_error_idx
+    ON orchestration_v2_projection_turn_items(
+      thread_id, run_id, node_id, updated_at DESC, ordinal DESC, turn_item_id DESC
+    )
+    WHERE type = 'error' AND status = 'failed';
+" },
+        SchemaStep { id: 65, name: "CodexUsageNativeTurnIndex", sql: r"
+CREATE INDEX orchestration_v2_provider_turns_codex_native_id_idx
+    ON orchestration_v2_projection_provider_turns (
+      json_extract(payload_json, '$.nativeTurnRef.nativeId')
+    )
+    WHERE json_extract(payload_json, '$.nativeTurnRef.driver') = 'codex';
+" },
+        SchemaStep { id: 68, name: "ShellStopRequestIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_turn_items_stop_request_idx
+    ON orchestration_v2_projection_turn_items(thread_id, run_id)
+    WHERE type = 'run_interrupt_request';
+" },
+        SchemaStep { id: 72, name: "WaitingLinkRequestIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_waiting_link_idx
+    ON orchestration_v2_projection_turn_items(thread_id, updated_at DESC, turn_item_id DESC)
+    WHERE type = 'link_request' AND status = 'waiting';
+" },
+        SchemaStep { id: 73, name: "ActiveTurnItemIndexes", sql: r"
+CREATE INDEX orchestration_v2_projection_turn_items_active_ordinal_idx
+    ON orchestration_v2_projection_turn_items(thread_id, ordinal, turn_item_id)
+    WHERE status IN ('pending', 'running', 'waiting');
+
+CREATE INDEX orchestration_v2_projection_turn_items_active_run_idx
+    ON orchestration_v2_projection_turn_items(thread_id, run_id)
+    WHERE status IN ('pending', 'running', 'waiting');
+" },
+        SchemaStep { id: 75, name: "SubagentDeliveryState", sql: r"
+ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN completion_delivery_state TEXT;
+
+CREATE INDEX orchestration_v2_projection_subagents_settled_idx
+    ON orchestration_v2_projection_subagents(thread_id, status, completion_delivery_state, run_id);
+" },
+        SchemaStep { id: 76, name: "ProjectionProjectsPinArchive", sql: r"
+ALTER TABLE projection_projects ADD COLUMN pinned_at TEXT;
+
+ALTER TABLE projection_projects ADD COLUMN archived_at TEXT;
+" },
+        SchemaStep { id: 78, name: "DropOrchestrationEventCorrelationIndex", sql: r"
+DROP INDEX IF EXISTS idx_orch_events_correlation_id;
+" },
+        SchemaStep { id: 79, name: "DelegatedRecoveryIndexes", sql: r"
+CREATE INDEX orchestration_v2_projection_threads_subagent_result_idx
+    ON orchestration_v2_projection_threads(
+      thread_id, json_extract(payload_json, '$.lineage.parentThreadId')
+    )
+    WHERE CASE WHEN json_valid(payload_json) THEN
+      json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'
+      AND json_extract(payload_json, '$.lineage.parentThreadId') IS NOT NULL
+      AND json_extract(payload_json, '$.forkedFrom.type') = 'node'
+      ELSE 0 END;
+
+CREATE INDEX orchestration_v2_projection_runs_delegated_delivery_idx
+    ON orchestration_v2_projection_runs(thread_id)
+    WHERE CASE WHEN json_valid(payload_json)
+      THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
+      ELSE 0 END;
+" },
+        SchemaStep { id: 81, name: "ProjectionMessageSearchText", sql: r"
+ALTER TABLE orchestration_v2_projection_messages ADD COLUMN search_text TEXT;
+" },
+        SchemaStep { id: 82, name: "TurnItemConversationIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_conversation_idx
+    ON orchestration_v2_projection_turn_items(thread_id, ordinal, type, run_id)
+    WHERE type NOT IN (
+      'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'
+    );
+" },
+        SchemaStep { id: 83, name: "CommandReadIndexes", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_nodes_settled_leaf_idx
+    ON orchestration_v2_projection_nodes(
+      thread_id,
+      (kind IN ('tool_call', 'assistant_message', 'reasoning')
+        AND status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+        AND run_id IS NOT NULL)
+    );
+
+DROP INDEX IF EXISTS orchestration_v2_projection_context_transfers_source_thread_idx;
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_context_transfers_source_thread_status_idx
+    ON orchestration_v2_projection_context_transfers(source_thread_id, status);
+" },
+        SchemaStep { id: 84, name: "LastExecutedRunIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_runs_last_executed_idx
+    ON orchestration_v2_projection_runs(
+      thread_id, (completed_at IS NULL) DESC, completed_at DESC, ordinal DESC, run_id DESC
+    )
+    WHERE status <> 'queued'
+      AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL);
+" },
+        SchemaStep { id: 85, name: "TurnItemCounts", sql: r"
+CREATE TABLE orchestration_v2_projection_turn_item_counts (
+      thread_id TEXT NOT NULL,
+      run_key TEXT NOT NULL,
+      item_count INTEGER NOT NULL,
+      PRIMARY KEY (thread_id, run_key)
+    ) WITHOUT ROWID;
+
+CREATE TRIGGER orchestration_v2_turn_item_counts_insert
+    AFTER INSERT ON orchestration_v2_projection_turn_items
+    BEGIN
+      INSERT INTO orchestration_v2_projection_turn_item_counts (thread_id, run_key, item_count)
+      VALUES (new.thread_id, COALESCE(new.run_id, ''), 1)
+      ON CONFLICT (thread_id, run_key) DO UPDATE SET item_count = item_count + 1;
+    END;
+
+CREATE TRIGGER orchestration_v2_turn_item_counts_update
+    AFTER UPDATE OF thread_id, run_id ON orchestration_v2_projection_turn_items
+    WHEN old.thread_id IS NOT new.thread_id OR old.run_id IS NOT new.run_id
+    BEGIN
+      UPDATE orchestration_v2_projection_turn_item_counts SET item_count = item_count - 1
+      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '');
+      DELETE FROM orchestration_v2_projection_turn_item_counts
+      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '') AND item_count <= 0;
+      INSERT INTO orchestration_v2_projection_turn_item_counts (thread_id, run_key, item_count)
+      VALUES (new.thread_id, COALESCE(new.run_id, ''), 1)
+      ON CONFLICT (thread_id, run_key) DO UPDATE SET item_count = item_count + 1;
+    END;
+
+CREATE TRIGGER orchestration_v2_turn_item_counts_delete
+    AFTER DELETE ON orchestration_v2_projection_turn_items
+    BEGIN
+      UPDATE orchestration_v2_projection_turn_item_counts SET item_count = item_count - 1
+      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '');
+      DELETE FROM orchestration_v2_projection_turn_item_counts
+      WHERE thread_id = old.thread_id AND run_key = COALESCE(old.run_id, '') AND item_count <= 0;
+    END;
+" },
+        SchemaStep { id: 86, name: "QueuedTurnInputIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_turn_items_queued_input_idx
+    ON orchestration_v2_projection_turn_items(run_id)
+    WHERE type = 'user_message'
+      AND json_valid(payload_json)
+      AND json_extract(payload_json, '$.inputIntent') = 'queued_turn';
+" },
+        SchemaStep { id: 87, name: "ProjectionProjectsCustomTitle", sql: r"
+ALTER TABLE projection_projects
+      ADD COLUMN has_custom_title INTEGER NOT NULL DEFAULT 0;
+" },
+        SchemaStep { id: 88, name: "TurnItemTypeStatusIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_thread_type_idx
+    ON orchestration_v2_projection_turn_items(thread_id, type, status);
+" },
+        SchemaStep { id: 89, name: "ShellThreadReadIndexes", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_worktree_path_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END
+    );
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_root_thread_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END
+    );
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_runs_run_status_idx
+    ON orchestration_v2_projection_runs(run_id, status);
+" },
+        SchemaStep { id: 92, name: "QueuedTurnInputIndexJsonValid", sql: r"
+DROP INDEX IF EXISTS orchestration_v2_projection_turn_items_queued_input_idx;
+
+CREATE INDEX orchestration_v2_projection_turn_items_queued_input_idx
+    ON orchestration_v2_projection_turn_items(run_id)
+    WHERE type = 'user_message'
+      AND json_valid(payload_json)
+      AND json_extract(payload_json, '$.inputIntent') = 'queued_turn';
+" },
+        SchemaStep { id: 93, name: "ProviderTurnAttemptIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_provider_turns_attempt_idx
+    ON orchestration_v2_projection_provider_turns(run_attempt_id);
+" },
+        SchemaStep { id: 94, name: "TurnItemMessageOrdinalIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_message_ordinal_idx
+    ON orchestration_v2_projection_turn_items(
+      thread_id, json_extract(payload_json, '$.messageId'), ordinal
+    )
+    WHERE type IN ('user_message', 'assistant_message') AND json_valid(payload_json);
+" },
+        SchemaStep { id: 95, name: "TurnItemInlineWorkOutput", sql: r"
+ALTER TABLE orchestration_v2_projection_turn_items
+    ADD COLUMN inline_work_output INTEGER NOT NULL DEFAULT 0;
+" },
+        SchemaStep { id: 98, name: "ActiveShellIndexIndexes", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_active_shell_idx
+    ON orchestration_v2_projection_threads(
+      updated_at,
+      thread_id,
+      project_id,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.parentThreadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinOrderKey') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END,
+      CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END
+    )
+    WHERE deleted_at IS NULL AND archived_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_provider_threads_pending_tasks_idx
+    ON orchestration_v2_projection_provider_threads(thread_id)
+    WHERE CASE WHEN json_valid(payload_json)
+      THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+      ELSE 0 END;
+" },
+        SchemaStep { id: 99, name: "BackgroundRecoveryIndexes", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_usage_limit_idx
+    ON orchestration_v2_projection_turn_items(thread_id)
+    WHERE type = 'error' AND status = 'failed'
+      AND CASE WHEN json_valid(payload_json) THEN
+        json_extract(payload_json, '$.failure.class') = 'usage_limit'
+        ELSE 0 END;
+" },
+        SchemaStep { id: 100, name: "TurnStartReadIndexes", also: also_100(), sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_subagents_routable_idx
+    ON orchestration_v2_projection_subagents(thread_id, subagent_id)
+    WHERE origin = 'provider_native' AND status = 'completed';
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_context_transfers_fork_idx
+    ON orchestration_v2_projection_context_transfers(target_thread_id)
+    WHERE type = 'fork';
+" },
+        SchemaStep { id: 101, name: "DelegatedTaskReadIndexes", also: also_101(), sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_runs_delegated_task_idx
+    ON orchestration_v2_projection_runs(thread_id, json_extract(payload_json, '$.delegatedTaskId'))
+    WHERE json_valid(payload_json) AND json_extract(payload_json, '$.delegatedTaskId') IS NOT NULL;
+" },
+        SchemaStep { id: 102, name: "ThreadItemCounts", sql: r"
+CREATE TABLE orchestration_v2_projection_thread_item_counts (
+      thread_id TEXT PRIMARY KEY,
+      item_count INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_runs_hidden_items_idx
+    ON orchestration_v2_projection_runs(thread_id, status, run_id)
+    WHERE status IN ('rolled_back', 'queued', 'cancelled');
+
+CREATE TRIGGER orchestration_v2_thread_item_counts_count_insert
+    AFTER INSERT ON orchestration_v2_projection_turn_item_counts
+    WHEN new.run_key = ''
+      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = new.run_key)
+    BEGIN
+      INSERT INTO orchestration_v2_projection_thread_item_counts (thread_id, item_count)
+      VALUES (new.thread_id, new.item_count)
+      ON CONFLICT (thread_id) DO UPDATE SET item_count = item_count + excluded.item_count;
+    END;
+
+CREATE TRIGGER orchestration_v2_thread_item_counts_count_update
+    AFTER UPDATE ON orchestration_v2_projection_turn_item_counts
+    BEGIN
+      UPDATE orchestration_v2_projection_thread_item_counts
+      SET item_count = item_count - old.item_count
+      WHERE thread_id = old.thread_id
+        AND (old.run_key = ''
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = old.run_key));
+      INSERT INTO orchestration_v2_projection_thread_item_counts (thread_id, item_count)
+      SELECT new.thread_id, new.item_count
+      WHERE new.run_key = ''
+        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = new.run_key)
+      ON CONFLICT (thread_id) DO UPDATE SET item_count = item_count + excluded.item_count;
+      DELETE FROM orchestration_v2_projection_thread_item_counts
+      WHERE thread_id = old.thread_id AND item_count <= 0;
+    END;
+
+CREATE TRIGGER orchestration_v2_thread_item_counts_count_delete
+    AFTER DELETE ON orchestration_v2_projection_turn_item_counts
+    WHEN old.run_key = ''
+      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = old.run_key)
+    BEGIN
+      UPDATE orchestration_v2_projection_thread_item_counts
+      SET item_count = item_count - old.item_count
+      WHERE thread_id = old.thread_id;
+      DELETE FROM orchestration_v2_projection_thread_item_counts
+      WHERE thread_id = old.thread_id AND item_count <= 0;
+    END;
+
+CREATE TRIGGER orchestration_v2_thread_item_counts_run_insert
+    AFTER INSERT ON orchestration_v2_projection_runs
+    BEGIN
+      INSERT INTO orchestration_v2_projection_thread_item_counts (thread_id, item_count)
+      SELECT thread_id, COUNT(*)
+      FROM orchestration_v2_projection_turn_items
+      WHERE run_id = new.run_id
+      GROUP BY thread_id
+      ON CONFLICT (thread_id) DO UPDATE SET item_count = item_count + excluded.item_count;
+    END;
+
+CREATE TRIGGER orchestration_v2_thread_item_counts_run_delete
+    AFTER DELETE ON orchestration_v2_projection_runs
+    BEGIN
+      UPDATE orchestration_v2_projection_thread_item_counts
+      SET item_count = item_count - (
+        SELECT COUNT(*)
+        FROM orchestration_v2_projection_turn_items item
+        WHERE item.run_id = old.run_id
+          AND item.thread_id = orchestration_v2_projection_thread_item_counts.thread_id
+      )
+      WHERE thread_id IN (
+        SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE run_id = old.run_id
+      );
+      DELETE FROM orchestration_v2_projection_thread_item_counts
+      WHERE item_count <= 0 AND thread_id IN (
+        SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE run_id = old.run_id
+      );
+    END;
+" },
+        SchemaStep { id: 104, name: "ProjectionProjectsTrackedFolders", sql: r"
+ALTER TABLE projection_projects
+    ADD COLUMN tracked_folders_json TEXT NOT NULL DEFAULT '[]';
+" },
+        SchemaStep { id: 106, name: "WorktreePathKeyIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_worktree_path_key_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json)
+        THEN lower(rtrim(replace(trim(json_extract(payload_json, '$.worktreePath')), '\\', '/'), '/'))
+      END
+    );
+" },
+        SchemaStep { id: 107, name: "DeferredSlashCommandIndex", also: also_107(), sql: r"
+DROP INDEX IF EXISTS orchestration_v2_projection_messages_deferred_command_idx;
+" },
+        SchemaStep { id: 111, name: "SupersededRunAttemptIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_run_attempts_superseded_idx
+    ON orchestration_v2_projection_run_attempts(thread_id, run_id, root_node_id)
+    WHERE status = 'superseded';
+" },
+        SchemaStep { id: 116, name: "ForkHistoryMembership", sql: r"
+ALTER TABLE orchestration_v2_projection_threads ADD COLUMN fork_run_ids_json TEXT;
+" },
+        SchemaStep { id: 124, name: "PullRequestThreadIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_pull_requests_idx
+    ON orchestration_v2_projection_threads(updated_at, thread_id, archived_at)
+    WHERE deleted_at IS NULL
+      AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL;
+" },
+        SchemaStep { id: 127, name: "ScheduledRunPromptIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_runs_scheduled_prompt_idx
+    ON orchestration_v2_projection_runs(thread_id, json_extract(payload_json, '$.userMessageId'), ordinal)
+    WHERE json_valid(payload_json)
+      AND json_extract(payload_json, '$.userMessageId') GLOB 'scheduled-task-message:*';
+" },
+        SchemaStep { id: 128, name: "RunRestartContinuationIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_runs_restart_continuation_idx
+    ON orchestration_v2_projection_runs(
+      thread_id, json_extract(payload_json, '$.restartContinuationOfRunId'), ordinal
+    )
+    WHERE json_valid(payload_json)
+      AND json_extract(payload_json, '$.restartContinuationOfRunId') IS NOT NULL;
+" },
+        SchemaStep { id: 132, name: "DropCommandReceiptSequenceIndex", sql: r"
+DROP INDEX IF EXISTS idx_orch_command_receipts_sequence;
+" },
+        SchemaStep { id: 136, name: "DropUnusedNodeAndTurnItemIndexes", sql: r"
+DROP INDEX IF EXISTS orchestration_v2_projection_nodes_parent_idx;
+
+DROP INDEX IF EXISTS orchestration_v2_projection_nodes_provider_turn_idx;
+
+DROP INDEX IF EXISTS orchestration_v2_projection_turn_items_provider_turn_idx;
+" },
+        SchemaStep { id: 137, name: "EffectClaimIndex", sql: r"
+DROP INDEX IF EXISTS orchestration_v2_effect_outbox_claim_idx;
+
+CREATE INDEX orchestration_v2_effect_outbox_claim_idx
+    ON orchestration_v2_effect_outbox(status, available_at, created_at, effect_id);
+" },
+        SchemaStep { id: 138, name: "ActiveShellIndexDelegatedFrom", sql: r"
+DROP INDEX IF EXISTS orchestration_v2_projection_threads_active_shell_idx;
+
+CREATE INDEX orchestration_v2_projection_threads_active_shell_idx
+    ON orchestration_v2_projection_threads(
+      updated_at,
+      thread_id,
+      project_id,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.parentThreadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.environmentId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.threadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.title') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinOrderKey') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END,
+      CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END
+    )
+    WHERE deleted_at IS NULL AND archived_at IS NULL;
+" },
+        SchemaStep { id: 139, name: "TurnItemFoldPlanningIndexes", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_window_ordinal_idx
+    ON orchestration_v2_projection_turn_items(
+      thread_id, ordinal, turn_item_id, run_id, type, status, node_id, inline_work_output
+    )
+    WHERE inline_work_output >= 0;
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_fold_run_idx
+    ON orchestration_v2_projection_turn_items(
+      run_id, ordinal, turn_item_id, thread_id, type, status, node_id, parent_item_id,
+      inline_work_output
+    )
+    WHERE inline_work_output >= 0;
+
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_nodes_root_idx
+    ON orchestration_v2_projection_nodes(node_id, root_node_id)
+    WHERE root_node_id IS NOT NULL;
+" },
+        SchemaStep { id: 140, name: "LimitRecoveryWakeIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_limit_recovery_wake_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.resetAt') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END
+    )
+    WHERE deleted_at IS NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1;
+" },
+        SchemaStep { id: 141, name: "PendingHandoffIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_pending_handoff_idx
+    ON orchestration_v2_projection_threads(updated_at, thread_id)
+    WHERE deleted_at IS NULL AND archived_at IS NULL
+      AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.handoff.state') END)
+        IN ('pending', 'departing');
+" },
+        SchemaStep { id: 142, name: "ThreadWorktreeLookupIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_worktree_lookup_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END,
+      project_id,
+      thread_id,
+      archived_at
+    )
+    WHERE deleted_at IS NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL;
+" },
+        SchemaStep { id: 143, name: "IssueThreadIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_issues_idx
+    ON orchestration_v2_projection_threads(updated_at DESC, thread_id ASC)
+    WHERE deleted_at IS NULL
+      AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.issues[0]') END) IS NOT NULL;
+" },
+        SchemaStep { id: 145, name: "SubagentResultTransferIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_context_transfers_subagent_result_idx
+    ON orchestration_v2_projection_context_transfers(source_thread_id, target_thread_id)
+    WHERE type = 'subagent_result';
+" },
+        SchemaStep { id: 146, name: "EffectOutboxPruneIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_effect_outbox_prune_settled_idx
+    ON orchestration_v2_effect_outbox(status, completed_at)
+    WHERE status IN ('succeeded', 'cancelled');
+" },
+        SchemaStep { id: 150, name: "ActiveThreadGroupIndex", sql: r"
+CREATE INDEX orchestration_v2_projection_threads_active_group_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.group.id') END,
+      updated_at, thread_id
+    )
+    WHERE deleted_at IS NULL AND archived_at IS NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.group.id') END IS NOT NULL;
+" },
+        SchemaStep { id: 152, name: "GuestShareLookupIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_guest_share_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.guestShare.id') END
+    )
+    WHERE CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.guestShare.id') END IS NOT NULL;
+" },
+        SchemaStep { id: 153, name: "RunUpdatedEventIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_events_v2_run_updated_idx
+    ON orchestration_events(stream_id, sequence)
+    WHERE application_event_version = 2
+      AND aggregate_kind = 'thread'
+      AND event_type = 'run.updated';
+" },
+        SchemaStep { id: 157, name: "FreshContextRunIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_runs_fresh_context_idx
+    ON orchestration_v2_projection_runs(thread_id, ordinal)
+    WHERE json_valid(payload_json)
+      AND json_extract(payload_json, '$.freshContext') = 1;
+" },
+        SchemaStep { id: 159, name: "LiveRunForkIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_live_run_fork_idx
+    ON orchestration_v2_projection_threads(
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.threadId') END
+    )
+    WHERE deleted_at IS NULL
+      AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.type') END) = 'run';
+" },
+        SchemaStep { id: 160, name: "ProjectSettledThreadsIndex", sql: r"
+CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_project_settled_idx
+    ON orchestration_v2_projection_threads(
+      project_id,
+      deleted_at,
+      archived_at,
+      thread_id,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.environmentId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.threadId') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END
+    );
+" },
+        // Ours from here on: T3's table, with what a run of each takes. A row without a mode isn't ours.
+        SchemaStep { id: 161, name: "ScheduledTaskThreadMode", sql: r"
+ALTER TABLE scheduled_tasks ADD COLUMN thread_mode TEXT;
+ALTER TABLE scheduled_tasks ADD COLUMN last_run_thread_id TEXT;
+
+CREATE INDEX idx_scheduled_tasks_thread
+    ON scheduled_tasks(thread_id);
+" },
+        // The first start with a row for each open chat: those nobody touched for a week begin closed,
+        // T3's limit for the same. What works or waits for the person stays open.
+        SchemaStep { id: 162, name: "OldThreadsClosed", sql: r"
+UPDATE orchestration_v2_projection_threads AS thread
+    SET payload_json = json_set(payload_json, '$.settledOverride', 'settled', '$.settledAt', updated_at)
+    WHERE deleted_at IS NULL AND archived_at IS NULL AND json_valid(payload_json)
+      AND json_extract(payload_json, '$.settledOverride') IS NULL
+      AND julianday(updated_at) < julianday('now', '-7 days')
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
+        WHERE run.thread_id = thread.thread_id AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+        WHERE request.thread_id = thread.thread_id AND request.status = 'pending');
+" },
+        // T3's 185: threads are read by their own index, and an event of a reply names no command.
+        SchemaStep { id: 163, name: "FewerEventIndexWrites", sql: r"
+DROP INDEX IF EXISTS idx_orch_events_stream_sequence;
+DROP INDEX IF EXISTS idx_orch_events_command_id;
+
+CREATE INDEX idx_orch_events_command_id
+    ON orchestration_events(command_id)
+    WHERE command_id IS NOT NULL;
+" },
+    ]
+}

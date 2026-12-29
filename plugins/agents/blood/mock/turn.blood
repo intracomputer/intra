@@ -1,0 +1,186 @@
+/// One turn: its script played as the events a real driver sends.
+namespace mock
+
+const WORD_MS: u64 = 40
+
+struct Turn { session_id: str, input: contracts.AdapterTurnInput, row: contracts.ProviderTurn, next: u64, stopped: bool }
+
+/// How a step left the turn.
+enum Then { Go, Stopped, Failed { why: str } }
+
+/// A new item's ids and its place in the thread.
+struct Item { id: str, node: str, message: str, native: str, ordinal: u64, started: str }
+
+/// What the person decided or wrote.
+struct Reply { decision: Option<contracts.ProviderApprovalDecision>, answers: Option<Map<str, contracts.Any>> }
+
+fn Turn.begin(session_id: str, input: contracts.AdapterTurnInput) -> Turn needs { std.sys.Clock } {
+    let native = "turn:${input.attempt_id}"
+    Turn {
+        session_id: session_id.clone(),
+        input: input.clone(),
+        row: contracts.ProviderTurn {
+            id: contracts.provider_turn_id(ID, native), provider_thread_id: input.provider_thread.id.clone(), node_id: input.root_node_id.clone(),
+            run_attempt_id: .Some(input.attempt_id.clone()), native_turn_ref: .Some(native_ref(native)), native_thread_ref: .None,
+            ordinal: input.provider_turn_ordinal, status: .Running, started_at: .Some(contracts.now()), completed_at: .None,
+            token_usage: .None, turn_token_usage: .None, model: .None, prompt_dropped: .None,
+        },
+        next: input.provider_turn_ordinal * 100 + 1,
+        stopped: false,
+    }
+}
+
+fn play(from: Turn, words: std.sync.Channel<Word>) needs { Stage, std.sys.Clock } {
+    let turn = from.clone()
+    Stage.status(turn.session_id, .Running)
+    turn.tell_row()
+    turn.tell_thread(.Active)
+    for step in steps_of(turn.input.message.text) {
+        while words.try_recv().ok() is .Some(word) { if word is .Stop { turn.stopped = true } }
+        if turn.stopped { turn.finish(.Stopped); return }
+        let then = turn.step(step, words)
+        if !(then is .Go) { turn.finish(then); return }
+    }
+    turn.finish(.Go)
+}
+
+fn Turn.step(mut turn: Turn, step: Step, words: std.sync.Channel<Word>) -> Then needs { Stage, std.sys.Clock } {
+    match step {
+        .Think { said } => {
+            let item = turn.item()
+            turn.show(item, .Reasoning, .Completed, contracts.TurnItemKind.Reasoning(contracts.ReasoningItem { text: said.clone(), text_omitted: .None, streaming: false }))
+        },
+        .Say { said } => {
+            let item = turn.item()
+            turn.say(item, said, true)
+        },
+        .Command { input, output } => {
+            let item = turn.item()
+            turn.command(item, input, .None)
+            turn.command(item, input, .Some(output.clone()))
+        },
+        .Edit { path } => {
+            let item = turn.item()
+            turn.show(item, .ToolCall, .Completed, contracts.TurnItemKind.FileChange(contracts.FileChangeItem {
+                file_name: path.clone(), additions: .Some(1), deletions: .Some(1), diff_str: .None, old_str: .Some("before\n"), new_str: .Some("after\n"), operation: .Some(.Edit), changes: .None,
+            }))
+        },
+        .Todo { steps, done } => turn.todo(steps, done),
+        .Stream { seconds } => return turn.stream(seconds, words),
+        .Wait => {
+            while !turn.stopped { turn.hear(words, .None) }
+            return .Stopped
+        },
+        .Approve { command } => return turn.approve(command, words),
+        .Question { said, options, secret } => return turn.question(said, options, secret, words),
+        .Fail { why } => return .Failed { why: why.clone() },
+    }
+    .Go
+}
+
+/// Waits for a word, for that long when a time is given. An answer comes back; a stop is kept.
+fn Turn.hear(mut turn: Turn, words: std.sync.Channel<Word>, within_ns: Option<u64>) -> Option<contracts.AdapterRuntimeRequestResponseInput> {
+    let word: Option<Word> = match within_ns {
+        .Some(ns) => words.recv_timeout(ns).ok(),
+        .None => try { Option<Word>.Some(words.recv()?) } catch { _ => .Some(.Stop) },
+    }
+    match word {
+        .Some(.Stop) => {
+            turn.stopped = true
+            .None
+        },
+        .Some(.Answer { input }) => .Some(input.clone()),
+        .None => .None,
+    }
+}
+
+fn Turn.stream(mut turn: Turn, seconds: u64, words: std.sync.Channel<Word>) -> Then needs { Stage, std.sys.Clock } {
+    let item = turn.item()
+    let said = ""
+    for word in 1..=seconds * 1000 / WORD_MS {
+        said.push("word$word ")
+        turn.say(item, said, false)
+        let _ = turn.hear(words, .Some(WORD_MS * 1_000_000))
+        if turn.stopped { break }
+    }
+    turn.say(item, said.trim(), true)
+    if turn.stopped { .Stopped } else { .Go }
+}
+
+fn Turn.approve(mut turn: Turn, command: str, words: std.sync.Channel<Word>) -> Then needs { Stage, std.sys.Clock } {
+    let item = turn.item()
+    let options: Vec<contracts.ProviderApprovalOption> = [option(.Accept, "Allow once"), option(.AcceptForSession, "Allow for this thread"), option(.Decline, "Decline")]
+    let kind = contracts.TurnItemKind.ApprovalRequest(contracts.ApprovalRequestItem {
+        request_id: request_id(item), request_kind: .Command, prompt: .Some(command.clone()), reason: .None, full_access_override: .None, app_name: .None, push_hooks: .None, options: .Some(options),
+    })
+    let .Some(reply) = turn.ask(item, .Command, .ApprovalRequest, kind, words) else { return .Stopped }
+    let next = turn.item()
+    let runs = match reply.decision { .None | .Some(.Decline) | .Some(.Cancel) => false, _ => true }
+    if runs { turn.command(next, command, .Some("approved")) } else { turn.say(next, "Declined, so it did not run.", true) }
+    .Go
+}
+
+fn option(decision: contracts.ProviderApprovalDecision, label: str) -> contracts.ProviderApprovalOption {
+    contracts.ProviderApprovalOption { decision, label: label.clone(), warning: .None, r#scope: .None }
+}
+
+fn Turn.question(mut turn: Turn, said: str, options: Vec<str>, secret: bool, words: std.sync.Channel<Word>) -> Then needs { Stage, std.sys.Clock } {
+    let item = turn.item()
+    let kind = contracts.TurnItemKind.UserInputRequest(contracts.UserInputRequestItem {
+        request_id: request_id(item),
+        questions: [contracts.UserInputQuestion {
+            id: "q1", header: said.clone(), question: said.clone(),
+            options: options.map({ one => contracts.UserInputQuestionOption { label: one.clone(), description: "Choose $one", value: .None, preview: .None } }),
+            multi_select: .None, min_selections: .None, allow_custom_answer: .None, initial_answer: .None, required: .None, secret: .Some(secret),
+        }],
+        question_answer: .None, response_mode: .None,
+    })
+    let .Some(reply) = turn.ask(item, .UserInput, .UserInputRequest, kind, words) else { return .Stopped }
+    let next = turn.item()
+    turn.say(next, "You chose ${chosen(reply.answers)}.", true)
+    .Go
+}
+
+/// The answer to `q1`: a text, or several.
+fn chosen(answers: Option<Map<str, contracts.Any>>) -> str {
+    let .Some(all) = answers else { return "nothing" }
+    let .Some(raw) = all.get_cloned("q1") else { return "nothing" }
+    let value = try { std.json.Value.parse(raw.text)? } catch { _ => return "nothing" }
+    if value.as_str() is .Some(one) { return one }
+    if !value.is_array() { return "nothing" }
+    let several: Vec<str> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(one) && one.as_str() is .Some(text) { several.push(text) } }
+    std.text.join(several, ", ")
+}
+
+fn request_id(item: Item) -> str { "request:${item.native}" }
+
+/// Asks the person and waits. None: the turn was stopped first.
+fn Turn.ask(mut turn: Turn, asked: Item, kind: contracts.RuntimeRequestKind, node: contracts.ExecutionNodeKind, body: contracts.TurnItemKind, words: std.sync.Channel<Word>) -> Option<Reply> needs { Stage, std.sys.Clock } {
+    let id = request_id(asked)
+    let item = asked.clone()
+    item.node = contracts.approval_node_id(id)
+    item.id = contracts.approval_turn_item_id(id)
+    let request = contracts.RuntimeRequest {
+        id: id.clone(), node_id: item.node.clone(), provider_turn_id: .Some(turn.row.id.clone()), native_request_ref: .Some(native_ref(item.native)), kind, status: .Pending,
+        response_capability: .Live { provider_session_id: turn.session_id.clone(), supports_feedback: .None }, created_at: item.started.clone(),
+        resolved_at: .None, decision: .None, feedback: .None, answers: .None,
+    }
+    Stage.asks(turn.row.id, id)
+    turn.tell_request(request)
+    turn.show(item, node, .Waiting, body)
+    Stage.status(turn.session_id, .Waiting)
+    let answer: Option<contracts.AdapterRuntimeRequestResponseInput> = .None
+    while answer is .None && !turn.stopped { answer = turn.hear(words, .None) }
+    Stage.forget(id)
+    request.resolved_at = .Some(contracts.now())
+    request.status = if answer is .Some(_) { .Resolved } else { .Cancelled }
+    if answer is .Some(given) {
+        request.decision = given.decision
+        request.answers = given.answers.clone()
+    }
+    turn.tell_request(request)
+    turn.show(item, node, if answer is .Some(_) { .Completed } else { .Cancelled }, body)
+    Stage.status(turn.session_id, .Running)
+    if answer is .Some(_) { .Some(Reply { decision: request.decision, answers: request.answers.clone() }) } else { .None }
+}

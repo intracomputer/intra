@@ -1,0 +1,184 @@
+/// providers.usage: what the chats spent, by day, by hour and by model, from the usage each reply
+/// reported, and how much of each account's plan is left.
+namespace routes
+
+const SHOWN_DAYS: i64 = 90
+const SHOWN_HOURS: i64 = 24
+const DAY_MS: i64 = 86_400_000
+const HOUR_NS: i64 = 3_600_000_000_000
+
+/// One reply's tokens. `day` counts this Mac's calendar days, `hour` hours of UTC.
+struct Spent { day: i64, hour: i64, thread: str, model: Option<str>, input: u64, output: u64 }
+
+struct Total { input: u64 = 0, output: u64 = 0, turns: u64 = 0, threads: Set<str> = Set.new() }
+
+fn Total.add(mut total: Total, spent: Spent) {
+    total.input += spent.input
+    total.output += spent.output
+    total.turns += 1
+    let _ = total.threads.insert(spent.thread.clone())
+}
+
+/// No provider tells a reply's price, so all of its tokens are unpriced.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Period { input_tokens: u64, output_tokens: u64, turns: u64, unpriced_tokens: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ModelTotal {
+    model: Option<str>,
+    @std.Json(flatten: true)
+    period: Period,
+    sessions: u64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DayTotal {
+    day: str,
+    @std.Json(flatten: true)
+    period: Period,
+    sessions: u64,
+    models: Vec<ModelTotal>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct HourTotal {
+    hour_start: str,
+    @std.Json(flatten: true)
+    period: Period,
+    sessions: u64,
+    models: Vec<ModelTotal>,
+}
+
+@derive(std.Json)
+struct UsageRow { provider: str, today: Period, week: Period, month: Period, days: Vec<DayTotal>, hours: Vec<HourTotal>, accounts: Vec<contracts.Any> }
+
+@derive(std.Json)
+struct UsageWarning { provider: str, message: str }
+
+@derive(std.Json)
+struct Usage { providers: Vec<UsageRow>, warnings: Vec<UsageWarning> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct UsageInput { force_usage: Option<bool> }
+
+fn Total.period(total: Total) -> Period {
+    Period { input_tokens: total.input, output_tokens: total.output, turns: total.turns, unpriced_tokens: total.input + total.output }
+}
+
+/// This Mac's calendar day a time falls on; UTC's when the Mac doesn't say.
+fn day_of(at: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
+    let here = try { std.time.local(at)? } catch { std.sys.IoError { .. } => std.time.utc(at) }
+    std.time.days_from_civil(here.date)
+}
+
+fn hour_of(at: std.time.Timestamp) -> i64 { at.ns / HOUR_NS }
+
+/// None for a reply that reported no usage.
+fn spent_of(one: contracts.SpentTurn) -> Option<Spent> needs { std.sys.Clock } {
+    let .Some(used) = one.turn.turn_token_usage else { return .None }
+    let .Some(input) = used.input_tokens else { return .None }
+    let .Some(output) = used.output_tokens else { return .None }
+    let .Some(ended) = one.turn.completed_at else { return .None }
+    let at = std.time.parse_rfc3339(ended) catch { _ => return .None }
+    let spent = Spent { day: day_of(at), hour: hour_of(at), thread: one.thread_id.clone(), model: one.turn.model.clone(), input, output }
+    if used.common.other_usage is .Some(other) {
+        spent.input += other.input_tokens
+        spent.output += other.output_tokens
+    }
+    if used.common.models is .Some(models) { if !models.is_empty() { spent.model = .Some(models[0].clone()) } }
+    .Some(spent)
+}
+
+fn since(all: Vec<Spent>, first: i64) -> Period {
+    let total = Total {}
+    for spent in all { if spent.day >= first { total.add(spent) } }
+    total.period()
+}
+
+struct Bucket { at: i64, total: Total, models: Vec<OfModel> }
+
+struct OfModel { model: Option<str>, total: Total }
+
+/// One bucket for each day or hour from `first`, the oldest first.
+fn buckets(all: Vec<Spent>, by_hour: bool, first: i64) -> Vec<Bucket> {
+    let found: Vec<Bucket> = []
+    for spent in all {
+        let at = if by_hour { spent.hour } else { spent.day }
+        if at < first { continue }
+        let place = found.find_index({ bucket => bucket.at == at }) ?? found.len()
+        if place == found.len() { found.push(Bucket { at, total: Total {}, models: [] }) }
+        found[place].total.add(spent)
+        let model = found[place].models.find_index({ one => one.model == spent.model }) ?? found[place].models.len()
+        if model == found[place].models.len() { found[place].models.push(OfModel { model: spent.model.clone(), total: Total {} }) }
+        found[place].models[model].total.add(spent)
+    }
+    found.sort_by({ a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } })
+    for at in 0..found.len() { found[at].models.sort_by({ a, b => std.text.cmp(or_else(a.model, ""), or_else(b.model, "")) }) }
+    found
+}
+
+fn Bucket.shown(bucket: Bucket) -> Vec<ModelTotal> {
+    let models: Vec<ModelTotal> = []
+    for one in bucket.models { models.push(ModelTotal { model: one.model.clone(), period: one.total.period(), sessions: one.total.threads.len() }) }
+    models
+}
+
+fn usage_row(provider: str, all: Vec<Spent>, accounts: Vec<contracts.Any>, now: std.time.Timestamp) -> UsageRow needs { std.sys.Clock } {
+    let today = day_of(now)
+    let days: Vec<DayTotal> = []
+    for bucket in buckets(all, false, today - (SHOWN_DAYS - 1)) {
+        days.push(DayTotal { day: std.time.format_date(std.time.civil_from_days(bucket.at)), period: bucket.total.period(), sessions: bucket.total.threads.len(), models: bucket.shown() })
+    }
+    let hours: Vec<HourTotal> = []
+    for bucket in buckets(all, true, hour_of(now) - (SHOWN_HOURS - 1)) {
+        let start = contracts.stored_time(std.time.Timestamp { ns: bucket.at * HOUR_NS })
+        hours.push(HourTotal { hour_start: start, period: bucket.total.period(), sessions: bucket.total.threads.len(), models: bucket.shown() })
+    }
+    // 1970 began on a Thursday, three days after its Monday.
+    let monday = today - (today + 3) % 7
+    let first = today - (std.time.civil_from_days(today).day.to_i64() - 1)
+    UsageRow { provider: provider.clone(), today: since(all, today), week: since(all, monday), month: since(all, first), days, hours, accounts: accounts.clone() }
+}
+
+struct Read { provider: str, account: Option<contracts.Any>, problem: Option<str> }
+
+fn read_account(provider: contracts.Provider, again: bool) -> Read needs { contracts.Providers } {
+    let read = Read { provider: provider.id.clone(), account: .None, problem: .None }
+    if provider.signed_in == Option<bool>.Some(false) { return read }
+    try {
+        if contracts.Providers.account(provider.id, again)? is .Some(account) {
+            let named = with_field(account.text, "provider", std.json.encode(provider.id)) catch { _ => account.text.clone() }
+            read.account = .Some(contracts.Any { text: named })
+        }
+    } catch { contracts.ProviderError { reason } => read.problem = .Some(reason.clone()) }
+    read
+}
+
+fn usage(call: intra.Call) -> str needs { contracts.Threads, contracts.Providers, std.sys.Clock, std.tasks.Tasks } fails { intra.Refusal } {
+    let again = read<UsageInput>(call)?.force_usage ?? false
+    let now = std.sys.Clock.wall()
+    let oldest = contracts.later(contracts.stored_time(now), 0 - (SHOWN_DAYS + 1) * DAY_MS) catch { _ => fail broke("The Mac's clock is not set.") }
+    let turns = try { contracts.Threads.spent_since(oldest)? } catch { error => fail no_store(error) }
+    // Each account starts its own CLI, so they are read side by side.
+    let listed = contracts.Providers.listed()
+    let accounts = std.tasks.par_map(listed, { provider => read_account(provider, again) })
+    let shown = Usage { providers: [], warnings: [] }
+    for provider in contracts.Providers.all() {
+        let own: Vec<contracts.Any> = []
+        for one in accounts {
+            if one.provider != provider.id { continue }
+            if one.account is .Some(account) { own.push(account.clone()) }
+            if one.problem is .Some(message) { shown.warnings.push(UsageWarning { provider: provider.id.clone(), message: message.clone() }) }
+        }
+        let spent: Vec<Spent> = []
+        for turn in turns { if turn.instance_id == provider.instance_id { if spent_of(turn) is .Some(one) { spent.push(one.clone()) } } }
+        if spent.is_empty() && own.is_empty() { continue }
+        shown.providers.push(usage_row(provider.id, spent, own, now))
+    }
+    std.json.encode(shown)
+}

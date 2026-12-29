@@ -1,0 +1,180 @@
+namespace core
+
+/// What a provider takes in one prompt, counted as JavaScript counts.
+priv const MAX_PROMPT: u64 = 120000
+
+/// The message a `thread.create` brings.
+fn initial_message(c: contracts.ThreadCreateCommand, m: contracts.ThreadCreateInitialMessage) -> contracts.MessageDispatchCommand fails { contracts.CommandError } {
+    if m.workspace_strategy is .Some(_) { fail refused(contracts.NOT_YET) }
+    contracts.MessageDispatchCommand {
+        notification: .None, guest_message_id: .None,
+        created_by: c.created_by, creation_source: c.creation_source,
+        scheduled_task_id: m.scheduled_task_id.clone(), sender_thread_id: m.sender_thread_id.clone(), linked_sender: m.linked_sender.clone(),
+        idle_compaction: .None, fresh_context: .None, output_schema: m.output_schema.clone(),
+        command_id: c.command_id.clone(), thread_id: c.thread_id.clone(),
+        message_id: m.message_id.clone(), text: m.text.clone(), context: m.context.clone(), attachments: m.attachments.clone(),
+        title_seed: m.title_seed.clone(), model_selection: .Some(c.model_selection.clone()), source_plan_ref: .None,
+        restart_continuation_of_run_id: .None, usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None,
+        steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None, usage_limit_recovery_request_id: .None,
+        delivery_intent: .None, explicit_queue: .None, delegated_completion: .None,
+        dispatch_mode: .StartImmediately,
+    }
+}
+
+/// A thread this same command makes, which the store hasn't seen.
+fn unseen(thread: contracts.AppThread) -> contracts.ThreadProjection {
+    contracts.ThreadProjection {
+        thread: thread.clone(), runs: [], attempts: [], nodes: [], subagents: [], provider_sessions: [], provider_threads: [],
+        provider_turns: [], runtime_requests: [], messages: [], plans: [], turn_items: [], checkpoint_scopes: [], checkpoints: [],
+        context_handoffs: [], context_transfers: [], visible_turn_items: [], updated_at: thread.updated_at.clone(),
+    }
+}
+
+/// `message.dispatch`. `made` is the thread when the same command makes it.
+fn plan_message(given: contracts.MessageDispatchCommand, made: Option<contracts.AppThread>, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno, std.Malformed, std.Overflow } {
+    let c = given.clone()
+    // What its tasks ended with by now is in the wake, not what was known when it was decided.
+    let wake_joins = if given.delegated_completion is .Some(wanted) { fill_wake(mut c, wanted)? } else { false }
+    let length = contracts.utf16_len(c.text)
+    if length > MAX_PROMPT {
+        fail refused("Message exceeds 120,000 characters after expanding quotes (it has ${grouped(length)}). Shorten it and try again.")
+    }
+    let is_new = made is .Some(_)
+    let seen = match made {
+        .Some(thread) => unseen(thread),
+        .None => contracts.Threads.records(c.thread_id, [.Runs, .Attempts, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Messages, .TurnItems], contracts.RecordFilter { turn_item_types: .Some(["user_message"]) })?,
+    }
+    if seen.thread.deleted_at is .Some(_) { fail refused("Thread ${c.thread_id} is deleted.") }
+    if seen.thread.archived_at is .Some(_) { fail refused("Thread ${c.thread_id} is archived.") }
+    if c.steer_follow_up_of_run_id is .Some(source) && contracts.Threads.has_run_interrupt_request(c.thread_id, source)? {
+        // A Stop reached the run it was sent to, so it isn't sent anew; the command is still taken.
+        return plan.add(c.thread_id, About {}, contracts.now(), .ThreadMetadataUpdated(seen.thread.clone()))?
+    }
+
+    let maintenance = is_maintenance(c.text, c.attachments)
+    if seen.thread.last_visited_at is .None && !maintenance {
+        // The first message marks how far the thread was read, a moment back so that an answer in the
+        // same millisecond is still unread.
+        let now = contracts.now()
+        seen.thread.last_visited_at = .Some(contracts.later(now, -1)?)
+        plan.add(c.thread_id, about_instance(seen.thread.provider_instance_id), now, .ThreadMetadataUpdated(seen.thread.clone()))?
+    }
+    wake_thread(c, mut seen, mut plan)?
+    let seeds = if is_new { true } else { contracts.Threads.message_count(c.thread_id)? == 0 }
+    if c.title_seed is .Some(seed) && !maintenance && seeds && !is_titled(seen.thread, seed) {
+        let now = contracts.now()
+        seen.thread.title = seed.clone()
+        seen.thread.title_regeneration = .Some(.Some(contracts.AppThreadTitleRegeneration { request_id: c.command_id.clone(), started_at: now.clone() }))
+        seen.thread.updated_at = now.clone()
+        plan.add(c.thread_id, about_instance(seen.thread.provider_instance_id), now, .ThreadMetadataUpdated(seen.thread.clone()))?
+        plan.leave(c.command_id, c.thread_id, "", .ThreadTitleGenerate { kind: .Initial(c.message_id.clone()) })
+    }
+    let selection = (c.model_selection ?? seen.thread.model_selection).clone()
+    if seen.runs.find({ r => is_active(r.status) }) is .Some(active) { return plan_during_run(c, seen, active, selection, wake_joins, limit, mut plan)? }
+    if c.steer_follow_up_of_run_id is .None && message_modes(c, seen.thread) != set_modes(seen.thread) {
+        // Nobody sent it, so it waits for the person instead of being refused.
+        let .Some(last) = last_executed(seen.runs) else { fail refused(STILL_WORKING) }
+        return plan_queued(c, seen, last, selection, .None, false, mut plan)?
+    }
+    let released = release_held(c, mut seen, mut plan)?
+    if c.steer_follow_up_of_run_id is .Some(source) && seen.runs.find({ r => r.id == source }) is .Some(ended) {
+        return plan_queued(c, seen, ended, selection, .None, released, mut plan)?
+    }
+    if !same_selection(selection, seen.thread.model_selection) {
+        let now = contracts.now()
+        let switches = selection.instance_id != seen.thread.provider_instance_id
+        seen.thread.model_selection = selection.clone()
+        seen.thread.provider_instance_id = selection.instance_id.clone()
+        seen.thread.updated_at = now.clone()
+        let thread = seen.thread.clone()
+        plan.add(c.thread_id, about_instance(selection.instance_id), now, if switches { .ThreadProviderSwitched(thread) } else { .ThreadModelSelectionUpdated(thread) })?
+    }
+    plan_idle_start(c, seen, selection, is_new, mut plan)?
+}
+
+/// A message sent while a run goes on: it joins the turn, waits for that turn to begin, or, when the
+/// turn can take none, waits for its end.
+fn plan_during_run(c: contracts.MessageDispatchCommand, move seen: contracts.ThreadProjection, active: contracts.Run, selection: contracts.ModelSelection, wake_joins: bool, limit: Option<contracts.DispatchLimit>, mut plan: Plan) needs { contracts.Threads, contracts.Projects, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno } {
+    // Another account's message starts a turn of its own.
+    let asks_to_join = selection.instance_id == active.provider_instance_id && c.dispatch_mode is .SteerActive { .. } && c.steer_follow_up_of_run_id is .None && c.output_schema is .None && !(c.fresh_context ?? false)
+    let compacts = seen.messages.any({ m => m.id == active.user_message_id && is_maintenance(m.text, m.attachments) })
+    let turns = contracts.Adapters.capabilities(active.provider_instance_id)?.turns
+    let is_stopping = contracts.Threads.has_run_interrupt_request(c.thread_id, active.id)?
+    // A wake joins a turn that goes on, on that turn's own model; it never waits to join one.
+    if wake_joins && c.steer_follow_up_of_run_id is .None && turns.supports_active_steering && !compacts && !is_stopping && running_turn(seen, active) is .Some(_) {
+        return plan_steer(c, seen, active, active.model_selection, .Steer, limit, mut plan)?
+    }
+    if asks_to_join && turns.supports_active_steering && !compacts && !is_stopping && !is_slash_command(c.text) {
+        if running_turn(seen, active) is .Some(_) { return plan_steer(c, seen, active, selection, .Steer, limit, mut plan)? }
+        check_steering_message(c.text, c.attachments)?
+        let released = release_held(c, mut seen, mut plan)?
+        // The turn's modes aren't known yet, so only a caller allowed any turn may wait to join it.
+        let may_join = match limit { .Some(most) => !is_above(most, .FullAccess, .Default), .None => true }
+        return plan_queued(c, seen, active, selection, if may_join { .Some(active.id.clone()) } else { .None }, released, mut plan)?
+    }
+    let released = release_held(c, mut seen, mut plan)?
+    plan_queued(c, seen, active, selection, .None, released, mut plan)?
+}
+
+/// A person who sends a message lets go of what was held, and answers whether that is so here.
+fn release_held(c: contracts.MessageDispatchCommand, mut seen: contracts.ThreadProjection, mut plan: Plan) -> bool needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let is_person = c.steer_follow_up_of_run_id is .None && c.created_by is .User && c.creation_source is .Web | .Mobile && c.scheduled_task_id is .None
+    if !is_person { return false }
+    let now = contracts.now()
+    let released = false
+    for i in 0..seen.runs.len() {
+        if !(seen.runs[i].status is .Queued) || !(seen.runs[i].queue_held ?? false) { continue }
+        seen.runs[i].queue_held = .Some(false)
+        plan.add(c.thread_id, about_run(seen.runs[i]), now, .RunUpdated(seen.runs[i].clone()))?
+        released = true
+    }
+    released
+}
+
+/// Whether nobody sent the message: a wake, a notice of work that ended, or a schedule's.
+fn comes_by_itself(c: contracts.MessageDispatchCommand) -> bool { c.notification is .Some(_) || c.delegated_completion is .Some(_) || c.scheduled_task_id is .Some(_) }
+
+/// A message puts a settled thread back to work, and one somebody sent ends its snooze.
+fn wake_thread(c: contracts.MessageDispatchCommand, mut seen: contracts.ThreadProjection, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    if seen.thread.settled_override is .Some(was) {
+        let now = contracts.now()
+        seen.thread.settled_override = .None
+        seen.thread.settled_at = .None
+        seen.thread.unsettled_at = if was is .Active { .Some((seen.thread.unsettled_at ?? .None).clone()) } else { .Some(.Some(now.clone())) }
+        seen.thread.updated_at = now.clone()
+        plan.add(c.thread_id, about_instance(seen.thread.provider_instance_id), now, .ThreadUnsettled(seen.thread.clone()))?
+    }
+    if (seen.thread.snoozed_until ?? .None) is .Some(_) && !comes_by_itself(c) {
+        let now = contracts.now()
+        seen.thread.snoozed_until = .Some(.None)
+        seen.thread.snoozed_at = .Some(.None)
+        seen.thread.updated_at = now.clone()
+        plan.add(c.thread_id, about_instance(seen.thread.provider_instance_id), now, .ThreadUnsnoozed(seen.thread.clone()))?
+    }
+}
+
+/// Whether the thread was named before its first message; that name stays.
+fn is_titled(thread: contracts.AppThread, seed: str) -> bool {
+    if thread.title_renamed is .Some(renamed) && renamed { return true }
+    let title = thread.title.trim()
+    let side_chat = thread.lineage.side_chat ?? false
+    thread.forked_from is .None && !side_chat && !title.is_empty() && title != "New thread" && !is_placeholder(title) && title != seed.trim()
+}
+
+/// "<name> thread 12", the name a client gives a thread until it has one.
+fn is_placeholder(title: str) -> bool {
+    let end = title.len()
+    while end > 0 && title.byte(end - 1) >= '0' && title.byte(end - 1) <= '9' { end -= 1 }
+    end < title.len() && title[0..end].ends_with(" thread ")
+}
+
+/// 120000 as "120,000".
+fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

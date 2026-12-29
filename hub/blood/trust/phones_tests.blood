@@ -1,0 +1,92 @@
+namespace trust
+
+/// `state`'s memory of phone access: the file "phone" in the test's folder is the choice, "full" makes a save fail.
+layer Remembered: contracts.Notes needs { contracts.Kept, contracts.Here } {
+    fn phone() -> bool fails { contracts.KeptError } { contracts.Kept.read("${contracts.Here.setup().root}/phone")? is .Some(bytes) && bytes.len() == 2 }
+    fn set_phone(on: bool) fails { contracts.KeptError } { contracts.Kept.replace("${contracts.Here.setup().root}/phone", std.bytes.of_str(if on { "on" } else { "off" }))? }
+    fn back_up(delivery: contracts.Delivery) fails { contracts.KeptError } {}
+    fn served(version: str, engine: str, digests: Vec<contracts.Offered>) {}
+    fn plugin_refused(line: str) {}
+    fn delivery_refused(line: str) {}
+}
+
+test "a phone's name is one plain line" {
+    assert device_name("My\nphone\u{1b}[31m\u{0} x") == "My phone [31m x"
+    assert device_name(" \n\t ").is_empty() && device_name("").is_empty() && device_name("a\u{202e}b\u{200b}").len() == 3
+    let long = ""
+    for _ in 0..40 { long.push("é") }
+    assert device_name("x$long").len() == 63 && device_name(long).len() == 64
+}
+
+test "a code is for one phone, five tries and five minutes" {
+    provide { std.sys.Host, Keys } {
+        let made = new_offer(1000)?
+        assert made.code.len() == 6 && std.num.parse_u64(made.code)? < 1_000_000 && six_digits(7) == "000007" && six_digits(999_999) == "999999"
+        // The right one, once.
+        let offer: Option<Offer> = .Some(made.clone())
+        try_offer(mut offer, made.code, 1000)?
+        assert offer.is_none() && refusal_of(mut offer, made.code, 1000).contains("no pairing offer")
+        // Five wrong ones end it, even for the right one.
+        offer = .Some(made.clone())
+        for _ in 0..5 { assert refusal_of(mut offer, "12345", 1000).contains("not the pairing code") }
+        assert refusal_of(mut offer, made.code, 1000).contains("too many") && offer.is_none()
+        // Its last moment, and the one after.
+        offer = .Some(made.clone())
+        assert made.open(300_999) && !made.open(301_000)
+        assert refusal_of(mut offer, made.code, 301_000).contains("expired") && offer.is_none()
+        offer = .Some(made.clone())
+        try_offer(mut offer, made.code, 300_999)?
+    }
+}
+priv fn refusal_of(mut offer: Option<Offer>, code: str, now_ms: i64) -> str needs { Mac } {
+    try {
+        try_offer(mut offer, code, now_ms)?
+        ""
+    } catch { refusal => refusal.message.clone() }
+}
+
+test "the phones are read as the Go hub writes them, and only the token opens" {
+    provide { std.sys.Host, Keys, Network } {
+        let dir = std.r#test.TempDir.with_prefix("phones")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/remote")?
+        let token = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let digest = digest_of(token)
+        assert digest_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let text = "{\n  \"devices\": [\n    {\n      \"id\": \"device-1\",\n      \"name\": \"iPhone\",\n      \"digest\": \"$digest\",\n      \"createdMs\": 1700000000000\n    }\n  ]\n}"
+        std.sys.write_text("$root/remote/devices.json", text)?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Tokens.Live, Tls.Mac, Phones.Live } {
+            assert Phones.find(token) is .Some(it) && it.id == "device-1"
+            for wrong in [digest.clone(), "", token[0..63].clone()] { assert Phones.find(wrong).is_none() }
+            save_devices(Phones.list())?
+            assert std.sys.Fs.read_text("$root/remote/devices.json")? == text
+            // An unpairing that can't be saved says so, and the phone is out all the same.
+            std.sys.write_text("$root/full", "")?
+            assert (try Phones.unpair("device-1")).is_err() && Phones.find(token).is_none() && Phones.list().is_empty()
+            assert std.sys.Fs.read_text("$root/remote/devices.json")? == text
+            std.sys.Fs.remove("$root/full")?
+            assert !Phones.unpair("device-1")?
+        } }
+        std.sys.write_text("$root/remote/devices.json", "{ not json")?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Tokens.Live, Tls.Mac, Phones.Live } {
+            assert Phones.list().is_empty() && std.sys.Fs.read_text("$root/remote/devices.json.corrupt-1")? == "{ not json"
+        } }
+    }
+}
+
+test "a request is read as one thing or not at all" {
+    let asked = ask_of("POST /remote/pair?x=1 HTTP/1.1\r\nHost: a\r\ncontent-LENGTH: 12\r\nAuthorization: Bearer t \r\n\r\nbody")
+    assert asked is .Request { asked: it } && it.method == "POST" && it.path == "/remote/pair" && it.length == 12 && it.authorization == "Bearer t"
+    for more in ["", "GET", "GET /remote HTTP/1.1\r\nHost: a\r\n"] { assert ask_of(more) is .More }
+    for bad in ["GET /remote\r\n\r\n", "GET  /remote HTTP/1.1\r\n\r\n", "GET http://a/remote HTTP/1.1\r\n\r\n", "GET /remote HTTP/2\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"] { assert ask_of(bad) is .Bad }
+    let long = "GET /"
+    while long.len() <= LONGEST_HEAD { long.push("aaaaaaaaaaaaaaaa") }
+    assert ask_of(long) is .Bad && ask_of("$long HTTP/1.1\r\n\r\n") is .Bad
+}
+priv fn ask_of(text: str) -> Heard { read_request(std.bytes.of_str(text)) }
+
+test "a phone finds this Mac by a private address" {
+    for yes in ["10.0.0.1", "192.168.1.7", "172.16.0.1", "172.31.255.1"] { assert is_private(yes) }
+    for no in ["127.0.0.1", "169.254.1.1", "172.15.0.1", "172.32.0.1", "8.8.8.8", "192.169.0.1", "100.64.0.1"] { assert !is_private(no) }
+}

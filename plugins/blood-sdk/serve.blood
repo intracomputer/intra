@@ -1,0 +1,249 @@
+/// The serving side: a socket the hub speaks HTTP on, one task for each of its connections.
+namespace intra
+
+/// What the program does before it ends: the hub asked it to stop. It returns once what must be
+/// kept is kept; the hub waits a few seconds and then kills it. Also called when the hub is gone, with
+/// less time: then nothing it asks of the hub is answered.
+pub shareable service Stopping {
+    fn stop();
+}
+
+/// For a program with nothing to put away.
+pub layer Stopping.Nothing: Stopping { fn stop() {} }
+
+/// Whom the program listens to. `Process` lets in the hub that started it.
+pub shareable service Callers {
+    /// Whether whoever is at the other end of a connection may call. Asked before a byte of it is read.
+    fn may(io: i32) -> bool;
+}
+
+/// One call's answer while it is made. A route that streams calls `Stream.tell` for each event.
+pub linear struct Stream {
+    priv io: std.os.Fd,
+    priv id: str,
+    priv started: bool,
+    priv gone: bool,
+}
+
+/// Sends one event, its data as JSON text. False: the caller is gone, so the route should end.
+pub fn Stream.tell(mut out: Stream, event: str, data: str) -> bool needs { std.sys.Net } {
+    out.start()
+    out.write("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"call\":${out.id},\"event\":${std.json.encode(event)},\"data\":${or_null(data)}}}\n")
+    !out.gone
+}
+
+/// Whether the caller still listens. A route that waits long asks now and then.
+pub fn Stream.alive(out: Stream) -> bool needs { Own } { !out.gone && out.listener().there() }
+
+/// The caller of one call, as a value a layer can hold. Good only while that call is being answered.
+@derive(Copy)
+pub struct Listener { priv io: i32 }
+
+pub fn Stream.listener(out: Stream) -> Listener { Listener { io: out.io.borrow().raw_fd() } }
+
+/// False once the hub hung up. Sends nothing.
+pub fn Listener.there(at: Listener) -> bool needs { Own } {
+    let byte: [u8; 1] = [0; 1]
+    // MSG_PEEK | MSG_DONTWAIT: 0 bytes is the end of the connection, -1 is one with nothing to say.
+    Own.peek(at.io, mut byte, 1, 0x82) != 0
+}
+
+/// Has `poller` tell by `token` that the hub hung up: it says nothing more while a call is answered.
+pub fn Listener.hear_end(at: Listener, mut poller: std.sys.Poller, token: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let io = std.os.from_raw(at.io)
+    let heard = try std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+    let _ = std.os.into_raw(move io)
+    heard?
+}
+
+fn Stream.start(mut out: Stream) needs { std.sys.Net } {
+    if out.started { return }
+    out.started = true
+    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+}
+
+fn Stream.write(mut out: Stream, text: str) needs { std.sys.Net } {
+    if out.gone { return }
+    try { std.sys.Net.send(out.io, std.bytes.of_str(text))? } catch { _ => out.gone = true }
+}
+
+@derive(std.Json)
+priv struct Named {
+    name: str,
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    set: str,
+    version: str,
+    routes: Vec<Named>,
+}
+
+@derive(std.Json)
+priv struct Served {
+    set: str,
+    version: str,
+    routes: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Hello {
+    sets: Vec<Served>,
+}
+
+@derive(std.Json)
+priv struct Refused {
+    jsonrpc: str = "2.0",
+    @std.Json(raw: true)
+    id: str,
+    error: Refusal,
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(raw: true)
+    id: str = "null",
+}
+
+/// `SERVED` is in served.blood, which scripts/blood.sh writes.
+priv fn hello() -> str needs { std.sys.Fs } fails { Refusal } {
+    if !SERVED.is_empty() { return SERVED }
+    try {
+        let manifest = std.json.decode<Manifest>(std.sys.Fs.read_text("routes.json")?)?
+        let names: Vec<str> = []
+        for route in manifest.routes { names.push(route.name.clone()) }
+        let sets: Vec<Served> = []
+        sets.push(Served { set: manifest.set.clone(), version: manifest.version.clone(), routes: move names })
+        std.json.encode(Hello { sets: move sets })
+    } catch {
+        _ => fail broke("routes.json is not readable"),
+    }
+}
+
+/// Answers one call. False: the connection is over.
+priv fn answer(mut out: Stream, body: [u8]) -> bool needs { Routes, std.sys.Fs, std.sys.Net } {
+    out.id = try { std.json.decode_bytes<Envelope>(body)?.id.clone() } catch { _ => "null" }
+    let text = try {
+        let call = try { std.json.decode_bytes<Call>(body)? } catch { e => fail bad_input(e.format()) }
+        let result = if call.method == "program.routes" { hello()? } else { Routes.call(call, mut out)? }
+        if out.started && result == "null" { return false }
+        "{\"jsonrpc\":\"2.0\",\"id\":${out.id},\"result\":${or_null(result)}}"
+    } catch {
+        refusal => std.json.encode(Refused { id: out.id.clone(), error: refusal.clone() }),
+    }
+    if out.started {
+        out.write("$text\n")
+        return false
+    }
+    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: ${text.len()}\r\n\r\n$text")
+    !out.gone
+}
+
+/// Where the request's body starts and how long it is; none while its head isn't whole.
+priv fn head_of(request: [u8]) -> Option<(u64, u64)> {
+    let end = std.bytes.find(request, 0, request.len, "\r\n\r\n")
+    if end == request.len { return .None }
+    let head = std.text.from_utf8_slice(request[0..end]) ?? ""
+    for line in head.lines() {
+        let colon = line.find(":") catch { _ => continue }
+        if std.text.eq_ignore_ascii_case(line[0..colon], "content-length") {
+            return .Some((end + 4, std.num.parse_u64(line[colon + 1..line.len()].trim()) ?? 0))
+        }
+    }
+    .Some((end + 4, 0))
+}
+
+priv const CHUNK: u64 = 65_536
+
+/// Every call of one connection, one after another.
+priv fn converse(mut out: Stream) needs { Routes, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    loop {
+        if head_of(request.view_of()) is .Some((start, length)) {
+            while request.len() < start + length {
+                if std.sys.Net.recv_upto(out.io, mut request, CHUNK)? == 0 { return }
+            }
+            if !answer(mut out, request.view_of()[start..start + length]) { return }
+            request.clear()
+            continue
+        }
+        if std.sys.Net.recv_upto(out.io, mut request, CHUNK)? == 0 { return }
+    }
+}
+
+/// Answers every call of one connection and closes it. What `serve` gives each connection; a test
+/// gives it one end of a pair.
+pub fn attend(move io: std.os.Fd) needs { Routes, std.sys.Fs, std.sys.Net } {
+    let out = Stream { io, id: "null", started: false, gone: false }
+    try { converse(mut out)? } catch { std.sys.IoError { .. } => {} }
+    let Stream { io, .. } = move out
+    let _ = try std.sys.Net.close(move io)
+}
+
+priv fn attend_next(line: std.sync.Channel<u64>, key: u64, waiting: std.sync.Channel<std.os.Fd>) needs { Routes, std.sys.Fs, std.sys.Net } {
+    if waiting.try_recv().ok() is .Some(io) { attend(move io) }
+    let _ = line.send(key)
+}
+
+/// Answers the hub on INTRA_SOCKET until it asks the program to stop or goes away; then ends the
+/// program. Returns only when the socket can't be served.
+pub fn serve() needs { Routes, Callers, Stopping, Ending, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Signals, std.sys.Stdio } {
+    let socket = std.sys.Env.var("INTRA_SOCKET") ?? ""
+    let _ = (try std.sys.Fs.remove(socket)).ok()
+    let listener = try { std.sys.Unix.listen(socket, 128)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("intra: cannot serve $socket")
+            return
+        },
+    }
+    let end = std.sync.Shared.new_mutex(End { begun: false, alone: false })
+    defer std.sync.Shared.release_mutex(move end)
+    scope {
+        let watch = fork { end_with_the_hub(end, ALONE_NS) }
+        let calls = fork { take_calls(listener) }
+        try wait_until_asked()
+        // Not the first to stop it: the hub is gone, and `watch` ends the program.
+        if stop_once(end) { Ending.end(end.with_mutex { mut now => now.alone }) }
+        std.tasks.Task.join_ok(move calls)
+        std.tasks.Task.join_ok(move watch)
+    }
+    let _ = try std.sys.Net.close(move listener)
+}
+
+/// Every connection gets a task of its own, so a call that waits holds up no other.
+priv fn take_calls(listener: std.os.Fd) needs { Routes, Callers, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
+    defer close_all(move waiting)
+    let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    defer ended.release()
+    scope {
+        let crew = Crew.new()
+        while !std.tasks.scope_cancelled() {
+            let io = try { provide { std.sys.Unix.Live } { std.sys.Unix.accept(listener)? } } catch {
+                _ => {
+                    // Out of descriptors, or a caller that left at once: the next one may do.
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                },
+            }
+            if !Callers.may(io.borrow().raw_fd()) {
+                let _ = try std.sys.Net.close(move io)
+                continue
+            }
+            crew.reap(ended)
+            let sent = waiting.send(move io)
+            match move sent {
+                .Ok(_) => {},
+                .Err(.Full { item }) => { let _ = try std.sys.Net.close(move item) },
+                .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) },
+            }
+            let key = crew.next_key()
+            crew.add(fork { attend_next(ended, key, waiting) })
+        }
+        Crew.finish(move crew)
+    }
+}
+
+priv fn close_all(move waiting: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.into_vec(move waiting).drain_with { move io => { let _ = try std.sys.Net.close(move io) } }
+}

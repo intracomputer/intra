@@ -1,0 +1,98 @@
+/// The manifest that is used now: the one built in, the one kept from the last run, then what T3
+/// publishes. Nothing waits for the network.
+namespace claude
+
+priv const MANIFEST_URL: str = "https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/provider/model-manifest.json"
+priv const FRESH_MS: i64 = 3600000
+/// After a try that failed, so that a Mac without a network does not ask at every look.
+priv const RETRY_MS: i64 = 300000
+priv const FETCH_NS: u64 = 12000000000
+priv const MAX_MANIFEST: u64 = 524288
+
+pub shareable service Models {
+    /// What is known now. Somebody looks: whoever keeps it new may look too.
+    priv fn now() -> Catalog;
+    /// Takes this one, unless it is older; whether it did.
+    priv fn take(catalog: Catalog) -> bool;
+    /// Waits for a look; false once the program stops.
+    priv fn waits() -> bool;
+    priv fn close();
+}
+
+layer Models.Kept: Models {
+    let kept: std.sync.Shared<std.sync.Mutex<Catalog>> = std.sync.Shared.new_mutex(bundled())
+    defer drop_catalog(move kept)
+    let bell: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer drop_bell(move bell)
+    fn now() -> Catalog {
+        let _ = bell.try_send(1)
+        kept.with_mutex { mut known => known.clone() }
+    }
+    fn take(catalog: Catalog) -> bool {
+        kept.with_mutex { mut known => {
+            let newer = catalog.updated >= known.updated
+            if newer { known = catalog.clone() }
+            newer
+        } }
+    }
+    fn waits() -> bool { try { bell.recv()? > 0 } catch { _ => false } }
+    fn close() { bell.close() }
+}
+
+fn drop_catalog(move kept: std.sync.Shared<std.sync.Mutex<Catalog>>) { std.sync.Shared.release_mutex(move kept) }
+
+/// Whether `at` was less than `span` ago. A clock that was set back makes it long ago.
+fn is_within(at: i64, span: i64, now: i64) -> bool { at > 0 && now >= at && now - at < span }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// Keeps the manifest new for as long as somebody looks at it.
+fn keep_models() needs { Models, contracts.Environment, contracts.Folders, contracts.ProviderNews, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while cli_path().is_none() { if !Models.waits() { return } }
+    let url = contracts.Environment.var("INTRA_CLAUDE_MANIFEST_URL") ?? MANIFEST_URL
+    let fetched = kept_manifest()
+    if fetched > 0 { contracts.ProviderNews.changed() }
+    let tried: i64 = 0
+    while Models.waits() {
+        let now = wall_ms()
+        if url.is_empty() || is_within(fetched, FRESH_MS, now) || is_within(tried, RETRY_MS, now) { continue }
+        tried = now
+        let .Some(text) = fetch_manifest(url) else { continue }
+        let v = std.json.Value.parse(text) catch { _ => continue }
+        let .Some(catalog) = read_catalog(v) else { continue }
+        if !Models.take(catalog) { continue }
+        fetched = now
+        let o = Obj {}
+        o.raw("fetchedAtMs", "$now")
+        o.raw("manifest", v.encode())
+        // Not kept, it is fetched again by the next run.
+        let _ = try std.sys.Fs.write_atomic(manifest_file(), std.bytes.of_str(o.done()))
+        contracts.ProviderNews.changed()
+    }
+}
+
+fn manifest_file() -> str needs { contracts.Folders } { "${contracts.Folders.data()}/claude-models.json" }
+
+/// Takes the one the last run kept, and says when it was fetched; 0 when there is none to use.
+fn kept_manifest() -> i64 needs { Models, contracts.Folders, std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(manifest_file(), 2 * MAX_MANIFEST) catch { _ => return 0 }
+    let v = std.json.Value.parse_bytes(bytes.view_of()) catch { _ => return 0 }
+    let .Some(manifest) = v.get_view("manifest") else { return 0 }
+    let .Some(catalog) = read_catalog(manifest) else { return 0 }
+    if !Models.take(catalog) { return 0 }
+    (number_at(v, "fetchedAtMs") ?? 0).to_i64()
+}
+
+/// By the Mac's own curl, whose HTTPS is audited. The request says nothing of the person or of us.
+fn fetch_manifest(url: str) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/curl")
+    // `-q` first: the person's own settings for curl stay out.
+    command.args = ["-q", "--silent", "--fail", "--max-time", "10", "--connect-timeout", "5", "--max-filesize", "$MAX_MANIFEST", "--user-agent", "model-manifest-reader"]
+    if url.starts_with("https://") { command.args.push("--proto"); command.args.push("=https") }
+    command.args.push("--url")
+    command.args.push(url.clone())
+    command.timeout_ns = FETCH_NS
+    let ran = std.sys.run_bytes(command, MAX_MANIFEST) catch { _ => return .None }
+    if ran.timed_out || ran.truncated || ran.spawn is .Some(_) || !(ran.status is .Code { code } && code == 0) { return .None }
+    (try std.text.from_utf8(ran.stdout)).ok()
+}

@@ -1,0 +1,179 @@
+/// Writes: one transaction for the events, what they do to the projections, the command's receipt
+/// and the effects. A crash in between leaves none of them.
+namespace store
+
+pub layer Events: contracts.Events needs { Base, Bells, contracts.CommandOutput, native.Sqlite, std.sys.Clock } {
+    fn write(write: contracts.Write) -> contracts.Written fails { contracts.StoreError } {
+        let now = contracts.now()
+        let done = writing("write ${write.events.len()} events") { db => try write_in(db, write, now) }?
+        announce(done.events, write.effects, done.cancelled)
+        contracts.Written { committed: done.committed, events: done.events.clone(), cancelled_effects: done.cancelled.clone() }
+    }
+    fn commit(thread_id: str, command_type: str, accepted_at: str, write: contracts.Write) -> contracts.Committed fails { contracts.StoreError } {
+        let now = contracts.now()
+        let done = writing("commit $command_type") { db => try commit_in(db, thread_id, command_type, accepted_at, write, now) }?
+        if done.committed { announce(done.events, write.effects, done.cancelled_effects) }
+        done.clone()
+    }
+    fn reject(command_id: str, thread_id: str, command_type: str, rejected_at: str, error: str) -> contracts.Receipt fails { contracts.StoreError } {
+        writing("reject $command_type") { db => try reject_in(db, command_id, thread_id, command_type, rejected_at, error) }?.clone()
+    }
+    fn receipt(command_id: str) -> Option<contracts.Receipt> fails { contracts.StoreError } {
+        reading("read receipt $command_id") { db => try receipt_of(db, command_id) }?.clone()
+    }
+    fn latest(thread_id: Option<str>) -> u64 fails { contracts.StoreError } {
+        reading("read the last sequence") { db => try latest_sequence(db, thread_id) }?
+    }
+    fn after(thread_id: Option<str>, sequence: u64, limit: u64) -> Vec<contracts.StoredEvent> fails { contracts.StoreError } {
+        reading("read events after $sequence") { db => try events_after(db, thread_id, sequence, limit) }?.clone()
+    }
+    fn wait(thread_id: Option<str>, sequence: u64, timeout_ms: u64) -> bool {
+        let bell = Bells.listen(match thread_id { .Some(id) => "thread:$id", .None => "threads" })
+        defer std.sync.Shared.release(move bell)
+        if Bells.is_closed() { return false }
+        // A read that fails is told by the `after` that follows, so it counts as news.
+        let has = reading("look for events after $sequence") { db => try has_after(db, thread_id, sequence) } ?? true
+        has || (heard(bell, .Some(timeout_ms)) && !Bells.is_closed())
+    }
+    fn wait_printed(thread_id: str, sequence: u64, mark: u64, timeout_ms: u64) -> bool {
+        let bell = Bells.listen("thread:$thread_id")
+        defer std.sync.Shared.release(move bell)
+        if Bells.is_closed() { return false }
+        if contracts.CommandOutput.is_past(thread_id, mark) { return true }
+        let has = reading("look for events after $sequence") { db => try has_after(db, .Some(thread_id.clone()), sequence) } ?? true
+        has || (heard(bell, .Some(timeout_ms)) && !Bells.is_closed())
+    }
+    fn turn_changed() -> Option<contracts.TurnChange> {
+        while !Bells.is_closed() {
+            let bell = Bells.listen(TURNS)
+            defer std.sync.Shared.release(move bell)
+            if Bells.take_turn() is .Some(change) { return .Some(change.clone()) }
+            let _ = heard(bell, .None)
+        }
+        .None
+    }
+    fn close() {
+        Bells.close()
+        // Alone with the database: whatever was being written is committed.
+        let _ = try reading("close") { db => try number(db, "SELECT 1", []) }
+    }
+}
+
+/// The topic of the turns that begin and end.
+priv const TURNS: str = "turns"
+
+/// The turns these events begin and end. A message taken back before its turn began ends none, and neither does
+/// what is said of a turn that ended before. What is said of a turn that runs says again that it does.
+priv fn turns_changed(events: Vec<contracts.StoredEvent>) -> Vec<contracts.TurnChange> {
+    let changes: Vec<contracts.TurnChange> = []
+    for stored in events {
+        let .RunUpdated(run) = stored.event.event else { continue }
+        if run.status is .Running { changes.push(contracts.TurnChange { thread_id: run.thread_id.clone(), running: true }) }
+        if !(run.status is .Completed | .Failed | .Interrupted | .Cancelled) || run.started_at is .None { continue }
+        if run.completed_at == .Some(stored.event.base.occurred_at.clone()) { changes.push(contracts.TurnChange { thread_id: run.thread_id.clone(), running: false }) }
+    }
+    changes
+}
+
+/// Tells who waits, after the commit.
+priv fn announce(events: Vec<contracts.StoredEvent>, effects: Vec<contracts.PendingEffect>, cancelled: Vec<str>) needs { Bells, contracts.CommandOutput } {
+    forget_ended(events)
+    let topics: Vec<str> = []
+    for stored in events {
+        let topic = "thread:${stored.event.base.thread_id}"
+        if !topics.contains(topic) { topics.push(topic) }
+    }
+    if events.find_index({ stored => stored.event.event.changes_a_thread() }).is_some() { topics.push("threads") }
+    for effect in effects { topics.push(lane_topic(contracts.EffectLane.of(effect.request.name()))) }
+    if cancelled.len() > 0 { for topic in settled_topics(cancelled) { topics.push(topic.clone()) } }
+    let changes = turns_changed(events)
+    if !changes.is_empty() {
+        Bells.keep_turns(changes)
+        topics.push(TURNS.clone())
+    }
+    if topics.len() > 0 { Bells.ring(topics) }
+}
+
+priv struct Done { committed: bool, events: Vec<contracts.StoredEvent>, cancelled: Vec<str> }
+
+priv fn write_in(db: native.Db, write: contracts.Write, now: str) -> Done needs { contracts.CommandOutput, native.Sqlite } fails { Broken } {
+    for guard in write.guards { if !holds(db, guard)? { return Done { committed: false, events: [], cancelled: [] } } }
+    let events = store_events(db, write)?
+    let cancelled = match write.cancel_effects { .Some(which) => cancel_in(db, which, now)?, .None => [] }
+    enqueue(db, write.effects, now)?
+    Done { committed: true, events: move events, cancelled: move cancelled }
+}
+
+priv fn store_events(db: native.Db, write: contracts.Write) -> Vec<contracts.StoredEvent> needs { contracts.CommandOutput, native.Sqlite } fails { Broken } {
+    let out: Vec<contracts.StoredEvent> = []
+    for event in move normalized(db, write)? {
+        if blank_in(event.event) is .Some(name) { fail Broken { cause: "$name is blank in ${event.event.name()}" } }
+        let payload = event.event.payload()
+        let sequence = append(db, event, payload, write.command_id)?
+        project(db, event, payload)?
+        out.push(contracts.StoredEvent { sequence, command_id: write.command_id.clone(), event: move event })
+    }
+    out
+}
+
+priv fn commit_in(db: native.Db, thread_id: str, command_type: str, accepted_at: str, write: contracts.Write, now: str) -> contracts.Committed needs { contracts.CommandOutput, native.Sqlite } fails { Broken } {
+    let .Some(command_id) = write.command_id else { fail Broken { cause: "a command has no id" } }
+    if receipt_of(db, command_id)? is .Some(before) {
+        return contracts.Committed { receipt: before.clone(), events: events_of_command(db, command_id)?, committed: false, cancelled_effects: [] }
+    }
+    let receipt = contracts.Receipt { command_id: command_id.clone(), thread_id: thread_id.clone(), command_type: command_type.clone(), accepted_at: accepted_at.clone(), result_sequence: 0, status: .Accepted, error: .None }
+    if command_type == "thread.fork" && !is_source_there(db, write.events)? {
+        receipt.result_sequence = latest_sequence(db, .Some(thread_id.clone()))?
+        receipt.status = .Rejected
+        receipt.error = .Some("Cannot fork a missing or deleted thread.")
+        keep_receipt(db, receipt)?
+        return contracts.Committed { receipt: move receipt, events: [], committed: false, cancelled_effects: [] }
+    }
+    let done = write_in(db, write, now)?
+    if write.archive_project is .Some(one) && done.committed { archive_project(db, command_id, one, now)? }
+    if !done.committed { return contracts.Committed { receipt: move receipt, events: [], committed: false, cancelled_effects: [] } }
+    // A Stop that changes nothing can still ask for the stop of its delegated tasks.
+    receipt.result_sequence = if done.events.len() > 0 { done.events[done.events.len() - 1].sequence } else {
+        if write.effects.len() == 0 { fail Broken { cause: "Command $command_id produced no orchestration events." } }
+        latest_sequence(db, .Some(thread_id.clone()))?
+    }
+    keep_receipt(db, receipt)?
+    contracts.Committed { receipt: move receipt, events: done.events.clone(), committed: true, cancelled_effects: done.cancelled.clone() }
+}
+
+/// The source may have been deleted since the fork was planned, and its history with it.
+priv fn is_source_there(db: native.Db, events: Vec<contracts.DomainEvent>) -> bool needs { native.Sqlite } fails { Broken } {
+    for event in events {
+        if event.event is .ThreadCreated(thread) && thread.forked_from is .Some(.Run { thread_id, .. }) {
+            if number(db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL", [text(thread_id)])? == 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn reject_in(db: native.Db, command_id: str, thread_id: str, command_type: str, rejected_at: str, error: str) -> contracts.Receipt needs { native.Sqlite } fails { Broken } {
+    if receipt_of(db, command_id)? is .Some(before) { return before.clone() }
+    let receipt = contracts.Receipt {
+        command_id: command_id.clone(), thread_id: thread_id.clone(), command_type: command_type.clone(), accepted_at: rejected_at.clone(),
+        result_sequence: latest_sequence(db, .Some(thread_id.clone()))?, status: .Rejected, error: .Some(error.clone()),
+    }
+    keep_receipt(db, receipt)?
+    receipt
+}
+
+priv fn keep_receipt(db: native.Db, receipt: contracts.Receipt) needs { native.Sqlite } fails { Broken } {
+    tell(db, r"INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (?, 'thread', ?, ?, ?, ?, ?, ?)", [
+        text(receipt.command_id), text(receipt.thread_id), text(receipt.command_type), text(receipt.accepted_at), count(receipt.result_sequence), wire(receipt.status)?, maybe(receipt.error),
+    ])?
+}
+
+priv fn receipt_of(db: native.Db, command_id: str) -> Option<contracts.Receipt> needs { native.Sqlite } fails { Broken } {
+    let rows = ask(db, "SELECT aggregate_id, command_type, accepted_at, result_sequence, status, error, aggregate_kind FROM orchestration_command_receipts WHERE command_id = ?", [text(command_id)])?
+    if rows.len() == 0 { return .None }
+    if text_of(rows[0][6]) != .Some("thread") { fail Broken { cause: "Command $command_id was already used by a project command." } }
+    .Some(contracts.Receipt {
+        command_id: command_id.clone(), thread_id: text_of(rows[0][0]) ?? "", command_type: text_of(rows[0][1]) ?? "", accepted_at: text_of(rows[0][2]) ?? "",
+        result_sequence: int_of(rows[0][3]).to_u64(), status: if text_of(rows[0][4]) == .Some("accepted") { .Accepted } else { .Rejected }, error: text_of(rows[0][5]),
+    })
+}

@@ -1,0 +1,186 @@
+/// Messages sent into a turn that goes on: each is a prompt of its own, whose answer comes beside the
+/// first one's. An agent finishes the reply it is in before it reads one, so the message stands after
+/// that reply and what is said next is another text.
+namespace acp
+
+struct Steer {
+    message_id: str,
+    prompt: str,
+    /// The request that carries it. None: it waits until the agent works on the message before it.
+    request: Option<u64> = .None,
+    /// The agent's own name of it, when it has one.
+    name: str = "",
+    /// It went with the mark of one.
+    marked: bool = false,
+    /// It was told as read.
+    read: bool = false,
+}
+
+fn Session.steer(mut s: Session, input: contracts.AdapterSteerInput, prompt: str) -> Stepped {
+    if s.turns.is_empty() || s.turns[0].id != input.provider_turn_id || s.turns[0].interrupting || s.closing { return .Refused { reason: "Provider turn ${input.provider_turn_id} is not active and cannot be steered." } }
+    // It waits for the person, not for a message.
+    if !s.questions.is_empty() || (s.about.steer_mark is .Some(_) && is_true(s.hello, NO_STEERS)) { return .Declined }
+    s.tell_steer(input.message.message_id, .Pending)
+    // It is asked something again, so it owes an answer.
+    s.turns[0].held = false
+    s.news += 1
+    let waits = s.turns[0].steers.any({ one => !one.read })
+    let stopped = s.turns[0].steers.any({ one => one.request is .None })
+    s.turns[0].steers.push(Steer { message_id: input.message.message_id.clone(), prompt: prompt.clone() })
+    if s.about.steers_by_stop { if !stopped { s.stop_now() }; return .Done }
+    if s.about.takes_in_order || s.turns[0].worked { s.send_steers() }
+    // Between two replies it is read at once.
+    if !waits && !s.turns[0].replying && s.turns[0].replied { s.read_steers() }
+    .Done
+}
+
+fn Session.send_steers(mut s: Session) {
+    if s.about.steers_by_stop { return }
+    for i in 0..s.turns[0].steers.len() {
+        if s.turns[0].steers[i].request is .Some(_) { continue }
+        if s.about.steers_by is .Some(method) {
+            let request = s.ask(method, "{\"sessionId\":${std.json.encode(s.native)},\"message\":${std.json.encode(words_of_prompt(s.turns[0].steers[i].prompt))}}")
+            s.turns[0].steers[i].request = .Some(request)
+            continue
+        }
+        s.send_steer(i, s.about.steer_mark.clone())
+    }
+}
+
+/// The prompt that was stopped for them is over, so they go as the next one, all in one. False: there are none.
+fn Session.steers_follow(mut s: Session) -> bool {
+    let blocks: Vec<str> = []
+    for one in s.turns[0].steers { if one.request is .None { blocks.push(one.prompt[1..one.prompt.len() - 1].clone()) } }
+    if blocks.is_empty() { return false }
+    s.began_anew()
+    let request = s.ask("session/prompt", "{\"sessionId\":${std.json.encode(s.native)},\"prompt\":[${std.text.join(blocks, ",")}]}")
+    for i in 0..s.turns[0].steers.len() { if s.turns[0].steers[i].request is .None { s.turns[0].steers[i].request = .Some(request) } }
+    s.turns[0].requests.push(request)
+    true
+}
+
+fn Session.send_steer(mut s: Session, i: u64, mark: Option<str>) {
+    let params = Obj {}
+    params.put("sessionId", s.native)
+    params.raw("prompt", s.turns[0].steers[i].prompt)
+    if mark is .Some(meta) { params.raw("_meta", meta) }
+    let request = s.ask("session/prompt", params.done())
+    s.turns[0].steers[i].request = .Some(request)
+    s.turns[0].steers[i].marked = mark is .Some(_)
+    s.turns[0].requests.push(request)
+}
+
+/// What the agent answers to a mark when nothing goes on that could take the words.
+const NOTHING_GOES_ON: i64 = -32600
+
+/// The answer to a marked message. True when it goes on: the reply before it was over, so it is sent
+/// again as a message of its own.
+fn Session.marked_answered(mut s: Session, request: u64, reply: Reply) -> bool {
+    for i in 0..s.turns[0].steers.len() {
+        if s.turns[0].steers[i].request != .Some(request) || !s.turns[0].steers[i].marked { continue }
+        match reply {
+            .Result { value } => if !s.turns[0].interrupting && text_in(value, "stopReason") != .Some("cancelled") { s.steer_is_read(i) },
+            .Refused { code, .. } => if code == NOTHING_GOES_ON && !s.turns[0].interrupting && !s.turns[0].steers[i].read { s.send_steer(i, .None); return true },
+            _ => {},
+        }
+        return false
+    }
+    false
+}
+
+/// The agent works on the turn, so what waited for that goes to it.
+fn Session.worked(mut s: Session) {
+    if s.turns[0].worked { return }
+    s.turns[0].worked = true
+    if s.turns[0].stop_at is .Some(_) { s.stop_now() } else { s.send_steers() }
+}
+
+fn Session.stop_now(mut s: Session) {
+    s.turns[0].stop_at = .None
+    s.say("session/cancel", "{\"sessionId\":${std.json.encode(s.native)}}")
+}
+
+/// How long a Stop waits for the first sign of work.
+const BEGINS_MS: i64 = 2_000
+
+fn Session.stop_if_due(mut s: Session) { if !s.turns.is_empty() && s.turns[0].stop_at is .Some(at) && at <= s.now_ms { s.stop_now() } }
+
+fn words_of_prompt(prompt: str) -> str {
+    let blocks = std.json.Value.parse("{\"all\":$prompt}") catch { _ => return "" }
+    std.text.join([text_in(one, "text") ?? "" for one in items_in(blocks, "all")], "\n\n")
+}
+
+/// The answer to a message sent with a request of the agent's own: its name for it. One it didn't take
+/// stays unread, and the core sends it again after the turn.
+fn Session.steer_named(mut s: Session, request: u64, reply: Reply) {
+    if s.about.steers_by is .None { return }
+    for i in 0..s.turns[0].steers.len() {
+        if s.turns[0].steers[i].request != .Some(request) { continue }
+        if reply is .Result { value } && text_in(value, "messageId") is .Some(name) {
+            s.turns[0].steers[i].name = name.clone()
+            if s.turns[0].injected.contains(name) { s.steer_read(name) }
+        }
+        return
+    }
+}
+
+fn Session.steer_is_read(mut s: Session, i: u64) {
+    if s.turns[0].steers[i].read { return }
+    s.close_text(0, .Completed)
+    s.turns[0].steers[i].read = true
+    s.tell_steer(s.turns[0].steers[i].message_id.clone(), .Completed)
+}
+
+/// The agent says itself that it read this one. One that marks them names none, and reads the oldest.
+fn Session.steer_read(mut s: Session, name: str) {
+    if s.turns.is_empty() { return }
+    if s.about.steer_mark is .Some(_) {
+        if s.turns[0].steers.find_index({ one => one.marked && !one.read }) is .Some(i) { s.steer_is_read(i) }
+        return
+    }
+    if name.is_empty() { return }
+    for i in 0..s.turns[0].steers.len() { if s.turns[0].steers[i].name == name { s.steer_is_read(i); return } }
+    // It may read one before it has said its name.
+    s.turns[0].injected.push(name.clone())
+}
+
+/// It begins to say or do something new. After a reply that ended, that is its answer to the messages.
+fn Session.reply_goes_on(mut s: Session) {
+    if !s.turns[0].replying && s.turns[0].replied { s.read_steers() }
+    s.turns[0].replying = true
+}
+
+fn Session.reply_ended(mut s: Session) {
+    if s.turns[0].replying { s.turns[0].replied = true }
+    s.turns[0].replying = false
+}
+
+fn Session.read_steers(mut s: Session) {
+    if s.about.steers_by is .Some(_) { return }
+    // A marked one it says itself.
+    for i in 0..s.turns[0].steers.len() { if !s.turns[0].steers[i].marked { s.steer_is_read(i) } }
+}
+
+/// The agent did not take one of them. True when it was one.
+fn Session.steer_refused(mut s: Session, request: u64) -> bool {
+    for i in 0..s.turns[0].steers.len() {
+        if s.turns[0].steers[i].request != .Some(request) { continue }
+        if !s.turns[0].steers[i].read { s.turns[0].steers[i].read = true; s.tell_steer(s.turns[0].steers[i].message_id.clone(), .Cancelled) }
+        return true
+    }
+    false
+}
+
+/// The turn is over. After a Stop they stay unread, and the core says that they may not have arrived.
+fn Session.steers_over(mut s: Session, how: contracts.AdapterSteerStatus) {
+    // Of one that says what it read, the rest was not.
+    if s.about.steers_by is .None || how != .Completed { for steer in s.turns[0].steers.clone() { if !steer.read { s.tell_steer(steer.message_id, how) } } }
+    s.turns[0].steers = []
+}
+
+fn Session.tell_steer(mut s: Session, message_id: str, status: contracts.AdapterSteerStatus) {
+    let thread_id = s.turns[0].input.thread_id.clone()
+    let run_id = s.turns[0].input.run_id.clone()
+    let driver = s.driver.clone()
+    s.tell(.SteerUpdated { driver, thread_id, run_id, message_id: message_id.clone(), status, at_prompt_start: .None })
+}

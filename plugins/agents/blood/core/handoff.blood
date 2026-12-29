@@ -1,0 +1,118 @@
+/// A chat that goes on with another provider instance: which of its provider threads it goes on in,
+/// and what that one must be told first, because it wasn't there.
+namespace core
+
+fn thread_named(seen: contracts.ThreadProjection, id: Option<str>) -> Option<contracts.ProviderThread> {
+    let .Some(wanted) = id else { return .None }
+    seen.provider_threads.find({ t => t.id == wanted })
+}
+
+/// The provider thread the conversation goes on in: the active one, when it is this instance's, or
+/// the last this instance had. None: it needs a new one.
+fn continued_thread(seen: contracts.ThreadProjection, instance_id: str) -> Option<contracts.ProviderThread> {
+    let .Some(active) = thread_named(seen, seen.thread.active_provider_thread_id) else { return .None }
+    if active.provider_instance_id == instance_id { return .Some(active) }
+    let last: Option<contracts.ProviderThread> = .None
+    for t in seen.provider_threads {
+        if t.provider_instance_id != instance_id || t.owner_node_id is .Some(_) { continue }
+        let is_later = match last {
+            .Some(l) => (t.last_run_ordinal ?? 0) > (l.last_run_ordinal ?? 0) || (t.last_run_ordinal == l.last_run_ordinal && t.updated_at > l.updated_at),
+            .None => true,
+        }
+        if is_later { last = .Some(t.clone()) }
+    }
+    last
+}
+
+/// The other instance's thread the conversation was in until now. None: it stays where it is.
+fn left_thread(seen: contracts.ThreadProjection, instance_id: str) -> Option<contracts.ProviderThread> {
+    let .Some(active) = thread_named(seen, seen.thread.active_provider_thread_id) else { return .None }
+    if active.provider_instance_id == instance_id { .None } else { .Some(active) }
+}
+
+/// A run the provider it ran on got to see.
+fn was_told(run: contracts.Run) -> bool { run.status is .Completed | .Failed | .Interrupted || (run.status is .Cancelled && run.started_at is .Some(_)) }
+
+/// What `target` missed while the chat was with another instance, recorded for its next prompt. None: nothing.
+fn missed_context(seen: contracts.ThreadProjection, left: contracts.ProviderThread, target: contracts.ProviderThread, run_id: str, now: str) -> Option<contracts.ContextHandoff> needs { contracts.Threads, std.sys.Random } fails { contracts.StoreError, std.os.Errno } {
+    let is_new = target.native_thread_ref is .None
+    let last_seen: u64 = 0
+    if !is_new { for r in seen.runs { if was_told(r) && r.provider_thread_id is .Some(id) && id == target.id { last_seen = std.num.max(last_seen, r.ordinal) } } }
+    let covered = seen.runs.filter({ r => was_told(r) && r.ordinal > last_seen && r.id != run_id })
+    let messages: Vec<contracts.HistoricalMessage> = []
+    if is_new { for item in contracts.Threads.inherited(seen.thread.id)? { if past_message(item, .None) is .Some(m) { messages.push(m) } } }
+    let from: u64 = 0
+    let to: u64 = 0
+    let sources: Vec<str> = []
+    for r in covered {
+        from = if from == 0 { r.ordinal } else { std.num.min(from, r.ordinal) }
+        to = std.num.max(to, r.ordinal)
+        if r.provider_thread_id is .Some(id) && !sources.contains(id) { sources.push(id.clone()) }
+    }
+    if !covered.is_empty() {
+        for item in contracts.Threads.history(seen.thread.id, .Some([r.id.clone() for r in covered]))? {
+            if past_message(item, covered.find({ r => item.base.run_id is .Some(id) && id == r.id })) is .Some(m) { messages.push(m) }
+        }
+    }
+    if messages.is_empty() { return .None }
+    if sources.is_empty() { sources.push(left.id.clone()) }
+    let coverage = coverage_of(seen.thread.id, from, to, messages)
+    let told = select_history(messages, coverage, [], MOST_TOLD)
+    .Some(contracts.ContextHandoff {
+        id: contracts.new_id("context-handoff", ["run", run_id.clone()])?, transfer_id: .None, thread_id: seen.thread.id.clone(), target_run_id: run_id.clone(),
+        from_provider_thread_ids: sources, to_provider_thread_id: target.id.clone(), covered_run_ordinals: contracts.ContextHandoffCoveredRunOrdinals { from, to },
+        strategy: if is_new { .FullThreadSummary } else { .DeltaSinceTargetLastSeen }, status: .Ready, summary_message_id: .None, summary_text: told.context.clone(),
+        history: .Some(contracts.ContextHandoffHistory { messages: told.messages, coverage, omitted_items: told.omitted.len(), omitted_item_ids: .Some(told.omitted) }),
+        delivery: .None, detail_in_turn_item: .None, created_by_provider_instance_id: .Some(left.provider_instance_id.clone()), created_at: now.clone(), updated_at: now.clone(),
+    })
+}
+
+/// The provider thread with the handoff it is to be told. One never begun is told only the newest,
+/// which covers what the ones before did.
+fn with_handoff(move thread: contracts.ProviderThread, handoff: contracts.ContextHandoff) -> contracts.ProviderThread {
+    if thread.native_thread_ref is .None { thread.handoff_ids = [] }
+    thread.handoff_ids.push(handoff.id.clone())
+    thread
+}
+
+/// The handoff's rows and the line the chat shows for it, ahead of the message that made it.
+fn plan_handoff(seen: contracts.ThreadProjection, left: contracts.ProviderThread, run: contracts.Run, move handoff: contracts.ContextHandoff, title: str, ordinal: u64, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let last = seen.runs.find({ r => r.ordinal == handoff.covered_run_ordinals.to && was_told(r) })
+    let point = contracts.ContextSourcePoint {
+        thread_id: seen.thread.id.clone(), run_id: match last { .Some(r) => .Some(r.id.clone()), .None => .None }, checkpoint_id: match last { .Some(r) => r.checkpoint_id.clone(), .None => .None },
+        turn_item_id: .None, provider_thread_ref: left.native_thread_ref.clone(), provider_turn_ref: .None,
+    }
+    let given = transfer(.ProviderHandoff, point, seen.thread.id, .Some(left.provider_instance_id.clone()), run.provider_instance_id, .Some(run.id.clone()), .System, now)?
+    given.resolution = .Some(if handoff.strategy is .FullThreadSummary { .PortableContext { context_handoff_id: handoff.id.clone() } } else { .DeltaContext { context_handoff_id: handoff.id.clone() } })
+    handoff.transfer_id = .Some(.Some(given.id.clone()))
+    let sources = seen.runs.filter({ r => r.id != run.id && r.provider_thread_id is .Some(id) && handoff.from_provider_thread_ids.contains(id) })
+    let item = handoff_line(run, handoff, sources, title, ordinal, now)
+    let about = about_run(run)
+    plan.add(seen.thread.id, about, now, .ContextTransferCreated(given))?
+    plan.add(seen.thread.id, about, now, .ContextHandoffUpdated(handoff))?
+    plan.add(seen.thread.id, about, now, .TurnItemUpdated(item))?
+}
+
+/// The line that says the chat goes on elsewhere; `sources`: the runs it was in before.
+fn handoff_line(run: contracts.Run, handoff: contracts.ContextHandoff, sources: Vec<contracts.Run>, title: str, ordinal: u64, now: str) -> contracts.TurnItem {
+    let instances: Vec<str> = []
+    let models: Vec<contracts.ModelSelection> = []
+    for r in sources {
+        if !instances.contains(r.provider_instance_id) { instances.push(r.provider_instance_id.clone()) }
+        if !models.any({ m => same_selection(m, r.model_selection) }) { models.push(r.model_selection.clone()) }
+    }
+    let shown = contracts.HandoffItem {
+        context_handoff_id: handoff.id.clone(), from_provider_thread_ids: handoff.from_provider_thread_ids.clone(), to_provider_thread_id: handoff.to_provider_thread_id.clone(),
+        from_provider_instance_ids: instances, to_provider_instance_id: run.provider_instance_id.clone(), from_model_selections: .Some(models), to_model: .Some(run.model_selection.model.clone()),
+        strategy: handoff.strategy, summary: .None,
+    }
+    run_item(run, contracts.run_signal_turn_item_id(run.id, "context-handoff:${handoff.id}"), ordinal, .Completed, .Some(title.clone()), now, .Handoff(shown))
+}
+
+/// Lets go of the session of the thread the chat left. One that still works for it stays, to finish.
+fn plan_leave(command_id: str, left: contracts.ProviderThread, thread_id: str, now: str, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let .Some(session_id) = left.provider_session_id else { return }
+    let seen = contracts.Threads.records(thread_id, [.ProviderSessions, .ProviderThreads], contracts.RecordFilter {})?
+    let open = seen.provider_sessions.filter({ s => s.id == session_id && !(s.status is .Stopped | .Error) && !has_background_work(s, seen.provider_threads) })
+    detach_all(command_id, thread_id, open, "Provider changed.", false, now, mut plan)?
+}

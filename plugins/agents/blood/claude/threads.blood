@@ -1,0 +1,126 @@
+/// Everything asked of an open session.
+namespace claude
+
+fn on_call(mut s: Session, ask: u64, call: contracts.AdapterCall) needs { Models, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Random } {
+    match call {
+        .StartTurn { input } => start_turn(mut s, ask, input, input.message.text),
+        .ResumeTurn { input } => start_turn(mut s, ask, input, CONTINUE),
+        .CompactThread { input } => start_turn(mut s, ask, input, "/compact"),
+        .SteerTurn { input } => steer(mut s, ask, input),
+        .InterruptTurn { input } => interrupt(mut s, ask, input),
+        .StopSubagent { input } => stop_agent(mut s, ask, input),
+        .Respond { input } => respond(mut s, ask, input),
+        .EnsureThread { input } => {
+            let thread = made_thread(s, input.thread_id, .None)
+            // The CLI takes a while to begin, and so does what is done before the first prompt: they go on together.
+            if s.live.is_none() && s.launch.is_none() && native_thread_of(thread) is .Some(native) {
+                s.launch = .Some(next_process(mut s, Start { thread_id: input.thread_id.clone(), title: (input.title ?? "").clone(), native }, input.runtime_policy, input.model_selection))
+            }
+            s.answer(ask, .Done { answer: .Thread { provider_thread: thread } })
+        },
+        .ResumeThread { input } => {
+            if input.imported_native_session.is_none() && is_gone(s, input.provider_thread) {
+                s.answer(ask, .Refused { error: refused(.ResumeThread { provider_thread_id: input.provider_thread.id.clone() }, .Some("Claude has no such conversation to resume.")) })
+                return
+            }
+            let thread = input.provider_thread.clone()
+            thread.provider_session_id = .Some(s.id.clone())
+            thread.status = .Idle
+            thread.updated_at = contracts.now()
+            s.answer(ask, .Done { answer: .Thread { provider_thread: thread } })
+        },
+        .RollbackThread { input } => roll_back(mut s, ask, input),
+        .ApplyModelSelection { model_selection, .. } => {
+            let next = s.catalog.choice(model_selection)
+            let now = if s.live is .Some(live) { applies_live(live.choice, next) } else { false }
+            if now { choose(mut s, next) }
+            s.answer(ask, .Done { answer: .Done })
+        },
+        // The CLI is given the title when it starts, and it shows it nowhere we see.
+        .ApplyThreadTitle { .. } => s.answer(ask, .Done { answer: .Done }),
+        .HasBackgroundWork { include_subagents, .. } => {
+            let on = has_work(s)
+            for agent in s.agents { if include_subagents && agent.row.status is .Running { on = true } }
+            s.answer(ask, .Done { answer: .Flag { on } })
+        },
+        .ModelContextWindow { model_selection, .. } => s.answer(ask, .Done { answer: .Count { count: s.catalog.window(model_selection) } }),
+        .ForkThread { input } => fork_thread(mut s, ask, input),
+        .App { input } => ask_for_app(mut s, ask, input),
+        .DropWake { .. } => drop_wake(mut s, ask),
+        .AwaitWork { tasks, waiting, .. } => await_work(mut s, ask, tasks, waiting),
+        _ => s.answer(ask, .Refused { error: protocol("Claude does not support this") }),
+    }
+}
+
+/// Whether the CLI kept nothing of a conversation: it was cleaned up, or it is another account's. A
+/// process that runs has it before it is written, and one still to be forked is made at its first
+/// prompt. What can't be read is left to the CLI.
+fn is_gone(s: Session, thread: contracts.ProviderThread) -> bool needs { contracts.Environment, std.sys.Fs } {
+    let .Some(native) = native_thread_of(thread) else { return false }
+    if fork_source(thread).is_some() || s.launch.is_some() || (s.live is .Some(live) && live.native_thread == native) { return false }
+    let root = "${s.home_folder()}/projects"
+    if !(std.sys.Fs.exists(root) ?? true) { return true }
+    let projects = std.sys.Fs.list(root) catch { _ => return false }
+    for project in projects { if std.sys.Fs.exists("$root/${project.name}/$native.jsonl") ?? true { return false } }
+    true
+}
+
+/// A new conversation. The CLI makes it at the first prompt, under the name we give it here.
+fn made_thread(s: Session, app_thread: str, owner: Option<str>) -> contracts.ProviderThread needs { std.sys.Clock, std.sys.Random } {
+    let native = new_uuid()
+    let now = contracts.now()
+    contracts.ProviderThread {
+        id: contracts.provider_thread_id(DRIVER, native, .None),
+        driver: DRIVER,
+        provider_instance_id: s.provider.provider_instance_id.clone(),
+        provider_session_id: .Some(s.id.clone()),
+        app_thread_id: .Some(app_thread.clone()),
+        owner_node_id: owner.clone(),
+        native_thread_ref: .Some(native_ref(native, .Strong)),
+        native_conversation_head_ref: .None,
+        status: .Idle,
+        first_run_ordinal: .None,
+        last_run_ordinal: .None,
+        handoff_ids: [],
+        forked_from: .None,
+        context_usage: .None,
+        native_metadata: .None,
+        goal: .None,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+/// Goes back to an earlier turn: the next prompt resumes from there.
+fn roll_back(mut s: Session, ask: u64, input: contracts.AdapterRollbackThreadInput) needs { std.sys.Clock, std.sys.Random } {
+    let thread = input.provider_thread.clone()
+    let fault = contracts.AdapterFault.RollbackThread { provider_thread_id: thread.id.clone() }
+    if s.active && s.turn is .Some(t) {
+        s.answer(ask, .Refused { error: refused(fault, .Some("Cannot roll back Claude provider thread ${thread.id} while provider turn ${t.id} is active.")) })
+        return
+    }
+    match input.target {
+        .ThreadStart { .. } => {
+            thread.native_thread_ref = .Some(native_ref(new_uuid(), .Strong))
+            thread.native_conversation_head_ref = .None
+            thread.first_run_ordinal = .None
+            thread.last_run_ordinal = .None
+        },
+        .ProviderTurn { app_run_ordinal, provider_turn, .. } => {
+            let at: Option<str> = if provider_turn.native_turn_ref is .Some(native) { native.native_id.clone() } else { .None }
+            let .Some(cursor) = at else {
+                s.answer(ask, .Refused { error: refused(fault, .Some("Claude provider turn ${provider_turn.id} has no place to go back to.")) })
+                return
+            }
+            thread.native_conversation_head_ref = .Some(native_ref(cursor, .Weak))
+            thread.last_run_ordinal = .Some(app_run_ordinal)
+        },
+    }
+    s.ending = s.live.is_some()
+    s.notes = Map.new()
+    s.wake = Wake {}
+    thread.provider_session_id = .Some(s.id.clone())
+    thread.status = .Idle
+    thread.updated_at = contracts.now()
+    s.answer(ask, .Done { answer: .Snapshot { snapshot: contracts.AdapterThreadSnapshot { provider_thread: thread, messages: [], reasoning_message_ids: .None, runtime_requests: [], provider_payload: .None } } })
+}

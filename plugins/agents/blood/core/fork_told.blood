@@ -1,0 +1,78 @@
+/// A fork whose provider can't copy the conversation it goes on from: it is told it, as a chat that
+/// moves to another provider is. T3's portable fork.
+namespace core
+
+struct ToldFork { handoff: contracts.ContextHandoff, transfer: contracts.ContextTransfer, source: contracts.Run }
+
+/// What `target_id`, the fork's provider thread, is told with the prompt of `run_id`.
+fn told_fork(from: contracts.ContextTransfer, past: ForkedPast, target_id: str, instance_id: str, run_id: str, now: str) -> ToldFork needs { contracts.Threads, std.sys.Random } fails { contracts.StoreError, std.os.Errno } {
+    let messages: Vec<contracts.HistoricalMessage> = []
+    let first: u64 = 0
+    let last: u64 = 0
+    for item in contracts.Threads.inherited(from.target_thread_id)? {
+        let run = past.seen.runs.find({ r => item.base.run_id is .Some(id) && id == r.id })
+        if run is .Some(r) {
+            first = if first == 0 { r.ordinal } else { std.num.min(first, r.ordinal) }
+            last = std.num.max(last, r.ordinal)
+            // The fork keeps what the source took back since.
+            if r.status is .RolledBack { run = .Some(contracts.Run { status: if r.started_at is .None { .Cancelled } else { .Completed }, ..r.clone() }) }
+        }
+        if past_message(item, run) is .Some(m) { messages.push(m) }
+    }
+    if first == 0 { first = 1; last = 1 }
+    let coverage = coverage_of(past.seen.thread.id, first, last, messages)
+    let told = select_history(messages, coverage, [], MOST_TOLD)
+    let handoff = contracts.ContextHandoff {
+        id: contracts.new_id("context-handoff", ["run", run_id.clone()])?, transfer_id: .Some(.Some(from.id.clone())), thread_id: from.target_thread_id.clone(), target_run_id: run_id.clone(),
+        from_provider_thread_ids: [past.thread.id.clone()], to_provider_thread_id: target_id.clone(), covered_run_ordinals: contracts.ContextHandoffCoveredRunOrdinals { from: first, to: last },
+        strategy: .FullThreadSummary, status: .Ready, summary_message_id: .None, summary_text: told.context.clone(),
+        history: .Some(contracts.ContextHandoffHistory { messages: told.messages, coverage, omitted_items: told.omitted.len(), omitted_item_ids: .Some(told.omitted) }),
+        delivery: .None, detail_in_turn_item: .None, created_by_provider_instance_id: .Some(past.run.provider_instance_id.clone()), created_at: now.clone(), updated_at: now.clone(),
+    }
+    let transfer = contracts.ContextTransfer {
+        status: .ResolvedPortable, resolution: .Some(.PortableContext { context_handoff_id: handoff.id.clone() }), error: .None,
+        target_provider_instance_id: .Some(instance_id.clone()), target_run_id: .Some(run_id.clone()), updated_at: now.clone(), ..from.clone()
+    }
+    ToldFork { handoff, transfer, source: past.run.clone() }
+}
+
+/// The rows of a told fork, and the line the chat shows for it ahead of its first message.
+fn plan_told_fork(run: contracts.Run, fork: ToldFork, ordinal: u64, now: str, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let about = about_run(run)
+    plan.add(run.thread_id, about, now, .ContextTransferUpdated(fork.transfer.clone()))?
+    plan.add(run.thread_id, about, now, .ContextHandoffUpdated(fork.handoff.clone()))?
+    plan.add(run.thread_id, about, now, .TurnItemUpdated(handoff_line(run, fork.handoff, [fork.source.clone()], "Fork context", ordinal, now)))?
+}
+
+/// Whether the fork's thread is still to be made as a copy.
+fn is_copy_due(at: Starting) -> bool { at.provider_thread.native_thread_ref is .None && at.provider_thread.forked_from is .Some(_) }
+
+/// Whether it can still be: the source may have begun a turn since the message was sent.
+fn is_copyable(at: Starting) -> bool needs { contracts.Threads, contracts.Adapters } fails { contracts.StoreError, contracts.AdapterError } {
+    let .Some(from) = pending_fork(at.thread.id)? else { return false }
+    let .Some(past) = forked_past(from)? else { return false }
+    can_copy(past, contracts.Adapters.capabilities(at.run.provider_instance_id)?)
+}
+
+/// Makes the start of a copy one that is told instead. `why`: the provider tried, and this is what it
+/// said. None: nothing to tell it with, or the run is no longer starting.
+fn tell_instead(at: Starting, why: Option<str>) -> Option<Starting> needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let .Some(from) = pending_fork(at.thread.id)? else { return .None }
+    let .Some(past) = forked_past(from)? else { return .None }
+    let now = contracts.now()
+    let fork = told_fork(from, past, at.provider_thread.id, at.run.provider_instance_id, at.run.id, now)?
+    let plan = Plan.new()
+    let about = about_run(at.run)
+    let thread = with_handoff(at.provider_thread.clone(), fork.handoff)
+    thread.forked_from = .None
+    thread.updated_at = now.clone()
+    plan.add(at.thread.id, about, now, .ContextTransferUpdated(fork.transfer.clone()))?
+    plan.add(at.thread.id, about, now, .ContextHandoffUpdated(fork.handoff.clone()))?
+    plan.add(at.thread.id, about, now, .ProviderThreadUpdated(thread))?
+    if why is .Some(words) {
+        let notice = contracts.SystemNoticeItem { message: "Could not fork the source conversation natively ($words). Started a fresh session with its history.", level: .None, mcp_sign_in: .None }
+        plan.add(at.thread.id, about, now, .TurnItemUpdated(run_item(at.run, contracts.run_signal_turn_item_id(at.run.id, "native-fork-fallback"), at.last_item + 1, .Completed, .Some("Native fork failed"), now, .SystemNotice(notice))))?
+    }
+    if !contracts.Events.write(contracts.Write { events: plan.events, guards: [starting_guard(at)] })?.committed { return .None }
+    read_starting(at.thread.id, at.run.id)?
+}

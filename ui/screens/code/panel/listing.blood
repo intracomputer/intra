@@ -1,0 +1,139 @@
+/// The rows of the Files tab: the folders that are open, what a search found, and git's marks.
+/// Ported from plugins/code/house/files-tree.ts.
+namespace panel
+
+/// The id of the row that asks for the rest of a long folder, before the folder's path.
+pub const MORE: str = "more:"
+/// The id of the row a new file's name is typed in.
+pub const NEW: str = "new:"
+
+/// What the tree is made from.
+pub struct Listing {
+    pub folders: Map<str, hub.FilesPage> = Map.new<str, hub.FilesPage>()
+    pub open: Set<str> = Set.new<str>()
+    /// What git says of each changed path.
+    pub changes: Map<str, hub.GitChangedFileStatus> = Map.new<str, hub.GitChangedFileStatus>()
+    pub found: Vec<hub.FilesNameMatch> = []
+    pub filter: str = ""
+    /// Show dot-files.
+    pub hidden: bool = false
+    /// The folder a new file or folder is being named in, and whether it is a folder.
+    pub making: Option<(str, bool)> = .None
+}
+
+/// Worst last: a folder wears the worst mark of what is in it.
+priv fn rank(status: hub.GitChangedFileStatus) -> u64 {
+    match status { .Untracked => 1, .Added => 2, .Modified | .Unknown => 3, .Renamed => 4, .Deleted => 5, .Conflict => 6 }
+}
+
+priv fn mark(at: u64) -> (str, kit.Tone) {
+    match at {
+        1 => ("U", .SuccessInk)
+        2 => ("A", .SuccessInk)
+        3 => ("M", .WarningInk)
+        4 => ("R", .InfoInk)
+        5 => ("D", .DestructiveInk)
+        6 => ("C", .DestructiveInk)
+        _ => ("", .MutedForeground)
+    }
+}
+
+pub fn folder_of(path: str) -> str {
+    let cut = last_slash(path)
+    if cut is .Some(i) { path[..i].clone() } else { "" }
+}
+
+pub fn base_name(path: str) -> str {
+    if last_slash(path) is .Some(i) { path[i + 1..].clone() } else { path.clone() }
+}
+
+pub fn join(dir: str, name: str) -> str { if dir.is_empty() { name.clone() } else { "$dir/$name" } }
+
+priv fn last_slash(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// What one name in a folder is while the rows are made.
+struct Named { name: str, low: str, dir: bool, ignored: bool }
+
+struct Maker { rows: Vec<kit.TreeRow> = [], marks: Map<str, u64>, needle: str, inside: Map<str, Vec<Named>>, hits: Set<str> }
+
+/// Every open row, folders first and by name.
+pub fn Listing.rows(l: Listing) -> Vec<kit.TreeRow> {
+    let m = Maker { marks: Map.new<str, u64>(), needle: std.text.lower(l.filter.trim()), inside: Map.new<str, Vec<Named>>(), hits: Set.new<str>() }
+    l.changes.for_each(|path: str, status: hub.GitChangedFileStatus| -> () { m.wear(path, rank(status)) })
+    for f in l.found { m.find(f) }
+    l.level("", 0, mut m)
+    let Maker { rows, .. } = move m
+    rows
+}
+
+/// Marks a changed file and every folder around it.
+fn Maker.wear(mut m: Maker, path: str, at: u64) {
+    if at == 0 { return }
+    m.marks.insert(path.clone(), at)
+    let dir = folder_of(path)
+    while !dir.is_empty() {
+        if (m.marks.get_cloned(dir) ?? 0) >= at { return }
+        m.marks.insert(dir.clone(), at)
+        dir = folder_of(dir)
+    }
+}
+
+/// Puts a search's answer in its folder, and the folders around it in theirs.
+fn Maker.find(mut m: Maker, f: hub.FilesNameMatch) {
+    m.hits.insert(f.path.clone())
+    let path = f.path.clone()
+    let dir = f.kind == .Directory
+    while !path.is_empty() {
+        let up = folder_of(path)
+        let name = base_name(path)
+        let level = m.inside.remove(up) ?? []
+        let known = level.find_index(|n: Named| -> bool { n.name == name }) is .Some(_)
+        if !known { level.push(Named { low: std.text.lower(name), name, dir, ignored: false }) }
+        m.inside.insert(up.clone(), move level)
+        if known { return }
+        path = up
+        dir = true
+    }
+}
+
+fn Listing.level(l: Listing, dir: str, depth: u64, mut m: Maker) {
+    if l.making is .Some((at, folder)) && at == dir {
+        m.rows.push(kit.TreeRow { id: "$NEW$dir", label: "", depth, dir: folder })
+    }
+    let names: Vec<Named> = []
+    let more = false
+    if l.folders.get_view(dir) is .Some(page) {
+        for e in page.entries {
+            if e.kind == .Symlink || (!l.hidden && e.name.starts_with(".")) { continue }
+            names.push(Named { name: e.name.clone(), low: std.text.lower(e.name), dir: e.kind == .Directory, ignored: e.ignored })
+        }
+        more = page.next_cursor is .Some(_)
+    }
+    names.sort_by(|a: Named, b: Named| -> std.Ordering { if a.dir != b.dir { if a.dir { .Less } else { .Greater } } else { a.low.cmp(b.low) } })
+    if m.inside.remove(dir) is .Some(found) {
+        for n in move found { if names.find_index(|x: Named| -> bool { x.name == n.name }) is .None { names.push(move n) } }
+    }
+    for n in names { l.row(dir, n, depth, mut m) }
+    if more { m.rows.push(kit.TreeRow { id: "$MORE$dir", label: "Show more files", depth }) }
+}
+
+fn Listing.row(l: Listing, dir: str, n: Named, depth: u64, mut m: Maker) {
+    let path = join(dir, n.name)
+    let filtering = !m.needle.is_empty()
+    if !n.dir && filtering && !m.hits.contains(path) && !n.low.contains(m.needle) { return }
+    let (letter, state) = mark(m.marks.get_cloned(path) ?? 0)
+    let open = n.dir && (filtering || l.open.contains(path))
+    let at = m.rows.len()
+    let tone: Option<kit.Tone> = if !letter.is_empty() { .Some(state) } else if n.ignored && !n.dir { .Some(.MutedForeground) } else { .None }
+    m.rows.push(kit.TreeRow { id: path.clone(), label: n.name.clone(), depth, dir: n.dir, open, tone, mark: letter })
+    if open { l.level(path, depth + 1, mut m) }
+    // While a search is on, a folder with nothing found in it is left out.
+    if n.dir && filtering && m.rows.len() == at + 1 { let _ = m.rows.pop() catch { std.NotFound => return } }
+}

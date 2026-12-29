@@ -1,0 +1,195 @@
+namespace core
+
+/// A driver tells a piece of a reply as its node, its message and its item, one right after another:
+/// what comes within this of the first is stored with it.
+const ONE_BREATH_MS: i64 = 1
+/// So that a long line of them is still stored in steps.
+const MOST_AT_ONCE: u64 = 200
+
+/// The rows of replies that wait to be stored together.
+struct Rows { events: Vec<contracts.DomainEvent>, effects: Vec<contracts.PendingEffect> }
+
+/// Whether it only stores rows of a reply. Nothing else of the run changes with it.
+fn is_of_a_reply(event: contracts.AdapterEvent) -> bool { event is .NodeUpdated { .. } | .MessageUpdated { .. } | .TurnItemUpdated { .. } }
+
+/// Takes what the sessions tell, one after another, until the program stops. The only writer of
+/// what a provider did.
+fn ingest_all() needs { contracts.Attachments, contracts.AdapterEvents, contracts.CommandOutput, contracts.Adapters, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let rows = Rows { events: [], effects: [] }
+    while contracts.AdapterEvents.next() is .Some(first) {
+        ingest_told(first, mut rows)
+        std.sys.Clock.sleep(std.time.millis(ONE_BREATH_MS))
+        for _ in 0..MOST_AT_ONCE {
+            let .Some(told) = contracts.AdapterEvents.ready() else { break }
+            ingest_told(told, mut rows)
+        }
+        rows.store()
+    }
+}
+
+fn ingest_told(told: contracts.SessionEvent, mut rows: Rows) needs { contracts.Attachments, contracts.CommandOutput, contracts.Adapters, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    try { ingest(told, mut rows)? } catch {
+        contracts.StoreError.ThreadNotFound { thread_id } => std.sys.Stdio.eprintln("agents: an event of thread $thread_id, which is gone, was dropped"),
+        contracts.StoreError.Failed { operation, cause } => std.sys.Stdio.eprintln("agents: an event could not be stored: $operation: $cause"),
+        std.os.Errno { .. } => std.sys.Stdio.eprintln("agents: an event could not be stored: no id could be made"),
+    }
+}
+
+/// A row that comes again before it was stored takes the place of the one that waits.
+fn Rows.add(mut rows: Rows, move plan: Plan) {
+    for event in plan.events {
+        let row = row_of(event.event)
+        if rows.events.find_index({ waits => row_of(waits.event) == row }) is .Some(at) { rows.events[at] = event.clone() } else { rows.events.push(event.clone()) }
+    }
+    for effect in plan.effects { rows.effects.push(effect.clone()) }
+}
+
+fn row_of(event: contracts.DomainEventKind) -> str {
+    match event {
+        .NodeUpdated(node) => "node ${node.id}",
+        .MessageUpdated(message) => "message ${message.id}",
+        .TurnItemUpdated(item) => "item ${item.base.id}",
+        _ => "",
+    }
+}
+
+/// Stores what waits in one write. When that fails each is stored alone, so one that can't be takes no other with it.
+fn Rows.store(mut rows: Rows) needs { contracts.Events, std.sys.Stdio } {
+    if rows.events.is_empty() { return }
+    let write = contracts.Write { events: std.mem.take(mut rows.events), effects: std.mem.take(mut rows.effects), skip_unchanged_nodes: true }
+    let failed = try { let _ = contracts.Events.write(write)?; return } catch { failure => failure }
+    if write.events.len() == 1 { report("an event could not be stored", failed); return }
+    for event in write.events {
+        let id = match event.event { .TurnItemUpdated(item) => item.base.id.clone(), _ => "" }
+        let effects = write.effects.filter { effect => effect.request is .McpAppKeep { item_id, .. } && item_id == id }
+        try { let _ = contracts.Events.write(contracts.Write { events: [event.clone()], effects, skip_unchanged_nodes: true })? } catch { failure => report("an event could not be stored", failure) }
+    }
+}
+
+fn ingest(told: contracts.SessionEvent, mut rows: Rows) needs { contracts.Attachments, contracts.CommandOutput, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    if !(told.said is .Event { event } && is_of_a_reply(event)) { rows.store() }
+    match told.said {
+        .Event { event } => {
+            LiveRuns.heard(told.provider_session_id, std.sys.Clock.now())
+            // Only shown: the write that ends the command stores what it printed.
+            if event is .CommandOutputDelta { thread_id, item_id, chunk, replace, .. } { return contracts.CommandOutput.append(thread_id, item_id, chunk, replace ?? false) }
+            if event is .ProviderSessionUpdated { driver, provider_session } { return store_session(driver, provider_session)? }
+            if event is .ProviderThreadUpdated { provider_thread, .. } && provider_thread.status is .Error && provider_thread.app_thread_id is .Some(thread_id) {
+                LiveRuns.forget_load(told.provider_session_id, .Some(thread_id.clone()))
+            }
+            let runs = LiveRuns.of_session(told.provider_session_id)
+            if runs.is_empty() { return }
+            let shown = app_kept(pictures_kept(event))?
+            for live in runs {
+                let run = live.clone()
+                if run.takes(shown) { ingest_for(run, shown, mut rows)? }
+            }
+        },
+        .Wake { thread_id, provider_thread_id, reports, detail } => wake_by_provider(told.provider_session_id, thread_id, provider_thread_id, reports, detail)?,
+        .WakeOver { thread_id } => end_waiting_wake(thread_id)?,
+        // `Ended` follows, and finds the runs already failed in the provider's own words.
+        .Failed { error } => {
+            // The next message can come before `Ended`: loading again finds the session gone.
+            LiveRuns.forget_load(told.provider_session_id, .None)
+            lose_runs(LiveRuns.of_session(told.provider_session_id), error)?
+        },
+        .Ended => {
+            let runs = LiveRuns.ended(told.provider_session_id)
+            let driver = if runs.is_empty() { "" } else { runs[0].provider_thread.driver.clone() }
+            lose_runs(runs, contracts.AdapterError {
+                driver,
+                fault: .EventStream { provider_session_id: told.provider_session_id.clone(), detached_thread_id: .None, raised_by_us: true },
+                cause: .Some("Provider event stream ended without a root terminal."),
+            })?
+        },
+    }
+}
+
+/// The runs a dead process leaves end as failed.
+fn lose_runs(runs: Vec<LiveRun>, error: contracts.AdapterError) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    for live in runs {
+        let failed = !live.ended && fail_live_run(live, error, true)?
+        leave_run(live, failed)?
+    }
+}
+
+/// The runs of a session we closed ourselves were stopped: nothing failed.
+fn stop_runs(runs: Vec<LiveRun>, reason: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    for live in runs {
+        let stopped = !live.ended && settle_run(live, Terminal { ending: .Interrupted, reason: .Some(reason.clone()), lost: true })?
+        leave_run(live, stopped)?
+    }
+}
+
+/// `ended`: just now.
+fn leave_run(live: LiveRun, ended: bool) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    LiveRuns.let_go(live.attempt.id)
+    end_lost_agents(live)?
+    if ended { after_run_ended(live.run.thread_id, live.run.id) }
+}
+
+fn store_session(driver: str, session: contracts.ProviderSession) needs { contracts.Events, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    // Only while it is open: a late word of one that ended would bring it back.
+    let .Some(open) = LiveRuns.session(session.id) else { return }
+    LiveRuns.opened(contracts.AdapterSession { provider_session: session.clone(), ..open })
+    let runs = LiveRuns.of_session(session.id)
+    if runs.is_empty() { return }
+    let about = About { driver: .Some(driver.clone()), instance_id: .Some(session.provider_instance_id.clone()) }
+    let _ = contracts.Events.write(contracts.Write { events: [domain_event(runs[0].run.thread_id, about, contracts.now(), .ProviderSessionUpdated(session.clone()))?] })?
+}
+
+/// One event of a run: its rows, and at the root turn's end the run's own.
+fn ingest_for(move live: LiveRun, event: contracts.AdapterEvent, mut rows: Rows) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    if is_of_a_reply(event) {
+        rows.add(Plan { events: normalized(live, event)?, effects: app_effects(live, event), cancel: .None, project: .None })
+        if event is .TurnItemUpdated { turn_item, .. } && turn_item.base.thread_id == live.run.thread_id { live.last_item = std.num.max(live.last_item, turn_item.base.ordinal) }
+        LiveRuns.keep(live)
+        return
+    }
+    let guards: Vec<contracts.WriteGuard> = []
+    let is_own_thread = event is .ProviderThreadUpdated { provider_thread, .. } && provider_thread.id == live.provider_thread.id
+    if is_own_thread {
+        // Another run may own the provider thread by now; its row isn't this one's to write then.
+        guards.push(if live.ended {
+            .ProviderThreadOwner { provider_thread_id: live.provider_thread.id.clone(), run_id: live.run.id.clone(), attempt_id: live.attempt.id.clone(), last_run_ordinal: live.run.ordinal }
+        } else {
+            .RunCurrent { thread_id: live.run.thread_id.clone(), run_id: live.run.id.clone(), attempt_id: live.attempt.id.clone(), status: .Running, unless_interrupted: false }
+        })
+    }
+    let write = contracts.Write {
+        events: normalized(live, event)?, guards,
+        guard_pending_request_cancellations: event is .TurnTerminalCompleted { .. } | .TurnTerminalFailed { .. } | .ProviderTurnUpdated { .. },
+        // One read when a later prompt began shows where the agent read it.
+        move_turn_item_to_end: if event is .SteerUpdated { message_id, status, at_prompt_start, .. } && status is .Completed && (at_prompt_start ?? false) { .Some(contracts.user_turn_item_id(message_id)) } else { .None },
+    }
+    let is_first_turn = event is .ProviderTurnUpdated { provider_turn, .. } && live.is_root_turn(provider_turn) && is_turn_open(provider_turn.status) && !live.turn_seen
+    let stored = if is_first_turn { store_first_turn(mut live, write)? } else if write.events.is_empty() { false } else { contracts.Events.write(write)?.committed }
+
+    if is_own_thread && stored && event is .ProviderThreadUpdated { provider_thread, .. } { live.provider_thread = provider_thread.clone() }
+    let ended = false
+    if terminal_of(live, event) is .Some(terminal) {
+        live.ended = true
+        ended = settle_run(live, terminal)?
+    }
+    let thread_id = live.run.thread_id.clone()
+    let run_id = live.run.id.clone()
+    LiveRuns.keep(live)
+    if is_first_turn && stored { after_turn_began(thread_id, run_id) }
+    if ended { after_run_ended(thread_id, run_id) }
+}
+
+/// Stores the root turn's first row under the thread's lock. A Stop takes the same lock, so it either
+/// saw this turn and stops it, or settled the run before, and then the turn is stopped here.
+fn store_first_turn(mut live: LiveRun, write: contracts.Write) -> bool needs { contracts.Adapters, contracts.Threads, contracts.Events, ThreadLocks } fails { contracts.StoreError } {
+    live.turn_seen = true
+    ThreadLocks.enter(live.run.thread_id)
+    defer { ThreadLocks.leave(live.run.thread_id) }
+    let stored = contracts.Events.write(write)?.committed
+    let owned = contracts.Threads.run(live.run.thread_id, live.run.id)? is .Some(run) && run.status is .Running && run.active_attempt_id is .Some(a) && a == live.attempt.id
+    if !owned && live.root_turn is .Some(turn) {
+        let stop = contracts.AdapterCall.InterruptTurn { input: contracts.AdapterInterruptInput { provider_thread: live.provider_thread.clone(), provider_turn_id: turn.id.clone(), request_runtime_restart: .None } }
+        // A session that can't take the stop is over, and its end settles what is left.
+        let _ = try contracts.Adapters.call(live.session_id, stop)
+    }
+    stored
+}

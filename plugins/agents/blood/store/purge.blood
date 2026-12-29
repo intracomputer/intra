@@ -1,0 +1,89 @@
+/// Takes what a deleted thread said out of the database, the log and the disk. The thread's row stays,
+/// without its title, with what the history of use still reads.
+namespace store
+
+/// Titles default to the first message, so the real one can't stay. It also marks the purge as done.
+priv const DELETED_TITLE: str = "Deleted thread"
+
+/// A thread whose text can go: no live thread shows it as its fork's past, no effect or parent
+/// still reads it.
+priv const PURGEABLE: str = r"WITH RECURSIVE shown(thread_id) AS (
+        SELECT json_extract(payload_json, '$.forkedFrom.threadId') FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+        UNION SELECT transfer.source_thread_id FROM orchestration_v2_projection_context_transfers AS transfer
+        JOIN orchestration_v2_projection_threads AS target ON target.thread_id = transfer.target_thread_id
+        WHERE transfer.type = 'merge_back' AND transfer.status = 'pending' AND target.deleted_at IS NULL
+        UNION SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId') FROM shown
+        JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = shown.thread_id
+        WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+      )
+      SELECT thread.thread_id FROM orchestration_v2_projection_threads AS thread
+      WHERE thread.deleted_at IS NOT NULL
+        AND thread.thread_id NOT IN (SELECT thread_id FROM shown WHERE thread_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect WHERE effect.thread_id = thread.thread_id
+          AND effect.status IN ('pending', 'running') AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate'))
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS task
+          JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+          WHERE task.child_thread_id = thread.thread_id AND task.status IN ('idle', 'pending', 'running', 'waiting') AND parent.deleted_at IS NULL)
+        AND (thread.title <> ?
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = thread.thread_id)
+          OR EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = thread.thread_id))"
+
+priv const OF_THREAD: str = "application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1"
+priv const IS_NAMED: str = "event_type IN ('thread.created', 'thread.deleted')"
+/// The start of a run stays: the history of use reads the model it was asked of.
+priv const IS_RUN_START: str = "(event_type = 'run.updated' AND json_extract(payload_json, '$.status') = 'running')"
+
+priv const TEXT_TABLES: [str; 9] = [
+    "orchestration_v2_turn_item_positions", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_nodes", "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_context_handoffs", "orchestration_v2_projection_runtime_requests", "orchestration_v2_projection_plans",
+]
+
+priv fn purge_all() needs { Base, contracts.Folders, native.Sqlite, std.sys.Fs } fails { contracts.StoreError } {
+    let ids = reading("find deleted threads") { db => try words(db, PURGEABLE, [text(DELETED_TITLE)]) }?
+    for id in ids { purge(id.clone())? }
+    // Freed pages are zeroed, but the log beside the database still has the text until it is emptied.
+    if ids.len() > 0 { let _ = reading("empty the write-ahead log") { db => try number(db, "PRAGMA wal_checkpoint(TRUNCATE)", []) }? }
+}
+
+/// Every step commits on its own, so a long thread never holds the database for long. One cut off
+/// half way is found again by the title, which goes last.
+priv fn purge(id: str) needs { Base, contracts.Folders, native.Sqlite, std.sys.Fs } fails { contracts.StoreError } {
+    let head = "(SELECT MAX(sequence) FROM orchestration_events WHERE $OF_THREAD)"
+    let tombstone = "(SELECT json_set(payload_json, '$.title', '$DELETED_TITLE') FROM orchestration_v2_projection_threads WHERE thread_id = ?1)"
+    once(id, "UPDATE orchestration_events SET payload_json = json_set(payload_json, '$.title', '$DELETED_TITLE') WHERE $OF_THREAD AND $IS_NAMED")?
+    // The last event holds the stream's place, so any other becomes the deletion.
+    once(id, "UPDATE orchestration_events SET event_type = 'thread.deleted', payload_json = $tombstone, metadata_json = '{}' WHERE sequence = $head AND NOT $IS_NAMED AND NOT $IS_RUN_START")?
+    for table in TEXT_TABLES { in_batches(id, "DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table WHERE thread_id = ?1 LIMIT 50) RETURNING 1")? }
+    once(id, "UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_replace(payload_json, '$.nativeMetadata.title', '$DELETED_TITLE') WHERE thread_id = ?1")?
+    // Newest first: an event that borrows its prompt goes before the one it borrows from.
+    in_batches(id, "DELETE FROM orchestration_events WHERE sequence IN (SELECT sequence FROM orchestration_events WHERE $OF_THREAD AND NOT $IS_NAMED AND NOT $IS_RUN_START AND sequence < $head ORDER BY sequence DESC LIMIT 50) RETURNING 1")?
+    // A request can hold answers and titles. One that failed stays, without them.
+    once(id, "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('succeeded', 'cancelled')")?
+    once(id, "UPDATE orchestration_v2_effect_outbox SET payload_json = CASE WHEN json_type(payload_json, '$.title') = 'text' THEN json_set(payload_json, '$.title', '$DELETED_TITLE') ELSE json_remove(payload_json, '$.feedback', '$.answers') END, last_error = NULL WHERE thread_id = ?1 AND status = 'failed'")?
+    remove_files([], segment(id))?
+    remove_scratch(id)?
+    once(id, "UPDATE orchestration_v2_projection_threads SET title = '$DELETED_TITLE', payload_json = $tombstone WHERE thread_id = ?1 AND deleted_at IS NOT NULL")?
+}
+
+/// The folder a thread with no project worked in. Only one that is a folder of its own inside
+/// `scratch`: an id is no path, and a link is not followed.
+priv fn remove_scratch(id: str) needs { contracts.Folders, std.sys.Fs } fails { contracts.StoreError } {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") { return }
+    let folder = std.path.join(std.path.join(contracts.Folders.data(), "scratch"), id)
+    if !(std.sys.Fs.exists(folder) ?? false) { return }
+    try { if std.sys.Fs.stat(folder)?.kind is .Dir { std.sys.Fs.remove_tree(folder)? } } catch {
+        std.sys.IoError { .. } => fail .Failed { operation: "remove a deleted thread's folder", cause: "$folder could not be removed" },
+    }
+}
+
+priv fn once(id: str, sql: str) needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    writing("purge a deleted thread") { db => try tell(db, sql, [text(id)]) }?
+}
+
+priv fn in_batches(id: str, sql: str) needs { Base, native.Sqlite } fails { contracts.StoreError } {
+    while (writing("purge a deleted thread") { db => try changed(db, sql, id) }?) == 50 {}
+}
+
+priv fn changed(db: native.Db, sql: str, id: str) -> u64 needs { native.Sqlite } fails { Broken } { ask(db, sql, [text(id)])?.len() }

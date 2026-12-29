@@ -1,0 +1,46 @@
+/// What a fork shows of where it came from.
+namespace store
+
+/// The items of the source's runs up to the fork, from its latest cleared context on. A run rolled
+/// back after the fork still counts: the fork kept it. Hidden, as in the source: a message whose run
+/// never began, and the stop of an attempt that another replaced.
+priv const FROM_SOURCE: str = r"WITH fork AS (
+        SELECT json_extract(thread.payload_json, '$.forkedFrom.threadId') AS source, thread.created_at, thread.fork_run_ids_json,
+          (SELECT run.ordinal FROM orchestration_v2_projection_runs AS run WHERE run.run_id = json_extract(thread.payload_json, '$.forkedFrom.runId')) AS last
+        FROM orchestration_v2_projection_threads AS thread WHERE thread.thread_id = ?1
+      ), came AS MATERIALIZED (
+        SELECT run.run_id, run.ordinal, json_extract(run.payload_json, '$.freshContext') IS 1 AS is_fresh,
+          run.status = 'queued' OR (run.status IN ('cancelled', 'rolled_back') AND json_extract(run.payload_json, '$.startedAt') IS NULL) AS is_held
+        FROM fork JOIN orchestration_v2_projection_runs AS run ON run.thread_id = fork.source AND run.ordinal <= fork.last
+        WHERE CASE WHEN fork.fork_run_ids_json IS NULL
+          THEN NOT COALESCE(run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0)
+          ELSE run.run_id IN (SELECT value FROM json_each(fork.fork_run_ids_json)) END
+      ), cleared AS (SELECT COALESCE(MAX(ordinal), 0) AS at FROM came WHERE is_fresh AND NOT is_held)
+      SELECT item.payload_json, (SELECT at FROM cleared)
+      FROM came JOIN orchestration_v2_projection_turn_items AS item ON item.run_id = came.run_id AND item.thread_id = (SELECT source FROM fork)
+      WHERE came.ordinal >= (SELECT at FROM cleared)
+        AND NOT (came.is_held AND item.type = 'user_message' AND json_extract(item.payload_json, '$.inputIntent') IS 'queued_turn')
+        AND NOT (item.type = 'run_interrupt_result'
+          AND EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts AS attempt WHERE attempt.run_id = item.run_id AND attempt.root_node_id = item.node_id AND attempt.status = 'superseded')
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS request WHERE request.thread_id = item.thread_id AND request.run_id = item.run_id AND request.type = 'run_interrupt_request' AND request.status <> 'cancelled'))
+      ORDER BY item.ordinal, item.turn_item_id"
+
+priv fn inherited_by(db: native.Db, thread_id: str) -> Vec<contracts.TurnItem> needs { native.Sqlite } fails { Broken } {
+    let parts: Vec<Vec<contracts.TurnItem>> = []
+    let seen: Vec<str> = []
+    let id = thread_id.clone()
+    while !seen.contains(id) {
+        seen.push(id.clone())
+        let .Some(thread) = row<contracts.AppThread>(db, THREADS, id)? else { break }
+        let .Some(.Run { thread_id: source, run_id }) = thread.forked_from else { break }
+        if seen.contains(source) || row_in<contracts.Run>(db, RUNS, source, run_id)?.is_none() { break }
+        let rows = ask(db, FROM_SOURCE, [text(id)])?
+        parts.push([decoded<contracts.TurnItem>(text_of(found[0]) ?? "")? for found in rows])
+        // What came before a cleared context is not told again.
+        if rows.len() > 0 && int_of(rows[0][1]) > 0 { break }
+        id = source.clone()
+    }
+    let out: Vec<contracts.TurnItem> = []
+    for i in 0..parts.len() { for item in parts[parts.len() - 1 - i] { out.push(item.clone()) } }
+    out
+}

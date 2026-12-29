@@ -1,0 +1,263 @@
+/// A session's own task: it takes the mail in order, and runs the CLI while there is one to run.
+namespace claude
+
+priv const SERVERS_ASK: str = "intra-mcp-servers"
+priv const SERVERS_NS: u64 = 30000000000
+priv const SECOND: u64 = 1000000000
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+
+/// Someone who waits for an answer. Ask 0 waits for the end of the session.
+linear struct Waiter { ask: u64, to: std.sync.Sink<Answered> }
+
+/// A session to run, and its mail.
+linear struct Job { id: str, provider: contracts.ProviderSession, folder: Option<str>, mail: std.sync.Channel<Mail> }
+
+fn drop_job(move job: Job) {
+    let Job { mail, .. } = move job
+    std.sync.Channel.close_drain(move mail) { move left => drop_mail(move left) }
+}
+
+fn live_session(move job: Job) needs { Models, Sessions, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, intra.Processes, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let Job { id, provider, folder, mail } = move job
+    let waiting: Vec<Waiter> = Vec.new_linear()
+    let opened = try { Option<Session>.Some(Session.new(id, provider, folder)?) } catch { _ => .None }
+    if opened is .Some(s) {
+        while !s.closed {
+            if s.launch.is_some() { run_process(mut s, mail, mut waiting) } else {
+                match move (try mail.recv()) {
+                    .Ok(one) => take(mut s, move one, mut waiting),
+                    .Err(_) => s.closed = true,
+                }
+            }
+            settle(mut s, mut waiting)
+        }
+        // It was asked to start while the last process ended: that turn never began.
+        end_turn(mut s, Ending { status: .Interrupted, dropped: s.launch.is_some() })
+        settle(mut s, mut waiting)
+    }
+    Sessions.forget(id)
+    contracts.AdapterEvents.tell(id, .Ended)
+    std.sync.Channel.close_drain(move mail) { move left => drop_mail(move left) }
+    waiting.drain_with { move one => { let Waiter { to, .. } = move one; std.sync.Sink.release(move to) } }
+}
+
+fn take(mut s: Session, move mail: Mail, mut waiting: Vec<Waiter>) needs { Models, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Random } {
+    match move mail {
+        .Line { process, text } => if process == s.process {
+            if !s.tails.is_empty() && (text.contains("tool_result") || text.contains("\"result\"")) { read_outputs(mut s, .None) }
+            on_line(mut s, text)
+        },
+        .Gone { .. } => {},
+        .Ask { call, answer } => {
+            s.asked += 1
+            waiting.push_linear(Waiter { ask: s.asked, to: move answer })
+            if !s.closed { on_call(mut s, s.asked, call) }
+        },
+        .Close { over } => {
+            waiting.push_linear(Waiter { ask: 0, to: move over })
+            s.closed = true
+        },
+    }
+}
+
+/// Hands each answer to who asked.
+fn settle(mut s: Session, mut waiting: Vec<Waiter>) {
+    for reply in std.mem.replace(mut s.replies, []) {
+        let kept: Vec<Waiter> = Vec.new_linear()
+        while !waiting.is_empty_linear() {
+            let one = waiting.pop_linear() catch { _ => break }
+            if one.ask == reply.ask {
+                let Waiter { to, .. } = move one
+                // Nobody waits any more when this fails.
+                let _ = to.send(reply.said.clone())
+                std.sync.Sink.release(move to)
+            } else { kept.push_linear(move one) }
+        }
+        while !kept.is_empty_linear() {
+            let one = kept.pop_linear() catch { _ => break }
+            waiting.push_linear(move one)
+        }
+        kept.drain_with { move one => { let Waiter { to, .. } = move one; std.sync.Sink.release(move to) } }
+    }
+}
+
+/// One process, from its start until it is gone.
+fn run_process(mut s: Session, mail: std.sync.Channel<Mail>, mut waiting: Vec<Waiter>) needs { Models, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, intra.Processes, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let .Some(launch) = std.mem.replace(mut s.launch, .None) else { return }
+    s.process += 1
+    s.ending = false
+    s.asked_servers = false
+    s.fault = ""
+    s.echoes = false
+    s.answered = false
+    begin_ledger(mut s, launch.live.resumed)
+    s.controls = Map.new()
+    s.controls.insert(launch.begin.clone(), .Begin)
+    s.outbox = launch.lines.clone()
+    let child = try { intra.Processes.start(launch.start)? } catch {
+        intra.SpawnError { code, .. } => { not_started(mut s, launch.start.program, code); return },
+        _ => { not_started(mut s, launch.start.program, 0); return },
+    }
+    s.live = .Some(launch.live.clone())
+    let number = s.process
+    converse(mut s, child.pid, child.io, number, mail, mut waiting)
+    let code = intra.Processes.reap(move child)
+    read_outputs(mut s, .None)
+    process_over(mut s, code)
+}
+
+/// One task reads what it says, this one answers.
+fn converse(mut s: Session, pid: i32, io: std.os.Fd, number: u64, mail: std.sync.Channel<Mail>, mut waiting: Vec<Waiter>) needs { Models, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, intra.Processes, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let reader = fork { read_lines(io, number, mail) }
+        pump(mut s, pid, io, mail, mut waiting)
+        std.tasks.Task.join_ok(move reader)
+    }
+}
+
+fn not_started(mut s: Session, program: str, code: i32) needs { contracts.AdapterEvents, std.sys.Clock } {
+    let why = match code {
+        2 => "$program was not found. Install Claude Code, or sign in to it again.",
+        13 => "$program cannot be run.",
+        _ => "error $code",
+    }
+    let failed = contracts.provider_failure(.Some("Failed to spawn Claude Code process: $why"), .None, .TransportError, .None, .None)
+    end_turn(mut s, Ending { status: .Failed, failure: .Some(failed), dropped: true })
+    stops_done(mut s)
+}
+
+/// Writes what is due, waits for what comes, and sees to the times, until the process is gone.
+fn pump(mut s: Session, pid: i32, io: std.os.Fd, mail: std.sync.Channel<Mail>, mut waiting: Vec<Waiter>) needs { Models, contracts.AdapterEvents, contracts.AgentTools, contracts.Folders, contracts.Attachments, intra.Processes, std.sys.Clock, contracts.Environment, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    // 0: it runs. 1: it was told there is no more. 2: asked to end. 3: made to.
+    let step: u64 = 0
+    let next: u64 = 0
+    loop {
+        for line in std.mem.replace(mut s.outbox, []) {
+            // One that is gone reads nothing: its end is on its way as `Gone`.
+            if step == 0 { let _ = try std.sys.Net.send(io, std.bytes.of_str("$line\n")) }
+        }
+        settle(mut s, mut waiting)
+        let now = std.sys.Clock.now()
+        if step == 0 && (s.ending || s.closed) {
+            let _ = try std.sys.Net.shutdown_write(io)
+            step = 1
+            next = now + (if s.closed { SECOND / 2 } else { 2 * SECOND })
+        } else if step == 1 && now >= next {
+            let _ = intra.Processes.signal(pid, SIGTERM)
+            step = 2
+            next = now + (if s.closed { SECOND } else { 5 * SECOND })
+        } else if step == 2 && now >= next {
+            let _ = intra.Processes.signal(pid, SIGKILL)
+            step = 3
+        }
+        on_time(mut s, now)
+        if !s.outbox.is_empty() || !s.replies.is_empty() || (step == 0 && s.ending) { continue }
+        let due = next_time(s)
+        if (step == 1 || step == 2) && (due == 0 || next < due) { due = next }
+        let wait = if due == 0 { 3600 * SECOND } else if due > now { due - now } else { 1 }
+        match move mail.recv_timeout(wait) {
+            .Ok(one) => {
+                let gone = if one is .Gone { process } { process == s.process } else { false }
+                take(mut s, move one, mut waiting)
+                if gone { return }
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+/// The nearest time something is due, 0 when nothing is.
+fn next_time(s: Session) -> u64 {
+    let due: u64 = 0
+    let times: Vec<u64> = [s.flush_at, s.servers_by]
+    for stop in s.stops { times.push(stop.until) }
+    for stop in s.agent_stops { times.push(stop.until) }
+    if s.active && s.turn is .Some(t) && t.retry is .Some(retry) { times.push(retry.until) }
+    for tail in s.tails { times.push(tail.next) }
+    for wait in s.app_waits { times.push(wait.until) }
+    for time in times { if time > 0 && (due == 0 || time < due) { due = time } }
+    due
+}
+
+fn on_time(mut s: Session, now: u64) needs { contracts.AdapterEvents, contracts.Environment, std.sys.Fs, std.sys.Clock } {
+    read_outputs(mut s, .Some(now))
+    app_waits_over(mut s, .Some(now))
+    if s.flush_at > 0 && now >= s.flush_at {
+        match std.mem.replace(mut s.turn, .None) { .Some(t) => { flush(mut s, mut t); s.turn = .Some(t) }, .None => {} }
+        s.flush_at = 0
+    }
+    // The servers took too long: the chat goes on without them.
+    if s.servers_by > 0 && now >= s.servers_by { begin(mut s) }
+    if !s.agent_stops.is_empty() { agent_stops_late(mut s, now, "") }
+    let late = false
+    for stop in std.mem.replace(mut s.stops, []) {
+        if now < stop.until { s.stops.push(stop.clone()); continue }
+        if stop.closing {
+            s.answer(stop.ask, .Refused { error: refused(.InterruptTimeout { provider_turn_id: stop.turn.clone(), timeout_ms: STOP_NS / 1000000 }, .None) })
+        } else {
+            late = true
+            s.stops.push(Stop { ask: stop.ask, turn: stop.turn.clone(), until: now + STOP_NS, closing: true })
+        }
+    }
+    if late { s.ending = true }
+    let given_up: Option<contracts.ProviderFailure> = .None
+    if s.active && s.turn is .Some(t) && t.retry is .Some(retry) && now >= retry.until { given_up = .Some(retry.failure.clone()) }
+    if given_up is .Some(why) {
+        let last = why.clone()
+        last.retryable = .Some(false)
+        end_turn(mut s, Ending { status: .Failed, failure: .Some(last) })
+        s.ending = true
+    }
+}
+
+fn end_turn(mut s: Session, ending: Ending) needs { contracts.AdapterEvents, std.sys.Clock } {
+    if !s.active { return }
+    match std.mem.replace(mut s.turn, .None) { .Some(t) => { finalize(mut s, mut t, ending); s.turn = .Some(t) }, .None => {} }
+}
+
+fn stops_done(mut s: Session) {
+    for stop in std.mem.replace(mut s.stops, []) { s.answer(stop.ask, .Done { answer: .Done }) }
+}
+
+/// The process is gone, and with it all that was in it.
+fn process_over(mut s: Session, code: i32) needs { contracts.AdapterEvents, std.sys.Clock } {
+    withdraw(mut s, "")
+    app_waits_over(mut s, .None)
+    s.app_skills = AppSkills {}
+    let live = std.mem.replace(mut s.live, .None)
+    let never_began = if live is .Some(was) { !was.ready && !was.resumed } else { false }
+    match std.mem.replace(mut s.turn, .None) {
+        .Some(t) => {
+            let asked = s.closed || t.interrupted || (s.ending && s.fault.is_empty())
+            if s.active && t.process == s.process {
+                let ending = if asked { Ending { status: .Interrupted, dropped: never_began } } else {
+                    let words = if s.fault.is_empty() { exit_words(code) } else { s.fault.clone() }
+                    let kind = if !s.fault.is_empty() || code == 0 { "" } else if code > 128 { "process_killed_by_signal" } else { "process_exited_nonzero" }
+                    Ending { status: .Failed, failure: .Some(contracts.provider_failure(if words.is_empty() { .None } else { .Some(words) }, if kind.is_empty() { .None } else { .Some(kind) }, .TransportError, .None, .None)), dropped: never_began }
+                }
+                finalize(mut s, mut t, ending)
+            }
+            end_agents(mut s, mut t, s.process, if asked { .Cancelled } else { .Failed })
+            s.turn = .Some(t)
+        },
+        .None => {},
+    }
+    end_work(mut s)
+    stops_done(mut s)
+    if !s.agent_stops.is_empty() { agent_stops_late(mut s, std.sys.Clock.now() + 3600 * SECOND, "") }
+    s.controls = Map.new()
+    s.outbox = []
+    s.early = []
+    s.launches.clear()
+    s.servers_by = 0
+    s.flush_at = 0
+    s.ending = false
+}
+
+fn exit_words(code: i32) -> str {
+    if code == 0 { return "" }
+    if code < 128 { return "Claude Code process exited with code $code." }
+    let name = match code - 128 { 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT", 8 => "SIGFPE", 9 => "SIGKILL", 10 => "SIGBUS", 11 => "SIGSEGV", 13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM", _ => "unknown" }
+    "Claude Code process terminated by signal $name."
+}

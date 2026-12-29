@@ -1,0 +1,200 @@
+/// What a new version holds unchanged from the one before is that one's, so it takes room only for what changed: a clone
+/// of each unchanged folder, then a hard link to each unchanged file elsewhere. A program that is the same file is
+/// checked by the Mac once, not again in each version.
+namespace deliver
+
+/// A bundle's files and links, by their digests: `<sha256>  <path>` a line, gzipped (scripts/build-intra-bundle.sh).
+priv const FILES: str = "files.sha256.gz"
+priv const LONGEST_LIST: u64 = 67_108_864
+
+pub struct Shared { pub files: u64 = 0, pub bytes: u64 = 0 }
+
+priv struct Listed { sums: std.SecureMap<str, str>, paths: Vec<str> = [] }
+
+/// None unreadable is believed in part: it lists nothing then.
+priv fn read_listed(bundle: str) -> Listed needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let none = Listed { sums: std.SecureMap.new()? }
+    let packed = std.sys.Fs.read("$bundle/$FILES") catch { _ => return none }
+    let bytes = std.compress.gzip.decompress(packed, LONGEST_LIST) catch { _ => return none }
+    let text = std.text.from_utf8(bytes) catch { _ => return none }
+    let all = Listed { sums: std.SecureMap.new()? }
+    for line in text.lines() {
+        let at = line.find("  ") catch { _ => continue }
+        let path = line[at + 2..line.len()].clone()
+        if !is_inside(path) { continue }
+        if !all.sums.contains(path) { all.paths.push(path.clone()) }
+        all.sums.insert(path, line[0..at].clone())
+    }
+    all.paths.sort()
+    all
+}
+
+/// It names something in the bundle, and says so plainly.
+fn is_inside(path: str) -> bool {
+    if path.contains("\u{0}") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// A digest of each folder's files, so two folders with the same one hold the same.
+priv fn folder_sums(all: Listed) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let texts: std.SecureMap<str, std.crypto.Sha256> = std.SecureMap.new()?
+    for path in all.paths {
+        let sum = all.sums.get_cloned(path) ?? ""
+        let folder = above(path)
+        while !folder.is_empty() {
+            let at = texts.index_of_str_opt(folder) ?? texts.put(folder.clone(), std.crypto.Sha256.new())
+            let line = "$sum  ${path[folder.len() + 1..path.len()]}\n"
+            texts.with_value_mut(at) { mut it => it.update(std.bytes.of_str(line)) }
+            folder = above(folder)
+        }
+    }
+    let sums: std.SecureMap<str, str> = std.SecureMap.new()?
+    for folder in texts.keys() { if texts.remove(folder) is .Some(it) { sums.insert(folder.clone(), std.enc.hex_str(it.finish())) } }
+    sums
+}
+
+/// The folder a path of the list is in; "" at the bundle's top.
+priv fn above(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { "" } else { path[0..end - 1].clone() }
+}
+
+/// Beside `next`'s own files, `before`'s digests decide; for what can run, the bytes themselves do: a list may name the
+/// digest a program had before it was signed again. Answers what stayed new.
+pub fn share(before: str, next: str) -> Shared needs { Links, std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let no_list = Trouble { cause: "share: no random bytes" }
+    let was = read_listed(before) catch { _ => fail no_list }
+    let now = read_listed(next) catch { _ => fail no_list }
+    if was.paths.is_empty() || now.paths.is_empty() { return Shared {} }
+    let root = std.sys.Fs.resolve(next) catch { error => fail io_trouble(next, error) }
+    let was_folders = folder_sums(was) catch { _ => fail no_list }
+    let now_folders = folder_sums(now) catch { _ => fail no_list }
+    let folders = now_folders.keys()
+    folders.sort()
+    let cloned: Vec<str> = []
+    for folder in folders {
+        if is_under(cloned, folder) || was_folders.get_cloned(folder) != now_folders.get_cloned(folder) { continue }
+        if !is_really_in(root, folder) || !holds_same_programs(before, root, folder, now) { continue }
+        clone_over("$before/$folder", "$root/$folder")?
+        cloned.push(folder.clone())
+    }
+    let held: std.SecureMap<str, str> = std.SecureMap.new() catch { _ => fail no_list }
+    for path in was.paths { held.insert(was.sums.get_cloned(path) ?? "", path.clone()) }
+    let left = Shared {}
+    for path in now.paths {
+        if is_under(cloned, path) || !is_really_in(root, path) { continue }
+        let mine = "$root/$path"
+        let .Ok(it) = try std.sys.Fs.lstat(mine) else { continue }
+        if it.kind != .File { continue }
+        let sum = now.sums.get_cloned(path) ?? ""
+        let from = if was.sums.get_cloned(path) == .Some(sum.clone()) { path.clone() } else { held.get_cloned(sum) ?? "" }
+        let old = "$before/$from"
+        if from.is_empty() || !is_file_like(old, it.mode) || can_run(path, old, mine) && !has_same_bytes(old, mine) {
+            left.files += 1
+            left.bytes += it.len
+            continue
+        }
+        link_over(old, mine)?
+    }
+    left
+}
+
+priv fn is_under(cloned: Vec<str>, path: str) -> bool {
+    for folder in cloned { if path == folder || path.starts_with("$folder/") { return true } }
+    false
+}
+
+/// No folder on its way there is a link to elsewhere.
+priv fn is_really_in(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let folder = above(path)
+    folder.is_empty() || (try std.sys.Fs.resolve("$root/$folder")) == .Ok("$root/$folder")
+}
+
+priv fn is_file_like(path: str, mode: u16) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(it) && it.kind == .File && it.mode == mode }
+
+priv fn holds_same_programs(before: str, root: str, folder: str, now: Listed) -> bool needs { std.sys.Fs } {
+    for path in now.paths {
+        if !path.starts_with("$folder/") { continue }
+        let (old, mine) = ("$before/$path", "$root/$path")
+        if can_run(path, old, mine) && !has_same_bytes(old, mine) { return false }
+    }
+    true
+}
+
+/// Whether what a path of the list names can run, in either version.
+priv fn can_run(path: str, old: str, mine: str) -> bool needs { std.sys.Fs } {
+    for file in [old.clone(), mine.clone()] { if (try std.sys.Fs.lstat(file)) is .Ok(it) && it.kind == .File && it.mode & 0o111 != 0 { return true } }
+    if path.contains("/") { return false }
+    path == "hub" || path == "intra" || starts_as_program(old) || starts_as_program(mine)
+}
+
+/// The first four bytes of a Mach-O, or a fat one's. A Java class shares those: it is compared too, no more.
+priv fn starts_as_program(path: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move file)
+    let head = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(file, 0, 4, mut head) ?? 0) != 4 { return false }
+    let magic = std.bytes.load_u32_be(head, 0)
+    magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcefaedfe || magic == 0xcffaedfe || magic == 0xcafebabe || magic == 0xcafebabf
+}
+
+priv const PIECE: u64 = 1_048_576
+
+priv fn has_same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try {
+        let one = std.sys.Fs.open(a, .Read)?
+        defer std.sys.Fs.close_quiet(move one)
+        let other = std.sys.Fs.open(b, .Read)?
+        defer std.sys.Fs.close_quiet(move other)
+        if std.sys.Fs.size(one)? != std.sys.Fs.size(other)? { return false }
+        let at: u64 = 0
+        let (here, there) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        loop {
+            here.clear()
+            there.clear()
+            let n = std.sys.Fs.read_at(one, at, PIECE, mut here)?
+            if std.sys.Fs.read_at(other, at, PIECE, mut there)? != n || here.view_of() != there.view_of() { return false }
+            if n == 0 { return true }
+            at += n
+        }
+    } catch { _ => false }
+}
+
+/// A hard link to `from` in the place of `to`.
+priv fn link_over(from: str, to: str) needs { Links, std.sys.Fs } fails { Trouble } {
+    let made = "$to.share"
+    let _ = try std.sys.Fs.remove(made)
+    in_place(from, made, false)?
+    std.sys.Fs.rename(made, to) catch { error => fail io_trouble(to, error) }
+}
+
+/// A clone of the folder `from` in the place of `to`.
+priv fn clone_over(from: str, to: str) needs { Links, std.sys.Fs } fails { Trouble } {
+    let (made, old) = ("$to.share", "$to.old")
+    try {
+        std.sys.Fs.remove_tree(made)?
+        in_place(from, made, true)?
+        std.sys.Fs.remove_tree(old)?
+        std.sys.Fs.rename(to, old)?
+        std.sys.Fs.rename(made, to)?
+        std.sys.Fs.remove_tree(old)?
+    } catch {
+        std.sys.IoError { .. } => fail Trouble { cause: "$to: the served version's folder could not take its place" },
+        trouble => fail trouble,
+    }
+}
+
+priv fn in_place(from: str, to: str, folder: bool) needs { Links } fails { Trouble } {
+    provide { std.mem.Arena } {
+        try {
+            let (old, new) = (std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?)
+            // CLONE_NOFOLLOW
+            let _ = if folder { Links.clone(old, new, 1)? } else { Links.hard(old, new)? }
+        } catch {
+            std.os.Errno { code } => fail io_trouble(to, std.sys.io_of(code, to)),
+            std.Malformed { .. } => fail Trouble { cause: "$to: not a path" },
+        }
+    }
+}

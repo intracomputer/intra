@@ -1,0 +1,283 @@
+/// The made-up hub: it answers what a screen asks from the story's `hub`, keeps every call, and
+/// lets a story push an event, answer a held call or refuse a route.
+namespace stories
+
+struct Route { name: str, answer: std.json.Value }
+struct Waiting { id: u64, route: str, input: std.json.Value }
+struct Following { id: u64, route: str, input: std.json.Value, held: bool }
+
+/// An answer on its way to the screen, for the ask it belongs to.
+pub struct Reply { pub id: u64, pub answer: kit.Answer }
+
+pub struct Hub {
+    priv given: Vec<Route>,
+    /// What a story's `answer` put in a route's place.
+    priv changed: Vec<Route>,
+    /// Routes a story broke, with the error each now gives.
+    priv broken: Vec<Route>,
+    priv waiting: Vec<Waiting>,
+    priv following: Vec<Following>,
+    priv store: Store,
+    /// Every call and follow, in order.
+    pub sent: Vec<Sent>,
+    /// The words of every refusal, for who mends Intra: no note may show them.
+    pub raw: Vec<str> = [],
+    priv out: Vec<Reply>,
+}
+
+pub fn Hub.new(given: std.json.Value) -> Hub {
+    let routes: Vec<Route> = []
+    let store = Store.new()
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() { routes.push(Route { name: keys.get(i).clone(), answer: values.get(i).clone() }) }
+    }
+    if given.get_view("data.list") is .Some(list) { store.seed(list) }
+    Hub { given: routes, changed: [], broken: [], waiting: [], following: [], store, sent: [], out: [] }
+}
+
+priv fn route_in(routes: Vec<Route>, name: str) -> Option<std.json.Value> {
+    for r in routes { if r.name == name { return .Some(r.answer.clone()) } }
+    .None
+}
+
+priv fn set(mut routes: Vec<Route>, name: str, answer: std.json.Value) {
+    unset(mut routes, name)
+    routes.push(Route { name: name.clone(), answer: answer.clone() })
+}
+
+priv fn unset(mut routes: Vec<Route>, name: str) {
+    let kept: Vec<Route> = []
+    for r in routes { if r.name != name { kept.push(r.clone()) } }
+    routes = move kept
+}
+
+priv fn is_data(route: str) -> bool {
+    route == "data.get" || route == "data.set" || route == "data.delete" || route == "data.list"
+}
+
+priv fn failed(error: std.json.Value) -> kit.Answer {
+    let code = text_at(error, "code")
+    let field = text_at(value_at(error, "data"), "field")
+    if field.len() == 0 { field = text_at(error, "field") }
+    .Failed { code: if code.len() > 0 { code } else { "error" }, message: text_at(error, "message"), field }
+}
+
+priv fn refused(code: str, message: str) -> kit.Answer {
+    .Failed { code: code.clone(), message: message.clone(), field: "" }
+}
+
+/// The error an answer carries, if it is one.
+priv fn error_in(answer: std.json.Value) -> Option<std.json.Value> {
+    let e = value_at(answer, "error")
+    if e.is_null() { .None } else { .Some(e) }
+}
+
+priv fn is_held(answer: std.json.Value) -> bool { value_at(answer, "pending").as_bool() ?? false }
+
+/// The story's answer for this input: `{"cases": [{"args", "answer"}], "default"}` picks by input.
+priv fn Hub.answer_for(h: Hub, route: str, input: std.json.Value) -> Option<std.json.Value> {
+    let answer = route_in(h.changed, route)
+    if answer.is_none() { answer = route_in(h.given, route) }
+    let .Some(a) = answer else { return .None }
+    let cases = value_at(a, "cases")
+    let .List { items } = cases else { return .Some(a) }
+    for i in 0..items.len() {
+        let args = value_at(items.get(i), "args")
+        let .Object { keys, values } = args else { continue }
+        let fits = true
+        for k in 0..keys.len() {
+            let .Some(there) = input.get_view(keys.get(k)) else { fits = false; break }
+            if !same(values.get(k), there) { fits = false; break }
+        }
+        if fits { return .Some(value_at(items.get(i), "answer")) }
+    }
+    if a.get_view("default").is_some() { return .Some(value_at(a, "default")) }
+    .Some(std.json.object().finish())
+}
+
+priv fn Hub.reply(mut h: Hub, id: u64, move answer: kit.Answer) {
+    if answer is .Failed { message, .. } && message.len() >= RAW_LEAST { h.raw.push(message.clone()) }
+    h.out.push(Reply { id, answer })
+}
+
+/// Shorter ones may be a word of anything.
+priv const RAW_LEAST: u64 = 6
+
+/// The answers since the last time, in order.
+pub fn Hub.take_replies(mut h: Hub) -> Vec<Reply> { std.mem.take(mut h.out) }
+
+pub fn Hub.call(mut h: Hub, id: u64, route: str, input: std.json.Value) {
+    h.sent.push(Sent { route: route.clone(), input: input.clone() })
+    h.settle(id, route, input)
+}
+
+/// Answers a call now, or keeps it waiting for the story.
+priv fn Hub.settle(mut h: Hub, id: u64, route: str, input: std.json.Value) {
+    let known = h.answer_for(route, input)
+    // A held route holds each call, one the story refused before too: as in today's runner.
+    if known is .Some(answer) && is_held(answer) { return h.waiting.push(Waiting { id, route: route.clone(), input: input.clone() }) }
+    if route_in(h.broken, route) is .Some(e) { return h.reply(id, failed(e)) }
+    let .Some(answer) = known else { return h.reply(id, refused("unknown_route", "mock hub has no $route")) }
+    if is_data(route) && route_in(h.given, route) is .Some(own) {
+        if error_in(own) is .Some(e) { return h.reply(id, failed(e)) }
+        let done = try { h.store.call(route, input)? } catch {
+            Wrong { why } => return h.reply(id, refused("invalid_params", why)),
+        }
+        // As the real hub does: the followers hear the change before the writer hears it is done.
+        if done.1 is .Some(change) { h.tell(text_at(input, "plugin"), change) }
+        h.reply(id, .Ok { json: done.0.encode() })
+        return
+    }
+    if error_in(answer) is .Some(e) { return h.reply(id, failed(e)) }
+    let result = value_at(answer, "result")
+    if result.is_null() { result = answer }
+    if route == "projects.open" || route == "projects.update" { h.list_project(value_at(result, "project"), route == "projects.open") }
+    h.reply(id, .Ok { json: page(result, input, route).encode() })
+}
+
+/// A project that was opened is in the list from then on, and one that was changed is there as it is now, as the real hub has them.
+priv fn Hub.list_project(mut h: Hub, project: std.json.Value, add: bool) {
+    let list = h.answer_for("projects.list", std.json.object().finish()) ?? .Null
+    let .List { items } = value_at(list, "projects") else { return }
+    let id = text_at(project, "id")
+    if id.is_empty() { return }
+    let all: Vec<std.json.Value> = []
+    let there = false
+    for i in 0..items.len() {
+        let same_one = text_at(items.get(i), "id") == id
+        if same_one { there = true }
+        all.push(if same_one { project.clone() } else { items.get(i).clone() })
+    }
+    if !there && !add { return }
+    if !there { all.push(project.clone()) }
+    set(mut h.changed, "projects.list", with(list, "projects", list_of(all)))
+}
+
+/// A data change reaches those who follow that plug-in's keys.
+priv fn Hub.tell(mut h: Hub, plugin: str, change: Change) {
+    let hears: Vec<u64> = []
+    for f in h.following {
+        if f.route == "data.list" && text_at(f.input, "plugin") == plugin && change.key.starts_with(text_at(f.input, "prefix")) { hears.push(f.id) }
+    }
+    for id in hears { h.reply(id, .Event { name: change.event.clone(), json: change.data.encode() }) }
+}
+
+pub fn Hub.follow(mut h: Hub, id: u64, route: str, input: std.json.Value) {
+    h.sent.push(Sent { route: route.clone(), input: input.clone() })
+    let known = h.answer_for(route, input)
+    let broke = route_in(h.broken, route)
+    if known.is_none() && broke.is_none() { return h.reply(id, refused("unknown_route", "mock hub has no $route")) }
+    let answer = known ?? .Null
+    // A route that fails stays followed: the story may bring it back.
+    let held = broke.is_none() && is_held(answer)
+    h.following.push(Following { id, route: route.clone(), input: input.clone(), held })
+    if broke is .Some(e) { return h.reply(id, failed(e)) }
+    if error_in(answer) is .Some(e) { return h.reply(id, failed(e)) }
+    if held { return }
+    if route == "data.list" {
+        if text_at(input, "plugin").len() == 0 { return h.reply(id, refused("invalid_params", "the person names a plug-in")) }
+        let now = h.store.list(input)
+        return h.reply(id, .Event { name: "snapshot", json: now.encode() })
+    }
+    h.start(id, route, input, answer)
+}
+
+/// A follow's first events: the story's own, or its whole answer as one snapshot.
+priv fn Hub.start(mut h: Hub, id: u64, route: str, input: std.json.Value, answer: std.json.Value) {
+    let events = value_at(answer, "events")
+    let .List { items } = events else {
+        return h.reply(id, .Event { name: "snapshot", json: page(answer, input, route).encode() })
+    }
+    for i in 0..items.len() {
+        let name = text_at(items.get(i), "event")
+        if name.len() == 0 { name = "snapshot" }
+        let data = value_at(items.get(i), "data")
+        if name == "error" { h.reply(id, failed(data)); continue }
+        if name == "snapshot" { data = page(data, input, route) }
+        h.reply(id, .Event { name, json: data.encode() })
+    }
+}
+
+pub fn Hub.stop(mut h: Hub, id: u64) {
+    let kept: Vec<Following> = []
+    for f in h.following { if f.id != id { kept.push(f.clone()) } }
+    h.following = move kept
+}
+
+/// Whoever asked is gone: a new screen asks anew, of the hub as it is by now.
+fn Hub.forget(mut h: Hub) {
+    h.waiting = []
+    h.following = []
+    h.out = []
+}
+
+/// `emit`: an event to all who follow the route. Nobody following is a story that proves nothing.
+pub fn Hub.emit(mut h: Hub, route: str, event: str, data: std.json.Value) fails { Wrong } {
+    let change = route == "data.list" && (event == "entry.set" || event == "entry.deleted")
+    let key = if event == "entry.set" { text_at(value_at(data, "entry"), "key") } else { text_at(data, "key") }
+    let hears: Vec<u64> = []
+    let spaces: Vec<str> = []
+    for i in 0..h.following.len() {
+        if h.following[i].route != route { continue }
+        let plugin = text_at(h.following[i].input, "plugin")
+        if change && !key.starts_with(text_at(h.following[i].input, "prefix")) { continue }
+        h.following[i].held = false
+        hears.push(h.following[i].id)
+        if change && !spaces.contains(plugin) { spaces.push(plugin) }
+    }
+    if hears.len() == 0 { fail Wrong { why: "nothing follows $route" } }
+    for plugin in spaces { h.store.pushed(plugin, event, data) }
+    for id in hears {
+        if event == "error" { h.reply(id, failed(data)) } else { h.reply(id, .Event { name: event.clone(), json: data.encode() }) }
+    }
+}
+
+/// `answer`: what the route says from now on; who waited for it hears it now.
+pub fn Hub.answer(mut h: Hub, route: str, answer: std.json.Value) {
+    set(mut h.changed, route, answer)
+    unset(mut h.broken, route)
+    let waited = std.mem.take(mut h.waiting)
+    for w in waited {
+        if w.route == route { h.settle(w.id, route, w.input) } else { h.waiting.push(w.clone()) }
+    }
+    for i in 0..h.following.len() {
+        if h.following[i].route != route || !h.following[i].held { continue }
+        let input = h.following[i].input.clone()
+        let .Some(now) = h.answer_for(route, input) else { continue }
+        if is_held(now) { continue }
+        h.following[i].held = false
+        h.start(h.following[i].id, route, input, now)
+    }
+}
+
+/// `answer` with an `input`: only the waiting calls that hold it, so of two writes one can finish first.
+pub fn Hub.answer_one(mut h: Hub, route: str, input: std.json.Value, answer: std.json.Value) fails { Wrong } {
+    let waited = std.mem.take(mut h.waiting)
+    let n: u64 = 0
+    for w in waited {
+        if w.route == route && holds(input, w.input) {
+            h.reply(w.id, .Ok { json: answer.encode() })
+            n += 1
+        } else {
+            h.waiting.push(w.clone())
+        }
+    }
+    if n == 0 { fail Wrong { why: "no held call to $route has the input ${input.encode()}" } }
+}
+
+/// `fail`: the route refuses from now on, those who waited and those who follow included.
+/// Answers whether a call was waiting for it.
+pub fn Hub.fail_route(mut h: Hub, route: str, error: std.json.Value) -> bool {
+    set(mut h.broken, route, error)
+    let waited = std.mem.take(mut h.waiting)
+    let had = false
+    for w in waited {
+        if w.route == route { h.reply(w.id, failed(error)); had = true } else { h.waiting.push(w.clone()) }
+    }
+    for i in 0..h.following.len() {
+        if h.following[i].route != route { continue }
+        h.following[i].held = false
+        h.reply(h.following[i].id, failed(error))
+    }
+    had
+}

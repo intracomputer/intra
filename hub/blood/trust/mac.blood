@@ -1,0 +1,130 @@
+/// The Mac's own Security library: random numbers, keys, signatures and certificates. Nothing here
+/// opens the keychain: a key lives in this process and in the file the hub keeps.
+namespace trust
+
+/// What the Mac answered to a call that must not fail.
+pub struct MacError { pub what: str }
+
+/// A reference the Mac counts is a `u64` here, released by whoever made it.
+pub shareable extern service Security {
+    priv fn symbol(from: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn copy(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy";
+    priv fn differ(@ptr a: [u8], @ptr b: [u8], n: std.ffi.CSize) -> i32 = "timingsafe_bcmp";
+    priv fn random(rnd: u64, n: std.ffi.CSize, @ptr mut out: [u8]) -> i32 = "SecRandomCopyBytes";
+    priv fn release(it: u64) = "CFRelease";
+    priv fn data(alloc: u64, @ptr bytes: [u8], n: i64) -> u64 = "CFDataCreate";
+    priv fn data_len(data: u64) -> i64 = "CFDataGetLength";
+    priv fn data_at(data: u64) -> u64 = "CFDataGetBytePtr";
+    priv fn number(alloc: u64, kind: i64, @ptr value: [i64]) -> u64 = "CFNumberCreate";
+    priv fn dictionary(alloc: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, on_keys: u64, on_values: u64) -> u64 = "CFDictionaryCreate";
+    priv fn make_key(attributes: u64, error: u64) -> u64 = "SecKeyCreateRandomKey";
+    priv fn read_key(data: u64, attributes: u64, error: u64) -> u64 = "SecKeyCreateWithData";
+    priv fn write_key(key: u64, error: u64) -> u64 = "SecKeyCopyExternalRepresentation";
+    priv fn sign(key: u64, algorithm: u64, data: u64, error: u64) -> u64 = "SecKeyCreateSignature";
+    priv fn certificate(alloc: u64, der: u64) -> u64 = "SecCertificateCreateWithData";
+    priv fn identity(alloc: u64, certificate: u64, key: u64) -> u64 = "SecIdentityCreate";
+    priv fn tls_identity(identity: u64) -> u64 = "sec_identity_create";
+}
+
+pub shareable service Mac {
+    /// Random bytes. A failed draw fails: there is no weaker source behind it.
+    fn random(n: u64) -> Vec<u8> fails { MacError };
+    /// Whether two secrets are the same, in a time that says nothing about where they differ.
+    fn same(a: [u8], b: [u8]) -> bool;
+    /// A new P-256 key: 0x04, X, Y and the secret K, 32 bytes each.
+    fn new_key() -> Vec<u8> fails { MacError };
+    /// ECDSA over SHA-256, as DER.
+    fn sign(key: [u8], message: [u8]) -> Vec<u8> fails { MacError };
+    /// What a TLS listener shows, for good: it is never released. Fails when the key is not the certificate's.
+    fn identity(certificate: [u8], key: [u8]) -> u64 fails { MacError };
+}
+
+pub layer Mac.Live: Mac needs { Security } {
+    fn random(n: u64) -> Vec<u8> fails { MacError } {
+        let out: Vec<u8> = Vec.filled(n, 0)
+        if Security.random(0, std.ffi.CSize.from_u64(n), mut out) != 0 { fail MacError { what: "no random numbers" } }
+        out
+    }
+    fn same(a: [u8], b: [u8]) -> bool { a.len == b.len && Security.differ(a, b, std.ffi.CSize.from_u64(a.len)) == 0 }
+    fn new_key() -> Vec<u8> fails { MacError } {
+        let attributes = key_attributes(false)?
+        defer Security.release(attributes)
+        let key = made(Security.make_key(attributes, 0), "no new key")?
+        defer Security.release(key)
+        let data = made(Security.write_key(key, 0), "the new key can't be read")?
+        defer Security.release(data)
+        bytes_of(data)
+    }
+    fn sign(key: [u8], message: [u8]) -> Vec<u8> fails { MacError } {
+        let key = open_key(key)?
+        defer Security.release(key)
+        let data = made(Security.data(0, message, message.len.to_i64()), "out of memory")?
+        defer Security.release(data)
+        let signature = made(Security.sign(key, constant("kSecKeyAlgorithmECDSASignatureMessageX962SHA256")?, data, 0), "no signature")?
+        defer Security.release(signature)
+        bytes_of(signature)
+    }
+    fn identity(certificate: [u8], key: [u8]) -> u64 fails { MacError } {
+        let key = open_key(key)?
+        defer Security.release(key)
+        let der = made(Security.data(0, certificate, certificate.len.to_i64()), "out of memory")?
+        defer Security.release(der)
+        let certificate = made(Security.certificate(0, der), "not a certificate")?
+        defer Security.release(certificate)
+        let identity = made(Security.identity(0, certificate, key), "the key is not the certificate's")?
+        defer Security.release(identity)
+        made(Security.tls_identity(identity), "no identity")?
+    }
+}
+
+pub bundle Keys = { Security, Mac.Live }
+
+priv fn made(it: u64, what: str) -> u64 fails { MacError } {
+    if it == 0 { fail MacError { what: what.clone() } }
+    it
+}
+
+/// The address of a symbol of the libraries this program is linked to.
+fn address_of(name: str) -> u64 needs { Security } fails { MacError } {
+    provide { std.mem.Arena } {
+        // RTLD_DEFAULT
+        made(Security.symbol(-2, std.ffi.CStr.from_str(name) catch { _ => fail MacError { what: name.clone() } }), name)?
+    }
+}
+
+/// The value of a constant that is a reference, such as a CFString.
+fn constant(name: str) -> u64 needs { Security } fails { MacError } {
+    let out: [u8; 8] = [0; 8]
+    let _ = Security.copy(mut out, address_of(name)?, std.ffi.CSize.from_u64(8))
+    made(std.bytes.load_u64_le(out, 0), name)?
+}
+
+priv fn bytes_of(data: u64) -> Vec<u8> needs { Security } {
+    let n = Security.data_len(data)
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    let _ = Security.copy(mut out, Security.data_at(data), std.ffi.CSize.from_u64(n.to_u64()))
+    out
+}
+
+/// A P-256 key: to read one that is there, or to make one, never kept anywhere.
+priv fn key_attributes(reading: bool) -> u64 needs { Security } fails { MacError } {
+    let bits: [i64; 1] = [256; 1]
+    // kCFNumberSInt64Type
+    let size = made(Security.number(0, 4, bits), "out of memory")?
+    defer Security.release(size)
+    let names: Vec<u64> = [constant("kSecAttrKeyType")?, constant("kSecAttrKeySizeInBits")?]
+    let values: Vec<u64> = [constant("kSecAttrKeyTypeECSECPrimeRandom")?, size]
+    if reading {
+        names.push(constant("kSecAttrKeyClass")?)
+        values.push(constant("kSecAttrKeyClassPrivate")?)
+    }
+    made(Security.dictionary(0, names, values, names.len().to_i64(), address_of("kCFTypeDictionaryKeyCallBacks")?, address_of("kCFTypeDictionaryValueCallBacks")?), "out of memory")?
+}
+
+priv fn open_key(key: [u8]) -> u64 needs { Security } fails { MacError } {
+    let attributes = key_attributes(true)?
+    defer Security.release(attributes)
+    let data = made(Security.data(0, key, key.len.to_i64()), "out of memory")?
+    defer Security.release(data)
+    made(Security.read_key(data, attributes, 0), "not a key")?
+}

@@ -1,0 +1,199 @@
+/// Which program may start: each Mach-O of its folder verifies as signed by the hub's own signer, and only then does
+/// what can be started or loaded lose the quarantine the shell gives to all its processes write. What is only read
+/// keeps it. Gatekeeper kills a quarantined program that isn't notarized.
+namespace trust
+
+/// `trusted`, one verdict a line, as the Go hub keeps it: "h <sha256> <signer>" a Mach-O that verified, "f <stat>" a
+/// file that was let in. Beside the second this hub writes the signer it was let in for, and believes no other. The Go's
+/// "d", a folder by its own times, is not believed at all: a file changed deeper down leaves those as they are.
+pub shareable service Passed {
+    fn value(key: str) -> Option<str>;
+    fn add(key: str, value: str);
+    /// What was added since. Unsaved, the next hub checks again.
+    fn save();
+}
+
+priv struct PassedBook { all: std.SecureMap<str, str>, unsaved: bool = false }
+
+pub layer Passed.Live: Passed needs { contracts.Kept, contracts.Log, contracts.Here, std.sys.Random } fails { std.sys.IoError } {
+    let path: str = passed_path()
+    let book: std.sync.Shared<std.sync.Mutex<PassedBook>> = open_passed()?
+    let disk: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn value(key: str) -> Option<str> { book.with_mutex { mut it => it.all.get_cloned(key) } }
+    fn add(key: str, value: str) {
+        book.with_mutex { mut it =>
+            if it.all.get_cloned(key) == .Some(value.clone()) { return }
+            it.all.insert(key.clone(), value.clone())
+            it.unsaved = true
+        }
+    }
+    fn save() {
+        disk.with_mutex { mut _n =>
+            let .Some(text) = book.with_mutex { mut it => it.take_unsaved() } else { return }
+            contracts.Kept.replace(path, std.bytes.of_str(text)) catch { contracts.KeptError { cause, .. } => contracts.Log.line("hub: trusted was not saved ($cause)") }
+        }
+    }
+}
+
+priv fn passed_path() -> str needs { contracts.Here } { "${contracts.Here.setup().root}/trusted" }
+
+priv fn open_passed() -> std.sync.Shared<std.sync.Mutex<PassedBook>> needs { contracts.Kept, contracts.Here, std.sys.Random } fails { std.sys.IoError } {
+    std.sync.Shared.new_mutex(PassedBook { all: read_passed(passed_path())? })
+}
+
+priv fn read_passed(path: str) -> std.SecureMap<str, str> needs { contracts.Kept, std.sys.Random } fails { std.sys.IoError } {
+    let all: std.SecureMap<str, str> = std.SecureMap.new()?
+    let bytes = (contracts.Kept.read(path) catch { _ => return all }) ?? []
+    let text = std.text.from_utf8(bytes) catch { _ => return all }
+    for line in text.lines() {
+        let at = line.find("\t") catch { _ => continue }
+        all.insert(line[0..at].clone(), line[at + 1..line.len()].clone())
+    }
+    all
+}
+
+priv fn PassedBook.take_unsaved(mut book: PassedBook) -> Option<str> {
+    if !book.unsaved { return .None }
+    book.unsaved = false
+    let out = ""
+    book.all.for_each { key, value => out.push("$key\t$value\n") }
+    .Some(out)
+}
+
+pub bundle Checks = { Kernel, Security, Signatures, Passed, std.sys.Fs }
+
+/// Who this hub lets in: "-" is a build of one's own, signed ad hoc, for which any signature that holds will do.
+struct Signer { name: str, walk: bool }
+fn this_signer() -> Option<Signer> needs { Kernel, Security, Signatures, contracts.Here } {
+    let .Some(name) = hub_signer() else { return .None }
+    .Some(Signer { name, walk: contracts.Here.setup().walk })
+}
+/// Beside a file it let in: a test's hub lets in more, and no other believes it.
+priv fn Signer.mark(by: Signer) -> str { if by.walk { "${by.name} or adhoc" } else { by.name.clone() } }
+
+/// Clears a program's folder and the executable named, wherever that is. None is named for one the Mac or the person's
+/// login PATH has, which is started as it is.
+fn admit_program(folder: str, executable: str, by: Signer) needs { Checks } fails { contracts.Refusal } {
+    let at = std.sys.Fs.resolve(folder) catch { _ => fail contracts.unavailable("the plug-in's folder can't be read") }
+    let files = launchable(at) catch { _ => fail contracts.unavailable("the plug-in's folder can't be read") }
+    if !executable.is_empty() {
+        let run = std.sys.Fs.resolve(executable) catch { _ => fail contracts.unavailable("the plug-in's program is not there") }
+        if !files.contains(run) { files.push(run) }
+    }
+    defer Passed.save()
+    for file in files {
+        let name = if file.starts_with("$at/") { file[at.len() + 1..file.len()].clone() } else { std.path.file_name(file) ?? "" }
+        admit_file(file, plain(name, 200), by, 0)?
+    }
+}
+
+/// Clears one file: a hub, before it is started in this one's place, or the command.
+pub fn admit_alone(path: str) needs { Checks, contracts.Here } fails { contracts.Refusal } {
+    let .Some(by) = this_signer() else { fail contracts.forbidden("nobody can say who signed this hub, so it lets nothing in") }
+    let file = std.sys.Fs.resolve(path) catch { _ => fail contracts.unavailable("$path is not there") }
+    defer Passed.save()
+    admit_file(file, plain(std.path.file_name(file) ?? "", 200), by, 0)?
+}
+
+/// Everything under `dir` that can be started or loaded: files with an exec bit, and Mach-O libraries, which need none.
+/// A link is not followed.
+priv fn launchable(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir {
+            for it in launchable(path)? { out.push(it.clone()) }
+        } else if entry.kind == .File {
+            let library = path.ends_with(".node") || path.ends_with(".dylib") || path.ends_with(".so")
+            if library || std.sys.Fs.stat(path)?.mode & 0o111 != 0 { out.push(path) }
+        }
+    }
+    out
+}
+
+/// The file whose bytes were read is the one at the path before and after the check, or it is refused.
+priv fn admit_file(path: str, name: str, by: Signer, turn: u64) needs { Checks } fails { contracts.Refusal } {
+    let changing = contracts.unavailable("$name changed while it was checked")
+    let (state, read) = read_file(path, by) catch { _ => fail contracts.unavailable("$name can't be read") }
+    let .New { sum, program } = read else { return }
+    let signer = by.name.clone()
+    if program {
+        if (std.path.file_name(path) ?? "") == "node" { fail contracts.forbidden("$name: this hub starts no node") }
+        signer = signer_for(path, sum, by) ?? { fail contracts.forbidden("$name is not signed by the hub's signer") }
+    }
+    if (state_at(path) ?? "") != state { fail changing }
+    if program { Passed.add("h $sum $signer", "") }
+    if clear_quarantine(path) catch { MacError { what } => fail contracts.unavailable("$name: $what") } {
+        // That changed the file's state, so the one to remember is of another look.
+        if turn == 3 { fail changing }
+        return admit_file(path, name, by, turn + 1)?
+    }
+    Passed.add("f $state", by.mark())
+}
+
+priv enum Read {
+    /// Let in before, and the same since.
+    Known,
+    New { sum: str, program: bool },
+}
+
+priv fn read_file(path: str, by: Signer) -> (str, Read) needs { Passed, std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let state = state_of(std.sys.Fs.stat_fd(file)?)
+    if Passed.value("f $state") == .Some(by.mark()) { return (state, .Known) }
+    let sum = std.crypto.Sha256.new()
+    let some = std.bytes.Bytes.with_capacity(1_048_576)
+    let at: u64 = 0
+    let program = false
+    loop {
+        some.clear()
+        let n = std.sys.Fs.read_at(file, at, 1_048_576, mut some)?
+        if n == 0 { break }
+        if at == 0 { program = is_mach_o(some) }
+        sum.update(some)
+        at += n
+    }
+    (state, .New { sum: hex(sum.finish()), program })
+}
+
+/// A file's identity and state, as the Go writes it: another when the file is replaced, written or touched.
+priv fn state_of(it: std.sys.Stat) -> str {
+    let second: i64 = 1_000_000_000
+    let (m, c) = (it.modified.ns, it.changed.ns)
+    "${it.dev}:${it.inode}:${it.len}:${m / second}.${m % second}:${c / second}.${c % second}"
+}
+priv fn state_at(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(state_of(std.sys.Fs.stat(path)?)) } catch { _ => .None } }
+
+fn is_mach_o(head: [u8]) -> bool {
+    if head.len < 8 { return false }
+    let magic = std.bytes.load_u32_be(head, 0)
+    // A fat one counts its architectures next; a Java class has its version there, 45 or more.
+    magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcefaedfe || magic == 0xcffaedfe
+        || (magic == 0xcafebabe || magic == 0xcafebabf) && std.bytes.load_u32_be(head, 4) < 45
+}
+
+/// For whom the code at `path` is let in: the hub's signer, or in a test's hub "adhoc". None: for nobody.
+priv fn signer_for(path: str, sum: str, by: Signer) -> Option<str> needs { Passed, Security, Signatures } {
+    if Passed.value("h $sum ${by.name}").is_some() || signature_holds(path, by.name) { return .Some(by.name.clone()) }
+    if by.walk && (Passed.value("h $sum adhoc").is_some() || is_ad_hoc(path) && signature_holds(path, "-")) { return .Some("adhoc") }
+    .None
+}
+
+/// Whether there was one.
+priv fn clear_quarantine(path: str) -> bool needs { Kernel } fails { MacError } {
+    provide { std.mem.Arena } {
+        let failed = MacError { what: "its quarantine can't be cleared" }
+        let file = std.ffi.CStr.from_str(path) catch { _ => fail failed }
+        let name = std.ffi.CStr.from_str("com.apple.quarantine") catch { _ => fail failed }
+        if !has_quarantine(file, name) { return false }
+        let _ = Kernel.drop_attribute(file, name, 1)
+        if has_quarantine(file, name) { fail failed }
+        true
+    }
+}
+priv fn has_quarantine(file: std.ffi.CStr, name: std.ffi.CStr) -> bool needs { Kernel } {
+    // XATTR_NOFOLLOW
+    Kernel.attribute(file, name, 0, std.ffi.CSize.from_u64(0), 0, 1) >= 0
+}

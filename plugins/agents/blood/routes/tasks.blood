@@ -1,0 +1,210 @@
+/// The tools an agent runs other agents with, T3's (OrchestratorMcpService.ts): starting a task,
+/// reading it and stopping it. What must hold for them is the core's.
+namespace routes
+
+/// How long a call waits for its task when it doesn't say, and at most.
+const WAIT_MS: f64 = 30_000.0
+const LONGEST_WAIT_MS: f64 = 45_000.0
+/// How often a wait looks whether its caller is still there.
+const LOOK_MS: u64 = 500
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DelegateInput {
+    task: Option<str>,
+    target: Option<contracts.Any>,
+    title: Option<str>,
+    role: Option<str>,
+    runtime_mode: Option<str>,
+    interaction_mode: Option<str>,
+    isolation: Option<str>,
+    mode: Option<str>,
+    timeout_ms: Option<f64>,
+    client_request_id: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TaskInput { task_id: Option<str>, reason: Option<str>, client_request_id: Option<str> }
+
+/// A task as the chat that started it reads it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct TaskAnswer {
+    task_id: str,
+    child_thread_id: str,
+    child_run_id: Option<str>,
+    status: contracts.TaskStatus,
+    work_state: contracts.TaskWorkState,
+    provider_instance_id: str,
+    model: str,
+    options: Vec<contracts.OptionSelection>,
+    summary: Option<str>,
+    has_pending_question: bool,
+    pending_approval: Option<contracts.TaskApproval>,
+    wait_timed_out: bool,
+    @std.Json(omit_empty: true)
+    next: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CancelAnswer { task_id: str, status: str }
+
+fn told_task(task: contracts.DelegatedTask, timed_out: bool) -> str needs { contracts.Providers } {
+    std.json.encode(TaskAnswer {
+        task_id: task.task_id.clone(), child_thread_id: task.child_thread_id.clone(), child_run_id: task.child_run_id.clone(),
+        status: task.status, work_state: task.work_state,
+        provider_instance_id: provider_id(contracts.Providers.all(), task.model_selection.instance_id),
+        model: task.model_selection.model.clone(), options: options_set(task.model_selection),
+        summary: task.summary.clone(), has_pending_question: task.has_pending_question, pending_approval: task.pending_approval.clone(),
+        wait_timed_out: timed_out,
+        next: task.next.clone(),
+    })
+}
+
+fn refused_task(error: contracts.CommandError) -> intra.Refusal {
+    match error {
+        .Refused { reason } => invalid(reason),
+        .AboveLimit => more(),
+        .Failed { cause } => broke(cause),
+    }
+}
+
+fn no_task(id: str) -> intra.Refusal {
+    invalid("No delegated task with id $id exists on this chat. Only the chat that delegated a task can check or cancel it.")
+}
+
+fn runtime_mode_of(word: str, own: contracts.RuntimeMode) -> contracts.RuntimeMode fails { intra.Refusal } {
+    match word {
+        "" | "inherit" => own,
+        "approval-required" => .ApprovalRequired,
+        "auto-accept-edits" => .AutoAcceptEdits,
+        "auto" => .Auto,
+        "full-access" => .FullAccess,
+        _ => fail invalid("no runtimeMode $word"),
+    }
+}
+
+fn interaction_mode_of(word: str, own: contracts.ProviderInteractionMode) -> contracts.ProviderInteractionMode fails { intra.Refusal } {
+    match word {
+        "" | "inherit" => own,
+        "plan" => .Plan,
+        "default" => .Default,
+        _ => fail invalid("no interactionMode $word"),
+    }
+}
+
+/// The same key from the same chat is the same call, which is done once.
+fn request_key(given: Option<str>) -> str needs { std.sys.Random } fails { intra.Refusal } {
+    let key = or_else(given, "").trim()
+    if key.is_empty() { key_of(.None)? } else { key }
+}
+
+struct Waited { task: contracts.DelegatedTask, timed_out: bool }
+
+fn has_ended(task: contracts.DelegatedTask) -> bool { task.status is .Completed | .Failed | .Cancelled | .Interrupted }
+
+/// Waits until the task ended, asks the person something, the time is up or the caller hung up. Only an
+/// end is the result this call answers: after anything else it wakes the chat, once.
+fn wait_for(given: contracts.DelegatedTask, chat: str, key: str, most_ms: u64, out: intra.Stream) -> Waited needs { contracts.DelegatedTasks, intra.Own, std.sys.Clock } fails { intra.Refusal } {
+    let timer = std.time.Timer.start()
+    let task = given.clone()
+    let timed_out = false
+    loop {
+        let spent = timer.elapsed_ms()
+        let left: u64 = if spent >= most_ms { 0 } else { most_ms - spent }
+        let now = try { contracts.DelegatedTasks.wait(chat, given.task_id, std.num.min(left, LOOK_MS))? } catch { error => fail refused_task(error) }
+        let .Some(seen) = now else { fail no_task(given.task_id) }
+        task = seen.clone()
+        if has_ended(task) { return Waited { task, timed_out: false } }
+        if task.has_pending_question || task.pending_approval.is_some() || !out.alive() { break }
+        if timer.elapsed_ms() >= most_ms {
+            timed_out = true
+            break
+        }
+    }
+    try { contracts.DelegatedTasks.wake_when_done(chat, given.task_id, key)? } catch { error => fail refused_task(error) }
+    Waited { task, timed_out }
+}
+
+/// What a call waits at most.
+fn patience(asked: Option<f64>) -> u64 { std.num.clamp(asked ?? WAIT_MS, 1.0, LONGEST_WAIT_MS).to_u64() }
+
+fn delegate(call: intra.Call, who: Who, out: intra.Stream) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<DelegateInput>(call)?
+    let waits = match or_else(input.mode, "async") {
+        "async" => false,
+        "wait" => true,
+        other => fail invalid("no mode $other"),
+    }
+    let apart = wants_tree(input.isolation)?
+    let timer = std.time.Timer.start()
+    let chat = calling_chat(who)?
+    let said = need(input.task, "task")?
+    if chat.active_run_id.is_none() { fail invalid("Delegated tasks require an active run in this chat.") }
+    let selection = child_selection(chat, target_of(input.target)?)?
+    let modes = contracts.DispatchLimit {
+        runtime_mode: runtime_mode_of(or_else(input.runtime_mode, ""), least_of(chat).runtime_mode)?,
+        interaction_mode: interaction_mode_of(or_else(input.interaction_mode, ""), least_of(chat).interaction_mode)?,
+    }
+    who.allow(modes)?
+    let role = or_else(input.role, "general")
+    let title = or_else(input.title, "")
+    let key = request_key(input.client_request_id)?
+    // Last of all, when nothing here refuses the task any more.
+    let tree: Option<contracts.ThreadLaunchWorkspaceStrategy> = if apart { child_tree(chat, key)? } else { .None }
+    let task = try {
+        contracts.DelegatedTasks.delegate(contracts.TaskToDelegate {
+            parent_thread_id: chat.id.clone(),
+            request_id: key.clone(),
+            task: if role == "general" { said } else { "Act as the $role sub-agent for this task.\n\n$said" },
+            title: if title.trim().is_empty() { .None } else { .Some(title_of(.Some(title), "")) },
+            model_selection: .Some(selection),
+            runtime_mode: .Some(modes.runtime_mode), interaction_mode: .Some(modes.interaction_mode),
+            waited: waits,
+            workspace_strategy: tree.clone(),
+        }, who.limit)?
+    } catch {
+        contracts.CommandError.Failed { cause } => fail broke(cause),
+        refusal => {
+            drop_tree(tree)
+            fail refused_task(refusal)
+        },
+    }
+    if !waits { return told_task(task, false) }
+    // Making the checkout took its part of what the hub gives a call.
+    let spent = timer.elapsed_ms()
+    let left: u64 = if spent + LONGEST_WAIT_MS.to_u64() >= CALL_MS { 1 } else { LONGEST_WAIT_MS.to_u64() }
+    let waited = wait_for(task, chat.id, key, std.num.min(patience(input.timeout_ms), left), out)?
+    told_task(waited.task, waited.timed_out)
+}
+
+fn task_status(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Providers, contracts.DelegatedTasks } fails { intra.Refusal } {
+    let chat = calling_chat(who)?
+    let id = need(read<TaskInput>(call)?.task_id, "taskId")?
+    let found = try { contracts.DelegatedTasks.status(chat.id, id)? } catch { error => fail refused_task(error) }
+    let .Some(task) = found else { fail no_task(id) }
+    told_task(task, false)
+}
+
+fn ended_word(status: contracts.TaskStatus) -> str {
+    match status { .Completed => "completed", .Failed => "failed", .Interrupted => "interrupted", _ => "cancelled" }
+}
+
+fn cancel_task(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.DelegatedTasks, std.sys.Random } fails { intra.Refusal } {
+    let chat = calling_chat(who)?
+    let input = read<TaskInput>(call)?
+    let id = need(input.task_id, "taskId")?
+    // Without a reason, a stop reads as the person's.
+    let reason = if input.reason is .Some(given) { "Stopped by an agent: $given" } else { "Stopped by an agent" }
+    let key = request_key(input.client_request_id)?
+    let done = try { contracts.DelegatedTasks.cancel(chat.id, id, key, .Some(reason), .Agent, who.limit)? } catch { error => fail refused_task(error) }
+    let .Some(cancelled) = done else { fail no_task(id) }
+    let status = match cancelled {
+        .Requested => "cancel_requested",
+        .Ended(how) => ended_word(how),
+        .NotCancellable => fail invalid("Delegated task $id has no interruptible child run."),
+    }
+    std.json.encode(CancelAnswer { task_id: id, status })
+}

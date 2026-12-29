@@ -1,0 +1,194 @@
+namespace changes
+
+/// Lines `old..old_end` became `new..new_end`, counted from 0.
+@derive(Copy, Eq)
+pub struct Block { pub old: u64, pub old_end: u64, pub new: u64, pub new_end: u64 }
+
+/// Bytes of a line that changed where the rest of it did not.
+@derive(Copy, Eq)
+pub struct Mark { pub line: u64, pub from: u64, pub to: u64 }
+
+pub struct Changes {
+    pub blocks: Vec<Block> = []
+    /// Removed blocks that are added elsewhere, the same or nearly.
+    pub moves: Vec<Block> = []
+    /// In line order. A block that was only added or only removed has none.
+    pub old_marks: Vec<Mark> = []
+    pub new_marks: Vec<Mark> = []
+}
+
+/// What to do to `old` to get `new`.
+pub fn between(old: Text, new: Text) -> Changes {
+    let (n, m) = (old.count(), new.count())
+    if old.words == new.words && n == m { return Changes {} }
+    if old.words.len() == 0 || new.words.len() == 0 { return Changes { blocks: [Block { old: 0, old_end: n, new: 0, new_end: m }] } }
+    let work = Work {}
+    let (a, b) = rows_of(old, new)
+    let cuts = if n + m < 1700 {
+        // A long line that is the same all through is worth more than a short one.
+        let worth: Vec<f64> = Vec.with_capacity<f64>(m)
+        for j in 0..m {
+            let (from, to) = new.line(j)
+            worth.push(if from == to { 0.1 } else { 1.0 + ln(1 + letters(new.words, from, to)) })
+        }
+        whole_search(a.items, b.items, mut work, |i: u64, j: u64| -> f64 { if a.exact[i] == b.exact[j] { worth[j] } else { 0.99 } })
+    } else { long_search(a.items, b.items, mut work) }
+    let cuts = tidy(a, b, cuts)
+    let cuts = join_while(move cuts, |x: Cut, y: Cut| -> bool { (x.size() > 5 || y.size() > 5) && sparse(old, x.a_end, y.a) })
+    let found: Vec<Cut> = []
+    for same in same_between(cuts, n) {
+        // Lines that differ only by blanks at their ends were the same to the search.
+        for i in 0..same.a_end - same.a {
+            if a.exact[same.a + i] != b.exact[same.b + i] {
+                letter_cuts(old.words, new.words, bytes_of(old, new, Cut { a: same.a + i, a_end: same.a + i + 1, b: same.b + i, b_end: same.b + i + 1 }), mut work, mut found)
+            }
+        }
+    }
+    let blanks = found.len()
+    for c in cuts { letter_cuts(old.words, new.words, bytes_of(old, new, c), mut work, mut found) }
+    if blanks > 0 && blanks < found.len() { found.sort_by(|x: Cut, y: Cut| -> std.Ordering { if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) } }) }
+    let owner: Vec<u64> = []
+    let out = Changes { blocks: blocks_of(old, new, found, mut owner) }
+    out.moves = moved(old, new, a.items, b.items, out.blocks, mut work)
+    for i in 0..found.len() {
+        // Only inside a block with lines on both sides: the rest is wholly changed, as its row says.
+        let c = found[i]
+        let block = out.blocks[owner[i]]
+        if block.old == block.old_end || block.new == block.new_end { continue }
+        mark(old, c.a, c.a_end, mut out.old_marks)
+        mark(new, c.b, c.b_end, mut out.new_marks)
+    }
+    out
+}
+
+/// The lines of both texts as numbers: the same for lines alike but for the blanks around them.
+priv fn rows_of(old: Text, new: Text) -> (Row, Row) {
+    let whole: Vec<u64> = []
+    let inner: Vec<u64> = []
+    hash_lines(old, old.words, mut whole, mut inner)
+    hash_lines(new, new.words, mut whole, mut inner)
+    let n = old.count()
+    let exact = numbered(whole)
+    let items = numbered(inner)
+    (Row { items: items[0..n].to_vec(), exact: exact[0..n].to_vec(), score: indents(old) },
+        Row { items: items[n..items.len()].to_vec(), exact: exact[n..exact.len()].to_vec(), score: indents(new) })
+}
+
+priv fn hash_lines(t: Text, words: [u8], mut whole: Vec<u64>, mut inner: Vec<u64>) {
+    for ix in 0..t.count() {
+        let (from, to) = t.line(ix)
+        let (a, b) = trimmed(words, from, to)
+        whole.push(std.hash.xxh64(words[from..to], 0))
+        inner.push(std.hash.xxh64(words[a..b], 0))
+    }
+}
+
+/// Each hash's place among them all, sorted.
+priv fn numbered(hashes: Vec<u64>) -> Vec<u32> {
+    let sorted = hashes.clone()
+    std.slice.sort_u64(mut sorted)
+    let out: Vec<u32> = Vec.with_capacity<u32>(hashes.len())
+    for h in hashes {
+        let lo: u64 = 0
+        let hi = sorted.len()
+        while lo < hi { let mid = (lo + hi) / 2; if sorted[mid] < h { lo = mid + 1 } else { hi = mid } }
+        out.push(lo.to_u32())
+    }
+    out
+}
+
+/// A change reads best where lines stand furthest left.
+priv fn indents(t: Text) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(t.count() + 1)
+    let above: u64 = 0
+    for ix in 0..t.count() + 1 {
+        let here: u64 = 0
+        if ix < t.count() {
+            let (from, to) = t.line(ix)
+            while from + here < to && (t.byte(from + here) == ' ' || t.byte(from + here) == '\t') { here += 1 }
+        }
+        out.push(1000 - (above + here).to_i32())
+        above = here
+    }
+    out
+}
+
+/// Whether lines `from..end` hold four letters or fewer.
+@budget(max_heap_allocs: 0)
+priv fn sparse(t: Text, from: u64, end: u64) -> bool {
+    let n: u64 = 0
+    for ix in from..end {
+        let (a, b) = t.line(ix)
+        for i in a..b {
+            let c = t.byte(i)
+            if !blank(c.to_u32()) && c & 0xc0 != 0x80 { n += 1; if n > 4 { return false } }
+        }
+    }
+    true
+}
+
+/// Where line `ix` starts, or the text ends.
+@budget(max_heap_allocs: 0)
+priv fn Text.from(t: Text, ix: u64) -> u64 { if ix < t.count() { t.starts[ix].to_u64() } else { t.words.len() } }
+
+/// Where whole lines stand in the texts, with their breaks unless a side ends its text.
+@budget(max_heap_allocs: 0)
+priv fn bytes_of(old: Text, new: Text, c: Cut) -> Cut {
+    if c.a_end < old.count() && c.b_end < new.count() { return Cut { a: old.from(c.a), a_end: old.from(c.a_end), b: new.from(c.b), b_end: new.from(c.b_end) } }
+    let both = c.a < c.a_end && c.b < c.b_end
+    if both || c.a == 0 || c.b == 0 {
+        let a = old.from(c.a)
+        let b = new.from(c.b)
+        return Cut { a, a_end: if c.a < c.a_end { old.line(c.a_end - 1).1 } else { a }, b, b_end: if c.b < c.b_end { new.line(c.b_end - 1).1 } else { b } }
+    }
+    Cut { a: old.line(c.a - 1).1, a_end: old.line(c.a_end - 1).1, b: new.line(c.b - 1).1, b_end: new.line(c.b_end - 1).1 }
+}
+
+/// The lines each change touches, as one block where they meet, and which block each change is in.
+priv fn blocks_of(old: Text, new: Text, found: Vec<Cut>, mut owner: Vec<u64>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let was = Block { old: 0, old_end: 0, new: 0, new_end: 0 }
+    for c in found {
+        let (a, a_end, b, b_end) = (old.line_at(c.a), old.line_at(c.a_end), new.line_at(c.b), new.line_at(c.b_end))
+        // Both end at a line's start: that line is not changed.
+        let through = !(old.starts[a_end].to_u64() == c.a_end && new.starts[b_end].to_u64() == c.b_end)
+        let (stop_a, stop_b) = if through { (a_end + 1, b_end + 1) } else { (a_end, b_end) }
+        let skips = c.a == old.line(a).1 && c.b == new.line(b).1 && a < stop_a && b < stop_b
+        let block = if skips { Block { old: a + 1, old_end: stop_a, new: b + 1, new_end: stop_b } } else { Block { old: a, old_end: stop_a, new: b, new_end: stop_b } }
+        let end = out.len()
+        let meets = end > 0 && ((was.old <= block.old_end && block.old <= was.old_end) || (was.new <= block.new_end && block.new <= was.new_end))
+        if meets { out[end - 1] = out[end - 1].join(block) } else { out.push(block) }
+        owner.push(out.len() - 1)
+        was = block
+    }
+    out
+}
+
+fn Block.join(x: Block, y: Block) -> Block {
+    Block { old: std.num.min(x.old, y.old), old_end: std.num.max(x.old_end, y.old_end), new: std.num.min(x.new, y.new), new_end: std.num.max(x.new_end, y.new_end) }
+}
+
+/// Marks bytes `from..to` line by line, without the blanks at their ends. A whole line is not
+/// marked, and neither are blanks alone: the row says it.
+priv fn mark(t: Text, from: u64, to: u64, mut out: Vec<Mark>) {
+    if from == to { return () }
+    for ix in t.line_at(from)..t.line_at(to) + 1 {
+        let (start, end) = t.line(ix)
+        let (a, b) = trimmed(t.words, std.num.max(from, start), std.num.max(std.num.min(to, end), std.num.max(from, start)))
+        if a < b && !(a == start && b == end) { out.push(Mark { line: ix, from: a - start, to: b - start }) }
+    }
+}
+
+/// The natural logarithm of a whole number.
+@budget(max_heap_allocs: 0)
+priv fn ln(n: u64) -> f64 {
+    let m = n.to_f64()
+    let halvings: f64 = 0.0
+    while m > 1.4142135623730951 { m /= 2.0; halvings += 1.0 }
+    let t = (m - 1.0) / (m + 1.0)
+    let power = t
+    let sum: f64 = 0.0
+    let k: f64 = 1.0
+    while k < 24.0 { sum += power / k; power *= t * t; k += 2.0 }
+    2.0 * sum + halvings * 0.6931471805599453
+}

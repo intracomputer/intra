@@ -1,0 +1,121 @@
+/// A chat that was at work when the program ended goes on by itself at the next start, in the provider's
+/// own thread. T3's `RestartContinuation.ts` and `RestartBackgroundNote.ts`.
+namespace core
+
+priv const CONTINUE: str = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it."
+
+/// A turn that keeps ending the program would otherwise start it again for ever.
+priv const MOST_IN_A_ROW: u64 = 3
+priv const IN_A_ROW_MS: i64 = 300000
+
+priv const MOST_NAMED: u64 = 10
+
+/// A run the last life left at work, or that waited for work which ended with it.
+struct GoesOn {
+    run: contracts.Run,
+    lost: Vec<contracts.RestartCancelledBackgroundWork>,
+    /// Its turn had ended; only the work it waited for was cut.
+    had_ended: bool,
+}
+
+/// None: nothing was at work, or the person has the next word: they stopped it, put the chat away, or are asked something.
+fn Cut.goes_on(cut: Cut) -> Option<GoesOn> needs { contracts.Threads } fails { contracts.StoreError } {
+    let thread = cut.seen.thread
+    if thread.archived_at is .Some(_) || thread.deleted_at is .Some(_) || thread.settled_override is .Some(.Settled) { return .None }
+    if (thread.snoozed_until ?? .None) is .Some(until) && std.text.cmp(until, cut.now) is .Greater { return .None }
+    let .Some(run) = last_executed(cut.seen.runs) else { return .None }
+    if run.provider_instance_id != thread.provider_instance_id { return .None }
+    let .Some(owner) = cut.seen.provider_threads.find({ t => run.provider_thread_id is .Some(id) && id == t.id }) else { return .None }
+    if !(owner.native_thread_ref is .Some(native) && native.native_id is .Some(_) && native.strength is .Strong) { return .None }
+    let had_ended = run.status is .Completed
+    let lost = cut.lost_work(owner)
+    if had_ended {
+        // One whose session had ended before lost its work then, not now.
+        let is_open = cut.seen.provider_sessions.any({ s => owner.provider_session_id is .Some(id) && id == s.id && !(s.status is .Stopped | .Error) })
+        if !is_open || !lost.any({ w => (w.awaited ?? false) || !(w.kind is .Shell | .Monitor) }) { return .None }
+    } else {
+        let is_turn_open = cut.seen.provider_turns.any({ t => t.run_attempt_id is .Some(a) && run.active_attempt_id is .Some(b) && a == b && t.status is .Running })
+        // One of ours that never reached the provider is sent again.
+        let is_ours = run.restart_continuation_of_run_id is .Some(_) && !cut.was_accepted(run)
+        if !(run.status is .Starting | .Running) || !(is_turn_open || is_ours) { return .None }
+    }
+    if cut.seen.runtime_requests.any({ r => r.status is .Pending && !(r.kind is .DynamicToolCall | .AuthRefresh) && !(r.response_capability is .Message) }) { return .None }
+    if cut.seen.messages.any({ m => m.id == run.user_message_id && is_maintenance(m.text, m.attachments) }) { return .None }
+    if cut.went_on_too_often(run) || contracts.Threads.has_run_interrupt_request(thread.id, run.id)? { return .None }
+    .Some(GoesOn { run, lost, had_ended })
+}
+
+fn Cut.went_on_too_often(cut: Cut, run: contracts.Run) -> bool {
+    let since = contracts.later(cut.now, -IN_A_ROW_MS) ?? cut.now
+    let at = run.clone()
+    for _ in 0..MOST_IN_A_ROW {
+        let .Some(before) = at.restart_continuation_of_run_id else { return false }
+        if std.text.cmp(at.requested_at, since) is .Less { return false }
+        let .Some(source) = cut.seen.runs.find({ r => r.id == before }) else { return false }
+        at = source.clone()
+    }
+    true
+}
+
+/// What the provider had running beside its turn. It ended with the program and won't report back.
+fn Cut.lost_work(cut: Cut, owner: contracts.ProviderThread) -> Vec<contracts.RestartCancelledBackgroundWork> {
+    let lost: Vec<contracts.RestartCancelledBackgroundWork> = []
+    for task in owner.pending_background_tasks {
+        let kind: contracts.RestartCancelledBackgroundWorkKind = match task.kind { "command" => .Shell, "subagent" => .Subagent, "monitor" => .Monitor, _ => .Task }
+        let name = if task.description is .Some(said) { said.clone() } else if task.command is .Some(line) { line.clone() } else { "background work" }
+        lost.push(contracts.RestartCancelledBackgroundWork { kind, label: "${contracts.first_line(name)} (id ${task.task_id})", id: .Some(task.task_id.clone()), awaited: task.awaited })
+    }
+    if !lost.is_empty() { return lost }
+    // Not every provider lists its work; its agents have rows of their own.
+    for s in cut.seen.subagents {
+        if !(s.origin is .ProviderNative) || !(s.status is .Pending | .Running | .Waiting) { continue }
+        lost.push(contracts.RestartCancelledBackgroundWork { kind: .Subagent, label: contracts.first_line(s.title ?? s.prompt), id: .Some(s.id.clone()), awaited: .None })
+    }
+    lost
+}
+
+fn words_to_go_on(on: GoesOn) -> str {
+    if on.lost.is_empty() { return CONTINUE.clone() }
+    let words = "Note: Intra restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:"
+    for i in 0..std.num.min(on.lost.len(), MOST_NAMED) {
+        let kind = match on.lost[i].kind { .Subagent => "subagent", .Shell => "shell", .Monitor => "monitor", .Task => "task" }
+        words.push("\n- $kind: ${on.lost[i].label}")
+    }
+    if on.lost.len() > MOST_NAMED { words.push("\n- and ${on.lost.len() - MOST_NAMED} more") }
+    if !on.had_ended { words.push("\n\n$CONTINUE") }
+    words
+}
+
+/// Starts the run that goes on with a cut one. Before it is done nothing may read the chat as at rest.
+fn go_on_after_restart(on: GoesOn) needs { contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+    let id = on.run.thread_id
+    let text = words_to_go_on(on)
+    let notice = contracts.Notification {
+        source: contracts.NotificationSource { kind: "system", work: .None, task_ids: .None, child_thread_id: .None, pull_request: .None, other_pull_requests: .None },
+        source_run_id: .None, outcome: .Updated, detail: .Some(text.clone()),
+        summary: if on.had_ended { "Intra restarted and stopped background work" } else { "Intra restarted and went on with this reply" },
+    }
+    let refusal: Option<contracts.CommandError> = try {
+        let _ = dispatch_alone(.MessageDispatch(contracts.MessageDispatchCommand {
+            notification: .Some(notice), guest_message_id: .None, created_by: .Agent, creation_source: .Server, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None,
+            idle_compaction: .None, fresh_context: .None, output_schema: .None, command_id: "command:restart-continuation:${on.run.id}", thread_id: id.clone(), message_id: "message:restart-continuation:${on.run.id}",
+            text, context: .None, attachments: [], title_seed: .None, model_selection: .None, source_plan_ref: .None, restart_continuation_of_run_id: .Some(on.run.id.clone()),
+            usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None, steer_follow_up_after_run_ordinal: .None,
+            usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None, dispatch_mode: .StartImmediately,
+        }), .None)?
+        .None
+    } catch { failure => .Some(failure) }
+    if refusal is .Some(failure) {
+        std.sys.Stdio.eprintln("agents: thread $id did not go on after the restart: ${words_of(failure)}")
+        if on.had_ended { return }
+        let now = contracts.now()
+        let plan = Plan.new()
+        plan.add(id, about_run(on.run), now, .TurnItemUpdated(cut_notice(on.run, now)))?
+        let _ = contracts.Events.write(contracts.Write { events: plan.events })?
+        return
+    }
+    // The wake a cut run carried is in the conversation that goes on, so it isn't told again.
+    ThreadLocks.enter(id)
+    defer { ThreadLocks.leave(id) }
+    close_wake(id, on.run.user_message_id, true)?
+}

@@ -1,0 +1,119 @@
+/// How long each call took, told to `Perf` when it is over.
+namespace door
+
+/// Begins a call's times: its own trace header.
+fn Door.time(mut door: Door, number: u64, route: contracts.Route, traceparent: str, bytes: u64) -> str needs { contracts.Perf, std.sys.Clock } {
+    let live = door.live(number) ?? return ""
+    let now = std.sys.Clock.now()
+    let own = contracts.Perf.begin(route.name, traceparent)
+    door.lives[live].since_ns = now
+    door.lives[live].timed = .Some(contracts.Timed { traceparent: own.clone(), route: route.name.clone(), set: route.set.clone(), budget_ms: route.budget_ms, arrived_ns: now.to_i64(), ended_ns: 0, bytes_in: bytes })
+    own
+}
+
+priv fn Door.span(mut door: Door, live: u64, move span: contracts.Span) {
+    let .Some(timed) = std.mem.replace(mut door.lives[live].timed, .None) else { return }
+    timed.spans.push(move span)
+    door.lives[live].timed = .Some(timed)
+}
+
+/// It may go on, or not: what follows is the work itself.
+fn Door.judged(mut door: Door, number: u64) needs { std.sys.Clock } {
+    let live = door.live(number) ?? return
+    if !door.lives[live].checking { return }
+    door.lives[live].checking = false
+    let now = std.sys.Clock.now()
+    door.span(live, contracts.Span { kind: .Permission, start_ns: door.lives[live].since_ns.to_i64(), end_ns: now.to_i64() })
+    door.lives[live].since_ns = now
+}
+
+/// A message is laid out for the caller.
+fn Door.wrote(mut door: Door, live: u64, started: i64, bytes: u64) needs { contracts.Perf, std.sys.Clock } {
+    let .Some(timed) = std.mem.replace(mut door.lives[live].timed, .None) else { return }
+    timed.bytes_out += bytes
+    if timed.first_ns == 0 {
+        let now = std.sys.Clock.now().to_i64()
+        let by = if door.lives[live].sending is .Some(sending) { sending.plugin.clone() } else { "hub" }
+        if !(timed.spans.any { one => one.kind == .Handler }) { timed.spans.push(contracts.Span { kind: .Handler, name: by, start_ns: door.lives[live].since_ns.to_i64(), end_ns: started, bytes }) }
+        timed.spans.push(contracts.Span { kind: .Encode, start_ns: started, end_ns: now, bytes })
+        timed.first_ns = now
+    } else if door.lives[live].sending is .Some(_) { contracts.Perf.hop(timed.traceparent, started, bytes) }
+    door.lives[live].timed = .Some(timed)
+}
+
+/// A file is found and about to be sent: its time runs to its last byte.
+fn Door.served(mut door: Door, live: u64, sheet: Sheet) needs { std.sys.Clock } {
+    let .Some(timed) = std.mem.replace(mut door.lives[live].timed, .None) else { return }
+    timed.bytes_out = sheet.left
+    if sheet.status >= 400 { timed.error = reason(sheet.status) }
+    timed.spans.push(contracts.Span { kind: .Handler, name: "hub", start_ns: door.lives[live].since_ns.to_i64(), end_ns: std.sys.Clock.now().to_i64(), bytes: sheet.left })
+    door.lives[live].timed = .Some(timed)
+}
+
+/// The program has begun to answer: a stream may now go on for as long as its caller stays.
+fn Door.answer_began(mut door: Door, number: u64, head: Head) needs { std.sys.Clock } {
+    let live = door.live(number) ?? return
+    let .Some(sending) = door.lives[live].sending.clone() else { return }
+    if sending.streams { door.lives[live].late_at = 0 }
+    let now = std.sys.Clock.now().to_i64()
+    if door.lives[live].timed is .Some(timed) { door.lives[live].timed = .Some(contracts.Timed { plugin: sending.plugin.clone(), ..timed.clone() }) }
+    door.span(live, contracts.Span { kind: .Handler, name: sending.plugin.clone(), start_ns: door.lives[live].since_ns.to_i64(), end_ns: now })
+    for one in head.headers { if one.name == "server-timing" { for span in server_timing(one.value, now) { door.span(live, span.clone()) } } }
+}
+
+/// "name;dur=<ms>;desc=<text>", each a part of the program's own work that ended at `end`.
+fn server_timing(value: str, end: i64) -> Vec<contracts.Span> {
+    let all: Vec<contracts.Span> = []
+    for entry in value.split(",") {
+        let name = ""
+        let ms: Option<f64> = .None
+        for part in entry.split(";") {
+            let (key, said) = cut(part.trim(), "=")
+            match std.text.lower(key) {
+                "dur" => ms = try std.num.parse_f64(said),
+                "desc" => name.push(" ${said.replace("\"", "")}"),
+                _ => if name.is_empty() { name = key },
+            }
+        }
+        if ms is .Some(ms) && ms >= 0.0 && ms < 86_400_000.0 && !name.is_empty() { all.push(contracts.Span { kind: .Program, name: name.trim(), start_ns: end - (ms * 1_000_000.0).to_i64(), end_ns: end }) }
+    }
+    all
+}
+
+/// What the program said goes to the caller as it came.
+fn Door.pass_on(mut door: Door, number: u64, text: str, streaming: bool) needs { Needs } {
+    let live = door.live(number) ?? return
+    if door.lives[live].timed is .Some(timed) && refusal_in(text) is .Some(error) { door.lives[live].timed = .Some(contracts.Timed { error, ..timed.clone() }) }
+    if streaming { door.put_message(number, text, true) } else { door.say(number, text, false, true) }
+}
+
+/// The message of an error answer; none for any other. Reads no further than its first of result, error and method.
+fn refusal_in(message: str) -> Option<str> {
+    if top_key(message) != "error" { return .None }
+    let error = contracts.members(contracts.member(contracts.members(contracts.compact(message)?)?, "error")?)?
+    let text = std.json.decode<str>(contracts.member(error, "message") ?? "\"\"") ?? ""
+    .Some(if text.is_empty() { "error" } else { text })
+}
+
+fn top_key(message: [u8]) -> str {
+    let deep: u64 = 0
+    let i: u64 = 0
+    // Whether a string here names a member.
+    let naming = false
+    while i < message.len {
+        let c = message[i]
+        if c == '"' {
+            let from = i + 1
+            i = from
+            while i < message.len && message[i] != '"' { i += if message[i] == '\\' { 2 } else { 1 } }
+            if deep == 1 && naming && i < message.len { for name in ["result", "error", "method"] { if std.slice.eq(message[from..i], name) { return name.clone() } } }
+            naming = false
+        } else if c == '{' || c == '[' {
+            deep += 1
+            naming = c == '{'
+        } else if c == '}' || c == ']' { if deep > 0 { deep -= 1 } }
+        else if c == ',' { naming = true }
+        i += 1
+    }
+    ""
+}

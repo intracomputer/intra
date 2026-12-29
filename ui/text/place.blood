@@ -1,0 +1,223 @@
+/// Where things are in the laid-out text: a caret, a pointer, a selection, and what to paint. Left to
+/// right text is the plain case; a line that holds right-to-left text is put in its drawn order first.
+namespace text
+
+/// What to paint of a line: bytes `start..end`, all of span `span`, at `x`. A pill comes as one
+/// piece; a tab as none. `rtl`: it reads right to left, so paint it after U+200F when it could start
+/// with a mark or a digit.
+@derive(Copy)
+pub struct Piece {
+    pub start: u64
+    pub end: u64
+    pub x: f32
+    pub w: f32
+    pub span: u64
+    pub rtl: bool = false
+}
+
+/// Stops `from..to` of one direction, as drawn from `x`.
+@derive(Copy)
+priv struct Way { from: u64, to: u64, x: f32 = 0.0, level: u8 = 0 }
+
+/// A line's stretches of one direction, left to right, `x` counted from the line's own left end.
+priv fn ways(r: Run, from: u64, to: u64) -> Vec<Way> {
+    let out: Vec<Way> = []
+    if r.levels.is_empty() || from == to { return [Way { from, to }] }
+    let top: u8 = 0
+    let i = from
+    while i < to {
+        let j = i + 1
+        while j < to && r.levels[j] == r.levels[i] { j += 1 }
+        out.push(Way { from: i, to: j, level: r.levels[i] })
+        if r.levels[i] > top { top = r.levels[i] }
+        i = j
+    }
+    // UAX #9 L2: from the highest level down, turn round every stretch at or above it.
+    for down in 0..top.to_u64() {
+        let level = top - down.to_u8()
+        let a: u64 = 0
+        while a < out.len() {
+            if out[a].level < level { a += 1; continue }
+            let b = a
+            while b + 1 < out.len() && out[b + 1].level >= level { b += 1 }
+            let next = b + 1
+            while a < b { out.swap(a, b); a += 1; b -= 1 }
+            a = next
+        }
+    }
+    let x: f32 = 0.0
+    for w in mut out { w.x = x; x += r.x(w.to) - r.x(w.from) }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Way.odd(w: Way) -> bool { w.level % 2 == 1 }
+
+/// Where stop `i` stands within `w`, `i` in `w.from..=w.to`.
+@budget(max_heap_allocs: 0)
+priv fn Way.x_of(w: Way, r: Run, i: u64) -> f32 {
+    if w.odd() { w.x + r.x(w.to) - r.x(i) } else { w.x + r.x(i) - r.x(w.from) }
+}
+
+/// Where stop `i` stands in a line of several directions. Its ends are the paragraph's own; between
+/// two stretches it stands at the edge of the enclosing one.
+@budget(max_heap_allocs: 0)
+priv fn stop_x(r: Run, order: Vec<Way>, row: Row, i: u64) -> f32 {
+    let from = r.stop(row.start.to_u64())
+    let to = r.stop(row.end.to_u64())
+    if i <= from { return if r.rtl { row.w } else { 0.0 } }
+    if i >= to { return if r.rtl { 0.0 } else { row.w } }
+    let best = Way { from: 0, to: 0, level: 255 }
+    for w in order { if w.from <= i && i <= w.to && w.level < best.level { best = w } }
+    best.x_of(r, i)
+}
+
+/// Where a caret at `spot` stands: a rect with no width.
+pub fn Lines.caret(l: Lines, spot: Spot) -> ui.Rect {
+    if l.rows.is_empty() { return ui.Rect.new(0.0, 0.0, 0.0, l.line_h) }
+    let ix = l.line_of(spot)
+    let run = l.run_of(ix)
+    let r = l.runs[run]
+    let row = l.rows[ix]
+    let i = r.stop(spot.at - r.start)
+    let x = if r.levels.is_empty() { r.x(i) - r.x(r.stop(row.start.to_u64())) } else { stop_x(r, ways(r, r.stop(row.start.to_u64()), r.stop(row.end.to_u64())), row, i) }
+    // Spaces hang past the edge; the caret in them waits at it.
+    let shown = if std.f32.is_finite(l.width) && x > l.width { l.width } else { x }
+    ui.Rect.new(l.edge(run, row) + shown, l.line_h * ix.to_f32(), 0.0, l.line_h)
+}
+
+/// The place nearest to a point.
+pub fn Lines.hit(l: Lines, x: f32, y: f32) -> Spot {
+    if l.rows.is_empty() { return Spot { at: 0 } }
+    let ix = l.line_at(y)
+    let run = l.run_of(ix)
+    let r = l.runs[run]
+    let row = l.rows[ix]
+    let local = x - l.edge(run, row)
+    let from = r.stop(row.start.to_u64())
+    let to = r.stop(row.end.to_u64())
+    let best = if r.levels.is_empty() {
+        let k = r.upto(from, to, r.x(from) + local)
+        if k < to && r.x(k + 1) - r.x(from) - local < local - (r.x(k) - r.x(from)) { k + 1 } else { k }
+    } else {
+        let order = ways(r, from, to)
+        let near = from
+        let gap = std.f32.INFINITY
+        for i in from..to + 1 {
+            let d = std.f32.abs(stop_x(r, order, row, i) - local)
+            if d < gap { gap = d; near = i }
+        }
+        near
+    }
+    let wraps = row.next == row.end && row.end.to_u64() < r.len
+    Spot { at: r.start + r.byte(best), after: !(wraps && best == to) }
+}
+
+/// The boxes of the selection `lo..hi`, top to bottom. A line break in it shows as a little room
+/// after the line, so an empty line shows too.
+pub fn Lines.marks(l: Lines, lo: u64, hi: u64, each: |ui.Rect| -> ()) {
+    if lo >= hi || l.rows.is_empty() { return }
+    let first = l.line_of(Spot { at: lo })
+    let last = l.line_of(Spot { at: hi, after: false })
+    let run = l.run_of(first)
+    for ix in first..last + 1 {
+        while run + 1 < l.runs.len() && l.runs[run + 1].first <= ix { run += 1 }
+        let r = l.runs[run]
+        let row = l.rows[ix]
+        let from = r.stop(row.start.to_u64())
+        let to = r.stop(row.end.to_u64())
+        let a = if lo > r.start { r.stop(lo - r.start) } else { 0 }
+        let b = r.stop(hi - r.start)
+        let left = l.edge(run, row)
+        let y = l.line_h * ix.to_f32()
+        let broken = row.next.to_u64() == r.len && hi > r.start + r.len
+        let room = if broken { l.line_h * 0.25 } else { 0.0 }
+        let s = if a > from { a } else { from }
+        let e = if b < to { b } else { to }
+        if r.levels.is_empty() {
+            let x = if s < to { r.x(s) - r.x(from) } else { row.w }
+            let w = (if s < e { r.x(e) - r.x(s) } else { 0.0 }) + room
+            if w > 0.0 { each(ui.Rect.new(left + x, y, w, l.line_h)) }
+            continue
+        }
+        for w in ways(r, from, to) {
+            let i = if s > w.from { s } else { w.from }
+            let j = if e < w.to { e } else { w.to }
+            if i >= j { continue }
+            let p = w.x_of(r, i)
+            let q = w.x_of(r, j)
+            let x = if p < q { p } else { q }
+            each(ui.Rect.new(left + x, y, std.f32.abs(q - p), l.line_h))
+        }
+        if room > 0.0 { each(ui.Rect.new(if r.rtl { left - room } else { left + row.w }, y, room, l.line_h)) }
+    }
+}
+
+/// What to paint of line `ix`, left to right.
+pub fn Lines.pieces(l: Lines, text: str, spans: [Span], ix: u64, each: |Piece| -> ()) {
+    if ix >= l.rows.len() { return }
+    let run = l.run_of(ix)
+    let r = l.runs[run]
+    let row = l.rows[ix]
+    let left = l.edge(run, row)
+    let from = r.stop(row.start.to_u64())
+    let to = r.stop(row.end.to_u64())
+    if r.levels.is_empty() {
+        let i = from
+        while i < to {
+            let (j, piece) = r.piece(text, spans, i, to)
+            i = j
+            if piece is .Some(p) { each(Piece { x: left + p.x - r.x(from), ..p }) }
+        }
+        return
+    }
+    for w in ways(r, from, to) {
+        let found: Vec<Piece> = []
+        let i = w.from
+        while i < w.to {
+            let (j, piece) = r.piece(text, spans, i, w.to)
+            let first = i
+            i = j
+            if piece is .Some(q) {
+                let p = if w.odd() { r.unhung(text, first, q) } else { q }
+                let along = p.x - r.x(w.from)
+                let x = if w.odd() { r.x(w.to) - r.x(w.from) - along - p.w } else { along }
+                found.push(Piece { x: left + w.x + x, rtl: w.odd(), ..p })
+            }
+        }
+        if w.odd() { found.reverse() }
+        for p in found { each(p) }
+    }
+}
+
+/// A right-to-left piece without the spaces it ends in: the system draws those outside its left edge,
+/// which would move the words.
+@budget(max_heap_allocs: 0)
+priv fn Run.unhung(r: Run, text: [u8], from: u64, p: Piece) -> Piece {
+    let end = r.stop(p.end - r.start)
+    let to = end
+    while to > from && text[r.start + r.byte(to) - 1] == ' ' { to -= 1 }
+    Piece { end: r.start + r.byte(to), w: p.w - (r.x(end) - r.x(to)), ..p }
+}
+
+/// The piece from stop `i`, at most to `to`, and the stop after it. Its `x` is along the hard line.
+@budget(max_heap_allocs: 0)
+priv fn Run.piece(r: Run, text: [u8], spans: [Span], i: u64, to: u64) -> (u64, Option<Piece>) {
+    let start = r.start + r.byte(i)
+    if text[start] == '\t' { return (i + 1, .None) }
+    let k = span_at(spans, start)
+    let s = spans[k]
+    let limit = if s.end > start { s.end } else { start + 1 }
+    let end = r.stop(limit - r.start)
+    if end <= i { end = i + 1 }
+    if end > to { end = to }
+    if s.atom is .None {
+        for b in start..r.start + r.byte(end) {
+            if text[b] == '\t' { end = r.stop(b - r.start); break }
+        }
+    }
+    let stop = r.start + r.byte(end)
+    let lead = if start == s.start { s.lead } else { 0.0 }
+    let trail = if stop == s.end { s.trail } else { 0.0 }
+    (end, .Some(Piece { start, end: stop, x: r.x(i) + lead, w: r.x(end) - r.x(i) - lead - trail, span: k }))
+}

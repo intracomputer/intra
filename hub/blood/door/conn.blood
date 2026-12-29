@@ -1,0 +1,160 @@
+/// One connection of the loop: a caller's or a program's.
+namespace door
+
+@derive(Copy, Eq)
+enum Use {
+    /// A free place.
+    None,
+    /// A caller between two HTTP requests.
+    Http,
+    /// A caller whose request is being answered.
+    Asked,
+    /// A caller's WebSocket.
+    Socket,
+    /// A program answering one call.
+    Program,
+    /// A program's connection between two calls.
+    Kept,
+}
+
+struct Conn {
+    use_: Use = .None,
+    fd: i32 = -1,
+    /// Which one this is, so an event for one that was here before is nobody's.
+    token: u64 = 0,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    /// How much of `tx` is written.
+    sent: u64 = 0,
+    /// What the poller watches for.
+    reading: bool = false,
+    writing: bool = false,
+    /// A file that goes out once `tx` is, and the call it answers; -1 with none.
+    file: i32 = -1,
+    file_at: u64 = 0,
+    file_left: u64 = 0,
+    file_of: u64 = 0,
+    /// Close once `tx` is out.
+    ending: bool = false,
+    /// Its caller asked for the close after this answer.
+    once: bool = false,
+
+    // A caller's.
+    by: contracts.Presented,
+    /// Another part of the hub brought it: `by` says who it is, and its headers nothing.
+    adopted: bool = false,
+    /// The request being read or answered.
+    head: Option<Head> = .None,
+    body: Body = .Done,
+    got: std.bytes.Bytes,
+    /// Its calls that aren't answered yet.
+    calls: Vec<u64> = [],
+    /// Tokens that end with it.
+    lent: Vec<str> = [],
+
+    // A program's.
+    call: u64 = 0,
+    set: str = "",
+    at: programs.Address = .Local { port: 0, path: "" },
+    /// The request, until its answer begins: a program may close a kept connection just as it is used
+    /// again, or end, and the call then goes over a new one.
+    request: std.bytes.Bytes,
+    used: bool = false,
+    /// It answers in lines.
+    lines: bool = false,
+}
+
+fn Conn.new() -> Conn {
+    Conn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), got: std.bytes.Bytes.new(), request: std.bytes.Bytes.new(), by: contracts.Presented { entry: .Local } }
+}
+
+fn Conn.waiting(conn: Conn) -> u64 { conn.tx.len() - conn.sent }
+
+/// Who is at the other end of a connection.
+pub shareable service Callers {
+    /// "127.0.0.1:50123"; empty when the Mac doesn't say.
+    fn address(fd: i32) -> str;
+}
+
+pub layer Callers.Mac: Callers needs { Mac } { fn address(fd: i32) -> str { peer_of(fd) } }
+
+/// Whether an address is this machine's.
+fn is_here(address: str) -> bool { address.starts_with("127.") }
+
+/// One call that isn't over.
+struct Live {
+    number: u64 = 0,
+    /// Whose it is: a caller's connection, or one of the hub's own tasks.
+    conn: u64 = 0,
+    asker: u64 = 0,
+    /// The caller's id for it, as JSON text.
+    id: str = "",
+    /// It came over a socket: each message is a frame of its own.
+    socket: bool = false,
+    /// The first event is sent.
+    begun: bool = false,
+    following: bool = false,
+    /// A follower with changes to ask for, a call that waits for the shell, or a program that is up.
+    rung: bool = false,
+    held: Option<Job> = .None,
+    /// It is a tool's: its answer goes to a worker, which writes the tool's from it.
+    tool: Option<Tool> = .None,
+
+    /// Where it goes, the program's connection once it is sent (0 with none), and whether its answer has begun.
+    sending: Option<Sending> = .None,
+    program: u64 = 0,
+    /// The last line of an answer for a task of the hub's, or for a tool.
+    heard: str = "",
+    /// When the program has had long enough, and when its asker has waited long enough; 0: never.
+    late_at: u64 = 0,
+    limit_at: u64 = 0,
+
+    timed: Option<contracts.Timed> = .None,
+    /// When it was decided on, or sent.
+    since_ns: u64 = 0,
+    /// Nobody has said yet whether it may be made.
+    checking: bool = true,
+}
+
+const READ: u64 = 65_536
+
+enum Moved { Bytes { n: u64 }, Nothing, Over }
+
+@derive(Copy)
+struct AddressLength { value: u32 }
+
+pub shareable extern service Mac {
+    priv fn peer_name(fd: i32, @ptr mut address: [u8], @ptr mut length: [u32]) -> i32 = "getpeername";
+    priv fn set_limit(what: i32, @ptr limits: [u64]) -> i32 = "setrlimit";
+}
+
+/// The other end of a TCP connection over IPv4 or IPv6, as "address:port".
+pub fn peer_of(fd: i32) -> str needs { Mac } {
+    let address: [u8; 28] = [0; 28]
+    let length: [u32; 1] = [28]
+    if Mac.peer_name(fd, mut address, mut length) != 0 { return "" }
+    let port = address[2].to_u64() * 256 + address[3].to_u64()
+    match address[1] {
+        2 => "${address[4]}.${address[5]}.${address[6]}.${address[7]}:$port",
+        30 => "[v6]:$port",
+        _ => "",
+    }
+}
+
+/// RLIMIT_NOFILE: a call to a program holds two descriptors, and the Mac starts a program with 256.
+fn allow_many_descriptors() needs { Mac } { let _ = Mac.set_limit(8, [10_240, 9_223_372_036_854_775_807]) }
+
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let io = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move io) }
+    try {
+        let n = std.sys.Net.recv_upto(io, mut into, READ)?
+        if n == 0 { Moved.Over } else { Moved.Bytes { n } }
+    } catch { error => if error.kind is .WouldBlock { Moved.Nothing } else { Moved.Over } }
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let io = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move io) }
+    try { Moved.Bytes { n: std.sys.Net.send_from(io, tx, from)? } } catch { error => if error.kind is .WouldBlock { Moved.Nothing } else { Moved.Over } }
+}

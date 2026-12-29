@@ -1,0 +1,166 @@
+namespace link
+
+fn Line.dial(mut l: Line, hub: Option<Hub>, q: Queue, now: u64, mut out: Vec<Reply>) needs { std.sys.Net, std.os.KqueueSys } {
+    let .Some(h) = hub else { return l.end(.Refused { code: "unreachable", message: "Intra is still starting", field: "" }, now, mut out) }
+    l.out = h.request(l.route, l.input, l.follow)
+    l.sent = 0
+    l.got.clear()
+    l.seen = 0
+    l.body = false
+    l.heard = false
+    let start = std.sys.Net.connect_start(h.at) catch { std.sys.IoError { .. } => { return l.turned_away(now, mut out) } }
+    let (fd, step) = match move start {
+        .Connected { fd } => (std.os.into_raw(move fd), Step.Send)
+        .InProgress { fd } => (std.os.into_raw(move fd), Step.Dial)
+    }
+    l.fd = fd
+    l.step = step
+    q.watch(fd, .Writing, true)
+    if l.step == .Send { l.go(q, now, mut out) }
+}
+
+/// Its connection has something for us.
+fn Line.go(mut l: Line, q: Queue, now: u64, mut out: Vec<Reply>) needs { std.sys.Net, std.os.KqueueSys } {
+    let fd = std.os.from_raw(l.fd)
+    let end = l.move_on(fd, q, mut out)
+    // The connection stays ours: `hang_up` is what closes it.
+    let _ = std.os.into_raw(move fd)
+    match move end {
+        .None => ()
+        .Some(.TurnedAway) => l.turned_away(now, mut out)
+        .Some(.Said(s)) => l.end(move s, now, mut out)
+    }
+}
+
+/// How a connection was over.
+enum End { TurnedAway, Said(Said) }
+
+fn lost() -> Said { .Refused { code: "io", message: "Intra stopped answering", field: "" } }
+
+fn Line.move_on(mut l: Line, fd: std.os.Fd, q: Queue, mut out: Vec<Reply>) -> Option<End> needs { std.sys.Net, std.os.KqueueSys } {
+    if l.step == .Dial {
+        std.sys.Net.connect_finish(fd) catch { std.sys.IoError { .. } => { return .Some(.TurnedAway) } }
+        l.step = .Send
+    }
+    l.refused = 0
+    while l.step == .Send {
+        l.sent += std.sys.Net.send_from(fd, l.out, l.sent) catch { std.sys.IoError { kind, .. } => { return if kind is .WouldBlock { .None } else { .Some(.Said(lost())) } } }
+        if l.sent < l.out.len() { continue }
+        l.step = .Read
+        l.out = std.bytes.Bytes.new()
+        q.watch(l.fd, .Writing, false)
+        q.watch(l.fd, .Reading, true)
+    }
+    for _ in 0..BITES {
+        let n = std.sys.Net.recv_upto(fd, mut l.got, BITE) catch { std.sys.IoError { kind, .. } => { return if kind is .WouldBlock { .None } else { .Some(.Said(lost())) } } }
+        if l.take(n == 0, mut out) is .Some(s) { return .Some(.Said(move s)) }
+        if n == 0 { return .Some(.Said(if l.follow { .Refused { code: "unavailable", message: "Intra stopped answering", field: "" } } else { .Refused { code: "no_answer", message: "Intra didn't answer", field: "" } })) }
+    }
+    .None
+}
+
+/// Takes the whole lines that came, the last one without its end when nothing more comes. Answers the line
+/// that ended it.
+fn Line.take(mut l: Line, last: bool, mut out: Vec<Reply>) -> Option<Said> {
+    if !l.body {
+        let .Some(at) = head_end(l.got.view_of()) else { return .None }
+        l.got.consume(at)
+        l.body = true
+    }
+    let from: u64 = 0
+    let end: Option<Said> = .None
+    while end is .None {
+        let n = l.got.len()
+        let to = l.seen
+        while to < n && l.got.byte(to) != '\n' { to += 1 }
+        l.seen = to
+        if to == n && (!last || from == n) { break }
+        match said(l.got.view_range(from, to)) {
+            .Event { name, json } => {
+                l.heard = true
+                l.down = false
+                l.lost = false
+                l.rest = REST_FIRST
+                if l.follow { out.push(Reply { id: l.id, answer: .Event { name: move name, json: move json } }) }
+            }
+            .Nothing => ()
+            s => { end = .Some(move s) }
+        }
+        from = std.num.min(to + 1, n)
+        l.seen = from
+    }
+    l.got.consume(from)
+    l.seen -= from
+    end
+}
+
+/// Where the answer's own lines begin.
+fn head_end(b: [u8]) -> Option<u64> {
+    if b.len < 4 { return .None }
+    for i in 0..b.len - 3 { if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i + 4) } }
+    .None
+}
+
+fn Line.hang_up(mut l: Line) needs { std.sys.Net } {
+    if l.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(l.fd)) }
+    l.fd = -1
+}
+
+fn Line.rest_until(mut l: Line, due: u64) {
+    l.step = .Rest
+    l.due = due
+}
+
+/// No connection.
+fn Line.turned_away(mut l: Line, now: u64, mut out: Vec<Reply>) needs { std.sys.Net } {
+    if l.refused == 0 { l.refused = now }
+    if now - l.refused >= DIAL_WINDOW { return l.end(.Refused { code: "unreachable", message: "Intra isn't answering", field: "" }, now, mut out) }
+    l.hang_up()
+    l.rest_until(now + DIAL_AGAIN)
+}
+
+/// Its connection is over: it is answered, or it rests until it is asked again.
+fn Line.end(mut l: Line, move s: Said, now: u64, mut out: Vec<Reply>) needs { std.sys.Net } {
+    l.hang_up()
+    let quiet = l.heard
+    let rest = l.rest
+    match move s {
+        .Refused { code, message, field } => {
+            if !l.follow && (!l.standing || final(code)) {
+                l.step = .Over
+                out.push(Reply { id: l.id, answer: .Failed { code: move code, message: move message, field: move field } })
+                return
+            }
+            let first = code == GONE && !l.lost
+            if first { l.lost = true }
+            if first || (!quiet && !l.down) {
+                l.down = true
+                out.push(Reply { id: l.id, answer: .Failed { code: move code, message: move message, field: move field } })
+            }
+            l.rest = std.num.min(rest * 2, REST_MOST)
+        }
+        .Done { json } => {
+            if !l.follow {
+                l.step = .Over
+                out.push(Reply { id: l.id, answer: .Ok { json: move json } })
+                return
+            }
+            if !quiet && !l.down {
+                l.down = true
+                out.push(Reply { id: l.id, answer: .Failed { code: "unavailable", message: "Intra stopped answering" } })
+            }
+            l.rest = std.num.min(rest * 2, REST_MOST)
+        }
+        _ => ()
+    }
+    if l.heard { l.rest = REST_FIRST }
+    l.rest_until(now + rest)
+}
+
+/// Whether asking the same again gets the same answer.
+fn final(code: str) -> bool {
+    match code {
+        "-32602" | "invalid" | "-32003" | "forbidden" | "-32601" | "contract" => true
+        _ => false
+    }
+}

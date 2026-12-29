@@ -1,0 +1,139 @@
+/// Every Codex app-server this program runs, behind one lock. A step on a session is pure: it
+/// changes the session and leaves what to write and what to tell in it. The lock's holder then
+/// hands both over in order, so nothing waits on a process or another slice with the lock held.
+namespace codex
+
+/// How a request the app-server got ended.
+/// `Silent`: it did not answer in the time it had. `Gone`: its process ended.
+enum Reply { Result { value: std.json.Value }, Refused { code: i64, message: str }, Silent, Gone }
+
+/// Someone who waits: for the answer to a request (`request:<n>`), the end of a turn (`turn:<id>`),
+/// a thread's unloading (`closed:<id>`) or a sign-in's page (`login:<id>`).
+linear struct Waiter { session: str, key: str, sink: std.sync.Sink<Reply> }
+
+/// The way in to one app-server's stdin.
+linear struct Wire { session: str, pid: i32, sink: std.sync.Sink<str> }
+
+/// An app-server just started, for the task that will read it.
+linear struct Job { session: str, child: intra.Child, lines: std.sync.Channel<str> }
+
+/// What is handed to another slice, by the one task that does it.
+enum News {
+    Said { session: str, said: contracts.SessionSaid },
+    Server { start: ServerNews },
+}
+
+linear struct Hub {
+    sessions: Vec<Session>,
+    wires: Vec<Wire>,
+    waiters: Vec<Waiter>,
+    /// When the clock task wakes next, in ms; it is told of anything sooner.
+    armed: i64,
+    news: std.sync.Sink<News>,
+    bell: std.sync.Sink<bool>,
+    /// The tasks that serve run; then the program is asked to stop.
+    open: bool,
+    stopping: bool,
+}
+
+const NEVER: i64 = 9_000_000_000_000
+
+fn Hub.find(h: Hub, session: str) -> Option<u64> {
+    for i in 0..h.sessions.len() { if h.sessions[i].id == session { return .Some(i) } }
+    .None
+}
+
+/// Hands over what the last step left: lines to the app-server, events to the core, word to who waits.
+fn Hub.settle(mut h: Hub, at: u64) {
+    let lines = std.mem.replace(mut h.sessions[at].lines, [])
+    let told = std.mem.replace(mut h.sessions[at].told, [])
+    let servers = std.mem.replace(mut h.sessions[at].servers, [])
+    let over = std.mem.replace(mut h.sessions[at].over, [])
+    let id = h.sessions[at].id.clone()
+    for wire in h.wires.view_linear() {
+        if wire.session == id { for line in lines { let _ = wire.sink.send(line.clone()) } }
+    }
+    let apart = h.sessions[at].apart
+    for said in move told { if !apart { let _ = h.news.send(.Said { session: id.clone(), said }) } }
+    for start in move servers { let _ = h.news.send(.Server { start }) }
+    for key in over { h.answer(id, key, .Result { value: .Null }) }
+    let due = h.sessions[at].due()
+    if due < h.armed {
+        h.armed = due
+        let _ = h.bell.send(true)
+    }
+}
+
+/// Answers everyone who waits for this.
+fn Hub.answer(mut h: Hub, session: str, key: str, reply: Reply) {
+    let i: u64 = 0
+    while i < h.waiters.len_linear() {
+        if h.waiters.view_linear()[i].session != session || h.waiters.view_linear()[i].key != key { i += 1; continue }
+        if h.waiters.try_remove(i) is .Some(waiter) {
+            let _ = waiter.sink.send(reply.clone())
+            drop_waiter(move waiter)
+        }
+    }
+}
+
+fn drop_waiter(move w: Waiter) {
+    let Waiter { session, key, sink } = move w
+    let _ = (session, key)
+    std.sync.Sink.release(move sink)
+}
+
+fn drop_wire(move w: Wire) {
+    let Wire { session, pid, sink } = move w
+    let _ = (session, pid)
+    std.sync.Sink.release(move sink)
+}
+
+fn drop_hub(move hub: std.sync.Shared<std.sync.Mutex<Hub>>) {
+    hub.release_mutex_with { move all =>
+        let Hub { sessions, wires, waiters, armed, news, bell, open, stopping } = move all
+        let _ = (sessions, armed, open, stopping)
+        wires.drain_with { move w => drop_wire(move w) }
+        waiters.drain_with { move w => drop_waiter(move w) }
+        std.sync.Sink.release(move news)
+        std.sync.Sink.release(move bell)
+    }
+}
+
+fn drop_job(move job: Job) needs { intra.Processes } {
+    let Job { session, child, lines } = move job
+    let _ = session
+    let _ = intra.Processes.reap(move child)
+    std.sync.Channel.release(move lines)
+}
+
+fn drop_jobs(move jobs: std.sync.Channel<Job>) needs { intra.Processes } {
+    std.sync.Channel.close_drain(move jobs) { move job => drop_job(move job) }
+}
+
+/// Its process is gone: whoever waits on it is told, and the session with it.
+fn Hub.gone(mut h: Hub, session: str) {
+    for i in 0..h.wires.len_linear() {
+        if h.wires.view_linear()[i].session == session {
+            if h.wires.try_remove(i) is .Some(wire) { drop_wire(move wire) }
+            break
+        }
+    }
+    let i: u64 = 0
+    while i < h.waiters.len_linear() {
+        if h.waiters.view_linear()[i].session != session { i += 1; continue }
+        if h.waiters.try_remove(i) is .Some(waiter) {
+            let _ = waiter.sink.send(.Gone)
+            drop_waiter(move waiter)
+        }
+    }
+    if h.find(session) is .Some(at) {
+        if !h.sessions[at].closing { h.sessions[at].fail("Codex App Server process exited.") }
+        h.sessions[at].told.push(.Ended)
+        h.settle(at)
+        let _ = h.sessions.try_remove(at)
+    }
+}
+
+fn drop_news(move news: std.sync.Channel<News>) { std.sync.Channel.release(move news) }
+
+fn drop_bell(move bell: std.sync.Channel<bool>) { std.sync.Channel.release(move bell) }

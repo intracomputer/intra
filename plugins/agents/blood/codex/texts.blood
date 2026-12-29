@@ -1,0 +1,186 @@
+/// Text as it streams: answers, reasoning and plans. Bursts are told at most every 50 ms (a plan,
+/// which is stored three times over, every 400), each time whole.
+namespace codex
+
+const FLUSH_MS: i64 = 50
+const PLAN_FLUSH_MS: i64 = 400
+
+fn Turn.text_at(turn: Turn, item: str) -> Option<u64> {
+    for i in 0..turn.texts.len() { if turn.texts[i].item == item { return .Some(i) } }
+    .None
+}
+
+/// The place of a text, made when it is new.
+fn Session.open_text(mut s: Session, t: u64, item: str, native: str, stream: Stream, index: u64) -> u64 {
+    if s.turns[t].text_at(item) is .Some(at) { return at }
+    s.turns[t].texts.push(Text { item: item.clone(), native: native.clone(), stream, index, text: "", dirty: false, due: 0 })
+    s.turns[t].texts.len() - 1
+}
+
+/// The id a part of a reasoning item is known by.
+fn part_id(turn: str, native: str, stream: Stream, index: u64) -> str {
+    let name = if stream == Stream.Summary { "summary" } else { "content" }
+    json_list([std.json.encode(turn), std.json.encode(native), std.json.encode(name), "$index"])
+}
+
+fn Session.append(mut s: Session, t: u64, native: str, stream: Stream, index: u64, delta: str) {
+    if delta.is_empty() { return }
+    let item = if stream == Stream.Summary || stream == Stream.Thought { part_id(s.turns[t].native, native, stream, index) } else { native.clone() }
+    // Its place is kept before the delayed telling, so a later tool stays after it.
+    let _ = s.place(t, item, .None)
+    let at = s.open_text(t, item, native, stream, index)
+    s.turns[t].texts[at].text.push(delta)
+    if !s.turns[t].texts[at].dirty {
+        s.turns[t].texts[at].dirty = true
+        s.turns[t].texts[at].due = s.now_ms + if stream == Stream.Plan { PLAN_FLUSH_MS } else { FLUSH_MS }
+    }
+}
+
+/// Tells the texts whose moment came.
+fn Session.flush_due(mut s: Session) {
+    for t in 0..s.turns.len() {
+        for i in 0..s.turns[t].texts.len() {
+            if s.turns[t].texts[i].dirty && s.turns[t].texts[i].due <= s.now_ms {
+                s.turns[t].texts[i].dirty = false
+                let text = s.turns[t].texts[i].clone()
+                s.tell_text(t, text, false)
+            }
+        }
+    }
+}
+
+/// The end of a text, with Codex's own whole of it when it gave one.
+fn Session.complete_text(mut s: Session, t: u64, at: u64, whole: Option<str>, even_empty: bool) -> str {
+    let text = s.turns[t].texts[at].clone()
+    if whole is .Some(last) { text.text = last.clone() }
+    let _ = s.turns[t].texts.try_remove(at)
+    let said = text.text.clone()
+    if even_empty || !said.is_empty() { s.tell_text(t, text, true) }
+    said
+}
+
+/// Ends every text a turn left open.
+fn Session.complete_texts(mut s: Session, t: u64) {
+    for stream in [Stream.Answer, Stream.Summary, Stream.Plan] {
+        let i: u64 = 0
+        while i < s.turns[t].texts.len() {
+            let mine = s.turns[t].texts[i].stream
+            if mine == stream || (mine == Stream.Thought && stream == Stream.Summary) {
+                let _ = s.complete_text(t, i, .None, true)
+            } else { i += 1 }
+        }
+    }
+}
+
+fn Session.tell_text(mut s: Session, t: u64, text: Text, over: bool) {
+    match text.stream {
+        .Answer => s.tell_answer(t, text.item, text.text, over),
+        .Plan => s.tell_plan(t, text.item, text.text, over),
+        _ => s.tell_reasoning(t, text, over),
+    }
+}
+
+fn Session.text_status(s: Session, t: u64, over: bool) -> contracts.TurnItemStatus {
+    if !over { .Running } else if s.turns[t].broken { .Interrupted } else { .Completed }
+}
+
+fn Session.tell_answer(mut s: Session, t: u64, item: str, text: str, over: bool) {
+    let final_answer = s.turns[t].finals.contains(item)
+    if final_answer && s.is_said_again(t, item, text, over) { return }
+    let status = s.text_status(t, over)
+    let now = s.now.clone()
+    let node = s.node(t, item, .AssistantMessage, status, now)
+    let base = s.base(t, item, status, now)
+    let message_id = contracts.provider_item_id("message", DRIVER, item)
+    let started_at = match node.started_at { .Some(at) => at.clone(), .None => now.clone() }
+    let thread_id = node.thread_id.clone()
+    let run_id = node.run_id.clone()
+    let node_id = node.id.clone()
+    s.tell_node(move node)
+    if over {
+        s.tell(.MessageUpdated {
+            driver: DRIVER,
+            message: contracts.ConversationMessage {
+                notification: .None, created_by: .Agent, creation_source: .Provider, scheduled_task_id: .None,
+                follows_thread_selection: .None, sender_thread_id: .None, linked_sender: .None, idle_compaction: .None,
+                workflow_script: .None, id: message_id.clone(), thread_id, run_id, node_id: .Some(node_id),
+                role: .Assistant, text: text.clone(), context: .None, attachments: [], media_sizes: .None,
+                streaming: false, created_at: started_at, updated_at: now, delegated_completion: .None,
+            },
+        })
+    }
+    let phase: Option<contracts.AssistantMessagePhase> = match s.turns[t].phases.get_cloned(item) ?? "" {
+        "commentary" => .Some(.Commentary),
+        "partial_answer" => .Some(.PartialAnswer),
+        "final_answer" => .Some(.FinalAnswer),
+        _ => .None,
+    }
+    let delivery: Option<contracts.AssistantMessageDelivery> = if s.turns[t].asyncs.contains(item) { .Some(.Async) } else { .None }
+    s.tell_item(move base, .AssistantMessage(contracts.AssistantMessageItem {
+        phase, delivery, message_id, text: text.clone(), text_omitted: .None, attachments: .None, media_sizes: .None, streaming: !over,
+    }), false)
+    if final_answer && over { s.turns[t].answer = .Some(Answered { item: item.clone(), text: text.clone(), broken: s.turns[t].broken }) }
+    if final_answer && over && !s.turns[t].final_texts.contains(text) { s.turns[t].final_texts.push(text.clone()) }
+}
+
+/// Whether Codex, trying again, says a final answer it already gave. Models that aren't OpenAI's
+/// tag no message, so only a tagged answer can be one.
+fn Session.is_said_again(s: Session, t: u64, item: str, text: str, over: bool) -> bool {
+    let tagged = s.turns[t].phases.get_cloned(item) == .Some("final_answer")
+    let done = s.turns[t].final_texts.view_of()
+    if over { return done.len() > 0 && (text.is_empty() || (tagged && s.turns[t].final_texts.contains(text))) }
+    tagged && (done.len() > 0 || s.turns[t].finals[0] != item)
+}
+
+fn Session.tell_reasoning(mut s: Session, t: u64, text: Text, over: bool) {
+    let status = s.text_status(t, over)
+    let now = s.now.clone()
+    let node = s.node(t, text.item, .Reasoning, status, now)
+    node.native_item_ref = .Some(native_ref(text.native))
+    s.tell_node(move node)
+    let base = s.base(t, text.item, status, now)
+    base.native_item_ref = .Some(native_ref(text.native))
+    s.tell_item(move base, .Reasoning(contracts.ReasoningItem { text: text.text.clone(), text_omitted: .None, streaming: !over }), false)
+}
+
+/// The end of a reasoning item: each part with its whole text.
+fn Session.complete_reasoning(mut s: Session, t: u64, item: std.json.Value) {
+    let native = text_in(item, "id") ?? ""
+    let parts = [(Stream.Summary, texts_in(item, "summary")), (Stream.Thought, texts_in(item, "content"))]
+    for part in parts {
+        for i in 0..part.1.len() { let _ = s.open_text(t, part_id(s.turns[t].native, native, part.0, i), native, part.0, i) }
+    }
+    let at: u64 = 0
+    while at < s.turns[t].texts.len() {
+        let text = s.turns[t].texts[at].clone()
+        if text.native != native || (text.stream != Stream.Summary && text.stream != Stream.Thought) { at += 1; continue }
+        let whole = if text.stream == Stream.Summary { parts[0].1.get_cloned(text.index) } else { parts[1].1.get_cloned(text.index) }
+        if whole is .Some(said) && said.is_empty() { whole = .None }
+        let _ = s.complete_text(t, at, whole, false)
+    }
+}
+
+fn Session.tell_plan(mut s: Session, t: u64, item: str, text: str, over: bool) {
+    let status = s.text_status(t, over)
+    let now = s.now.clone()
+    let node = s.node(t, item, .Plan, status, now)
+    let plan_id = s.plan_id(t, item)
+    let base = contracts.PlanArtifactBase {
+        id: plan_id.clone(), thread_id: node.thread_id.clone(), run_id: node.run_id.clone(), node_id: node.id.clone(),
+        // A finished proposal stays active until it is carried out.
+        status: .Active, detail_in_turn_item: .None,
+    }
+    s.tell_node(move node)
+    s.tell(.PlanUpdated { driver: DRIVER, plan: .ProposedPlan { base, markdown: text.clone() } })
+    let row = s.base(t, item, status, now)
+    s.tell_item(move row, .ProposedPlan(contracts.ProposedPlanItem { plan_id, markdown: text.clone(), streaming: !over }), false)
+}
+
+/// One plan for each plan item, by the item it comes from.
+fn Session.plan_id(s: Session, t: u64, item: str) -> str {
+    let of: Vec<str> = [s.turns[t].input.thread_id.clone()]
+    if s.turns[t].run() is .Some(run) { of.push(run) }
+    of.push(DRIVER.clone())
+    of.push(item.clone())
+    contracts.join_id("plan", of)
+}
