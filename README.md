@@ -5,7 +5,7 @@
 
 <a href="https://github.com/intracomputer/intra/releases/latest"><img src=".github/readme/button.webp" height="54" alt="Download for Mac"></a>
 
-[Website](https://intra.computer) &nbsp;·&nbsp; [The film, 81 seconds](https://film.intra.computer/intra.mp4) &nbsp;·&nbsp; [X](https://x.com/intracomputer) &nbsp;·&nbsp; [Releases](https://github.com/intracomputer/intra/releases)
+[Website](https://intra.computer) &nbsp;·&nbsp; [The film, 27 seconds](https://film.intra.computer/intra-0.1.0.mp4) &nbsp;·&nbsp; [X](https://x.com/intracomputer) &nbsp;·&nbsp; [Releases](https://github.com/intracomputer/intra/releases)
 
 You live in your browser. Your agents live in another window. Intra is one Mac app for both: your tabs, and the
 coding agents you already use, working beside them.
