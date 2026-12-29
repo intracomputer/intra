@@ -5,7 +5,7 @@ namespace routes
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-struct AnswerInput { thread_id: Option<str>, request_id: Option<str>, decision: Option<str>, answers: Option<contracts.Any> }
+struct AnswerInput { thread_id: Option<str>, request_id: Option<str>, decision: Option<str>, answers: Option<contracts.Any>, attachments: Option<Map<str, Vec<Sent>>> }
 
 @derive(std.Json)
 struct Answered { answered: bool }
@@ -41,27 +41,67 @@ fn answers_for(questions: Vec<contracts.UserInputQuestion>, given: Option<contra
     answers
 }
 
-fn respond(thread_id: str, request_id: str, decision: Option<contracts.ProviderApprovalDecision>, answers: Option<Map<str, contracts.Any>>, who: Who) -> contracts.Command needs { std.sys.Random } fails { intra.Refusal } {
+fn respond(thread_id: str, request_id: str, decision: Option<contracts.ProviderApprovalDecision>, answers: Option<Map<str, contracts.Any>>, files: Option<Map<str, Vec<contracts.Attachment>>>, who: Who) -> contracts.Command needs { std.sys.Random } fails { intra.Refusal } {
     .RuntimeRequestRespond(contracts.RuntimeRequestRespondCommand {
         command_id: command_id(key_of(.None)?, "answer"), thread_id: thread_id.clone(), request_id: request_id.clone(),
-        decision, feedback: .None, answers: answers.clone(), model_selection: .None, attachments_by_question_id: .None,
+        decision, feedback: .None, answers: answers.clone(), model_selection: .None, attachments_by_question_id: files.clone(),
         created_by: if who.is_agent() { .Some(.Agent) } else { .None }, creation_source: if who.is_agent() { .Some(.Mcp) } else { .None },
     })
 }
 
+/// The files sent with each question's answer, kept.
+fn files_for(questions: Vec<contracts.UserInputQuestion>, thread_id: str, sent: Option<Map<str, Vec<Sent>>>) -> Map<str, Vec<contracts.Attachment>> needs { contracts.Attachments } fails { intra.Refusal } {
+    let files: Map<str, Vec<contracts.Attachment>> = Map.new()
+    let .Some(all) = sent else { return files }
+    for question in questions {
+        let .Some(mine) = all.lookup(question.id) else { continue }
+        if !mine.is_empty() { files.insert(question.id.clone(), keep_files(thread_id, mine.clone())?) }
+    }
+    files
+}
+
+/// Where each file is, after its question's answer: T3 Code's `appendUserInputAttachmentPaths`, since no provider's
+/// answer takes a file.
+fn name_files(files: Map<str, Vec<contracts.Attachment>>, mut answers: Map<str, contracts.Any>) needs { contracts.Attachments } fails { intra.Refusal } {
+    let ids: Vec<str> = [id.clone() for id in files.keys_view()]
+    for id in ids {
+        let lines: Vec<str> = []
+        for file in files.lookup(id) ?? [] {
+            let .Some(path) = contracts.Attachments.path(file) else { fail invalid("Attachment '${file.name}' is no longer available. Attach it again.") }
+            lines.push("Attached ${file.r#type} ${std.json.encode(file.name)}: ${std.json.encode(path)}")
+        }
+        let told = std.text.join(lines, "\n")
+        let text = match answers.lookup(id) {
+            .Some(given) => match (try std.json.decode<str>(given.text)).ok() {
+                .Some(words) => std.json.encode(if words.is_empty() { told.clone() } else { "$words\n\n$told" }),
+                .None => {
+                    let picked = (try std.json.decode<Vec<str>>(given.text)).ok() ?? []
+                    picked.push(told.clone())
+                    std.json.encode(picked)
+                }
+            },
+            .None => std.json.encode(told),
+        }
+        answers.insert(id.clone(), contracts.Any { text })
+    }
+}
+
 /// The command an answer is, by what the item asks.
-fn answer_command(item: contracts.TurnItem, thread_id: str, request_id: str, input: AnswerInput, who: Who) -> contracts.Command needs { std.sys.Random } fails { intra.Refusal } {
+fn answer_command(item: contracts.TurnItem, held: contracts.RuntimeRequest, thread_id: str, request_id: str, input: AnswerInput, who: Who) -> contracts.Command needs { contracts.Attachments, std.sys.Random } fails { intra.Refusal } {
     if item.kind is .UserInputRequest(ask) {
         let answers = answers_for(ask.questions, input.answers)?
-        if answers.len() == 0 {
+        let files = files_for(ask.questions, thread_id, input.attachments)?
+        if answers.len() == 0 && files.len() == 0 {
             if who.is_agent() { fail invalid("answers is required: each question's id with its answer") }
             return .ThreadUserInputDismiss(contracts.ThreadUserInputDismissCommand { command_id: command_id(key_of(.None)?, "answer"), thread_id: thread_id.clone(), request_id: request_id.clone() })
         }
-        return respond(thread_id, request_id, .None, .Some(answers), who)?
+        // An answer that goes as a message carries its files as that message's. A live one has only words.
+        if !(held.response_capability is .Message) { name_files(files, mut answers)? }
+        return respond(thread_id, request_id, .None, .Some(answers), if files.len() == 0 { .None } else { .Some(files) }, who)?
     }
     let word = need(input.decision, "decision")?
     let .Some(decision) = decision_of(word) else { fail invalid("$word is not a decision") }
-    respond(thread_id, request_id, .Some(decision), .None, who)?
+    respond(thread_id, request_id, .Some(decision), .None, .None, who)?
 }
 
 /// Whether this chat is a child of the other, at any depth.
@@ -99,6 +139,6 @@ fn answer(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Ref
     let item = kept.turn_items[at]
     let .Some(held) = kept.runtime_requests.find({ one => one.id == wanted && one.status is .Pending }) else { return std.json.encode(Answered { answered: false }) }
     if !is_plain_question(item, held) { who.person_only(PERSONS)? }
-    run(answer_command(item, thread_id, wanted, input, who)?, who)?
+    run(answer_command(item, held, thread_id, wanted, input, who)?, who)?
     std.json.encode(Answered { answered: true })
 }

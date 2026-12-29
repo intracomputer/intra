@@ -37,8 +37,6 @@ themselves. An agent you let use the browser sees the pages it opens as you see 
 
 The ad blocker works with the lists that come with the app and fetches none.
 
-A phone reaches your Mac only after you turn that on in Settings > Phone and pair it. It talks to your Mac directly.
-
 ## The download
 
 The app, its updates and this source are on GitHub, and GitHub learns what it learns from any visit.

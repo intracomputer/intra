@@ -13,7 +13,8 @@
   type TEXT [--into WHAT]    a line break in TEXT presses nothing: use `key enter`
   paste PICTURE              a picture file, as one copied in another app and pasted with cmd+v
   key CHORD...               enter, esc, tab, up, cmd+k, cmd+shift+n ...
-  drag WHAT TO               TO is another WHAT, or +DX,+DY
+  drag WHAT TO [--rest]      TO is another WHAT, or +DX,+DY (--rest: stays there for a moment before
+                             it lets go, as a hand does to put a row in another)
   scroll WHAT DY [--mods cmd]   DY in lines: negative goes down the page
   pinch WHAT SCALE           two fingers on the trackpad: 2 makes it twice as large, 0.5 half
   resize W H                 the window's size (1440 900 at the start)
@@ -295,12 +296,13 @@ def act(app, args, verb):
         for k in args:
             app.ask(chord(k))
     elif verb == "drag":
+        rests = flag(args, "--rest", False)
         if len(args) != 2:
             raise Miss('usage: ./dev qa drag WHAT TO (quote a label with spaces; TO is another WHAT or +DX,+DY)')
         x, y, _ = find(before, args[0])
         by = re.fullmatch(r"\+?(-?\d+),\+?(-?\d+)", args[1]) if args[1][0] in "+-" else None
         tx, ty = (x + int(by[1]), y + int(by[2])) if by else find(before, args[1])[:2]
-        app.ask(f"drag {x} {y} {tx} {ty} 12 12")
+        app.ask(f"hand {x} {y} {tx} {ty} 30 900" if rests else f"drag {x} {y} {tx} {ty} 12 12")
     elif verb == "scroll":
         mods = flag(args, "--mods")
         x, y, _ = find(before, " ".join(args[:-1]))

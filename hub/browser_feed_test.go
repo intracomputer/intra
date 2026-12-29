@@ -88,6 +88,36 @@ func TestBrowserFeedShapesBoundedWindows(t *testing.T) {
 		t.Fatalf("bookmark-tree expanded window: %s %s", out, rerr)
 	}
 
+	// A folder in a folder names the one it is in, the nearest that is shown.
+	stub.mu.Lock()
+	flat := stub.bookmarks
+	stub.bookmarks = []stubBookmarkFolder{flat[0], {Id: "f3", Title: "Inside", Parent: "f1"}, {Id: "f4", Title: "Deeper", Parent: "f3"}, flat[1]}
+	stub.mu.Unlock()
+	stub.notifyBookmarks()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		out, rerr = browserCall(t, run, run.Person, "browser.bookmark-tree", `{}`)
+		var nested struct {
+			Folders []struct{ Id, ParentId string }
+		}
+		if err := json.Unmarshal([]byte(out), &nested); err != nil {
+			t.Fatalf("%s: %v", rerr, err)
+		}
+		in := map[string]string{}
+		for _, f := range nested.Folders {
+			in[f.Id] = f.ParentId
+		}
+		if in["f3"] == "f1" && in["f4"] == "f3" && in["f1"] == "" && in["f2"] == "" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("bookmark-tree does not say which folder a folder is in: %s", out)
+		}
+	}
+	stub.mu.Lock()
+	stub.bookmarks = flat
+	stub.mu.Unlock()
+	stub.notifyBookmarks()
+
 	// Omnibox: bounded rows over tabs, bookmarks (including imported overlay) and history.
 	out, rerr = browserCall(t, run, run.Person, "browser.omnibox", `{"query":"alpha","limit":4}`)
 	if rerr != "" {

@@ -7,7 +7,7 @@
 
 [Website](https://intra.computer) &nbsp;·&nbsp; [The film, 81 seconds](https://film.intra.computer/intra.mp4) &nbsp;·&nbsp; [X](https://x.com/intracomputer) &nbsp;·&nbsp; [Releases](https://github.com/intracomputer/intra/releases)
 
-You live in your browser. Your agents live in another window, signed in to nothing. Intra is one Mac app for both: your tabs, and the
+You live in your browser. Your agents live in another window. Intra is one Mac app for both: your tabs, and the
 coding agents you already use, working beside them.
 
 <picture>

@@ -88,7 +88,12 @@ type standIn struct {
 // `there` is what the root has before.
 func startStandIn(t *testing.T, there ...string) *standIn {
 	t.Helper()
-	b := &standIn{t: t, root: t.TempDir(), made: t.TempDir()}
+	return startStandInOn(t, t.TempDir(), there...)
+}
+
+func startStandInOn(t *testing.T, root string, there ...string) *standIn {
+	t.Helper()
+	b := &standIn{t: t, root: root, made: t.TempDir()}
 	for _, name := range there {
 		_ = os.WriteFile(filepath.Join(b.root, name), []byte("{}"), 0o600)
 	}
@@ -217,7 +222,13 @@ func TestWhatTheHubsProgramsWriteCanRun(t *testing.T) {
 
 // The first hub does not wait for the browser's window, and the first order is answered with it.
 func TestTheFirstHubStartsAtOnce(t *testing.T) {
-	b := startStandIn(t)
+	t.Run("on a new root", func(t *testing.T) { startsAtOnce(t) })
+	// The Mac lost its power: the address of a hub that is no more is still there.
+	t.Run("after a power cut", func(t *testing.T) { startsAtOnce(t, "hub", "hub.lock") })
+}
+
+func startsAtOnce(t *testing.T, there ...string) {
+	b := startStandIn(t, there...)
 	early := 0
 	for deadline := time.Now().Add(5 * time.Second); early == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		raw, _ := os.ReadFile(filepath.Join(b.root, "hub.launched"))
@@ -235,11 +246,18 @@ func TestTheFirstHubStartsAtOnce(t *testing.T) {
 // hub serves on.
 func TestTheStarterEndsWithTheBrowser(t *testing.T) {
 	t.Run("a second launch", func(t *testing.T) {
-		b := startStandIn(t, "hub")
+		// The hub that serves holds its root.
+		root := t.TempDir()
+		lock, err := os.Create(filepath.Join(root, "hub.lock"))
+		if err != nil || syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			t.Fatal("the root can't be held", err)
+		}
+		defer lock.Close()
+		b := startStandInOn(t, root, "hub")
 		_ = b.orders.Close()
 		_ = b.app.Wait()
 		b.ends(b.starter, "the starter")
-		if left, _ := os.ReadDir(b.root); len(left) != 1 {
+		if left, _ := os.ReadDir(b.root); len(left) != 2 {
 			t.Errorf("it left %v", left)
 		}
 	})

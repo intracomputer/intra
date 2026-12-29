@@ -20,7 +20,10 @@ pub enum MarkAct {
     Drop(Vec<str>, str, Option<u64>)
     /// Bookmarks into a folder, together at a place among what stays there.
     Move(Vec<str>, str, u64)
-    NewFolder
+    /// A new folder in this one, or in none ("").
+    NewFolder(str)
+    /// A folder goes in another, or in none, before the one there or last.
+    Hang(str, str, str)
     /// A new folder of these bookmarks, of these tabs, and of these rows of another plug-in's.
     Gather(Vec<str>, Vec<str>)
     /// The same with a folder and all in it.
@@ -30,12 +33,11 @@ pub enum MarkAct {
     Options(str)
     /// Its menu.
     Menu(str)
-    /// A folder's colour and icon. None: as it was made.
-    Dress(str, Option<Look>)
+    /// A folder's colour and icon are picked in a float.
+    Look(str)
+    /// Its colour and icon. None: as it was made.
+    Dress(str, Option<kit.Dress>)
 }
-
-@derive(std.Json, Eq, Hash)
-pub struct Look { @std.Json(omit_empty) pub color: Option<u64> = .None, @std.Json(omit_empty) pub icon: str = "" }
 
 @derive(std.Json)
 struct Fold { open: bool = true }
@@ -56,7 +58,7 @@ struct Place { n: u64, temps: Vec<str> = [], folder: str = "", at: Vec<u64> = []
 
 /// What a new folder is made for.
 @derive(std.Json)
-struct Gather { marks: Vec<str> = [], tabs: Vec<str> = [] }
+struct Gather { marks: Vec<str> = [], tabs: Vec<str> = [], into: str = "" }
 
 /// All of them: one that is not told of could not be reached.
 const MOST_FOLDERS: u64 = 2000
@@ -145,10 +147,14 @@ fn Browser.on_mark(mut s: Browser, act: MarkAct, mut out: kit.Out<Msg>) {
             out.ask_for(std.json.encode(Place { n, many: there.len() }), mark_move(there, folder, at), Msg.Placed)
             s.list_again()
         }
-        .NewFolder => s.on_mark(.Gather([], []), mut out)
-        .Gather(marks, tabs) => {
-            out.unpick()
-            out.ask_for(std.json.encode(Gather { marks: marks.clone(), tabs: tabs.clone() }), hub.browser_folder_add(hub.BrowserFolderAddInput { title: "New folder", private: OWN }), Msg.FolderMade)
+        .NewFolder(into) => s.make_folder(Gather { into: into.clone() }, mut out)
+        .Gather(marks, tabs) => s.make_folder(Gather { marks: marks.clone(), tabs: tabs.clone() }, mut out)
+        .Hang(id, into, before) => {
+            let .Some(at) = s.marks.hang(id, into, before) else { return }
+            s.steps += 1
+            out.ask_for("", mark_move([id.clone()], if into.is_empty() { ROOT } else { into.clone() }, [at]), Msg.Hung)
+            if !into.is_empty() { s.unfold_to(into, mut out) }
+            s.list_again()
         }
         .RemoveFolder(id) => s.lose_folder(id, mut out)
         .Fold(id, open) => {
@@ -157,8 +163,21 @@ fn Browser.on_mark(mut s: Browser, act: MarkAct, mut out: kit.Out<Msg>) {
         }
         .Options(id) => out.open(MARK_MENU, id)
         .Menu(id) => out.open(FOLDER_MENU, id)
+        .Look(id) => { out.open(FOLDER_LOOK, id); s.icons.starts(mut out) }
         .Dress(id, look) => s.dress(id, look, mut out)
     }
+}
+
+fn Browser.make_folder(mut s: Browser, of: Gather, mut out: kit.Out<Msg>) {
+    out.unpick()
+    out.ask_for(std.json.encode(of), hub.browser_folder_add(hub.BrowserFolderAddInput { title: "New folder", parent_id: if of.into.is_empty() { .None } else { .Some(of.into.clone()) }, private: OWN }), Msg.FolderMade)
+}
+
+/// The browser moved the folder, or did not: then it is where it was, and a word says so.
+fn Browser.hung(mut s: Browser, a: kit.Answer, mut out: kit.Out<Msg>) {
+    let got = a.read<hub.BrowserBookmarkMoveOutput>() catch { _ => hub.BrowserBookmarkMoveOutput { moved: false } }
+    s.failed("browser.bookmark-move", if got.moved || a is .Failed { .. } { a.clone() } else { .Failed { code: "refused", message: "" } }, mut out)
+    s.steps_done(!got.moved, mut out)
 }
 
 /// `told`: a word says so, with the way back.
@@ -184,10 +203,10 @@ fn Browser.lose_marks(mut s: Browser, ids: Vec<str>, mut out: kit.Out<Msg>, told
 
 fn Browser.lose_folder(mut s: Browser, id: str, mut out: kit.Out<Msg>) {
     let .Some(i) = s.marks.folder(id) else { return }
-    let (title, n) = (kit.short(s.marks.folders[i].title, NAMED), s.marks.folders[i].item_count)
+    let (title, n): (str, u64) = (kit.short(s.marks.folders[i].title, NAMED), 0)
+    // The hub forgets how they looked, and knows it again when they come back.
+    for f in s.marks.branch(id) { n += f.item_count; let _ = s.looks.remove(f.id) }
     s.marks.remove_folder(id)
-    // The hub forgets how it looked, and knows it again when the folder comes back.
-    let _ = s.looks.remove(id)
     s.deletes(id, if n == 0 { "“$title”" } else { "“$title” and ${bookmarks_of(n)}" }, mut out)
     out.ask_for(id, hub.browser_folder_remove(hub.BrowserFolderRemoveInput { folder_id: id.clone(), private: OWN }), Msg.Unfoldered)
     s.list_again()
@@ -351,7 +370,8 @@ fn Browser.folder_made(mut s: Browser, of: str, a: kit.Answer, mut out: kit.Out<
     let got = a.read<hub.BrowserFolderAddOutput>() catch { _ => return }
     let id = got.folder.id.clone()
     let all = std.json.decode<Gather>(of) catch { _ => Gather {} }
-    s.marks.add_folder(id, got.folder.title)
+    s.marks.add_folder(id, got.folder.title, all.into)
+    if !all.into.is_empty() { s.unfold_to(all.into, mut out) }
     if !all.marks.is_empty() || !all.tabs.is_empty() {
         s.on_mark(.Fold(id.clone(), true), mut out)
         s.on_mark(.Move(all.marks.clone(), id.clone(), 0), mut out)
@@ -360,15 +380,14 @@ fn Browser.folder_made(mut s: Browser, of: str, a: kit.Answer, mut out: kit.Out<
     s.start_naming(.Folder, id, mut out)
 }
 
-fn Browser.dress(mut s: Browser, id: str, look: Option<Look>, mut out: kit.Out<Msg>) {
+fn Browser.dress(mut s: Browser, id: str, look: Option<kit.Dress>, mut out: kit.Out<Msg>) {
     let key = "$LOOKS$id"
     let .Some(new) = look else {
         let _ = s.looks.remove(id)
         if !s.own.is_empty() { ask_told(hub.data_delete(hub.DataDeleteInput { plugin: .Some("browser"), key }), mut out) }
         return
     }
-    let was = s.looks.get_cloned(id) ?? Look {}
-    let now = Look { color: if new.color is .None { was.color } else { new.color }, icon: if new.icon.is_empty() { was.icon } else { new.icon.clone() } }
+    let now = (s.looks.get_cloned(id) ?? kit.Dress {}).with(new)
     s.looks.insert(id.clone(), now.clone())
     if !s.own.is_empty() { ask_told(save_call(key, std.json.encode(now)), mut out) }
 }
@@ -390,7 +409,7 @@ fn Browser.read_looks(mut s: Browser) {
     let .Some(all) = s.looks_heard.value else { return }
     s.looks.clear()
     for e in all.entries {
-        let look = std.json.decode<Look>(e.value) catch { _ => continue }
+        let look = std.json.decode<kit.Dress>(e.value) catch { _ => continue }
         if look.color is .Some(c) && c > 5 { look.color = .None }
         s.looks.insert(e.key[LOOKS.len()..e.key.len()].clone(), move look)
     }

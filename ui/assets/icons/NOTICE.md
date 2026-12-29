@@ -5,6 +5,9 @@ package. Changes: the Regular and Fill drawings of the icons named in `phosphor.
 path data in `phosphor.json`; `sidebarRight` is `sidebar-simple` mirrored and `robotOff` is `robot`
 with the stroke of `eye-slash` over it.
 
+`../fonts/Phosphor.ttf` is the Regular font of `@phosphor-icons/web`, unchanged; `picks.py` reads its letters and the words
+that find an icon.
+
 ```
 MIT License
 

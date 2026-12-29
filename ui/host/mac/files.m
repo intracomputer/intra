@@ -40,6 +40,15 @@ static NSData* Copied(NSPasteboard* board) {
   return tiff ? [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
 }
 
+// Whether the clipboard's HTML is a picture and no words, as a browser's Copy Image puts beside the picture's address.
+// The picture is what was copied then, as in T3 Code; rich text with its picture stays text.
+static BOOL OnlyImage(NSPasteboard* board) {
+  NSString* html = [board stringForType:NSPasteboardTypeHTML];
+  if (!html || [html rangeOfString:@"<img" options:NSCaseInsensitiveSearch].location == NSNotFound) return NO;
+  NSString* bare = [html stringByReplacingOccurrencesOfString:@"(?is)<!--.*?-->|<(style|script|title)\\b.*?</\\1>|<[^>]*>|&nbsp;" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, html.length)];
+  return ![bare stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
+}
+
 // Which page or file was asked for.
 static NSString* Said(uint64_t shell) {
   NSMutableData* said = [NSMutableData dataWithLength:4096];
@@ -221,8 +230,8 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
     return NO;
   }
   NSString* text = [board stringForType:NSPasteboardTypeString];
-  NSData* png = text ? nil : Copied(board);
-  [self give:SHELL_FILES_PASTE json:@{@"text" : text ?: @"", @"files" : png ? @[ File(@"Pasted image.png", UTTypePNG, png) ] : @[]}];
+  NSData* png = !text.length || OnlyImage(board) ? Copied(board) : nil;
+  [self give:SHELL_FILES_PASTE json:@{@"text" : png ? @"" : text ?: @"", @"files" : png ? @[ File(@"Pasted image.png", UTTypePNG, png) ] : @[]}];
   return YES;
 }
 

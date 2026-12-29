@@ -281,6 +281,26 @@ func TestGitRoutes(t *testing.T) {
 	}
 }
 
+// A new Mac has no git: a folder there is one like any other, also one that came with a repository, and nothing fails.
+func TestAMacWithoutGitReadsItsFolders(t *testing.T) {
+	dir := repositoryOf(t, map[string]string{"a.txt": "a\n"})
+	shell := filepath.Join(t.TempDir(), "shell")
+	if err := os.WriteFile(shell, []byte("#!/bin/sh\necho /bin\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHELL", shell)
+	t.Setenv("PATH", "/bin")
+	h := startGitHub(t)
+	if _, said := h.mustErr("git.clone", fmt.Sprintf(`{"url":"https://github.com/example/site.git","name":"site","parent":%q}`, t.TempDir())); !strings.Contains(said, "no_git") {
+		t.Fatalf("this hub found a git: %s", said)
+	}
+	for _, route := range []string{"git.head", "git.status"} {
+		if out := h.must(route, fmt.Sprintf(`{"cwd":%q}`, dir)); strings.Contains(string(out), `"main"`) {
+			t.Errorf("%s: %s", route, out)
+		}
+	}
+}
+
 // What the branch picker reads and switches: the default branch and the worktree holding a
 // branch, a remote branch switched to as a tracking one, and a branch another worktree holds.
 func TestGitBranchesForThePicker(t *testing.T) {
