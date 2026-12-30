@@ -60,8 +60,12 @@ func TestAScriptRecordsItself(t *testing.T) {
 	if text, failed := runScript(t, run, agent, `await attach("7"); await page.record(); page.mark("start")`); failed || !strings.Contains(text, "started recording") && !strings.Contains(text, "Started recording") {
 		t.Fatalf("page.record(): %s", text)
 	}
-	if text, failed := runScript(t, run, agent, `await page.record()`); !failed || !strings.Contains(text, "recorded already") {
-		t.Errorf("a second one at once: %s", text)
+	// One that broke is started over, and what it had filmed is gone.
+	if text, failed := runScript(t, run, agent, `nothing.there`); !failed || !strings.Contains(text, "starts it over") {
+		t.Errorf("a script that broke while it filmed: %s", text)
+	}
+	if text, failed := runScript(t, run, agent, `page.record(); page.mark("start")`); failed {
+		t.Errorf("started over: %s", text)
 	}
 	// Long after the last step the person still sees that an agent has the tab.
 	time.Sleep(300 * time.Millisecond)
@@ -248,7 +252,11 @@ func TestARecordingShowsItsTests(t *testing.T) {
 	}
 	refused("a result before any test", `await page.passed("fine")`, "say what you expect before you act")
 	refused("a result of a part that is no test", `await page.mark("Sign in"); await page.passed("fine")`, "say what you expect before you act")
-	refused("a second result", `await page.mark("Resolve marks it done", { expect: "it reads Done" }); await page.passed("it reads Done"); await page.failed("no")`, "has its result")
+	refused("a test it was not started for", `page.mark("Resolve works", { expect: "it reads Done" })`, "not one of this film's tests")
+	refused("the next part before a result, by a script that does not wait", `page.mark("Resolve marks it done", { expect: "it reads Done" }); page.mark("Edit changes it", { expect: "it reads Edited" })`, "has no result yet")
+	refused("the end before a result", `await page.stopRecording()`, "has no result yet")
+	refused("a second result", `page.mark("Resolve marks it done", { expect: "it reads Done" }); page.passed("it reads Done"); page.failed("no")`, "has its result")
+	filmed := time.Now()
 	text, failed := runScript(t, run, agent, `await page.mark("Edit changes it", { expect: "it reads Edited" }); await page.getByRole("heading", { name: "Example Domain" }).click(); await page.failed("it still reads Pending"); const film = await page.stopRecording(); film.path + " told: " + Object.keys(film)`)
 	if failed {
 		t.Fatal(text)
@@ -257,6 +265,10 @@ func TestARecordingShowsItsTests(t *testing.T) {
 		t.Errorf("the agent is told where it pointed: %s", text)
 	}
 	path := regexp.MustCompile(`/\S+\.mp4`).FindString(text)
+	// A script is faster than an eye: what was done stays before the next thing is.
+	if took := time.Since(filmed); took < 2500*time.Millisecond {
+		t.Errorf("a test, a click and the end of the film took %s: nobody can see that", took)
+	}
 	const marks = `\{"marks":\[\{"label":"Sign in","ms":\d+\},` +
 		`\{"label":"Resolve marks it done","ms":\d+,"expect":"it reads Done","seen":"it reads Done","result":"passed"\},` +
 		`\{"label":"Edit changes it","ms":\d+,"expect":"it reads Edited","seen":"it still reads Pending","result":"failed"\},` +

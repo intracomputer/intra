@@ -511,12 +511,13 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
   const onFocusOut = e => {
     const target = e.target
     const dropId = target ? clearBlurDrop(target) : undefined
-    if (!syncing && !inAccess(e.relatedTarget) && e.relatedTarget !== access.parentNode) {
+    const surfaceHas = e.relatedTarget === access.parentNode || e.relatedTarget?.id === 'written'
+    if (!syncing && !inAccess(e.relatedTarget) && !surfaceHas) {
       hadExternalBlur = true
     }
     // Blood's focus may be on a part with no control, one that paints its own text: a control that loses
-    // the DOM's focus to the surface then says nothing about it.
-    const drawn = e.relatedTarget === access.parentNode && lastFocus !== 0n && !nodes.has(lastFocus)
+    // the DOM's focus to the surface, or to our own field, then says nothing about it.
+    const drawn = surfaceHas && lastFocus !== 0n && !nodes.has(lastFocus)
     const emitClear = !syncing && !drawn && !inAccess(e.relatedTarget) && (dropId === undefined || lastFocus === dropId)
     if (dropId !== undefined && !syncing && parked.has(dropId) && !target.isComposing?.() && nodes.get(dropId) === target) {
       dropNode(dropId, target)
@@ -1032,11 +1033,16 @@ export async function start(opts = {}) {
     field.sync(now)
     if (has) return
     const at = tapped
+    // What lies under an open float is out of a finger's reach.
+    const reached = (list, f) => f?.modal ? list.filter(c => c.overlay) : list
     // Beside it in its box are buttons, which do something else. The box itself is around it.
     const over = c => at.x >= c.rect[0] && at.x <= c.rect[0] + c.rect[2] && at.y >= c.rect[1] && at.y <= c.rect[1] + c.rect[3]
     const around = c => c.rect[0] <= x && c.rect[1] <= y && c.rect[0] + c.rect[2] >= x + w && c.rect[1] + c.rect[3] >= y + h
+    const near = () => at.x >= x - 16 && at.x <= x + w + 16 && at.y >= y - 16 && at.y <= y + h + 16 && !reached(frame.controls, frame).some(c => over(c) && !around(c))
+    // A box that opens under the finger moves its words away from it: what counts then is that the tap, on no button, is what gave it the focus.
+    const gave = () => at.free && !at.on.some(c => over(c) && c.role !== ROLE.group)
     const asked = at
-      ? at.x >= x - 16 && at.x <= x + w + 16 && at.y >= y - 16 && at.y <= y + h + 16 && !frame.controls.some(c => over(c) && !around(c))
+      ? near() || gave()
       : !fingers && (document.activeElement === document.body || surface.contains(document.activeElement))
     if (asked) area.focus({ preventScroll: true })
   }
@@ -1163,12 +1169,13 @@ export async function start(opts = {}) {
       const right = 1 << 16
       touch = bindTouch({
         // The focus is followed once the finger let go: a button that gives it back to the field does not shut the keyboard between.
-        down: (x, y) => { tapped = { x, y, pressing: true }; press(ev.down)(x, y) },
+        down: (x, y) => { tapped = { x, y, pressing: true, free: !app.written(), on: lastFrame?.controls ?? [] }; press(ev.down)(x, y) },
         move: press(ev.move),
         up: (x, y) => { if (tapped) tapped.pressing = false; press(ev.up)(x, y); tapped = null },
         cancel: () => { tapped = null; send(ev.cancel) },
         held: (x, y) => { press(ev.down, right)(x, y); press(ev.up, right)(x, y) },
         words: app.words,
+        grip: app.grip,
         drag: (x, y, dx, dy, pulls) => { const moved = app.drag(x, y, dx, dy, pulls); if (moved) send(); return moved },
       })
       cleanups.push(() => touch.stop())

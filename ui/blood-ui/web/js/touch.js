@@ -1,5 +1,5 @@
 // Ours, not upstream's: a finger on the surface. It scrolls what is under it one to one, coasts and stops at an end; a tap is a press only
-// where it did not scroll; held still it is the right button on a row, and picks words in a text; from the left edge it drags.
+// where it did not scroll; held still it is the right button on a row, and picks words in a text; from the left edge, or on a grip, it drags.
 const SLOP = 8            // points a finger may wander and still tap
 const HOLD_MS = 450
 const EDGE = 16           // `EDGE_W` of ui/shell/phone.blood: from here a sideways move is a drag
@@ -8,8 +8,8 @@ const SLOWEST = 0.03      // points a millisecond: slower is still
 const LOOKS_BACK_MS = 100 // how much of the way before it let go tells the speed
 
 // `down`, `move`, `up`, `cancel` press the surface; `held` is the right button there. `drag(x, y, dx, dy, pulls)` scrolls and says whether
-// anything moved. `words(x, y)`: whether words that can be picked are there.
-export function bindTouch({ down, move, up, cancel, held, drag, words }) {
+// anything moved. `words(x, y)`: whether words that can be picked are there; `grip(x, y)`: whether what is there is drawn along.
+export function bindTouch({ down, move, up, cancel, held, drag, words, grip }) {
   let finger = null, coast = 0, holding = 0
 
   const still = () => {
@@ -77,7 +77,7 @@ export function bindTouch({ down, move, up, cancel, held, drag, words }) {
         if (Math.max(ax, ay) < SLOP) return
         clearTimeout(holding)
         f.across = ax > ay
-        if (f.across && f.x0 < EDGE && x > f.x0) { f.what = 'drags'; f.x = x; f.y = y; down(f.x0, f.y0); move(x, y); return }
+        if ((f.across && f.x0 < EDGE && x > f.x0) || grip(f.x0, f.y0)) { f.what = 'drags'; f.x = x; f.y = y; down(f.x0, f.y0); move(x, y); return }
         // The way it wandered before it counted is not made up for: that would be a jump.
         f.what = 'scrolls'; f.x = x; f.y = y; f.trail.push({ t, x, y })
         return

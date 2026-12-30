@@ -33,10 +33,10 @@ refuses _their_ window tests ("does not declare capability `.Ffi`"), while a che
 `hub.threads_follow(.{ thread_id, limit: .Some(100) })`, its records are `hub.RowsSnapshot`, `hub.Row`, with their choices as enums
 (`.Running`). `hub.take(mut s.rows, answer)` folds any answer of a stream into a `kit.Data` and says what it changed.
 
-`webchat` is the same screens as a page's wasm, on `blood-ui/web`: a finished chat over a story's made-up hub, no real one
-yet. `scripts/web-screen.sh <folder>` builds what a static server serves, `node ui/webchat/prove.mjs <folder> <pictures>`
-opens it in headless Chromium and holds it to a press, typed words and the wheel. `prove-phone.mjs`, with the same two
-folders, does it as a phone, with a finger.
+`webchat` is the same screens as a page's wasm, on `blood-ui/web`, reaching a hub by `hub/road.blood` and `hub/road.js`;
+`web/` makes it the page a phone opens. `scripts/web-screen.sh <folder>` builds it, and `node ui/webchat/prove.mjs
+<folder> <pictures>` opens it in headless Chromium over a story's made-up hub and holds it to a press, typed words and the
+wheel. `prove-phone.mjs`, with the same two folders, does it as a phone, with a finger.
 
 **A phone** is a window narrower than `kit.PHONE_W` (`kit/phone.blood`): the same screens and pieces, and the theme says so. What is pressed is
 then at least 44 high (`Theme.tap`), nothing waits for a pointer, and the window is one screen at a time (`shell/phone.blood`). A piece that

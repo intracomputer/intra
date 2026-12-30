@@ -66,6 +66,13 @@ const ways = {
     const named = matcher(way.text, way.exact);
     return nodes.filter((node) => FIELDS.includes(node.role) && named(node.name));
   },
+  // A field with a label goes by that alone in the page's tree: then the page itself is asked.
+  placeholder(way, nodes, page) {
+    const hits = ways.label(way, nodes);
+    if (hits.length || way.text instanceof RegExp) return hits;
+    const like = way.exact ? "=" + JSON.stringify(way.text) : "*=" + JSON.stringify(way.text) + " i";
+    return ways.css({ css: "[placeholder" + like + "]" }, nodes, page);
+  },
   text(way, nodes) {
     const named = matcher(way.text, way.exact);
     const hits = nodes.filter((node) => node.role !== "document" && named(node.name));
@@ -92,8 +99,12 @@ const ways = {
   has(way, nodes, page, hits) {
     const named = matcher(way.text, false);
     return hits.filter((hit) =>
-      named([hit, ...under(nodes, hit)].map((node) => node.name).join(" ")),
+      named([hit, ...under(nodes, hit)].map((node) => node.name).join(" ")) !== Boolean(way.not),
     );
+  },
+  holds(way, nodes, page, hits, all) {
+    const inner = way.what._hits({ nodes: all });
+    return hits.filter((hit) => under(all, hit).some((node) => inner.includes(node)) !== Boolean(way.not));
   },
 };
 
@@ -101,11 +112,29 @@ function told(way) {
   const exact = (want) => (want instanceof RegExp ? String(want) : quote(want));
   if (way.by === "role") return way.role + (way.name === undefined ? "" : " " + exact(way.name));
   if (way.by === "label") return "field labelled " + exact(way.text);
+  if (way.by === "placeholder") return "field with placeholder " + exact(way.text);
+  if (way.by === "holds") return (way.not ? "without " : "with ") + way.what;
   if (way.by === "text") return "text " + exact(way.text);
   if (way.by === "ref") return "element " + way.ref;
   if (way.by === "css") return way.css;
   if (way.by === "nth") return "number " + way.nth;
-  return "with text " + exact(way.text);
+  return (way.not ? "without text " : "with text ") + exact(way.text);
+}
+
+// What narrows a locator. One it does not know is said, never passed over: the script would act on another element.
+const NARROWS = {
+  hasText: (text) => ({ by: "has", text }),
+  hasNotText: (text) => ({ by: "has", text, not: true }),
+  has: (what) => ({ by: "holds", what }),
+  hasNot: (what) => ({ by: "holds", what, not: true }),
+};
+function narrowed(locator, options = {}) {
+  for (const [name, want] of Object.entries(options)) {
+    if (want === undefined) continue;
+    if (!Object.hasOwn(NARROWS, name)) throw new Error("A locator has no option " + name + ". It has " + Object.keys(NARROWS).join(", ") + ".");
+    locator = locator._and(NARROWS[name](want));
+  }
+  return locator;
 }
 
 const finders = {
@@ -116,7 +145,7 @@ const finders = {
     exact: options.exact,
   }),
   getByLabel: (text, options = {}) => ({ by: "label", text, exact: options.exact }),
-  getByPlaceholder: (text, options = {}) => ({ by: "label", text, exact: options.exact }),
+  getByPlaceholder: (text, options = {}) => ({ by: "placeholder", text, exact: options.exact }),
   getByText: (text, options = {}) => ({ by: "text", text, exact: options.exact }),
   getByTestId: (id) => ({ by: "css", css: "[data-testid=" + JSON.stringify(id) + "]" }),
   locator(target) {
@@ -139,13 +168,13 @@ class Locator {
     let hits = [];
     let scope = seen.nodes;
     this._chain.forEach((way, at) => {
-      const narrows = way.by === "nth" || way.by === "has";
+      const narrows = way.by === "nth" || way.by === "has" || way.by === "holds";
       if (at > 0 && !narrows) {
         const inside = new Set(hits.flatMap((hit) => under(seen.nodes, hit)));
         scope = seen.nodes.filter((node) => inside.has(node));
       }
-      hits = ways[way.by](way, scope, this._page, hits);
-      if (at > 0 && way.by === "css") hits = hits.filter((hit) => scope.includes(hit));
+      hits = ways[way.by](way, scope, this._page, hits, seen.nodes);
+      if (at > 0 && (way.by === "css" || way.by === "placeholder")) hits = hits.filter((hit) => scope.includes(hit));
     });
     return hits;
   }
@@ -309,7 +338,7 @@ class Locator {
     return this._and({ by: "nth", nth: at });
   }
   filter(options = {}) {
-    return options.hasText === undefined ? this : this._and({ by: "has", text: options.hasText });
+    return narrowed(this, options);
   }
   toString() {
     return this._chain.map(told).join(", ");
@@ -572,16 +601,17 @@ class Page {
   async consoleMessages() {
     return step("console", { tab: this._tab }).messages;
   }
-  async record(options = {}) {
+  // These say no at once, also to a script that does not wait for them.
+  record(options = {}) {
     step("record", { tab: this._tab, tests: (options.tests ?? []).map(String) });
   }
-  async mark(label, options = {}) {
+  mark(label, options = {}) {
     step("mark", { tab: this._tab, label: String(label), expect: String(options.expect ?? "") });
   }
-  async passed(seen = "") {
+  passed(seen = "") {
     step("judge", { tab: this._tab, passed: true, seen: String(seen) });
   }
-  async failed(seen = "") {
+  failed(seen = "") {
     step("judge", { tab: this._tab, passed: false, seen: String(seen) });
   }
   async stopRecording() {
@@ -651,10 +681,12 @@ class Page {
 
 for (const [name, find] of Object.entries(finders)) {
   Page.prototype[name] = function (...args) {
-    return new Locator(this, [find(...args)]);
+    const found = new Locator(this, [find(...args)]);
+    return name === "locator" ? narrowed(found, args[1]) : found;
   };
   Locator.prototype[name] = function (...args) {
-    return this._and(find(...args));
+    const found = this._and(find(...args));
+    return name === "locator" ? narrowed(found, args[1]) : found;
   };
 }
 for (const name of [

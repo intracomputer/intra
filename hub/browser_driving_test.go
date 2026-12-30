@@ -54,7 +54,14 @@ func TestAnAgentControlsItsTabUntilItsTurnEnds(t *testing.T) {
 	stop := func(chat string) { h.must("threads.stop", fmt.Sprintf(`{"threadId":%q}`, chat)) }
 
 	chat := working()
+	if now := string(h.must("browser.agent-activity", `{}`)); !strings.Contains(now, `"acts":true`) {
+		t.Fatalf("an agent is not at work in the tab it just read: %s", now)
+	}
 	still("a quiet agent whose turn runs let go")
+	time.Sleep(200 * time.Millisecond) // past the time it is at work there after a step
+	if now := string(h.must("browser.agent-activity", `{}`)); !strings.Contains(now, `"acts":false`) {
+		t.Fatalf("an agent that does other things is still at work in its tab: %s", now)
+	}
 	stop(chat)
 	letsGo("the turn was stopped")
 	time.Sleep(600 * time.Millisecond) // twice as long as a tab shows what an agent did in it

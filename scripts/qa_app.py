@@ -449,7 +449,7 @@ NOISE = re.compile(r":(ERROR|WARNING|INFO):|^\[\d+:")
 # ---- the owner -----------------------------------------------------------------------------------
 
 def serve_pages():
-    """Three pages to open in Browser, /a /b /c, each with a link, a field and a password; its address."""
+    """Three pages to open in Browser, /a /b /c, each with a link, a field and a password; its address. By 0.0.0.0 they are a site that is not secure."""
     import http.server
     import threading
 

@@ -11,6 +11,9 @@ const LONGEST_RECORDING_MS: u64 = 600_000
 const IDLE_RECORDING_MS: u64 = 120_000
 const MARKS_KEPT: u64 = 200
 const ACTS_KEPT: u64 = 2000
+/// How long what was done stays before the next thing is done, and before the end: a script is faster than an eye.
+const SEEN_MS: u64 = 1_000
+const LAST_SEEN_MS: u64 = 1_600
 const THEIRS: str = "the person has this tab: it is not recorded"
 
 struct Recording {
@@ -22,6 +25,8 @@ struct Recording {
     /// The program's own clock then, and at the last step in the tab.
     from: u64,
     touched: u64,
+    /// And when it last did something to be seen: the next step waits until that was.
+    shown: u64,
     /// The tests it was started to show, and its parts so far.
     tests: Vec<str>,
     marks: Vec<Mark>,
@@ -164,6 +169,26 @@ fn page_wide(tab: str) -> f64 needs { intra.Hub } {
     if answer is .Ok(said) { number_at(said, "result") ?? 0.0 } else { 0.0 }
 }
 
+/// Whether a step is something to be seen in a movie.
+fn is_seen_step(verb: str) -> bool { verb == "act" || verb == "navigate" || verb == "mark" || verb == "stop-recording" }
+
+/// Waits before the next step of a movie, so that the last one was seen. Nothing waits after a step: what a page only shows for a moment
+/// is there for the script to read.
+fn hold_film(kept: Kept, asked: Asked, verb: str, tab: str, out: intra.Stream) -> u64 needs { intra.Own, std.sys.Clock } {
+    let .Some(one) = recording_of(kept, asked, tab) else { return 0 }
+    let from = tick()
+    if !is_running(one, from) { return 0 }
+    let until = one.shown + (if verb == "stop-recording" { LAST_SEEN_MS } else { SEEN_MS })
+    while tick() < until && out.alive() { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(until - tick(), NAP_MS).to_i64())) }
+    tick() - from
+}
+
+fn film_shown(kept: Kept, asked: Asked, tab: str) needs { std.sys.Clock } {
+    if recording_of(kept, asked, tab).is_none() { return }
+    let now = tick()
+    change_recording(kept, tab, { mut one => { one.shown = now } })
+}
+
 /// Starts a movie of a tab, behind the same guards as any read of it. The path is never the caller's.
 fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
     let tab = tab_in(asked.input)
@@ -173,9 +198,14 @@ fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, 
     let tests: Vec<str> = []
     for asked_test in items_at(asked.input, "tests") { if asked_test.as_str() is .Some(name) && !name.trim().is_empty() && tests.len() < MARKS_KEPT { tests.push(cap_text(name.trim(), STEP_WORDS)) } }
     let there = kept.control.with_mutex { mut ctl => ctl.recordings.get_cloned(tab) }
-    if there is .Some(one) && is_running(one, tick()) { fail refuse(STEP_FAILED, "this tab is recorded already: page.stopRecording() ends it") }
-    drop_old_recordings()?
     let holder = holder_of(asked.call)
+    if there is .Some(one) && is_running(one, tick()) {
+        if one.holder != holder { fail refuse(STEP_FAILED, "this tab is recorded already, by another chat") }
+        // Its own is started over: what a script that broke left in it is nothing to show.
+        end_recording(kept, tab, "")
+        let _ = try std.sys.Fs.remove(one.path)
+    }
+    drop_old_recordings()?
     let path = std.path.join(own_folder(holder)?, "recording-${now_ms()}.mp4")
     let locked = texts(all_locked(kept, asked.route)?)
     let answer = shell("record-page", object([("tab", js(tab)), ("action", js("start")), ("path", js(path)), ("locked", locked.clone()), ("awake", jb(true))])) catch { why => {
@@ -187,7 +217,7 @@ fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, 
     let wide = page_wide(tab)
     let started = (number_at(answer, "startedAtMs") ?? 0.0).to_i64()
     kept.control.with_mutex { mut ctl => {
-        ctl.recordings.insert(tab.clone(), Recording { tab: tab.clone(), holder: holder.clone(), path: path.clone(), started, from: now, touched: now, tests: tests.clone(), marks: [], wide, acts: [], over: .None })
+        ctl.recordings.insert(tab.clone(), Recording { tab: tab.clone(), holder: holder.clone(), path: path.clone(), started, from: now, touched: now, shown: now, tests: tests.clone(), marks: [], wide, acts: [], over: .None })
     } }
     // What came while the browser began: a takeover or a new lock ended only the ones it saw.
     let now_locked = texts(all_locked(kept, asked.route)?)
@@ -199,13 +229,38 @@ fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, 
     nothing()
 }
 
-/// Names this moment of the movie.
+/// The test that is on, when nobody said yet how it went.
+fn open_test(one: Recording) -> Option<str> {
+    let n = one.marks.len()
+    if n == 0 || one.marks[n - 1].expect.is_empty() || one.marks[n - 1].passed.is_some() { .None } else { .Some(one.marks[n - 1].label.clone()) }
+}
+
+const NO_RESULT: str = "has no result yet"
+
+fn unsaid(test_name: str) -> intra.Refusal { refuse(STEP_FAILED, "“$test_name” $NO_RESULT: page.passed(seen) or page.failed(seen) first, with what you saw") }
+
+/// What a script that broke while it filmed is told: the wait until its next one would be in the movie.
+fn films_on(kept: Kept, holder: str) -> str needs { std.sys.Clock } {
+    let now = tick()
+    let on = kept.control.with_mutex { mut ctl => ctl.recordings.keys().any({ tab => ctl.recordings.get_cloned(tab) is .Some(one) && one.holder == holder && is_running(one, now) }) }
+    if on { "\nThe film goes on: page.record({tests}) starts it over, so it shows one clean take." } else { "" }
+}
+
+/// Names this moment of the movie. A test that broke off is begun again under its name; no other part begins before a test has its result,
+/// and a movie that said which tests it shows has no others.
 fn mark_step(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { intra.Refusal } {
     let tab = tab_in(input)
-    let _ = running_of(kept, asked, tab)?
+    let is = running_of(kept, asked, tab)?
     let now = now_ms()
     let (label, expect) = (cap_text(text_at(input, "label").trim(), STEP_WORDS), cap_text(text_at(input, "expect").trim(), STEP_WORDS))
+    let before = open_test(is)
+    let again = before is .Some(name) && name == label
+    if before is .Some(name) && !again { fail unsaid(name) }
+    if !expect.is_empty() && !is.tests.is_empty() && !is.tests.contains(label) {
+        fail refuse(STEP_FAILED, "“$label” is not one of this film's tests: ${std.text.join(is.tests.map { name => "“$name”" }, ", ")}. Use one of those names, or leave out expect for a step that is no test")
+    }
     change_recording(kept, tab, { mut one => {
+        if again { let _ = try one.marks.pop() }
         if one.marks.len() < MARKS_KEPT { one.marks.push(Mark { label: label.clone(), ms: std.num.max<i64>(now - one.started, 0), expect: expect.clone() }) }
     } })
     nothing()
@@ -241,6 +296,7 @@ fn end_recordings_of(kept: Kept, holder: str) needs { intra.Hub } { end_recordin
 fn stop_recording(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { intra.Hub, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
     let tab = tab_in(input)
     if recording_of(kept, asked, tab).is_none() { fail refuse(STEP_FAILED, "nothing was recorded in this tab: page.record() starts") }
+    if recording_of(kept, asked, tab) is .Some(is) && is_running(is, tick()) && open_test(is) is .Some(name) { fail unsaid(name) }
     end_recording(kept, tab, "")
     let .Some(one) = recording_of(kept, asked, tab) else { fail refuse(STEP_FAILED, "nothing was recorded in this tab") }
     kept.control.with_mutex { mut ctl => { let _ = ctl.recordings.remove(tab) } }

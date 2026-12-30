@@ -26,6 +26,7 @@ PR: the new copy, then these commits again, minus what upstream took.
 | The focus ring's colour, width and gap, and a line of its own on the control's edge (`Scene.focus_ring`), a focused control that keeps its own colours, and a field that shows its caret instead | the kit's ring, from its theme |
 | Hover and pressed looks that come and go over a short time (`Scene.answer`, `motion/answer.blood`); at once where the style's `transition` is `.Snap` | a control answers the pointer as in Rune |
 | A control keeps its hover while the pointer is on a control inside it (`holds_hover`, also in a frame where nothing but the pointer changed) | a row stays lit under its own close button, as in Rune |
+| What shows only under the pointer (`Style.inherit_hover`) shows for the keyboard too, while its focus is on the control or in it | the extensions in the address, a row's buttons |
 | Every root stands on the whole window, not only the first                         | a menu is a root beside the page, and takes every press outside it |
 | `blood_mac_embed` (`mac/shell_mac.m`, `mac/ui_abi.h`): draw inside a view another application owns, with its events and no window, menus or event pump of our own | Chromium owns the window  |
 | The tests read this folder (`blood-ui/`, not `pkg/ui/`) and judge the Mac host alone; not for upstream | every test here can pass |

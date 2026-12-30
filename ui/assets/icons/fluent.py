@@ -46,7 +46,7 @@ NAMES = {
     "gitPullRequest": "branch-request", "globe": "globe", "hash": "number-symbol", "home": "home", "image": "image",
     "info": "info", "kanban": "board", "key": "key", "keyboard": "keyboard", "laptop": "laptop", "lightning": "flash",
     "lineSegment": "slash-forward", "list": "text-bullet-list-ltr", "listChecks": "task-list-square-ltr",
-    "loader": "arrow-sync", "lock": "lock-closed", "mapTrifold": "map", "mathOperations": "math-symbols",
+    "loader": "arrow-sync", "lock": "lock-closed", "lockOpen": "lock-open", "mapTrifold": "map", "mathOperations": "math-symbols",
     "microphone": "mic", "minus": "subtract", "monitor": "desktop", "moon": "weather-moon", "more": "more-horizontal",
     "notePencil": "compose", "notebook": "notebook", "palette": "color", "pause": "pause",
     "pauseCircle": "pause-circle", "pen": "pen", "pencilSimpleLine": "edit-line-horizontal-3", "phone": "phone",
