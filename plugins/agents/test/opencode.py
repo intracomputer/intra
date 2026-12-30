@@ -3,11 +3,15 @@
 routes the adapter speaks. Each prompt plays the turn its words name, in the shapes the real CLI
 (2.6.6) sent in recordings/opencode_chat.ndjson. No model, no account.
 
+A folder's opencode.json counts for its `disabled_providers` and its `model`.
+
 A chat in the folder of a play (replay.py) gets that one, whole and in order.
 
 OPENCODE_FAKE_RECORDING  a recording (record.py) to replay in place of that
 OPENCODE_FAKE_VERSION  what `--version` answers (2.6.6)
 OPENCODE_FAKE_EMPTY    no provider is connected
+OPENCODE_FAKE_OLD_LIST  it starts with a model that is gone, and drops it a moment after someone listens
+OPENCODE_FAKE_LATE_LIST  it lists test/new-model two seconds after its start, and refuses a message for it before
 OPENCODE_FAKE_APP_ASKS  it asks before it runs what an MCP server's app calls
 OPENCODE_FAKE_SIGN_IN  how its account's page ends: done | failed; unset, it waits
 OPENCODE_FAKE_LOG      a file that gets one JSON line for the server's start and each request
@@ -35,6 +39,23 @@ LOG = os.environ.get("OPENCODE_FAKE_LOG", "")
 PASSWORD = os.environ.get("OPENCODE_PASSWORD", "")
 TOKENS = {"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 0, "write": 0}}
 MODEL = {"id": "test-model", "providerID": "test"}
+STARTED = time.monotonic()
+NEW_MODEL = {"providerID": "test", "id": "new-model", "name": "New Model", "variants": []}
+
+
+def new_models():
+    return [NEW_MODEL] if "OPENCODE_FAKE_LATE_LIST" in os.environ and time.monotonic() - STARTED > 2 else []
+
+
+def settings_in(folder):
+    try:
+        with open(os.path.join(folder, "opencode.json")) as file:
+            return json.load(file)
+    except OSError:
+        return {}
+
+
+OLD_LIST = [{"providerID": "test", "id": "gone-model", "name": "A Gone Model", "variants": []}] if "OPENCODE_FAKE_OLD_LIST" in os.environ else []
 LOCK = threading.Lock()
 SUBSCRIBERS = []
 WAITING = {}
@@ -543,8 +564,9 @@ class Handler(BaseHTTPRequestHandler):
         empty = bool(os.environ.get("OPENCODE_FAKE_EMPTY")) and not ACCOUNT["connected"]
         if path.startswith(SIGN_IN):
             return self.sign_in(method, path, body)
+        settings = settings_in(dict(parse_qsl(urlsplit(self.path).query)).get("location[directory]", ""))
         if path == "/api/model":
-            return self.reply([] if empty else [
+            return self.reply([] if empty or "test" in settings.get("disabled_providers", []) else OLD_LIST + new_models() + [
                 dict(MODEL, name="Test Model", limit={"context": 100000}, variants=[{"id": "low"}, {"id": "high"}]),
                 {"providerID": "test", "id": "old-model", "name": "Old Model", "variants": [], "status": "deprecated"},
             ])
@@ -562,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mcp":
             return self.reply([started(name) for name in ["docs", *SERVERS]])
         if path == "/api/model/default":
-            return self.reply(MODEL)
+            return self.reply(dict(zip(("providerID", "id"), settings["model"].split("/"))) if "model" in settings else MODEL)
         if path == "/api/session/active":
             return self.reply({session: {"sessionID": session} for session in ACTIVE})
         if path.startswith("/api/experimental/mcp/") and "/app/" in path:
@@ -597,6 +619,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"id": body.get("id"), "type": "user"} if rest == ["prompt"] else {})
             return RECORDED.heard(session, rest[-1], body or {})
         if rest == ["prompt"]:
+            if SESSIONS.get(session, {}).get("model", {}).get("id") == NEW_MODEL["id"] and not new_models():
+                return self.reply({"message": "Model unavailable: test/new-model"}, 400)
             self.reply({"id": body.get("id"), "type": "user"})
             if body.get("delivery") == "steer":
                 admit(session, body.get("id"), "user", body)
@@ -696,6 +720,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         with LOCK:
             SUBSCRIBERS.append(self.wfile)
+        if OLD_LIST:
+            time.sleep(1)
+            OLD_LIST.clear()
+            broadcast({"type": "model.updated", "data": {}})
         while True:
             time.sleep(10)
             with LOCK:

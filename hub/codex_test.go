@@ -382,6 +382,23 @@ func TestAMessageSteersCodex(t *testing.T) {
 	}
 }
 
+// An agent's message joins the reply that runs, as the person's own does, and waits behind it only when it says so.
+func TestAnAgentsMessageSteersCodex(t *testing.T) {
+	t.Parallel()
+	h := startCodexHub(t, "t3code/message_steering/codex_transcript")
+	thread := h.start(t, "start")
+	until(t, "Codex answers", func() bool {
+		return len(h.sent("turn/start")) == 1 && standsAt(t, h.engineHub, thread).Thread.Status == "running"
+	})
+	agent := chatToken(t, h.engineHub, thread)
+	toolAnswer(t, toolAs(t, h.engineHub, agent, "threads_send", fmt.Sprintf(`{"threadId":%q,"text":"Later","queue":true}`, thread)))
+	toolAnswer(t, toolAs(t, h.engineHub, agent, "threads_send", fmt.Sprintf(`{"threadId":%q,"text":"Actually, the other one"}`, thread)))
+	until(t, "Codex has it in the turn that runs", func() bool { return len(h.sent("turn/steer")) == 1 })
+	if steers := fmt.Sprint(h.sent("turn/steer")); !strings.Contains(steers, "Actually, the other one") || strings.Contains(steers, "Later") {
+		t.Errorf("steers: %s", steers)
+	}
+}
+
 // Codex may have a message whose answer never comes: it is not sent again, and the person is told.
 func TestASteerCodexNeverAnswersIsSentOnce(t *testing.T) {
 	t.Parallel()

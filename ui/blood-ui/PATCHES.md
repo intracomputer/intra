@@ -2,10 +2,11 @@
 
 `pkg/ui` of github.com/anomalyco/blood at tag v0.0.19 (commit 2d107f1), MIT (`LICENSE`), byte for byte, with our
 patches on top. Left out, because we build none of it: `android`, `app`, `desktop`, `examples`, `inbox`,
-`ios`, `terminal`, `web`, `win`, `build-shaders.sh` (it compares the shaders of three hosts), and the tests of
+`ios`, `terminal`, `win`, `build-shaders.sh` (it compares the shaders of three hosts), and the tests of
 those hosts. Left out too, because nothing of ours reaches it: `kit` (our one kit is `ui/kit`), of `inspect` all but
 `tape.blood` (its layout and contrast lints, its frame audit, its metrics), `session`, and `tokens/dtcg.blood` (colours out
-of a design tool's file), each with its tests. The `package.blood` files name this folder and say where `abi` and `verify` come from.
+of a design tool's file), each with its tests. `web`, the browser host, is here as upstream has it but for the patches below: `ui/webchat` builds
+on it. The `package.blood` files name this folder and say where `abi` and `verify` come from.
 
 Each patch is one commit that touches only this folder, written so it can go upstream. A new Blood version is its own
 PR: the new copy, then these commits again, minus what upstream took.
@@ -79,7 +80,7 @@ PR: the new copy, then these commits again, minus what upstream took.
 | A picture opened whole at no more than its own size, or one part of it (`ui.PictureFit`), and whether it is a drawing and is clear somewhere (`ui.Picture.Here`) | a picture seen closer is sharp once it rests |
 | Where a piece is drawn on its way (`Scene.pose_of`) | a hand takes hold of what still moves |
 | A press that an `on_input` does not name goes to the nearest box around it that does (`Scene.press_taker`), as a wheel goes to the one below | the words of a diff are selected over rows that each have a hover |
-| The Linux host opens a headless window with no renderer (`linux/wgpu_linux.c` with `UI_LINUX_HAS_WGPU=0`): it measures words, a variable font at its weights too, says how high a face stands with no rounding, and knows a picture's size (`linux/picture_linux.c`); movies, shaders, HTML on the clipboard, frames and screenshots answer that they failed (`linux/AGENTS.md`) | the stories play on a Linux machine; what the patches above draw is in the Mac's shaders alone |
+| The Linux host draws what the patches here draw (`linux/shaders.wgsl.inc`, `linux/wgpu_linux.c`, `linux/text_linux.c`), in WGSL a browser takes too, with emoji in colour (`linux/emoji_linux.h`). A headless window asks for a device at its first frame, and without one it measures words, a variable font at its weights too, says how high a face stands with no rounding, and knows a picture's size (`linux/picture_linux.c`); movies, shaders and HTML on the clipboard answer that they failed (`linux/AGENTS.md`) | the stories play on a Linux machine and make pictures there; the same screens in a browser |
 | A letter draws the window once (`View.typed_as`, `Scene.types_into`, `Cmds.take_typed`, `View.unread`): what is written in leaves its message with an empty place for the letter, so no draw asks its handler, and none follows the message before the frame's own. An app that cannot fill it is asked by a draw, as before | a letter drew the window three times, and the draw that asks repeats no memo |
 | `ui.engine.HEARS_MOVES` can be read | the stories know a line whose light follows the pointer from one that looks the same under it, #2851 |
 | A part of the window that is one stop of the Tab key (`ui.engine.NAME_ONE_STOP`, `tab_focus`, `one_stop_step` in `step.blood`): Tab lands on what is selected in it, the arrows go from row to row | with 50 tabs open the sidebar took 50 presses to pass |
@@ -88,3 +89,14 @@ PR: the new copy, then these commits again, minus what upstream took.
 | The wheel is never asked for by a draw (`View.on_wheel`, `ui.Turns`; `Hears.wheel` is gone): a part says which turns it takes and leaves its message with an empty place, and `Cmds.take_typed` has the turn (`turned_slot`, `turns_take`) | each turn built the window three times: to ask, after the answer, and for the frame |
 | A move of a drag is not asked for by a draw (`View.on_drag_moves`, `pulled_slot`): a divider leaves its message with an empty place, and `Cmds.take_typed` has how far the hand is. The accessibility tree waits for its end (`a11y_waits`) | each step of a divider built the window once more, only to ask its handler, and the whole tree again |
 | An embedded view is told of the pointer, the wheel and a pinch once for each beat of its display (`notify_paced` in `mac/shell_mac.m`); the first after a rest, a press and a key at once; what came from elsewhere may wait for the same beat (`blood_mac_at_beat`) | each trackpad event drew and presented a frame of its own, and the main thread then stood still for a free picture, 13 ms of every 16 |
+| What Blood 0.0.26 asks of the copy: private fields of `ui.doc`, `ui.render_plan` and `ui.canvas` are read through functions (`Document.text`, `Fence.serial`, `Ctx.dropped`); a function that draws or sends messages says they are `std.Storable` (`View.memo*`, `col_rev`, `row_rev`, `scope`, `dispatch*`); not for upstream, which did the same its own way | the copy compiles on 0.0.26 |
+| What Blood 0.0.27 asks of the copy and of `ui.web`: `ui.web` reads a tree's names through `SemTree.text` and names `ui.authority` in its `deps`; `Scene.input_said` says its message is `std.Storable`; not for upstream | the copy compiles on 0.0.27 |
+| `ui.web` speaks our wire: our sizes and fields of a text run, a glyph and a clip, `QUAD_LAYER`, and a control's overlay mark in `A11yNode.reserved`, as `ui.a11y` uses all eight flag bits (`web/surface.blood`, `web/js/abi.js`, `abi_check.js`) | the browser host read our frames wrong |
+| `Surface.route` and `Surface.finish`, the two halves of `Surface.step` | `kit.Stage` draws its own frame between them |
+| A part that paints its own text takes the editing keys and the focus in the browser, and its letters from one unseen field that stands in its place (`bindWritten` in `web/js/editor.js`, `ui/kit/written.blood`) | nothing could be typed in the composer, and a phone showed no keyboard |
+| The browser host tells which button, what is held and when (`Scene.input_said`) | a right press was a left one, and two quick presses were one twice |
+| A finger scrolls, coasts, taps, holds and drags (`web/js/touch.js`), and the page's application says what is under it (`start({ app })` in `web/js/host.js`) | a finger was a mouse with its button down |
+| The Canvas 2D painter leaves out `QUAD_LAYER` (`web/js/render.js`) | an edge or shadow painted its box over in its own colour |
+| A part that paints its own text takes letters, the editing keys and the focus in the browser (`Surface.write`, `web/js/host.js`), and gets no HTML input | nothing could be typed in the composer |
+| The browser paints a frame whole in one pass, words too, with `linux/shaders.wgsl.inc` in sRGB: glyph atlases, vibrancy, frost, blur, pictures, strokes, triangles, and the light, melt and turn of words; Canvas 2D has edges and shadows, glows and vibrancy (`web/js/render.js`, `web/js/text.js`) | the page looks like the desktop |
+| `openWindow` and `start` take a `boot` that fills the application's state before the first frame; `FACES` can be added to; no kerning | a page gives its own fonts, their widths and its data |

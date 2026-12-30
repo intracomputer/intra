@@ -1,0 +1,234 @@
+/// Keeps the line up while the person has it on: signs this hub in at the accounts service (RFC 8628), leases the session, holds one
+/// connection to the relay (`line_road.blood`) and renews its token. accounts/README.md has the routes, relay/README.md the codes.
+namespace trust
+
+pub bundle LineNeeds = { RoadNeeds, PumpNeeds, intra.Processes, contracts.Here, std.tasks.Tasks }
+
+priv const SECOND: u64 = 1_000_000_000
+priv const RENEW_EARLY_S: i64 = 120
+priv const LONGEST_LEASE_S: i64 = 3600
+priv const LONGEST_REST_S: u64 = 60
+
+/// Why the line can't be up now.
+priv enum Trouble {
+    /// It may pass: try again after a rest.
+    Later { why: str },
+    /// Only the person can do something.
+    Stopped { why: str },
+    /// The person changed something, or the hub ends.
+    Changed,
+}
+
+/// In a task of its own, until the hub ends.
+fn line_work() needs { LineNeeds } {
+    let tries: u64 = 0
+    let stopped = false
+    let epoch: Option<i64> = .None
+    while !Line.is_over() {
+        if stopped || !Line.file().on {
+            let _ = Line.news(.None)
+            stopped = false
+            tries = 0
+            epoch = .None
+            continue
+        }
+        Line.say("connecting", "")
+        let began = std.sys.Clock.now()
+        try { up_once(mut epoch)? } catch {
+            Trouble.Changed => {
+                tries = 0
+                epoch = .None
+                continue
+            },
+            Trouble.Stopped { why } => {
+                Line.say("stopped", why)
+                stopped = true
+                continue
+            },
+            Trouble.Later { why } => {
+                if std.sys.Clock.now() - began > 60 * SECOND { tries = 0 }
+                Line.say("connecting", why)
+                if Line.news(.Some(rest_ns(tries))) is .Changed {
+                    tries = 0
+                    epoch = .None
+                } else { tries += 1 }
+            },
+        }
+    }
+}
+
+/// 1, 2, 4 … 60 seconds, each half as long again or half of it by chance: many hubs whose relay came back don't come at once.
+fn rest_ns(tries: u64) -> u64 needs { Mac } {
+    let most = if tries >= 6 { LONGEST_REST_S } else { std.num.min(1u64 << tries, LONGEST_REST_S) } * SECOND
+    let chance = std.bytes.load_u32_le(Mac.random(4) ?? [0, 0, 0, 0], 0).to_u64()
+    most / 2 + most / 1000 * (chance % 1000)
+}
+
+/// Whatever is missing, then one connection until it is over. It always fails: that says why it is.
+priv fn up_once(mut epoch: Option<i64>) needs { LineNeeds } fails { Trouble } {
+    // Read once: the person may name another service meanwhile, and the credential is this one's alone.
+    let at = Line.file().accounts
+    let credential = kept_credential()? ?? signed_in(at)?
+    let session = Line.file().session
+    if session.is_empty() {
+        let made: MadeSession = said_by(ask_accounts(at, "/v1/sessions", credential, "{}")?)?
+        let file = LineFile { session: made.id.clone(), ..Line.file() }
+        Line.keep(file) catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+        session = made.id
+        epoch = .None
+    }
+    let lease = leased(at, session, credential, epoch)?
+    epoch = .Some(lease.epoch)
+    let file = Line.file()
+    let own = Line.own() catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+    let .Some((host, port)) = relay_at(file.relay) else { fail .Stopped { why: "the relay has no address" } }
+    let (inner, outer) = socket_pair() catch { _ => fail .Later { why: "no socket" } }
+    // A task takes no descriptor of ours: each closes the number it is given.
+    let (to_road, to_pump) = (std.os.into_raw(move inner), std.os.into_raw(move outer))
+    let road = Dial { relay: file.relay[6..file.relay.len()].clone(), session: session.clone(), token: lease.token.clone(), own }
+    Line.pick_up()
+    let end: Option<Trouble> = .None
+    scope {
+        let pump = fork { pump_tls(host, port, to_pump) }
+        let carried = fork { carry_line(road, to_road) }
+        let until = lease.exp
+        loop {
+            match Line.news(.Some(until_ns(until))) {
+                .Changed => {
+                    Line.hang_up()
+                    end = .Some(.Changed)
+                },
+                .Broke { code, why } => {
+                    if end.is_none() { end = .Some(after(code, why)) }
+                    // For the other task, should the relay take nothing from it.
+                    Line.hang_up()
+                    break
+                },
+                .Late => {
+                    let next = try leased(at, session, credential, epoch)
+                    match next {
+                        .Ok(fresh) => {
+                            until = fresh.exp
+                            Line.give(fresh.token)
+                        },
+                        .Err(.Later { .. }) => until += 20,
+                        .Err(trouble) => {
+                            end = .Some(trouble.clone())
+                            Line.hang_up()
+                        },
+                    }
+                },
+            }
+        }
+        std.tasks.Task.join_ok(move carried)
+        let why = std.tasks.Task.join_ok(move pump)
+        if end is .Some(.Later { why: said }) && said.is_empty() { end = .Some(.Later { why }) }
+    }
+    fail end ?? .Later { why: "" }
+}
+
+priv fn until_ns(exp: i64) -> u64 needs { std.sys.Clock } {
+    let left = exp - RENEW_EARLY_S - now_ms() / 1000
+    std.num.max(left, 1).to_u64() * SECOND
+}
+
+/// What the relay's close code asks for.
+fn after(code: u64, why: str) -> Trouble {
+    match code {
+        4002 | 4003 | 4004 => .Stopped { why: "another hub took this one's place" },
+        0 => .Later { why: why.clone() },
+        _ => .Later { why: "the relay closed the connection ($code)" },
+    }
+}
+
+// ---- The accounts service ----
+
+@derive(std.Json)
+priv struct MadeSession { id: str }
+@derive(std.Json)
+priv struct Lease { epoch: i64, token: str, exp: i64 }
+@derive(std.Json)
+priv struct Begun { device_code: str, user_code: str, verification_uri_complete: str, expires_in: i64, interval: i64 }
+@derive(std.Json)
+priv struct Account { email: str = "" }
+@derive(std.Json)
+priv struct SignedIn { device_id: str, credential: str, account: Account }
+@derive(std.Json)
+priv struct Refusing { error: str = "" }
+@derive(std.Json)
+priv struct AskIn { device_code: str, name: str, public_key: str }
+
+/// One question, without following anybody elsewhere: the credential goes to this address and no other.
+priv fn ask_accounts(at: str, path: str, credential: str, body: str) -> Reply needs { LineNeeds } fails { Trouble } {
+    let url = "$at$path"
+    let (reply, _) = ask_once(url, Asking { url: url.clone(), kind: "application/json", body: body.clone(), bearer: credential.clone() }, true) catch { WebError { what } => fail .Later { why: "the accounts service: $what" } }
+    if reply.status == 401 && !credential.is_empty() {
+        // The person removed this hub there: it signs in as new, once they turn it on again.
+        Secrets.keep("credential", []) catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+        fail .Stopped { why: "this hub was removed from the account" }
+    }
+    reply
+}
+
+priv fn error_of(reply: Reply) -> str { (std.json.decode<Refusing>(reply.body) ?? Refusing {}).error.clone() }
+
+priv fn said_by<T: std.Json>(reply: Reply) -> T fails { Trouble } {
+    if reply.status >= 300 { fail .Later { why: "the accounts service answered ${reply.status} ${plain(error_of(reply), 40)}" } }
+    std.json.decode<T>(reply.body) catch { _ => fail .Later { why: "the accounts service answered something else" } }
+}
+
+priv fn kept_credential() -> Option<str> needs { LineNeeds } fails { Trouble } {
+    // One for another service is of no use at this one.
+    if Line.file().device.is_empty() { return .None }
+    let kept = Secrets.read("credential") catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+    if kept is .Some(bytes) { .Some(std.text.from_utf8_slice(bytes) ?? "") } else { .None }
+}
+
+/// The first time, and after a connection that broke.
+priv fn leased(at: str, session: str, credential: str, epoch: Option<i64>) -> Lease needs { LineNeeds } fails { Trouble } {
+    let reply = if epoch is .Some(n) { ask_accounts(at, "/v1/sessions/$session/renew", credential, "{\"epoch\":$n}")? } else { ask_accounts(at, "/v1/sessions/$session/lease", credential, "{}")? }
+    if reply.status == 409 { fail .Stopped { why: "another hub took this one's place" } }
+    if reply.status == 404 {
+        Line.keep(LineFile { session: "", ..Line.file() }) catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+        fail .Later { why: "the session was removed" }
+    }
+    let lease: Lease = said_by(reply)?
+    // A time out of all reason is none to count with.
+    let now = now_ms() / 1000
+    Lease { exp: std.num.clamp(lease.exp, now, now + LONGEST_LEASE_S), ..lease }
+}
+
+/// Shows a code until the person lets this hub in at the service's page.
+priv fn signed_in(at: str) -> str needs { LineNeeds } fails { Trouble } {
+    let own = Line.own() catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+    let begun: Begun = said_by(ask_accounts(at, "/v1/device/code", "", "{}")?)?
+    Line.sign_in(begun.user_code, begun.verification_uri_complete)
+    Line.say("signing-in", "")
+    let body = std.json.encode(AskIn { device_code: begun.device_code.clone(), name: this_name(), public_key: line.base64url(own.public) })
+    let every = std.num.clamp(begun.interval, 1, 60).to_u64()
+    let until = std.sys.Clock.now() + std.num.clamp(begun.expires_in, 1, 3600).to_u64() * SECOND
+    while std.sys.Clock.now() < until {
+        if Line.news(.Some(every * SECOND)) is .Changed { fail .Changed }
+        let reply = ask_accounts(at, "/v1/device/token", "", body) catch { Trouble.Later { .. } => continue, _ => ? }
+        match error_of(reply) {
+            "authorization_pending" => continue,
+            "slow_down" => every += 5,
+            "access_denied" => fail .Stopped { why: "it was not let in" },
+            "expired_token" | "invalid_grant" => break,
+            "" => {
+                let it: SignedIn = said_by(reply)?
+                try {
+                    Secrets.keep("credential", std.bytes.of_str(it.credential))?
+                    Line.keep(LineFile { account: it.account.email.clone(), device: it.device_id.clone(), session: "", ..Line.file() })?
+                } catch { refusal => fail .Stopped { why: refusal.message.clone() } }
+                Line.say("connecting", "")
+                return it.credential
+            },
+            why => fail .Stopped { why: "the accounts service said ${plain(why, 40)}" },
+        }
+    }
+    fail .Stopped { why: "nobody let it in, in time" }
+}
+
+/// As the person sees this hub in the list of their devices.
+priv fn this_name() -> str { if std.os.target() is .MacOs { "Intra on a Mac" } else { "Intra on Linux" } }

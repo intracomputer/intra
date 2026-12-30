@@ -33,6 +33,15 @@ refuses _their_ window tests ("does not declare capability `.Ffi`"), while a che
 `hub.threads_follow(.{ thread_id, limit: .Some(100) })`, its records are `hub.RowsSnapshot`, `hub.Row`, with their choices as enums
 (`.Running`). `hub.take(mut s.rows, answer)` folds any answer of a stream into a `kit.Data` and says what it changed.
 
+`webchat` is the same screens as a page's wasm, on `blood-ui/web`: a finished chat over a story's made-up hub, no real one
+yet. `scripts/web-screen.sh <folder>` builds what a static server serves, `node ui/webchat/prove.mjs <folder> <pictures>`
+opens it in headless Chromium and holds it to a press, typed words and the wheel. `prove-phone.mjs`, with the same two
+folders, does it as a phone, with a finger.
+
+**A phone** is a window narrower than `kit.PHONE_W` (`kit/phone.blood`): the same screens and pieces, and the theme says so. What is pressed is
+then at least 44 high (`Theme.tap`), nothing waits for a pointer, and the window is one screen at a time (`shell/phone.blood`). A piece that
+stands otherwise there asks `cx.phone()`, never a width of its own. Stories: `phone`.
+
 `host` is the library Chromium loads. `host/try/run.sh` uses it in a plain window of our own (with `turns` after the folder, only the switch between dark and light, picture by picture), `host/try/chromium.sh` in the real
 Chromium with a real hub: the window moves, its buttons act and its edges resize. Both off every display:
 `ui/host/try/chromium.sh <folder>`, about a minute, in four parts side by side; with `TRY_PICTURES=1` it keeps its pictures.

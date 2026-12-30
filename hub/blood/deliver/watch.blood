@@ -4,6 +4,13 @@ namespace deliver
 /// How often a hand-over that waits asks whether a chat still runs.
 priv const ASK_NS: u64 = 2_000_000_000
 
+/// linux.c: what the kqueue below is on the Mac.
+pub shareable extern service Inotify {
+    priv fn open(folder: std.ffi.CStr, @ptr mut both: [i32]) -> i32 = "intra_watch_open";
+    priv fn rest(names: i32, end: i32, limit_ms: i32) = "intra_watch_rest";
+    priv fn end(end: i32) = "intra_watch_end";
+}
+
 pub shareable service Watching {
     /// Waits until a name in the folder of versions came, went or names another, `limit_ns` at most when one is given.
     /// What changed since the last wait ends it at once. False: the hub ends.
@@ -14,21 +21,25 @@ pub shareable service Watching {
 
 /// The kernel tells of a change in `deliveries`, so a hub nobody uses never wakes to look. Without a folder only the
 /// end comes.
-pub layer Watching.Kept(deliveries: str): Watching needs { std.sys.Fs, std.os.KqueueSys } fails { std.sys.IoError, std.os.Errno } {
+pub layer Watching.Kept(deliveries: str): Watching needs { std.sys.Fs, std.os.KqueueSys, Inotify } fails { std.sys.IoError, std.os.Errno } {
     let line: Line = open_line(deliveries)?
     defer shut_line(line)
     let over: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
 
     fn rest(limit_ns: Option<u64>) -> bool {
-        let limit: Option<std.os.Timespec> = if limit_ns is .Some(ns) { .Some(std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }) } else { .None }
-        let seen = std.os.Kevent64.zero()
-        let _ = try std.os.KqueueSys.kevent64_one(line.queue, std.os.Kevent64.zero(), 0, mut seen, 1, 0, limit)
+        if std.os.target() is .MacOs { mac_rest(line.queue, limit_ns) } else {
+            Inotify.rest(line.queue, line.folder, if limit_ns is .Some(ns) { (ns / 1_000_000).to_i32() } else { -1 })
+        }
         !over.with_mutex { mut it => it }
     }
     fn is_over() -> bool { over.with_mutex { mut it => it } }
     fn end() {
         over.with_mutex { mut it => it = true }
-        let _ = try change(line.queue, std.os.Kevent64 { ident: 0, filter: std.os.EVFILT_USER, flags: 0, fflags: TRIGGER, udata: 0 })
+        if std.os.target() is .MacOs {
+            let _ = try change(line.queue, std.os.Kevent64 { ident: 0, filter: std.os.EVFILT_USER, flags: 0, fflags: TRIGGER, udata: 0 })
+        } else {
+            Inotify.end(line.folder)
+        }
     }
 }
 /// EVFILT_VNODE with NOTE_WRITE, and NOTE_TRIGGER for the end, which stays told.
@@ -36,16 +47,35 @@ priv const FOLDER: i16 = -4
 priv const WRITTEN: u32 = 0x2
 priv const TRIGGER: u32 = 0x0100_0000
 
+priv fn mac_rest(queue: i32, limit_ns: Option<u64>) needs { std.os.KqueueSys } {
+    let limit: Option<std.os.Timespec> = if limit_ns is .Some(ns) { .Some(std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }) } else { .None }
+    let seen = std.os.Kevent64.zero()
+    // Each function that names a call of the Mac's asks the platform itself: the compiler drops it by function.
+    if std.os.target() is .MacOs { let _ = try std.os.KqueueSys.kevent64_one(queue, std.os.Kevent64.zero(), 0, mut seen, 1, 0, limit) }
+}
+
 priv fn change(queue: i32, what: std.os.Kevent64) -> i32 needs { std.os.KqueueSys } fails { std.os.Errno } {
     let seen = std.os.Kevent64.zero()
-    std.os.KqueueSys.kevent64_one(queue, what, 1, mut seen, 0, 0, .None)?
+    if std.os.target() is .MacOs { std.os.KqueueSys.kevent64_one(queue, what, 1, mut seen, 0, 0, .None)? } else { 0 }
 }
-/// Two descriptors: the kernel's queue, and the folder it tells of, or -1.
+/// Two descriptors. On the Mac: the kernel's queue, and the folder it tells of, or -1. On Linux: inotify's, and the end's.
 @derive(Copy)
 priv struct Line { queue: i32, folder: i32 }
 
-priv fn open_line(deliveries: str) -> Line needs { std.sys.Fs, std.os.KqueueSys } fails { std.sys.IoError, std.os.Errno } {
-    let line = Line { queue: std.os.KqueueSys.kqueue()?, folder: -1 }
+priv fn open_line(deliveries: str) -> Line needs { std.sys.Fs, std.os.KqueueSys, Inotify } fails { std.sys.IoError, std.os.Errno } {
+    if std.os.target() is .MacOs { mac_line(deliveries)? } else {
+        let both: [i32; 2] = [-1, -1]
+        let done: i32 = -1
+        provide { std.mem.Arena } {
+            done = Inotify.open(std.ffi.CStr.from_str(deliveries) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }, mut both)
+        }
+        if done != 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        Line { queue: both[0], folder: both[1] }
+    }
+}
+
+priv fn mac_line(deliveries: str) -> Line needs { std.sys.Fs, std.os.KqueueSys } fails { std.sys.IoError, std.os.Errno } {
+    let line = Line { queue: if std.os.target() is .MacOs { std.os.KqueueSys.kqueue()? } else { -1 }, folder: -1 }
     errdefer shut_line(line)
     let _ = change(line.queue, std.os.Kevent64 { ident: 0, filter: std.os.EVFILT_USER, flags: std.os.EV_ADD, udata: 0 })?
     if deliveries.is_empty() { return line }

@@ -14,13 +14,8 @@ const ART = "ui/kit/empty_art.blood";
 const RULES = [
   {
     re: /Instrument[ _-]?Serif/i,
-    home: new Set(["ui/kit/marks.blood"]),
-    fix: "Instrument Serif is the lockup's only (Brand v10 §9), drawn by kit.lockup",
-  },
-  {
-    re: /\blockup(?:<\w+>)?\(/,
-    home: new Set(["ui/kit/marks.blood", "ui/shell/side.blood"]),
-    fix: "the lockup stands on top of the sidebar only (ui/shell/side.blood)",
+    home: new Set(),
+    fix: "Instrument Serif is for the brand's own pages and films (Brand v10 §9), never the app",
   },
   {
     re: /empty-art\//,
@@ -53,7 +48,7 @@ export function checkBrand({ root = DEFAULT_ROOT } = {}) {
       if (!EXT.test(e.name)) continue;
       const rel = relative(root, p);
       const src = readFileSync(p, "utf8");
-      if (!/Serif|lockup|empty.art|scene\(/i.test(src)) continue;
+      if (!/Serif|empty.art|scene\(/i.test(src)) continue;
       const lines = src.split("\n");
       for (const r of RULES) {
         const banned = r.where ? r.where(rel) : !r.home.has(rel);
@@ -89,7 +84,7 @@ export function main(argv = process.argv.slice(2)) {
   for (const h of r.hits) console.log(`brand-guard: ${h}`);
   console.log(
     r.ok
-      ? `brand-guard: ok, the lockup's serif and the empty art stay in their homes (scan ${r.ms.toFixed(1)} ms, cpu ${r.cpu.toFixed(1)} ms)`
+      ? `brand-guard: ok, no serif in the app, and the empty art stays in its home (scan ${r.ms.toFixed(1)} ms, cpu ${r.cpu.toFixed(1)} ms)`
       : `brand-guard: FAIL ${r.hits.length} mark(s) outside their home (scan ${r.ms.toFixed(1)} ms, cpu ${r.cpu.toFixed(1)} ms)`,
   );
   return r.ok ? 0 : 1;

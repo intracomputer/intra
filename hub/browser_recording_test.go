@@ -35,6 +35,13 @@ func (s *stubShell) recording(problem, ended string) {
 	s.devtools, s.recordError, s.recordEnds = true, problem, ended
 }
 
+// acts has every act land there, in the page's own pixels.
+func (s *stubShell) acts(at string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.actAt = at
+}
+
 func activity(t *testing.T, run *Running) string {
 	t.Helper()
 	raw, rerr := browserCall(t, run, run.Person, "browser.agent-activity", `{}`)
@@ -200,21 +207,85 @@ func TestAnOldRecordingGoesAtTheStart(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	folder := filepath.Join(root, "browser", "data", "recordings", "0011223344556677")
-	old, fresh := filepath.Join(folder, "recording-1000.mp4"), filepath.Join(folder, fmt.Sprintf("recording-%d.mp4", time.Now().UnixMilli()))
+	old, parts, fresh := filepath.Join(folder, "recording-1000.mp4"), filepath.Join(folder, "recording-1000.json"), filepath.Join(folder, fmt.Sprintf("recording-%d.mp4", time.Now().UnixMilli()))
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{old, fresh} {
+	for _, path := range []string{old, parts, fresh} {
 		if err := os.WriteFile(path, []byte("movie"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	run, _ := startBrowserStubWith(t, browserPackageBundle(t), root, true, nil)
 	waitForRoute(t, run, "browser.agent-activity")
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Errorf("the old one is still there: %v", err)
+	for _, path := range []string{old, parts} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("the old one is still there: %s %v", path, err)
+		}
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Errorf("the new one is gone: %v", err)
+	}
+}
+
+// The tests a movie was started for, how each went, and the ones nobody got to: the person's player reads them, by the file alone.
+func TestARecordingShowsItsTests(t *testing.T) {
+	t.Parallel()
+	run, stub := startBrowserPackageStub(t)
+	stub.recording("", "")
+	agent := run.book.IssueThreadAgent("chat-1")
+	stub.answerEvaluate("1000", "")
+	stub.acts(`{"x":250,"y":125}`)
+	const start = `await attach("7"); await page.record({ tests: ["Resolve marks it done", "Edit changes it", "The total goes up"] });`
+	refused := func(what, script, says string) {
+		t.Helper()
+		if text, failed := runScript(t, run, agent, script); !failed || !strings.Contains(text, says) {
+			t.Errorf("%s: %s", what, text)
+		}
+	}
+	if text, failed := runScript(t, run, agent, start); failed {
+		t.Fatal(text)
+	}
+	refused("a result before any test", `await page.passed("fine")`, "say what you expect before you act")
+	refused("a result of a part that is no test", `await page.mark("Sign in"); await page.passed("fine")`, "say what you expect before you act")
+	refused("a second result", `await page.mark("Resolve marks it done", { expect: "it reads Done" }); await page.passed("it reads Done"); await page.failed("no")`, "has its result")
+	text, failed := runScript(t, run, agent, `await page.mark("Edit changes it", { expect: "it reads Edited" }); await page.getByRole("heading", { name: "Example Domain" }).click(); await page.failed("it still reads Pending"); const film = await page.stopRecording(); film.path + " told: " + Object.keys(film)`)
+	if failed {
+		t.Fatal(text)
+	}
+	if strings.Contains(text, "acts") {
+		t.Errorf("the agent is told where it pointed: %s", text)
+	}
+	path := regexp.MustCompile(`/\S+\.mp4`).FindString(text)
+	const marks = `\{"marks":\[\{"label":"Sign in","ms":\d+\},` +
+		`\{"label":"Resolve marks it done","ms":\d+,"expect":"it reads Done","seen":"it reads Done","result":"passed"\},` +
+		`\{"label":"Edit changes it","ms":\d+,"expect":"it reads Edited","seen":"it still reads Pending","result":"failed"\},` +
+		`\{"label":"The total goes up","result":"untested"\}\],"acts":\[\{"ms":\d+,"x":0\.25,"y":0\.125,"presses":1\}\]\}`
+	read := func(token, path string) (string, string) {
+		in, _ := json.Marshal(map[string]string{"path": path})
+		return browserCall(t, run, token, "browser.recording", string(in))
+	}
+	if got, rerr := read(run.Person, path); rerr != "" || !regexp.MustCompile(marks).MatchString(got) {
+		t.Errorf("its parts: %s %s", got, rerr)
+	}
+	if info, err := os.Stat(strings.TrimSuffix(path, ".mp4") + ".json"); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the file of its parts: %v %v", info, err)
+	}
+	if got, rerr := read(agent, path); rerr == "" {
+		t.Errorf("an agent read them: %s", got)
+	}
+
+	// Nothing but a movie of a chat is ever read.
+	elsewhere := filepath.Join(t.TempDir(), "recordings", "0011223344556677")
+	if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(elsewhere, "recording-1.json"), []byte(`{"marks":[{"label":"x"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{filepath.Join(elsewhere, "recording-1.mp4"), filepath.Dir(path) + "/../../recordings/" + filepath.Base(filepath.Dir(path)) + "/" + filepath.Base(path), "", ".mp4"} {
+		if got, rerr := read(run.Person, other); rerr != "" || !strings.Contains(got, `"marks":[]`) {
+			t.Errorf("%q: %s %s", other, got, rerr)
+		}
 	}
 }

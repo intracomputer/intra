@@ -78,6 +78,28 @@ with the Go: `TESTS.md` names its twin.
 | An unpairing that can't be saved says so, and the phone stays out of this hub                                 | `devices` revoke                         | `phones_tests.blood`                                                                                       |
 | A paired phone stays paired over a restart, and from one hub to the other                                     | `remote` newRemoteDoor                   | `TestPhoneChoiceIsTheAppsNextStart`*, `TestWhatOneHubTrustsTheOtherDoes`, doors `TestAHubHandsOverAndBack` |
 
+### The line through the relay
+
+What each side says is in `relay/LINE.md`, with what a hostile relay, service, phone or page could do. `road` is `ui/webline/test/road.test.js`
+(`scripts/line-road.sh`): the real hub, relay and accounts service, with clients that break the rules.
+
+| What must hold                                                                                          | Test                                                                                     |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| The handshake is Noise's, byte for byte                                                                 | `line_tests.blood` (the published vectors), `ui/webline/test/line.test.js`               |
+| Off until the person turns it on, and off ends every line at once                                       | `line_tests.blood`, road                                                                 |
+| It dials TLS 1.3 alone, and only a certificate this computer trusts for that name                       | road                                                                                     |
+| Only a key in the hub's own list is let in; an unknown one is told that and nothing else                | road                                                                                     |
+| Nothing is done for a client before its first transport message opens                                    | road                                                                                     |
+| A key gets in the list by the link's secret, for one handshake; the digits alone don't do it            | `line_tests.blood`, road                                                                 |
+| The offer's five tries, five minutes and one phone count here too                                       | `phones_tests.blood`, road                                                               |
+| What is changed, replayed, swapped or lost ends the line                                                | `line_tests.blood` in `line`, road                                                       |
+| A client calls what a paired phone may, and no route more                                               | road; `may.blood` is the only judge                                                      |
+| A relay or service that resets, floods, takes nothing or names a mad time ends no hub and holds none    | road, `line_tests.blood`                                                                 |
+| Strangers' handshakes don't keep a paired phone out                                                     | road                                                                                     |
+| Unpairing ends its line and all its calls at once                                                       | road                                                                                     |
+| Another hub that took the session is not fought, and gets nothing from a client                         | road                                                                                     |
+| The credential goes to the service it is from, to no redirect, no log and no file others read           | `line_tests.blood`, road                                                                 |
+
 ### MCP servers
 
 | What must hold                                                                                                                       | Go                                         | Test                                                                                 |
@@ -123,7 +145,8 @@ with the Go: `TESTS.md` names its twin.
 - **The hub's own signer** is the team the kernel names. On macOS 27 the kernel says "no team" of a hub `codesign` signed ad
   hoc, and doesn't flag it ad hoc. So only on that answer (ENOENT) is its file read: opened once, it must be the running
   code by its hash, flagged ad hoc and with no team in it (`peer_tests.blood`). Any other answer lets nothing in.
-- **Crypto is the Mac's**: Security for random numbers, keys, signatures and certificates, Network for TLS. Never
+- **Crypto is the system's**: on the Mac, Security for random numbers, keys, signatures and certificates, Network for TLS, CryptoKit for the
+  line; on Linux, OpenSSL for the line and its TLS. Never
   `std.crypto`, `pkg/tls`. SHA-256 of a file or a token is a plain hash.
 - **No random number means no token.** A failed draw fails the call.
 - **One write**: `contracts.Kept.replace`. **One comparison of secrets**: `Mac.same`.

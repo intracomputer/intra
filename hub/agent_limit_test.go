@@ -251,6 +251,12 @@ func TestAnAgentsMessageIsNeverThePersons(t *testing.T) {
 			if !strings.Contains(said, "waiting for the user to answer") {
 				t.Errorf("an agent from %s steered it: %s", from, said)
 			}
+			// Sent, it waits for the reply's end: it is neither refused nor taken for the answer.
+			words := "Later, from " + from
+			toolAnswer(t, toolAs(t, h.engineHub, token, "threads_send", fmt.Sprintf(`{"threadId":%q,"text":%q}`, thread, words)))
+			if now := standsAt(t, h.engineHub, thread).Thread.Status; now != "waiting" || len(h.sent("turn/steer")) != 0 || !strings.Contains(string(h.must("threads.follow", fmt.Sprintf(`{"threadId":%q}`, thread))), words) {
+				t.Errorf("a message from %s: the chat is %s, steers: %v", from, now, h.sent("turn/steer"))
+			}
 		}
 	})
 }

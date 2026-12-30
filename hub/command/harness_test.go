@@ -114,7 +114,8 @@ func command(folder string, args ...string) *exec.Cmd {
 		panic("INTRA_CLI_PROGRAM names no command")
 	}
 	cmd := exec.Command(program, args...)
-	cmd.Env = append(os.Environ(), "INTRA_ROOT="+folder)
+	// The person's, also when the tests run in a chat.
+	cmd.Env = append(os.Environ(), "INTRA_ROOT="+folder, "INTRA_MCP_BROWSER=", "INTRA_MCP_THREAD=")
 	return cmd
 }
 

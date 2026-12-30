@@ -290,7 +290,7 @@ class App:
                 self.ask("key-window")
                 self.ask("pointer drawn")
                 seen = self.ask("see")
-                if '"key":"welcome-' in seen or '"part":"sidebar"' in seen:  # its first page is drawn
+                if any(f'"{one}' in seen for one in ('key":"welcome-', 'part":"sidebar"', 'part":"over the page"')):  # its first page is drawn, or what was open over it
                     break
                 why = "its window drew nothing"
             except Refused as refused:

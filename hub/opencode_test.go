@@ -635,3 +635,50 @@ func TestAChatIsNamedFromItsFirstMessage(t *testing.T) {
 		t.Fatalf("titles: %v", got)
 	}
 }
+
+// A project's own opencode.json may allow other models than the person has in general.
+func TestOpenCodeOffersTheModelsOfTheFolder(t *testing.T) {
+	t.Parallel()
+	h := startOpenCodeHub(t)
+	h.settled(t)
+	models := func(settings string) string {
+		folder := t.TempDir()
+		if settings != "" {
+			if err := os.WriteFile(filepath.Join(folder, "opencode.json"), []byte(settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out struct{ Providers []openCodeListed }
+		if err := json.Unmarshal(h.must("providers.models", fmt.Sprintf(`{"cwd":%q}`, folder)), &out); err != nil {
+			t.Fatal(err)
+		}
+		told := []string{}
+		for _, provider := range out.Providers {
+			told = append(told, provider.ID)
+			for _, model := range provider.Models {
+				told = append(told, model.ID)
+			}
+		}
+		return strings.Join(told, " ")
+	}
+	if got := models(""); got != "" {
+		t.Errorf("a folder with no settings: %q", got)
+	}
+	if got := models(`{"model":"test/old-model"}`); got != "opencode test/old-model test/test-model" {
+		t.Errorf("a folder with a model of its own: %q", got)
+	}
+	if got := models(`{"disabled_providers":["test"]}`); got != "opencode" {
+		t.Errorf("a folder that allows none: %q", got)
+	}
+}
+
+// A server that has just started lists a model a moment later, and refuses a message for it until then.
+func TestOpenCodeWaitsForAModelThatIsNotListedYet(t *testing.T) {
+	t.Parallel()
+	h := startOpenCodeHub(t, "OPENCODE_FAKE_LATE_LIST=1")
+	thread := h.start(t, "hello", `"model":"test/new-model"`)
+	rows := claudeRows(t, h.engineHub, thread)
+	if last := rows[len(rows)-1]; last.Status == "failed" || len(h.asked(t, "/prompt")) != 1 {
+		t.Fatalf("the reply: %+v", rows)
+	}
+}

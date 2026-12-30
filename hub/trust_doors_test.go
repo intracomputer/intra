@@ -155,7 +155,7 @@ func browserIn(t *testing.T, app string) string {
 	if err := os.MkdirAll(filepath.Dir(browser), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("/bin/cp", "-c", self, browser).CombinedOutput(); err != nil {
+	if out, err := exec.Command("/bin/cp", cloneFlag(), self, browser).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	return browser

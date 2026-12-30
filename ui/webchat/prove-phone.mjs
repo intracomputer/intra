@@ -1,0 +1,237 @@
+// prove-phone.mjs <built folder> <pictures folder>: opens the built web screen as a phone in headless Chromium and uses it with a finger
+// (touch events through the DevTools protocol): opens a thread, scrolls, coasts, types, holds a row, picks words, goes back by button, edge
+// and browser. Says how long a frame of a scroll takes. Needs Playwright's Chromium.
+import { createServer } from 'node:http'
+import { readFile, mkdir } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { extname, join, resolve } from 'node:path'
+import assert from 'node:assert/strict'
+
+const { chromium } = createRequire(import.meta.url)('playwright')
+const [folder, pictures] = process.argv.slice(2).map(p => resolve(p))
+await mkdir(pictures, { recursive: true })
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm', '.ttf': 'font/ttf', '.png': 'image/png', '.webmanifest': 'application/manifest+json' }
+const server = createServer(async (req, res) => {
+  const path = new URL(req.url, 'http://x').pathname
+  try {
+    const body = await readFile(join(folder, path === '/' ? 'index.html' : path))
+    res.writeHead(200, { 'content-type': types[extname(path)] ?? 'text/html' }).end(body)
+  } catch { res.writeHead(404).end() }
+})
+await new Promise(done => server.listen(0, '127.0.0.1', done))
+const url = `http://127.0.0.1:${server.address().port}/`
+const LONG = 'Rate limit the login route'
+const FIRST = 'Find auth vulnerabilities'
+
+async function phone(browser, name, { width, height, scheme }, use) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: scheme, permissions: ['clipboard-read', 'clipboard-write'] })
+  const page = await context.newPage()
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })
+  // The runs of words in the frame the page shows, which is what a person can read on it (as in prove.mjs).
+  await page.addInitScript(() => {
+    const instantiate = WebAssembly.instantiate
+    WebAssembly.instantiate = async (...given) => {
+      const made = await instantiate(...given), wasm = made.instance.exports
+      const handles = [], take = (read, bytes, room) => {
+        const at = wasm.blood_alloc(bytes, 16) >>> 0
+        return { at, n: read(handles[0], at, room) >>> 0, free: () => wasm.blood_free(at, bytes) }
+      }
+      const open = wasm.open_surface
+      made.instance = { exports: { ...wasm, open_surface: (...a) => { handles.push(open(...a)); return handles[0] } } }
+      window.painted = async () => {
+        const { readRuns } = await import('./text.js'), { STRIDE } = await import('./abi.js')
+        const text = take(wasm.read_surface_text, 1 << 20, 1 << 20), runs = take(wasm.read_surface_runs, 4096 * STRIDE.run, 4096)
+        try { return readRuns(wasm.memory.buffer, runs.at, runs.n, text.at, text.n).map(({ text, x, y, h }) => ({ text, x, y: y + h / 2 })) } finally { text.free(); runs.free() }
+      }
+      return made
+    }
+  })
+  await page.goto(url)
+  await page.waitForFunction(() => document.documentElement.dataset.ready === '1')
+  const cdp = await context.newCDPSession(page)
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+  const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] })
+  const wait = ms => page.waitForTimeout(ms)
+  const p = {
+    page, width, height, wait,
+    shot: at => page.screenshot({ path: join(pictures, `${name}-${at}.png`) }),
+    words: () => page.evaluate(async () => (await window.painted()).map(p => p.text).join(' ')),
+    controls: () => page.evaluate(() => [...document.querySelectorAll('#access button, #access-overlay button')].map(b => { const r = b.getBoundingClientRect(); return { name: b.ariaLabel ?? '', over: !!b.closest('#access-overlay'), x: r.x, y: r.y, w: r.width, h: r.height } })),
+    async tap(x, y) { await touch('touchStart', x, y); await wait(40); await touch('touchEnd'); await wait(450) },
+    async hold(x, y) { await touch('touchStart', x, y); await wait(600); await touch('touchEnd'); await wait(300) },
+    // From one place to another in `ms`; `rests`: the finger stands still before it lets go, so nothing coasts.
+    async swipe(x, y, tx, ty, ms, rests = false) {
+      await touch('touchStart', x, y)
+      const steps = Math.max(Math.round(ms / 16), 2)
+      for (let i = 1; i <= steps; i++) { await touch('touchMove', x + (tx - x) * i / steps, y + (ty - y) * i / steps); await wait(12) }
+      if (rests) await wait(160)
+      await touch('touchEnd')
+    },
+    async press(label) {
+      const all = await p.controls(), one = all.findLast(c => c.name === label)
+      assert.ok(one, `no control is called "${label}": ${all.map(c => c.name).join(', ')}`)
+      await p.tap(one.x + one.w / 2, one.y + one.h / 2)
+    },
+    // Every word and how high it stands: another place is another answer, though the same words are in view.
+    heights: () => page.evaluate(async () => (await window.painted()).map(p => `${p.text}@${p.y}`).join('|')),
+    // Where a painted word stands.
+    at: word => page.evaluate(async w => (await window.painted()).find(p => p.text.includes(w)) ?? null, word),
+    written: () => page.evaluate(() => { const a = document.getElementById('written'); return { focused: document.activeElement === a, value: a.value } }),
+  }
+  try { await use(p) } finally {
+    if (process.exitCode || errors.length) console.log(name, errors)
+    await context.close()
+  }
+  assert.deepEqual(errors, [], 'the page complained')
+}
+
+const browser = await chromium.launch({ args: ['--disable-gpu', '--disable-features=WebGPU'] })
+try {
+  for (const scheme of ['dark', 'light']) await phone(browser, scheme, { width: 390, height: 844, scheme }, async p => {
+    await p.shot('1-threads')
+    const small = (await p.controls()).filter(c => c.w > 0 && c.h > 0 && c.h < 44)
+    assert.deepEqual(small, [], 'something to press is lower than a finger needs')
+
+    await p.press(LONG)
+    await p.shot('2-chat')
+    assert.match(await p.words(), /Step 8/, 'the chat did not open')
+    assert.equal((await p.written()).focused, false, 'the keyboard came though nobody asked for it')
+    assert.deepEqual((await p.controls()).filter(c => c.w > 0 && c.h > 0 && c.h < 44), [], 'something to press in the chat is lower than a finger needs')
+
+    // One to one, but for the first step, which tells a scroll from a tap.
+    const from = await p.at('Step 7')
+    await p.swipe(200, 300, 200, 420, 200, true)
+    const to = await p.at('Step 7')
+    assert.ok(Math.abs(to.y - from.y - 120) <= 10, `120 points of a finger moved the words by ${to.y - from.y}`)
+    // It coasts after it let go.
+    await p.swipe(200, 300, 200, 500, 100)
+    await p.wait(30)
+    const early = await p.heights()
+    await p.wait(700)
+    assert.notEqual(await p.heights(), early, 'nothing coasted')
+    await p.shot('3-scrolled')
+    await p.wait(1500)
+    await p.press('Jump to latest')
+
+    // The keyboard comes for the box, and what is typed shows.
+    const box = await p.at('Ask anything')
+    await p.tap(box.x + 20, box.y)
+    assert.equal((await p.written()).focused, true, 'a tap on the box brought no keyboard')
+    await p.page.keyboard.type('Also add a test fro it', { delay: 5 })
+    // A correction, as a phone's keyboard makes it: a word in the middle becomes another.
+    await p.page.evaluate(() => { const a = document.getElementById('written'); a.setRangeText('for', a.value.indexOf('fro'), a.value.indexOf('fro') + 3, 'end'); a.dispatchEvent(new InputEvent('input', { inputType: 'insertReplacementText' })) })
+    await p.wait(200)
+    assert.match(await p.words(), /Also add a test for it/, 'the corrected words do not show')
+    // An input method: its letters show while it composes.
+    const cdp = await p.page.context().newCDPSession(p.page)
+    await p.page.evaluate(() => { const a = document.getElementById('written'); a.setSelectionRange(a.value.length, a.value.length) })
+    await cdp.send('Input.imeSetComposition', { text: ' に', selectionStart: 2, selectionEnd: 2 })
+    await cdp.send('Input.imeSetComposition', { text: ' にほ', selectionStart: 3, selectionEnd: 3 })
+    await cdp.send('Input.insertText', { text: ' 日本' })
+    await p.wait(200)
+    assert.match((await p.words()).replace(/\s/g, ''), /testforit日本/, 'what an input method wrote does not show')
+    assert.equal((await p.written()).value, 'Also add a test for it 日本')
+    await p.shot('4-typed')
+
+    // The keyboard takes the lower half: the box stands over it.
+    const full = p.height
+    await p.page.evaluate(() => { const v = window.visualViewport; Object.defineProperty(v, 'height', { get: () => innerHeight - 336, configurable: true }); v.dispatchEvent(new Event('resize')) })
+    await p.wait(300)
+    const send = (await p.controls()).find(c => c.name === 'Send')
+    assert.ok(send && send.y + send.h <= full - 336, 'the box is under the keyboard')
+    await p.shot('5-keyboard')
+    await p.page.evaluate(() => { delete window.visualViewport.height; window.visualViewport.dispatchEvent(new Event('resize')) })
+    await p.wait(300)
+
+    // One menu, and the right panel as a screen.
+    await p.press(`Thread actions: ${LONG}`)
+    assert.ok((await p.controls()).some(c => c.name === 'Thread details'), 'the menu did not open')
+    await p.shot('6-menu')
+    // The browser's Back shuts what floats first, then goes to the list.
+    await p.page.goBack(); await p.wait(400)
+    assert.ok(!(await p.controls()).some(c => c.name === 'Thread details'), 'Back left the menu open')
+    assert.match(await p.words(), /Step/, 'Back took the chat with the menu')
+    await p.press(`Thread actions: ${LONG}`)
+    await p.press('Changes and files')
+    await p.shot('7-panel')
+    await p.press('Back')
+    assert.match(await p.words(), /Step/, 'the panel did not give the chat back')
+
+    // Held, words are picked, and their menu copies them.
+    await p.swipe(200, 300, 200, 500, 200, true)
+    const word = await p.at('attempts')
+    await p.hold(word.x + 20, word.y)
+    await p.shot('8-picked')
+    await p.press('Copy')
+    const copied = await p.page.evaluate(() => navigator.clipboard.readText())
+    assert.ok(copied.length > 0, 'nothing was copied')
+
+    // From the left edge back, half way in the hand.
+    const cdp2 = await p.page.context().newCDPSession(p.page)
+    const finger = (type, x) => cdp2.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y: 400 }] })
+    await finger('touchStart', 5)
+    for (let x = 20; x <= 240; x += 20) { await finger('touchMove', x); await p.wait(16) }
+    await p.shot('9-half-back')
+    await finger('touchEnd'); await p.wait(500)
+    assert.ok((await p.controls()).some(c => c.name === FIRST), 'the edge did not go back')
+    assert.doesNotMatch(await p.words(), /Step/, 'the chat still shows')
+
+    // The browser's Back shuts the box of a new thread too, and never leaves the app with it open.
+    await p.press('New thread')
+    await p.page.goBack(); await p.wait(400)
+    assert.ok((await p.controls()).some(c => c.name === FIRST), 'Back left the app')
+
+    // Held, a row opens its menu, and is not opened itself.
+    const row = (await p.controls()).find(c => c.name === FIRST)
+    await p.hold(row.x + row.w / 2, row.y + row.h / 2)
+    assert.ok((await p.controls()).some(c => c.name === 'Pin thread'), 'a row that was held has no menu')
+    await p.shot('10-row-menu')
+    await p.page.goBack(); await p.wait(300)
+    await p.press(FIRST)
+    assert.match(await p.words(), /Two fixes/)
+    await p.shot('11-other-chat')
+    await p.page.goBack(); await p.wait(400)
+    assert.doesNotMatch(await p.words(), /Two fixes/, "the browser's Back did not go to the list")
+    assert.equal(await p.page.evaluate(() => scrollY + scrollX + (visualViewport.scale - 1)), 0, 'the page itself moved')
+
+    // The model's picker, whose rows a finger presses too.
+    await p.press(FIRST)
+    const chip = (await p.controls()).find(c => c.name === 'Opus')
+    await p.tap(chip.x + chip.w / 2, chip.y + chip.h / 2)
+    await p.shot('12-models')
+    const low = (await p.controls()).filter(c => c.over && c.name && c.w > 0 && c.h > 0 && c.h < 44)
+    assert.deepEqual(low, [], 'something in the picker is lower than a finger needs')
+    await p.page.goBack(); await p.wait(300)
+    await p.page.goBack(); await p.wait(400)
+
+    if (scheme !== 'dark') return
+    // A step of the finger: the wasm's work and the painting, on this thread.
+    await p.press(LONG)
+    const times = await p.page.evaluate(async () => {
+      const surface = document.getElementById('surface'), out = []
+      const say = (type, y) => surface.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 9, pointerType: 'touch', isPrimary: true, clientX: 200, clientY: y }))
+      say('pointerdown', 300)
+      for (let i = 0; i < 90; i++) {
+        const from = performance.now()
+        say('pointermove', 300 + (i % 60 < 30 ? i % 30 : 30 - i % 30) * 9)
+        out.push(performance.now() - from)
+        await new Promise(requestAnimationFrame)
+      }
+      say('pointerup', 300)
+      return out.sort((a, b) => a - b)
+    })
+    console.log({ dragFrameMs: { median: +times[45].toFixed(1), p95: +times[85].toFixed(1), worst: +times[89].toFixed(1) }, picked: copied })
+  })
+  await phone(browser, 'small', { width: 360, height: 640, scheme: 'dark' }, async p => {
+    await p.shot('1-threads')
+    await p.press(FIRST)
+    assert.match(await p.words(), /Both changes are small/)
+    await p.shot('2-chat')
+  })
+  console.log('phone: all of it held')
+} finally {
+  await browser.close()
+  server.close()
+}

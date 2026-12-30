@@ -11,6 +11,7 @@ import ctypes
 import os
 import signal
 import subprocess
+import sys
 import time
 import uuid
 
@@ -28,7 +29,8 @@ SLOW = 10  # own seconds: a test over it is a flaw
 MARK = "INTRA_TEST_MARK"
 TICK = 0.2
 IDLE = 0.02  # of a processor: what a program uses that only looks again and again
-_proc = ctypes.CDLL("/usr/lib/libproc.dylib")
+MAC = sys.platform == "darwin"
+_proc = ctypes.CDLL("/usr/lib/libproc.dylib") if MAC else None
 _libc = ctypes.CDLL(None)
 
 
@@ -38,7 +40,7 @@ def _abs():
     return base[0] / base[1] / 1e9
 
 
-SECOND = _abs()
+SECOND = _abs() if MAC else 1 / os.sysconf("SC_CLK_TCK")
 
 
 def everyone():
@@ -72,6 +74,42 @@ def marked(pid):
         return ""
     _, found, rest = room.raw[: size.value].partition(b"\0" + MARK.encode() + b"=")
     return rest.partition(b"\0")[0].decode(errors="replace") if found else ""
+
+
+def _stat(pid):
+    """/proc's fields after the name, which may hold any byte: the state is the first."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as file:
+            return file.read().rpartition(b")")[2].split()
+    except OSError:
+        return None
+
+
+def _everyone_linux():
+    return {int(one) for one in os.listdir("/proc") if one.isdigit()}
+
+
+def _born_linux(pid):
+    said = _stat(pid)
+    return (int(said[1]), said[19]) if said else None
+
+
+def _used_linux(pid):
+    said = _stat(pid)
+    return ((int(said[11]) + int(said[12])) * SECOND, said[0] == b"R") if said else None
+
+
+def _marked_linux(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as file:
+            _, found, rest = (b"\0" + file.read()).partition(b"\0" + MARK.encode() + b"=")
+    except OSError:
+        return ""
+    return rest.partition(b"\0")[0].decode(errors="replace") if found else ""
+
+
+if not MAC:
+    everyone, born, used, marked = _everyone_linux, _born_linux, _used_linux, _marked_linux
 
 
 class Watch:

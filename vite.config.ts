@@ -61,6 +61,7 @@ export default defineConfig({
       "pnpm-lock.yaml",
       "*.tsbuildinfo",
       "ui/assets/mermaid/**",
+      "ui/blood-ui/**",
       "plugins/*/house/**",
       "plugins/agents/test/recordings/t3code/**",
     ],

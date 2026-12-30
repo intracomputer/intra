@@ -22,6 +22,8 @@ linear struct Seen {
     message: Option<str>,
     /// When it was read; none before the first time.
     read: Option<u64>,
+    /// The server whose news of its models is followed; empty when none is.
+    followed: str,
     /// A look was asked of `run`, or is under way. The menu's list has its own.
     asked: bool,
     looking: bool,
@@ -54,12 +56,31 @@ fn Seen.provider(seen: Seen, installed: bool) -> contracts.Provider {
     }
 }
 
+/// Takes the models in. False: they were known.
+fn Seen.learn(mut seen: Seen, models: Vec<contracts.Model>) -> bool {
+    if seen.models == models { return false }
+    seen.models = models.clone()
+    seen.message = .None
+    true
+}
+
+fn take_in(seen: std.sync.Shared<std.sync.Mutex<Seen>>, models: Vec<contracts.Model>) needs { contracts.ProviderNews } {
+    let news = seen.with_mutex { mut now => now.learn(models) }
+    if news { contracts.ProviderNews.changed() }
+}
+
+/// What the slice itself asks of the CLI's row.
+shareable service Catalog {
+    /// Keeps its models right until this server ends.
+    fn follow(at: Connection);
+}
+
 /// Whose turn it is to do a thing that is done by one at a time.
 enum Whose { Done, Mine, Wait }
 
-pub layer OpencodeCli: contracts.OpencodeCli needs { Place, Server, SignIn, Wire, Work, contracts.ProviderNews, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+pub layer OpencodeCli: contracts.OpencodeCli, Catalog needs { Place, Server, SignIn, Wire, Work, contracts.ProviderNews, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex(Seen {
-        version: .None, models: [], message: .None, read: .None, asked: false, looking: false, listing: false, rows: [], bell: Bell.new(),
+        version: .None, models: [], message: .None, read: .None, followed: "", asked: false, looking: false, listing: false, rows: [], bell: Bell.new(),
     })
     defer drop_seen(move seen)
     fn providers() -> Vec<contracts.Provider> {
@@ -102,6 +123,7 @@ pub layer OpencodeCli: contracts.OpencodeCli needs { Place, Server, SignIn, Wire
                         now.bell.wake()
                     }
                     contracts.ProviderNews.changed()
+                    if found.at is .Some(server) { Work.give(.Catalog(server.clone())) }
                     break
                 },
             }
@@ -137,6 +159,14 @@ pub layer OpencodeCli: contracts.OpencodeCli needs { Place, Server, SignIn, Wire
             }
         }
     }
+    fn models_in(cwd: str) -> Option<Vec<contracts.Model>> {
+        let nothing = seen.with_mutex { mut now => now.models.is_empty() }
+        if nothing { return .None }
+        let here = try { list_models(cwd)? } catch { Trouble { .. } => return .None }
+        // Read after it: news may have come meanwhile.
+        let general = seen.with_mutex { mut now => now.models.clone() }
+        if here == general { .None } else { .Some(here) }
+    }
     /// OpenCode has no plan of its own to tell.
     fn account(id: str, again: bool) -> Option<contracts.Any> fails { contracts.ProviderError } { .None }
     fn title(instance_id: str, request: contracts.TitleRequest) -> str fails { contracts.ProviderError } {
@@ -148,6 +178,12 @@ pub layer OpencodeCli: contracts.OpencodeCli needs { Place, Server, SignIn, Wire
         start_sign_in()?
     }
     fn sign_in_cancel() { cancel_sign_in() }
+    fn follow(at: Connection) {
+        let known = seen.with_mutex { mut now => std.mem.replace(mut now.followed, at.url.clone()) == at.url }
+        if known { return }
+        follow_models(at, Place.scratch()) { models => take_in(seen, models) }
+        seen.with_mutex { mut now => if now.followed == at.url { now.followed = "" } }
+    }
 }
 
 fn Seen.known(seen: Seen, cwd: str) -> Vec<contracts.Invocation> {
@@ -166,20 +202,21 @@ fn Seen.is_fresh(seen: Seen, cwd: str, now: u64) -> bool {
     false
 }
 
-struct Sight { version: Option<str>, models: Vec<contracts.Model>, message: Option<str> }
+/// `at`: the server that was asked.
+struct Sight { version: Option<str>, models: Vec<contracts.Model>, message: Option<str>, at: Option<Connection> }
 
 /// Asks the CLI its version, and its server the models.
 fn look() -> Sight needs { Place, Server, Wire, std.sys.Clock, std.sys.Process } {
     let version = probe()
-    let .Some(number) = version else { return Sight { version: .None, models: [], message: .Some(NO_VERSION.clone()) } }
-    if !at_least(number, "2.0.0") { return Sight { version, models: [], message: .Some(TOO_OLD.clone()) } }
+    let .Some(number) = version else { return Sight { version: .None, models: [], message: .Some(NO_VERSION.clone()), at: .None } }
+    if !at_least(number, "2.0.0") { return Sight { version, models: [], message: .Some(TOO_OLD.clone()), at: .None } }
     try {
         let at = Server.connect()?
         defer Server.release(at)
-        let models = models_of(offers(at, Place.scratch())?)
+        let models = models_of(offers(at, Place.scratch())?, default_at(at, Place.scratch()))
         let message: Option<str> = if models.len() == 0 { .Some(NO_PROVIDER.clone()) } else { .None }
-        Sight { version, models, message }
-    } catch { Trouble { detail } => Sight { version: .Some(number.clone()), models: [], message: .Some("OpenCode could not start: $detail") } }
+        Sight { version, models, message, at: .Some(at.clone()) }
+    } catch { Trouble { detail } => Sight { version: .Some(number.clone()), models: [], message: .Some("OpenCode could not start: $detail"), at: .None } }
 }
 
 fn probe() -> Option<str> needs { Place, std.sys.Process } {
@@ -196,4 +233,11 @@ fn list_rows(cwd: str) -> Vec<contracts.Invocation> needs { Place, Server, Wire 
     let at = Server.connect()?
     defer Server.release(at)
     invocations_in(at, cwd)?
+}
+
+fn list_models(cwd: str) -> Vec<contracts.Model> needs { Place, Server, Wire, std.sys.Clock } fails { Trouble } {
+    if Place.binary() is .None { fail Trouble { detail: MISSING.clone() } }
+    let at = Server.connect()?
+    defer Server.release(at)
+    models_of(offers(at, cwd)?, default_at(at, cwd))
 }

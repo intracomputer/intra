@@ -1,0 +1,236 @@
+/// One connection to the relay over the system's TLS: what is written to `plain` goes there encrypted, and what comes stands there in the
+/// clear. Its two ends are the only thing the platforms do each in their own way: OpenSSL on Linux (linux.c), the Network library on
+/// the Mac (`tls.blood`). Both check the certificate and its name, and speak TLS 1.3 alone.
+namespace trust
+
+pub shareable extern service OpenSsl {
+    priv fn begin(fd: i32, host: std.ffi.CStr) -> u64 = "intra_trust_tls_begin";
+    /// 1: done. WANT_READ, WANT_WRITE, or 0: it failed.
+    priv fn shake(tls: u64) -> i32 = "intra_trust_tls_shake";
+    /// How many bytes, or the same.
+    priv fn read(tls: u64, @ptr mut into: [u8], n: i32) -> i32 = "intra_trust_tls_read";
+    priv fn write(tls: u64, @ptr bytes: [u8], n: i32) -> i32 = "intra_trust_tls_write";
+    /// X509_V_OK is 0.
+    priv fn verified(tls: u64) -> i32 = "intra_trust_tls_verified";
+    priv fn end(tls: u64) = "intra_trust_tls_end";
+}
+
+priv const WANT_READ: i32 = -1
+priv const WANT_WRITE: i32 = -2
+priv const DIAL_NS: u64 = 15_000_000_000
+/// How soon a dial that waits sees that nobody wants it any more.
+priv const LOOK_NS: u64 = 200_000_000
+/// What waits on one side for the other.
+priv const PIECE: u64 = 65_536
+priv const OUTSIDE: u64 = 1
+priv const INSIDE: u64 = 2
+
+pub bundle PumpNeeds = { Line, Tls, OpenSsl, Network, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+
+/// Carries until one side ends, and says why; "" when one of the two just closed. `inside`, a socket of its own, is closed then.
+fn pump_tls(host: str, port: u16, inside: i32) -> str needs { PumpNeeds } {
+    let plain = std.os.from_raw(inside)
+    let why = if std.os.target() is .MacOs { pump_mac(host, port, plain) } else { pump_linux(host, port, plain) }
+    std.sys.Net.close_quiet(move plain)
+    why
+}
+
+/// Tries each address the name has, until `late` for all of them.
+priv fn dialed(host: str, port: u16, late: u64) -> Option<std.os.Fd> needs { PumpNeeds } {
+    for text in std.sys.Dns.resolve(host) catch { _ => [] } {
+        let ip = std.sys.IpAddr.parse(text) catch { _ => continue }
+        let begun = try std.sys.Net.connect_start(.from_ip(ip, port))
+        match move begun {
+            .Err(_) => continue,
+            .Ok(.Connected { fd }) => return .Some(move fd),
+            .Ok(.InProgress { fd }) => {
+                if is_connected(fd, late) ?? false { return .Some(move fd) }
+                std.sys.Net.close_quiet(move fd)
+            },
+        }
+    }
+    .None
+}
+
+priv fn is_connected(fd: std.os.Fd, late: u64) -> bool needs { PumpNeeds } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: OUTSIDE }, std.sys.Interest.of(.Writable))?
+    while std.sys.Clock.now() < late && !Line.is_hung_up() {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(LOOK_NS))? > 0 { return (try std.sys.Net.connect_finish(fd)).is_ok() }
+    }
+    false
+}
+
+priv fn pump_linux(host: str, port: u16, plain: std.os.Fd) -> str needs { PumpNeeds } {
+    let late = std.sys.Clock.now() + DIAL_NS
+    let .Some(fd) = dialed(host, port, late) else { return "the relay can't be reached" }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = try std.sys.Net.set_nonblocking(plain, true)
+    let tls = provide { std.mem.Arena } { OpenSsl.begin(fd.borrow().raw_fd(), std.ffi.CStr.from_str(host) catch { _ => c"" }) }
+    let why = if tls == 0 { "no TLS" } else { carried(tls, fd, plain, late) ?? "it could not be waited for" }
+    if tls != 0 { OpenSsl.end(tls) }
+    std.sys.Net.close_quiet(move fd)
+    why
+}
+
+priv fn carried(tls: u64, fd: std.os.Fd, plain: std.os.Fd, late: u64) -> str needs { PumpNeeds } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    let (out, in_) = (fd.borrow().raw_fd(), plain.borrow().raw_fd())
+    let outside = std.sys.Interest.empty()
+    let inside = std.sys.Interest.empty()
+    loop {
+        let said = OpenSsl.shake(tls)
+        if said == 1 { break }
+        if said == 0 { return if OpenSsl.verified(tls) != 0 { "the relay's certificate is not one this computer trusts for that name" } else { "the relay refused TLS" } }
+        if std.sys.Clock.now() >= late { return "the relay did not answer in time" }
+        if Line.is_hung_up() { return "" }
+        outside = watched(mut poller, out, OUTSIDE, outside, std.sys.Interest.of(if said == WANT_WRITE { .Writable } else { .Readable }))
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(LOOK_NS))?
+    }
+    let up = std.bytes.Bytes.new()
+    let up_at: u64 = 0
+    let down = std.bytes.Bytes.new()
+    let down_at: u64 = 0
+    let piece: Vec<u8> = Vec.filled(PIECE, 0)
+    loop {
+        let moved = false
+        let wants_write = false
+        if down_at == down.len() {
+            let n = OpenSsl.read(tls, mut piece, PIECE.to_i32())
+            if n == 0 { return "" }
+            if n == WANT_WRITE { wants_write = true }
+            if n > 0 {
+                down = std.bytes.Bytes.from_vec(piece[0..n.to_u64()].to_vec())
+                down_at = 0
+                moved = true
+            }
+        }
+        if down_at < down.len() {
+            let did = try std.sys.Net.send_from(plain, down, down_at)
+            match did {
+                .Ok(n) => {
+                    down_at += n
+                    moved = moved || n > 0
+                }
+                .Err(error) => if !(error.kind is .WouldBlock) { return "" },
+            }
+        }
+        if up_at == up.len() {
+            up.clear()
+            up_at = 0
+            let did = try std.sys.Net.recv_upto(plain, mut up, PIECE)
+            match did {
+                .Ok(n) => {
+                    if n == 0 { return "" }
+                    moved = true
+                }
+                .Err(error) => if !(error.kind is .WouldBlock) { return "" },
+            }
+        }
+        if up_at < up.len() {
+            let rest = up.view_range(up_at, up.len())
+            let n = OpenSsl.write(tls, rest, rest.len.to_i32())
+            if n == 0 { return "" }
+            if n == WANT_WRITE { wants_write = true }
+            if n > 0 {
+                up_at += n.to_u64()
+                moved = true
+            }
+        }
+        if moved { continue }
+        // With no room for more from the relay it is not read: the room comes first.
+        let (from_out, from_in) = (std.sys.Interest.empty(), std.sys.Interest.empty())
+        if down_at == down.len() { from_out = from_out.with(.Readable) } else { from_in = from_in.with(.Writable) }
+        if up_at == up.len() { from_in = from_in.with(.Readable) }
+        if wants_write { from_out = from_out.with(.Writable) }
+        outside = watched(mut poller, out, OUTSIDE, outside, from_out)
+        inside = watched(mut poller, in_, INSIDE, inside, from_in)
+        // While the relay takes nothing, `plain` isn't watched: that it closed is seen by looking.
+        let stuck = up_at < up.len()
+        if std.sys.Poll.wait(mut poller, mut events, if stuck { .Some(LOOK_NS) } else { .None })? == 0 && Line.is_hung_up() { return "" }
+    }
+}
+
+/// The Mac tells what happens on `theirs`, as at the network's door; one piece is on its way in each direction at most.
+priv fn pump_mac(host: str, port: u16, plain: std.os.Fd) -> str needs { PumpNeeds } {
+    let connection = Tls.dial(host, port) catch { MacError { what } => return what }
+    let pair = try socket_pair()
+    let .Ok((ours, theirs)) = move pair else {
+        Tls.release(connection)
+        return "no socket"
+    }
+    let to = theirs.borrow().raw_fd()
+    Tls.start(connection, 1, to)
+    let why = carried_mac(connection, to, ours, plain) ?? "it could not be waited for"
+    // Its last word is that it is cancelled; only then nothing writes to `theirs` any more.
+    Tls.cancel(connection, false)
+    let _ = try std.sys.Net.set_nonblocking(ours, false)
+    let told = std.bytes.Bytes.new()
+    let over = false
+    while !over {
+        if (std.sys.Net.recv_upto(ours, mut told, TOLD_BYTES - told.len()) ?? 0) == 0 { break }
+        if told.len() < TOLD_BYTES { continue }
+        let it = read_told(told.view_of(), 0)
+        if it.kind == RECEIVED { let _ = Tls.take(it.it) }
+        over = it.kind == CHANGED && it.it == CANCELLED
+        told.clear()
+    }
+    Tls.release(connection)
+    std.sys.Net.close_quiet(move ours)
+    std.sys.Net.close_quiet(move theirs)
+    why
+}
+
+priv fn carried_mac(connection: u64, to: i32, ours: std.os.Fd, plain: std.os.Fd) -> str needs { PumpNeeds } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Net.set_nonblocking(ours, true)?
+    std.sys.Poll.register_fd(mut poller, ours.borrow(), std.sys.Token { raw: OUTSIDE }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let told = std.bytes.Bytes.new()
+    let late = std.sys.Clock.now() + DIAL_NS
+    let ready = false
+    // Whether `plain` is watched: not while what it said is still on its way.
+    let listening = false
+    loop {
+        let now = std.sys.Clock.now()
+        if !ready && Line.is_hung_up() { return "" }
+        if !ready && now >= late { return "the relay can't be reached, or its certificate is not one this computer trusts for that name" }
+        if std.sys.Poll.wait(mut poller, mut events, if ready && listening { .None } else { .Some(LOOK_NS) })? == 0 && Line.is_hung_up() { return "" }
+        while (std.sys.Net.recv_upto(ours, mut told, PIECE) catch { _ => 0 }) > 0 {}
+        while told.len() >= TOLD_BYTES {
+            let it = read_told(told.view_of(), 0)
+            told.consume(TOLD_BYTES)
+            if it.kind == CHANGED && (it.it == FAILED || it.it == CANCELLED) { return if ready { "" } else { "the relay refused TLS, or its certificate is not one this computer trusts for that name" } }
+            if it.kind == CHANGED && it.it == READY && !ready {
+                ready = true
+                Tls.receive(connection, 1, to)
+            }
+            if it.kind == RECEIVED {
+                let came = Tls.take(it.it)
+                // `plain` blocks when it is full: its reader is this hub's own loop.
+                if !came.is_empty() && (try std.sys.Net.send(plain, came)).is_err() || it.more == 1 { return "" }
+                Tls.receive(connection, 1, to)
+            }
+            if it.kind == SENT {
+                if it.more == 1 { return "" }
+                listening = false
+            }
+            if ready && !listening && (it.kind == SENT || it.kind == CHANGED) {
+                std.sys.Poll.register_fd(mut poller, plain.borrow(), std.sys.Token { raw: INSIDE }, std.sys.Interest.of(.Readable))?
+                listening = true
+            }
+        }
+        for event in events {
+            if event.token.raw != INSIDE || !listening { continue }
+            let up = std.bytes.Bytes.new()
+            if (std.sys.Net.recv_upto(plain, mut up, PIECE) catch { _ => 0 }) == 0 { return "" }
+            std.sys.Poll.deregister_fd(mut poller, plain.borrow())?
+            Tls.send(connection, 1, up.view_of(), false, to)
+        }
+    }
+}

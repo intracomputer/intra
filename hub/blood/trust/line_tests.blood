@@ -1,0 +1,141 @@
+namespace trust
+
+test "the line goes over TLS alone, to a name" {
+    assert relay_at("wss://relay.example.com") == .Some(("relay.example.com", 443)) && relay_at("wss://localhost:8443") == .Some(("localhost", 8443))
+    for bad in ["", "ws://relay.example.com", "https://relay.example.com", "wss://", "wss://a.example/x", "wss://a.example?x", "wss://me@a.example", "wss://a.example:0", "wss://a.example:70000", "wss://a b", "wss://[::1]", "wss://a.example\r\nX: y"] { assert relay_at(bad).is_none() }
+}
+
+test "what the relay says as it closes decides whether to dial again" {
+    for code in [4002u64, 4003, 4004] { assert after(code, "") is .Stopped { .. } }
+    for code in [0u64, 1000, 1006, 1009, 4001, 4005, 4006, 4007, 4008, 4009] { assert after(code, "") is .Later { .. } }
+}
+
+test "the waits grow to a minute, and no two are the same for sure" {
+    provide { std.sys.Host, Keys } {
+        for tries in 0..12 {
+            let most = std.num.min(1u64 << std.num.min(tries, 6), 60) * SECOND
+            for _ in 0..20 {
+                let ns = rest_ns(tries)
+                assert ns >= most / 2 && ns <= most / 2 * 3
+            }
+        }
+        assert rest_ns(6) != rest_ns(6) || rest_ns(6) != rest_ns(6)
+    }
+}
+
+test "all but an event ends a call, and an id is as the relay has it" {
+    assert is_last("{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"method\":\"event\"}}") && is_last("{\"error\":{\"code\":1},\"id\":1}") && is_last("x")
+    assert !is_last("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"result\":1}}")
+    assert is_id("aZ0_-") && !is_id("") && !is_id("a b") && !is_id("a\n") && !is_id("é")
+}
+
+priv fn turned(on: bool, accounts: str, relay: str) -> str needs { Line } { try { Line.turn(on, accounts, relay)?; "" } catch { refusal => refusal.message.clone() } }
+
+test "it is off until the person turns it on with addresses, and what it is on another service is not kept" {
+    provide { std.sys.Host, Keys, Network, line.Native } {
+        let dir = std.r#test.TempDir.with_prefix("line")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { line.Suite.System, Secrets.Live, Line.Live } {
+            assert Line.told().is_none() && !Line.is_up()
+            for bad in ["http://localhost:1", "https://a.example/x", "x"] { assert turned(true, bad, "wss://r.example").contains("accounts is an address") }
+            assert turned(true, "https://a.example", "ws://r.example").contains("relay is an address") && Line.told().is_none()
+            assert turned(true, "https://a.example/", "wss://r.example/").is_empty()
+            assert Line.file() == LineFile { on: true, accounts: "https://a.example", relay: "wss://r.example" }
+            Line.keep(LineFile { device: "d", session: "s", account: "ada@example.test", ..Line.file() })?
+            // No link while nobody could come by it.
+            let offer = new_offer(0)?
+            assert Line.own()?.public.len() == 32 && Line.link(offer).is_none()
+            Line.say("on", "")
+            let link = Line.link(offer) ?? ""
+            assert link == line.link("s", Line.own()?.public, offer.code, offer.secret) && Line.told() is .Some(told) && told.state == "on" && told.account == .Some("ada@example.test")
+            // Off is off, and what the keeper says late changes nothing.
+            assert turned(false, "", "").is_empty() && !Line.is_up()
+            Line.say("on", "")
+            assert !Line.is_up() && Line.link(offer).is_none() && Line.file().session == "s"
+            assert turned(true, "https://b.example", "").is_empty() && Line.file() == LineFile { on: true, accounts: "https://b.example", relay: "wss://r.example" }
+            // What was on its way from the service before is not this one's.
+            Line.keep(LineFile { accounts: "https://a.example", device: "old" })?
+            assert Line.file().device.is_empty()
+        } }
+        // The key stays over a restart, and neither file nor log tells it.
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { line.Suite.System, Secrets.Live, Line.Live } {
+            let own = Line.own()?
+            assert std.sys.Fs.read("$root/remote/line-key")? == own.secret && !std.sys.Fs.read_text("$root/remote/line.json")?.contains(line.base64url(own.secret))
+        } }
+        std.sys.write_text("$root/remote/line.json", "{ not json")?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { line.Suite.System, Secrets.Live, Line.Live } {
+            assert Line.told().is_none() && !Line.file().on
+            assert turned(true, "", "").is_empty() && Line.file() == LineFile { on: true, accounts: "https://accounts.intra.computer", relay: "wss://relay.intra.computer" }
+        } }
+    }
+}
+
+test "a phone that comes by the link is kept by its key, once, and its proof is for one handshake" {
+    provide { std.sys.Host, Keys, Network, line.Native } {
+        let dir = std.r#test.TempDir.with_prefix("line")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Tokens.Live, Tls.Mac, line.Suite.System, Secrets.Live, Line.Live, Phones.Live } {
+            let _ = turned(true, "https://a.example", "wss://r.example")
+            assert (try Phones.offer(0)).is_err()
+            Line.say("on", "")
+            let offer = Phones.offer(0)?
+            let right = line.proof(offer.secret, offer.code, [1])?
+            assert Phones.is_offering(0) && (try Phones.pair_key("K", "x", right, [2], 0)).is_err() && (try Phones.pair_key("K", " ", right, [1], 0)).is_err()
+            let device = Phones.pair_key("K", "My\nphone", right, [1], 0)?
+            assert device.name == "My phone" && !Phones.is_offering(0) && Phones.find_key("K") == .Some(device.clone()) && Phones.find_key("").is_none()
+            assert (try Phones.pair_key("L", "x", right, [1], 0)).is_err()
+            // It has no token, so none opens as it at the network's door.
+            for token in ["", "K", device.id.clone()] { assert Phones.find(token).is_none() }
+            let kept = std.sys.Fs.read_text("$root/remote/devices.json")?
+            assert kept.contains("\"key\": \"K\"") && Phones.unpair(device.id)? && Phones.find_key("K").is_none()
+        } }
+    }
+}
+
+test "what a slow relay took is not kept" {
+    provide { std.sys.Host, Keys } {
+        let (ours, theirs) = socket_pair()?
+        defer std.sys.Net.close_quiet(move ours)
+        defer std.sys.Net.close_quiet(move theirs)
+        std.sys.Net.set_nonblocking(ours, true)?
+        std.sys.Net.set_nonblocking(theirs, true)?
+        let wire = Wire { open: true, ..Wire.none() }
+        let piece: Vec<u8> = Vec.filled(65_536, 0)
+        for _ in 0..200 {
+            while wire.waiting() < 524_288 { wire.say(http.WS_OPCODE_BINARY, piece)? }
+            // It never takes all of it.
+            assert wire.write(ours.borrow().raw_fd()) && wire.waiting() > 0
+            let _ = read_piece(theirs.borrow().raw_fd())
+        }
+        assert wire.tx.len() < 2_097_152
+    }
+}
+
+test "the relay's words are read as a WebSocket's or not at all" {
+    provide { std.sys.Host, Keys } {
+        let wire = Wire.ask("r.example", "/v1/session/s", "Sec-WebSocket-Protocol: a, b\r\n", 1000)?
+        let asked = wire.tx.to_str()?
+        assert asked.starts_with("GET /v1/session/s HTTP/1.1\r\nHost: r.example\r\n") && asked.contains("Sec-WebSocket-Protocol: a, b\r\n") && asked.ends_with("\r\n\r\n")
+        let yes = "HTTP/1.1 101 Switching Protocols\r\nsec-websocket-accept: ${wire.accept}\r\n\r\n"
+        for no in ["HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 101 x\r\nSec-WebSocket-Accept: x\r\n\r\n"] {
+            let other = Wire.ask("r", "/", "", 1000)?
+            let heard: Option<Vec<WireSaid>> = try other.heard(std.bytes.of_str(no))
+            assert heard.is_none()
+        }
+        assert wire.heard(std.bytes.of_str(yes[0..20]))?.is_empty()
+        let more = std.bytes.of_str(yes[20..yes.len()])
+        // In two frames, with a ping between them, then its close.
+        more.append_move([1, 1, 'a', 137, 0, 128, 1, 'b', 136, 2, 15, 163])
+        let all = wire.heard(more)?
+        assert all.len() == 3 && all[0] is .Opened && all[1] is .Text { text } && text == "ab" && all[2] is .Closed { code } && code == 4003
+        let wrong: Vec<Vec<u8>> = [[129, 129, 0, 0, 0, 0, 1], [128, 0], [130, 126, 255, 255], [130, 127, 255, 255, 255, 255, 255, 255, 255, 255]]
+        for bad in wrong {
+            let fresh = Wire { open: true, ..Wire.none() }
+            fresh.most = 1000
+            let heard: Option<Vec<WireSaid>> = try fresh.heard(bad)
+            assert heard.is_none()
+        }
+    }
+}

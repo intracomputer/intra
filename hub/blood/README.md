@@ -14,9 +14,10 @@ before it can open the folder again.
 | `door`      | The socket, routes, calls and streams, `/mcp`, files as they go out                    | door  |
 | `programs`  | The route registry, plug-ins read and checked, and their programs' runs                | door  |
 | `state`     | Everything kept or followed, files over HTTP, timings                                  | state |
-| `trust`     | Tokens, permission, devices and the remote door, signatures                            | trust |
+| `trust`     | Tokens, permission, devices, the remote door and the line, signatures                  | trust |
+| `line`      | The line's handshake (Noise IK) and frames, over the system's own primitives           | trust |
 
-A file has one owner. A part depends on `contracts` and `intra` (the SDK), never on another part, but `door` and `deliver` on `programs`. A change to `contracts` is
+A file has one owner. A part depends on `contracts` and `intra` (the SDK), never on another part, but `door` and `deliver` on `programs`, and `trust` on `line`, which knows of no hub. A change to `contracts` is
 its own small PR, merged first and told to the others.
 
 ## How the parts meet

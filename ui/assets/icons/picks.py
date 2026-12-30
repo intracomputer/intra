@@ -2,7 +2,7 @@
 """picks.py: every icon a person can mark a folder, a group or a project with: Phosphor's whole Regular set (MIT, NOTICE.md beside it).
 
 Writes ui/assets/fonts/Phosphor.ttf, the family's own font, and ui/kit/picks.blood: each icon's name, its letter in that font, and the
-words that find it, which are Phosphor's own. The icons the interface itself draws are phosphor.py's.
+words that find it, which are Phosphor's own. The icons the interface itself draws are Fluent's, by fluent.py.
 Run it for a newer Phosphor or other categories: python3 -I ui/assets/icons/picks.py
 """
 

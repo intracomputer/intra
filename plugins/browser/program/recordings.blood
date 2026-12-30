@@ -10,6 +10,7 @@ const KEPT_MS: i64 = 2_592_000_000
 const LONGEST_RECORDING_MS: u64 = 600_000
 const IDLE_RECORDING_MS: u64 = 120_000
 const MARKS_KEPT: u64 = 200
+const ACTS_KEPT: u64 = 2000
 const THEIRS: str = "the person has this tab: it is not recorded"
 
 struct Recording {
@@ -21,9 +22,68 @@ struct Recording {
     /// The program's own clock then, and at the last step in the tab.
     from: u64,
     touched: u64,
-    marks: Vec<std.json.Value>,
+    /// The tests it was started to show, and its parts so far.
+    tests: Vec<str>,
+    marks: Vec<Mark>,
+    /// How wide its page is, in the page's own pixels, and where the agent pointed in it; 0 when the page did not say, and then no place is kept.
+    wide: f64,
+    acts: Vec<Act>,
     /// What the browser said once it was over.
     over: Option<std.json.Value>,
+}
+
+/// A part of the movie, from `ms` to the next. One that says what is to be seen (`expect`) is a test, and `passed` is what was seen of it:
+/// none until the script says so, which reads as untested.
+struct Mark { label: str, ms: i64, expect: str = "", seen: str = "", passed: Option<bool> = .None }
+
+/// Where the agent pointed at `ms`, both in shares of how wide the page is, and how often it pressed there.
+struct Act { ms: i64, x: f64, y: f64, presses: i64 }
+
+fn told_acts(one: Recording, length: i64) -> std.json.Value {
+    list_of([object([("ms", jn(act.ms)), ("x", std.json.Value.from_f64(act.x)), ("y", std.json.Value.from_f64(act.y)), ("presses", jn(act.presses))]) for act in one.acts if act.ms <= length])
+}
+
+fn told_mark(mark: Mark, is_test: bool) -> std.json.Value {
+    let told = object([("label", js(mark.label)), ("ms", jn(mark.ms))])
+    if !mark.expect.is_empty() { told = with(told, "expect", js(mark.expect)) }
+    if !mark.seen.is_empty() { told = with(told, "seen", js(mark.seen)) }
+    if is_test { told = with(told, "result", js(if mark.passed is .Some(passed) { if passed { "passed" } else { "failed" } } else { "untested" })) }
+    told
+}
+
+/// Its parts that came before `length`, then each test it was started for that it does not show.
+fn told_marks(one: Recording, length: i64) -> std.json.Value {
+    // One that ended by itself has no moment after its end.
+    let marks = one.marks.filter { mark => mark.ms <= length }
+    let all = [told_mark(mark, !mark.expect.is_empty() || one.tests.contains(mark.label)) for mark in marks]
+    for name in one.tests { if !marks.any({ mark => mark.label == name }) { all.push(object([("label", js(name)), ("result", js("untested"))])) } }
+    list_of(all)
+}
+
+/// Where the parts of a movie are kept: beside it, under its name.
+fn marks_file(movie: str) -> str { "${movie[0..movie.len() - MOVIE.len()]}.json" }
+const MOVIE: str = ".mp4"
+
+/// Whether a chat's movie is kept at `path`: `recordings/<a chat's folder>/recording-<when>.mp4` and nowhere else.
+fn is_recording(all: str, path: str) -> bool {
+    if !path.starts_with("$all/") || !path.ends_with(MOVIE) { return false }
+    let parts = path[all.len() + 1..path.len() - MOVIE.len()].clone().split("/")
+    if parts.len() != 2 || parts[0].len() != 16 || !parts[1].starts_with("recording-") { return false }
+    let when = parts[1]["recording-".len()..].clone()
+    std.text.skip_bytes(parts[0], 0, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) == 16
+        && !when.is_empty() && std.text.skip_bytes(when, 0, { b => b >= '0' && b <= '9' }) == when.len()
+}
+
+/// The parts of a movie and where the agent pointed in it, for the person who watches it. None for one that has none, and for any other file.
+fn recording(asked: Asked) -> std.json.Value needs { Place, std.sys.Fs } fails { intra.Refusal } {
+    person_only(asked, "read what a recording shows")?
+    let path = text_at(asked.input, "path")
+    let none = object([("marks", list_of([])), ("acts", list_of([]))])
+    if !is_recording(std.path.join(data_dir()?, RECORDINGS), path) { return none }
+    let kept = parsed(std.sys.Fs.read_text(marks_file(path)) catch { _ => "" })
+    if at(kept, "marks").is_none() { return none }
+    // One kept before places were has none.
+    if at(kept, "acts").is_some() { kept } else { with(kept, "acts", list_of([])) }
 }
 
 /// Whether the browser may still take pictures of it.
@@ -91,12 +151,27 @@ fn touch_recording(kept: Kept, tab: str) needs { std.sys.Clock } {
     change_recording(kept, tab, { mut one => { one.touched = now } })
 }
 
+/// Where an act landed, for the one who watches: the movie itself has no pointer in it.
+fn keep_act(kept: Kept, tab: str, x: f64, y: f64, presses: i64, when: i64) {
+    change_recording(kept, tab, { mut one => {
+        if one.wide > 0.0 && one.over.is_none() && one.acts.len() < ACTS_KEPT { one.acts.push(Act { ms: std.num.max<i64>(when - one.started, 0), x: x / one.wide, y: y / one.wide, presses }) }
+    } })
+}
+
+/// How wide a page is in its own pixels; 0 when it does not say.
+fn page_wide(tab: str) -> f64 needs { intra.Hub } {
+    let answer = try shell("evaluate", object([("tab", js(tab)), ("script", js("innerWidth")), ("awake", jb(true))]))
+    if answer is .Ok(said) { number_at(said, "result") ?? 0.0 } else { 0.0 }
+}
+
 /// Starts a movie of a tab, behind the same guards as any read of it. The path is never the caller's.
 fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
     let tab = tab_in(asked.input)
     if tab.is_empty() { fail intra.bad_input("${asked.route}: tab is empty") }
     guard_tab(kept, asked, tab)?
     if is_taken_over(kept, tab) { fail refuse(STEP_FAILED, THEIRS) }
+    let tests: Vec<str> = []
+    for asked_test in items_at(asked.input, "tests") { if asked_test.as_str() is .Some(name) && !name.trim().is_empty() && tests.len() < MARKS_KEPT { tests.push(cap_text(name.trim(), STEP_WORDS)) } }
     let there = kept.control.with_mutex { mut ctl => ctl.recordings.get_cloned(tab) }
     if there is .Some(one) && is_running(one, tick()) { fail refuse(STEP_FAILED, "this tab is recorded already: page.stopRecording() ends it") }
     drop_old_recordings()?
@@ -109,9 +184,10 @@ fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, 
     } }
     if at(answer, "error").is_some() { fail refuse(STEP_FAILED, text_at(answer, "error")) }
     let now = tick()
+    let wide = page_wide(tab)
     let started = (number_at(answer, "startedAtMs") ?? 0.0).to_i64()
     kept.control.with_mutex { mut ctl => {
-        ctl.recordings.insert(tab.clone(), Recording { tab: tab.clone(), holder: holder.clone(), path: path.clone(), started, from: now, touched: now, marks: [], over: .None })
+        ctl.recordings.insert(tab.clone(), Recording { tab: tab.clone(), holder: holder.clone(), path: path.clone(), started, from: now, touched: now, tests: tests.clone(), marks: [], wide, acts: [], over: .None })
     } }
     // What came while the browser began: a takeover or a new lock ended only the ones it saw.
     let now_locked = texts(all_locked(kept, asked.route)?)
@@ -126,14 +202,35 @@ fn record(kept: Kept, asked: Asked) -> std.json.Value needs { intra.Hub, Place, 
 /// Names this moment of the movie.
 fn mark_step(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { intra.Refusal } {
     let tab = tab_in(input)
-    let one = recording_of(kept, asked, tab)
-    if one.is_none() || (one is .Some(found) && !is_running(found, tick())) { fail refuse(STEP_FAILED, "nothing is recorded in this tab now: page.record() starts") }
+    let _ = running_of(kept, asked, tab)?
     let now = now_ms()
-    let label = cap_text(text_at(input, "label"), STEP_WORDS)
+    let (label, expect) = (cap_text(text_at(input, "label").trim(), STEP_WORDS), cap_text(text_at(input, "expect").trim(), STEP_WORDS))
     change_recording(kept, tab, { mut one => {
-        if one.marks.len() < MARKS_KEPT { one.marks.push(object([("label", js(label)), ("ms", jn(std.num.max<i64>(now - one.started, 0)))])) }
+        if one.marks.len() < MARKS_KEPT { one.marks.push(Mark { label: label.clone(), ms: std.num.max<i64>(now - one.started, 0), expect: expect.clone() }) }
     } })
     nothing()
+}
+
+/// This caller's recording of a tab, while it goes on.
+fn running_of(kept: Kept, asked: Asked, tab: str) -> Recording needs { std.sys.Clock } fails { intra.Refusal } {
+    if recording_of(kept, asked, tab) is .Some(one) && is_running(one, tick()) { return one.clone() }
+    fail refuse(STEP_FAILED, "nothing is recorded in this tab now: page.record() starts")
+}
+
+/// What was seen of the test that is on. It is said once, and only of one that said before what was to be seen: a test that is
+/// told what to expect after the fact always passes.
+fn judge_step(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { intra.Refusal } {
+    let tab = tab_in(input)
+    let one = running_of(kept, asked, tab)?
+    let last = one.marks.len()
+    if last == 0 || one.marks[last - 1].expect.is_empty() { fail refuse(STEP_FAILED, "say what you expect before you act: page.mark(test, {expect: 'what will be seen'})") }
+    if one.marks[last - 1].passed.is_some() { fail refuse(STEP_FAILED, "this test has its result: page.mark(test, {expect}) begins the next, or the same one again") }
+    let (passed, seen) = (bool_at(input, "passed"), cap_text(text_at(input, "seen").trim(), STEP_WORDS))
+    change_recording(kept, tab, { mut one => {
+        one.marks[last - 1].passed = .Some(passed)
+        one.marks[last - 1].seen = seen.clone()
+    } })
+    object([("label", js(one.marks[last - 1].label))])
 }
 
 /// Ends all of one chat's, when its scripts' room is gone.
@@ -141,7 +238,7 @@ fn end_recordings_of(kept: Kept, holder: str) needs { intra.Hub } { end_recordin
 
 /// Ends it, unless it is over, and tells of the file. Needs no guard but whose it is: the page may be
 /// closed or locked since.
-fn stop_recording(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+fn stop_recording(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.Value needs { intra.Hub, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
     let tab = tab_in(input)
     if recording_of(kept, asked, tab).is_none() { fail refuse(STEP_FAILED, "nothing was recorded in this tab: page.record() starts") }
     end_recording(kept, tab, "")
@@ -150,12 +247,22 @@ fn stop_recording(kept: Kept, asked: Asked, input: std.json.Value) -> std.json.V
     let over = one.over ?? nothing()
     if at(over, "error").is_some() { fail refuse(STEP_FAILED, text_at(over, "error")) }
     let length = (number_at(over, "ms") ?? 0.0).to_i64()
-    // One that ended by itself has no moment after its end.
-    let marks = one.marks.filter { mark => int_at(mark, "ms") <= length }
-    let told = object([("path", js(one.path)), ("ms", jn(length)), ("width", jn(int_at(over, "width"))), ("height", jn(int_at(over, "height"))), ("marks", list_of(marks))])
+    let marks = told_marks(one, length)
+    keep_parts(one.path, marks, told_acts(one, length))
+    let told = object([("path", js(one.path)), ("ms", jn(length)), ("width", jn(int_at(over, "width"))), ("height", jn(int_at(over, "height"))), ("marks", marks)])
     if (number_at(over, "pausedMs") ?? 0.0) >= 1.0 { told = with(told, "pausedMs", jn((number_at(over, "pausedMs") ?? 0.0).to_i64())) }
     if !text_at(over, "ended").is_empty() { told = with(told, "ended", js(text_at(over, "ended"))) }
     told
+}
+
+/// Without them the movie plays all the same, so what fails here is not told.
+fn keep_parts(movie: str, marks: std.json.Value, acts: std.json.Value) needs { std.sys.Fs } {
+    if items_of(marks).is_empty() && items_of(acts).is_empty() { return }
+    try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marks_file(movie)), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, std.bytes.of_str(object([("marks", marks.clone()), ("acts", acts.clone())]).encode()))?
+    } catch { _ => () }
 }
 
 /// Ends a tab's recording if it is not over, whoever asks, and keeps what the browser says of the file.
@@ -185,7 +292,7 @@ fn drop_old_recordings() needs { Place, std.sys.Clock, std.sys.Fs } fails { intr
     for folder in std.sys.Fs.list(all) ?? [] {
         let inside = std.path.join(all, folder.name)
         for file in std.sys.Fs.list(inside) ?? [] {
-            let made = std.text.parse_i64(file.name.replace("recording-", "").replace(".mp4", "").replace("picture-", "").replace(".jpg", "")) ?? oldest
+            let made = std.text.parse_i64(file.name.replace("recording-", "").replace(MOVIE, "").replace(".json", "").replace("picture-", "").replace(".jpg", "")) ?? oldest
             if made < oldest { let _ = try std.sys.Fs.remove(std.path.join(inside, file.name)) }
         }
     }

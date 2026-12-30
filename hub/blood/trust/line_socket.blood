@@ -1,0 +1,131 @@
+/// A WebSocket's client end as bytes: to the relay, and to the hub's own door for each call. No sockets here. The frames are `pkg/http`'s,
+/// as the door's own are; its whole client offers one subprotocol, and the relay takes two.
+namespace trust
+
+pub struct Wire {
+    priv rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    /// How much of `tx` is written.
+    pub sent: u64 = 0,
+    /// The relay or the door agreed.
+    pub open: bool = false,
+    priv accept: str,
+    /// The pieces of a message that comes in several frames.
+    priv got: std.bytes.Bytes,
+    priv kind: u8 = 0,
+    priv most: u64,
+}
+
+pub enum WireSaid { Opened, Text { text: str }, Bytes { bytes: Vec<u8> }, Closed { code: u64 } }
+
+/// It isn't a WebSocket, or it broke the rules of one.
+pub struct NoWire {}
+
+/// Asks for one. `more`: headers of its own, each with its end.
+fn Wire.ask(host: str, path: str, more: str, most: u64) -> Wire needs { Mac } fails { MacError } {
+    let key = std.enc.base64_str(Mac.random(16)?, .Standard)
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET $path HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n$more\r\n")
+    Wire { rx: std.bytes.Bytes.new(), tx, accept: http.websocket_accept_key(key), got: std.bytes.Bytes.new(), most }
+}
+
+fn Wire.waiting(wire: Wire) -> u64 { wire.tx.len() - wire.sent }
+
+fn Wire.say(mut wire: Wire, opcode: u8, bytes: [u8]) needs { Mac } fails { MacError } {
+    let mask = Mac.random(4)?
+    http.ws_encode_frame_into(mut wire.tx, true, opcode, bytes, .Some([mask[0], mask[1], mask[2], mask[3]]))
+}
+
+/// What `came` completes.
+fn Wire.heard(mut wire: Wire, came: [u8]) -> Vec<WireSaid> needs { Mac } fails { NoWire, MacError } {
+    let out: Vec<WireSaid> = []
+    wire.rx.push_bytes(came)
+    if !wire.open {
+        let end = std.bytes.find(wire.rx.view_of(), 0, wire.rx.len(), "\r\n\r\n")
+        if end == wire.rx.len() {
+            if end > LONGEST_HEAD { fail NoWire {} }
+            return out
+        }
+        let head = wire.rx.to_str_range(0, end) catch { _ => fail NoWire {} }
+        if !head.starts_with("HTTP/1.1 101") || header_in(head, "sec-websocket-accept") != wire.accept { fail NoWire {} }
+        wire.rx.consume(end + 4)
+        wire.open = true
+        out.push(.Opened)
+    }
+    loop {
+        match http.ws_decode_frame(wire.rx.view_of(), wire.most) {
+            .Incomplete => break,
+            .Frame { frame, consumed } => {
+                wire.rx.consume(consumed)
+                if frame.masked { fail NoWire {} }
+                match frame.opcode {
+                    http.WS_OPCODE_PING => wire.say(http.WS_OPCODE_PONG, frame.payload)?,
+                    http.WS_OPCODE_PONG => {},
+                    http.WS_OPCODE_CLOSE => {
+                        out.push(.Closed { code: if frame.payload.len() < 2 { 1005 } else { frame.payload[0].to_u64() * 256 + frame.payload[1].to_u64() } })
+                        return out
+                    },
+                    _ => {
+                        let first = frame.opcode != http.WS_OPCODE_CONTINUATION
+                        if first == (wire.kind != 0) || wire.got.len() + frame.payload.len() > wire.most { fail NoWire {} }
+                        if first { wire.kind = frame.opcode }
+                        wire.got.push_bytes(frame.payload)
+                        if !frame.fin { continue }
+                        let whole = std.bytes.Bytes.into_vec(std.mem.replace(mut wire.got, std.bytes.Bytes.new()))
+                        let kind = std.mem.replace(mut wire.kind, 0)
+                        if kind == http.WS_OPCODE_TEXT { out.push(.Text { text: std.text.from_utf8(whole) catch { _ => fail NoWire {} } }) } else { out.push(.Bytes { bytes: whole }) }
+                    },
+                }
+            },
+            _ => fail NoWire {},
+        }
+    }
+    if wire.rx.is_empty() { wire.rx = std.bytes.Bytes.new() }
+    out
+}
+
+priv fn header_in(head: str, name: str) -> str {
+    for one in head.split("\r\n") {
+        let colon = one.find(":") catch { _ => continue }
+        if std.text.eq_ignore_ascii_case(one[0..colon], name) { return one[colon + 1..one.len()].trim() }
+    }
+    ""
+}
+
+/// Writes what `io` takes. False: it broke.
+fn Wire.write(mut wire: Wire, io: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(io)
+    defer { let _ = std.os.into_raw(move fd) }
+    while wire.sent < wire.tx.len() {
+        let did = try std.sys.Net.send_from(fd, wire.tx, wire.sent)
+        match did {
+            .Ok(n) => wire.sent += n,
+            .Err(error) => {
+                // What is gone is let go of too: a slow relay may never take all of it at once.
+                if wire.sent > wire.waiting() {
+                    wire.tx.consume(wire.sent)
+                    wire.sent = 0
+                }
+                return error.kind is .WouldBlock
+            },
+        }
+    }
+    wire.tx = std.bytes.Bytes.new()
+    wire.sent = 0
+    true
+}
+
+/// One read. None: it is over; empty: nothing is there now.
+fn read_piece(io: i32) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let fd = std.os.from_raw(io)
+    defer { let _ = std.os.into_raw(move fd) }
+    let bytes = std.bytes.Bytes.new()
+    let did = try std.sys.Net.recv_upto(fd, mut bytes, 65_536)
+    match did {
+        .Ok(n) => if n == 0 { .None } else { .Some(std.bytes.Bytes.into_vec(move bytes)) },
+        .Err(error) => if error.kind is .WouldBlock { .Some([]) } else { .None },
+    }
+}
+
+/// One that was never asked for.
+fn Wire.none() -> Wire { Wire { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), accept: "", got: std.bytes.Bytes.new(), most: 0 } }

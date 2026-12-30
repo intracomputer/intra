@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -159,9 +160,19 @@ int main(void) {
 		}
 		_ = os.WriteFile(filepath.Join(folder, "plugin.json"), []byte(`{"name":"Probe","provides":["`+set+`"],"programs":{"routes":{"command":["./run"],"warm":true}}}`), 0o644)
 	}
-	// Turned on, so that it runs at all.
-	writeTree(t, root, map[string]string{"computer/data/computer.json": `{"on":true}`})
-	launchHub(t, hubProgram(t), root, seed).waitUp()
+	// Every start has it off. It runs once the person has turned it on and something needs it: the probe never answers that.
+	h := launchHub(t, hubProgram(t), root, seed).waitUp()
+	h.mustPress("computer.settings-set", `{"on":true}`)
+	ask, err := http.NewRequest(http.MethodPost, h.addr.URL+"/rpc", strings.NewReader(rpcBody("computer.allowed", `{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask.Header.Set("Authorization", "Bearer "+h.addr.Token)
+	go func() {
+		if answer, err := http.DefaultClient.Do(ask); err == nil {
+			_ = answer.Body.Close()
+		}
+	}()
 	for id, want := range map[string]string{"computer": "another", "probe": "another"} {
 		answers := filepath.Join(root, "plugins/current/plugins", id, "answers")
 		waitFor(t, id+" runs", func() bool { return isFile(answers) })

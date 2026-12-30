@@ -489,3 +489,25 @@ func TestAScriptGivesOnlyItsChatsFiles(t *testing.T) {
 		t.Errorf("%d refused files reached the page", now-given)
 	}
 }
+
+// Each line's end is a Shift+Enter in a box of several lines, and no key at all in a field of one, where it would send the form.
+func TestLinesAreKeptOnlyWhereABoxHasThem(t *testing.T) {
+	t.Parallel()
+	for _, way := range []string{"fill", "type", "pressSequentially"} {
+		for many, want := range map[bool]int{true: 2, false: 0} {
+			run, stub := startBrowserPackageStub(t)
+			stub.mu.Lock()
+			stub.manyLines = many
+			stub.mu.Unlock()
+			if text, failed := runScript(t, run, run.book.IssueThreadAgent("chat-1"), `await attach("7"); await page.locator("n2").`+way+`("one\n\ntwo")`); failed {
+				t.Fatal(text)
+			}
+			if got := stub.count(`"Enter"`); got != want || stub.count(`"Shift"`) != want {
+				t.Errorf("%s, a box of several lines %t: %d line ends, not %d", way, many, got, want)
+			}
+			if stub.count(`"text":"one"`) != 1 || stub.count(`"text":"two"`) != 1 {
+				t.Errorf("%s, a box of several lines %t: the lines did not arrive", way, many)
+			}
+		}
+	}
+}

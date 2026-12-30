@@ -2,9 +2,9 @@
 
 Every Blood command of every checkout goes through here (scripts/blood.sh). A command begins as soon as the memory it needs is
 there: none waits for its turn, for a core or for another checkout. (Three used to run at a time, and a build of half a
-gigabyte once waited 21 minutes for them, with 16 GB free.) One waits, and says so in a line, only while the Mac would be left
-under INTRA_BLOOD_SPARE_GB (6), after the most this one took in its last RUNS runs under its name and what the running ones still
-grow by. One never seen counts as the greatest of its package, or as 8 GB. Those that wait have no order: whichever fits first
+gigabyte once waited 21 minutes for them, with 16 GB free.) One waits, and says so in a line, only while the Mac has less than
+the most this one took in its last RUNS runs under its name and what the running ones still grow by. Nothing is kept to spare on a
+Mac, whose own answer to too much is below. (6 GB were: a build of 7.9 once waited with 8.0 to hand and 70% free by macOS.) One never seen counts as the greatest of its package, or as 8 GB. Those that wait have no order: whichever fits first
 begins, until one has waited PATIENT seconds: then none that came after it begins before it. (Small ones once kept the room of a
 large one for 34 minutes, and four more waited for what it made.) When the Mac swaps in earnest all the same, the youngest starts
 again later, with what it needs. A process over 16 GB says so, as a sign to look; it goes on. One that used HUNG seconds of processor is Blood going round for ever, and is ended with those words.
@@ -12,7 +12,7 @@ again later, with what it needs. A process over 16 GB says so, as a sign to look
 Its files say who waits, for the budget of a step (ops/bin/with-timeout), in which that time does not count: <pid> with "pid": 0
 waits for memory, and takes-<pid> has the "key" of what another one makes for it.
 
-What the Mac has left is what is free, file pages and what is purgeable. What a command takes is what `footprint` says
+What the Mac has left is what is free, what is purgeable and what nobody has touched for a while, which it drops or compresses at once. What a command takes is what `footprint` says
 (compressed pages too), not RSS, which hid 27 GB.
 """
 
@@ -30,7 +30,7 @@ import time
 GB = 2**30
 MAC = sys.platform == "darwin"
 # A cloud machine has 16 GB and nobody's apps beside us. The greatest command there took 3 GB (plugins/agents, 2026-12-24).
-SPARE = float(os.environ.get("INTRA_BLOOD_SPARE_GB") or (6 if MAC else 2)) * GB
+SPARE = float(os.environ.get("INTRA_BLOOD_SPARE_GB") or (0 if MAC else 2)) * GB
 UNSEEN = (8 if MAC else 3) * GB
 # After a join a build takes many times what it takes after a small change. Remembered for longer (a tenth less each run), that one
 # kept the small ones after it waiting for memory they never took.
@@ -93,7 +93,8 @@ def mac():
     if libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(pages), ctypes.byref(words)):
         sys.exit("blood-memory.py: macOS does not say what memory is left")
     size = os.sysconf("SC_PAGE_SIZE")
-    return (pages.free - pages.speculative + pages.files + pages.purgeable) * size, pages.swapouts * size
+    # Files and what is inactive overlap, and macOS does not say by how much: the greater of the two.
+    return (pages.free - pages.speculative + max(pages.files, pages.inactive) + pages.purgeable) * size, pages.swapouts * size
 
 
 def footprint(pid):

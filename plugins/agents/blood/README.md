@@ -191,7 +191,7 @@ behind a shareable service, so `main` reads both once.
   programs, so plain and owned is also the safe form.
 - Large enums of data with a derived codec (below).
 
-## Blood 0.0.19: what stopped us, and the way round
+## Blood: what stopped us on 0.0.19, and the way round (not tried again since)
 
 - **`inconsistent unit input for 8:NNN`**, with no place: one derived codec is too wide (27 variants of structs). Give each
   variant its struct with its own codec and dispatch on `type` by hand, as `TurnItemKind` and `DomainEventKind` do.

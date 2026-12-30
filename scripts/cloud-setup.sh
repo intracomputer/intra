@@ -1,13 +1,13 @@
 #!/bin/sh
 # cloud-setup.sh: puts a new Linux machine in order for this repo (docs/CLOUD.md): zsh and rsync for our scripts, clang, the libraries
-# the kit's Linux host draws words with, Blood at the version plugins/blood-sdk/VERSION pins, and the packages the locks pin. Run again,
+# the kit's Linux host draws words with, wgpu-native and a software Vulkan driver for its pictures, Blood at the version plugins/blood-sdk/VERSION pins, and the packages the locks pin. Run again,
 # it does only what is missing. It asks for no secret.
 set -eu
 [ "$(uname -s)" = Linux ] || { echo "cloud-setup: this is for a Linux machine; on a Mac: ./dev setup" >&2; exit 2; }
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 version="$(cat "$repo/plugins/blood-sdk/VERSION")"
 
-want="zsh rsync perl python3 clang pkg-config libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev"
+want="zsh rsync perl python3 clang-19 unzip mesa-vulkan-drivers fonts-noto-color-emoji pkg-config libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libsqlite3-dev sqlite3 libssl-dev"
 missing=""
 for one in $want; do
   dpkg-query -W -f '${Status}' "$one" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $one"
@@ -19,14 +19,25 @@ if [ -n "$missing" ]; then
   $root apt-get update -qq || echo "cloud-setup: a package list did not load; going on with the others" >&2
   $root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing >/dev/null
 fi
-major="$(clang -dumpversion | cut -d. -f1)"
-[ "$major" -ge 16 ] || { echo "cloud-setup: Blood needs clang 16 or newer, this is $major" >&2; exit 1; }
 
 case "$(uname -m)" in
-  x86_64) host=linux-x86_64 ;;
-  aarch64) host=linux-arm64 ;;
+  x86_64) host=linux-x86_64 wgpu=x86_64 wgpu_sum=cf614af80f23c6364a13f6569e7ae4ca7367ebf6062e3d3d6e80e205264636b4 ;;
+  aarch64) host=linux-arm64 wgpu=aarch64 wgpu_sum=d763c855a15ab77d43638769514e4cb24b2ab025928160ffbd8b791b1d5a083f ;;
   *) echo "cloud-setup: there is no Blood for $(uname -m)" >&2; exit 1 ;;
 esac
+# wgpu-native, where ui/blood-ui/package.blood looks for it: what draws pictures. Its sums were taken when this was written.
+if [ ! -f /usr/local/lib/libwgpu_native.so ] || [ ! -f /usr/local/include/webgpu/wgpu.h ]; then
+  root=""
+  [ "$(id -u)" = 0 ] || root=sudo
+  got="$(mktemp -d)"
+  curl -fsSL --retry 3 -o "$got/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-$wgpu-release.zip"
+  echo "$wgpu_sum  $got/wgpu.zip" | sha256sum --quiet -c || { echo "cloud-setup: wgpu-native is not what its checksum says" >&2; exit 1; }
+  unzip -q "$got/wgpu.zip" -d "$got/out"
+  $root mkdir -p /usr/local/include/webgpu /usr/local/lib
+  $root cp "$got/out/include/webgpu/webgpu.h" "$got/out/include/webgpu/wgpu.h" /usr/local/include/webgpu/
+  $root cp "$got/out/lib/libwgpu_native.so" /usr/local/lib/
+  rm -rf "$got"
+fi
 tools="${BLOOD_HOME:-$HOME/.blood}/toolchains"
 if [ ! -x "$tools/v$version/blood" ]; then
   file="blood-$version-$host.tar.gz"

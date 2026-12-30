@@ -36,7 +36,10 @@ build() { scripts/blood.sh build "$@" >&2 & pids+=($!); }
 # The hub's four share one copy, so they go one after the other.
 ( for one in "$made/app/hub" "$made/app/intra command" "$made/tests/test-hub test_hub" "$made/app/agents agents"; do scripts/blood.sh build hub ${=one} >&2 || exit 1; done ) & pids+=($!)
 # The tests start the plug-ins' programs from the checkout's own folders.
-for manifest in plugins/*/program/package.blood(N) plugins/*/blood/workspace.blood(N); do build "${manifest:h:h}"; done
+# The browser's and computer use's programs are the Mac's alone.
+for manifest in plugins/*/program/package.blood(N) plugins/*/blood/workspace.blood(N); do
+  [[ $OSTYPE != darwin* && ${manifest:h:h:t} == (browser|computer) ]] || build "${manifest:h:h}"
+done
 for pid in $pids; do wait $pid || exit 1; done
 ln "$made/app/intra" "$made/tests/intra"
 
@@ -51,10 +54,16 @@ fi
 left=$(cd hub && go list -f '{{join .IgnoredGoFiles " "}}' ./... | xargs)
 [[ -z $left ]] || { print -u2 "hub-tests: go leaves out $left: take its build tag off, or its tests never run"; exit 1; }
 for one in GOCACHE GOMODCACHE GOPATH; do export $one="$(go env $one)"; done  # once, not by every test
+# What can't compile anywhere but on a Mac is taken for deleted elsewhere: the script rooms are the browser's program.
+overlay=()
+if [[ $OSTYPE != darwin* ]]; then
+  print -r -- "{\"Replace\":{\"$repo/hub/browser_room_test.go\":\"\"}}" > "$work/overlay.json"
+  overlay=(-overlay="$work/overlay.json")
+fi
 rc=0 found=0
 for package in . ./command; do
   name="hub${package#.}" program="$work/${${package:t}/#./hub}.test"
-  ( cd hub && go vet "$package" && go test -c -o "$program" "$package" ) || exit 1
+  ( cd hub && go vet $overlay "$package" && go test $overlay -c -o "$program" "$package" ) || exit 1
   tests=(${(f)"$(cd "hub/$package" && "$program" -test.list "${1:-.}" | grep '^Test' || true)"})
   (( ${#tests} )) || continue
   (( found += ${#tests} ))

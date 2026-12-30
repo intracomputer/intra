@@ -181,7 +181,7 @@ func settled(value any) any {
 		}
 	case map[string]any:
 		for name := range value {
-			if name == "sequence" || strings.HasSuffix(name, "edAt") {
+			if name == "sequence" || name == "resultAt" || strings.HasSuffix(name, "edAt") {
 				delete(value, name)
 				continue
 			}
@@ -189,6 +189,64 @@ func settled(value any) any {
 		}
 	}
 	return value
+}
+
+// cutOff are the chats that were at work when the app was killed. The next start goes on with them.
+var cutOff = []string{"Queue", "Child at work"}
+
+// rested waits until no chat is at work: the start has settled what was cut off, and gone on with it.
+func (a installedApp) rested(t *testing.T, h *engineHub, state string) {
+	t.Helper()
+	if state == "killed" {
+		for _, title := range cutOff {
+			id := a.titled(t)[title]
+			until(t, title+" went on", func() bool {
+				rows := claudeRowsNow(t, h, id)
+				return len(rows) > 3 && rows[len(rows)-1].Kind == "assistant_message" && isIdle(t, h, id)
+			})
+		}
+	}
+	until(t, "the start has settled what was cut off", func() bool {
+		list := string(h.must("threads.list", `{}`))
+		return !strings.Contains(list, `"running"`) && !strings.Contains(list, `"waiting"`)
+	})
+}
+
+// tookUp takes for granted, in what the build showed of chat id, what a restart does with a chat at work since then: it goes on
+// by itself after what it had, where the build only said that the restart cut it off.
+func tookUp(t *testing.T, got, want map[string]any, id string) {
+	t.Helper()
+	now, was := got[id].(map[string]any), want[id].(map[string]any)
+	rows, had := now["rows"].([]any), was["rows"].([]any)
+	had = had[:len(had)-1]
+	if len(rows) < len(had)+2 || !reflect.DeepEqual(rows[:len(had)], had) {
+		t.Errorf("%s lost what it had, or did not go on: %v", id, rows)
+		return
+	}
+	told, last := rows[len(had)].(map[string]any), rows[len(rows)-1].(map[string]any)
+	if told["kind"] != "notice" || told["text"] != "Intra restarted and went on with this reply" || last["kind"] != "assistant_message" || last["text"] == "" {
+		t.Errorf("%s went on with %v", id, rows[len(had):])
+	}
+	was["rows"] = rows
+	threads := func(shown map[string]any) []map[string]any {
+		both := []map[string]any{shown[id].(map[string]any)["thread"].(map[string]any)}
+		for _, one := range shown["list"].([]any) {
+			if chat := one.(map[string]any); chat["id"] == id {
+				both = append(both, chat)
+			}
+		}
+		return both
+	}
+	news := threads(got)
+	for i, old := range threads(want) {
+		if run, _ := news[i]["latestRunId"].(string); !strings.HasPrefix(run, "message:restart-continuation:") {
+			t.Errorf("%s ended with the run %q", id, run)
+		}
+		old["latestRunId"] = news[i]["latestRunId"]
+		if context, ok := news[i]["context"]; ok {
+			old["context"] = context
+		}
+	}
 }
 
 // titled is the id of each chat by its title.
@@ -280,9 +338,10 @@ func asPatches(chat any) {
 // Chats of the last build before Blood open whole. shown.json is what that build itself showed after
 // the same start, but for two things that went with its Leads' workers (delegate_task took their
 // place): a worker's chat has its Lead's as its parent, and no Lead is told of one the quit cut off.
-// And three things are new: the notice that a worker ended names its chat, so a press opens it, a
-// message an agent sent names the chat it wrote from, and an edit shows its lines as a patch. The chat nobody touched for a week,
-// and no other, is closed.
+// And these are new: the notice that a worker ended names its chat, so a press opens it, a
+// message an agent sent names the chat it wrote from, and an edit shows its lines as a patch. Each chat says what its agent may do
+// without asking, all of it as that build let it, and one the quit cut off goes on. The chat nobody touched for a week, and no other,
+// is closed.
 func TestThreadsOfTheInstalledAppOpenWhole(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{"closed", "killed"} {
@@ -297,19 +356,27 @@ func TestThreadsOfTheInstalledAppOpenWhole(t *testing.T) {
 			if err := json.Unmarshal([]byte(strings.ReplaceAll(string(raw), app.at, "%AT%")), &want); err != nil {
 				t.Fatal(err)
 			}
+			byID := map[string]string{}
+			for title, id := range app.titled(t) {
+				byID[id] = title
+			}
 			closes := app.titled(t)[untouched]
 			want[closes].(map[string]any)["thread"].(map[string]any)["closed"] = true
 			for _, one := range want["list"].([]any) {
-				if chat := one.(map[string]any); chat["id"] == closes {
+				chat := one.(map[string]any)
+				may := "full"
+				if chat["title"] == "Asks first" {
+					may = "ask"
+				}
+				chat["permission"] = may
+				want[chat["id"].(string)].(map[string]any)["thread"].(map[string]any)["permission"] = may
+				if chat["id"] == closes {
 					chat["closed"] = true
 				}
 			}
 			stepped := app.stepped(t)
 			h := app.open(t)
-			until(t, "the start has settled what was cut off", func() bool {
-				list := string(h.must("threads.list", `{}`))
-				return !strings.Contains(list, `"running"`) && !strings.Contains(list, `"waiting"`)
-			})
+			app.rested(t, h, state)
 			got := app.shown(t, h)
 			if len(want) != 12 || len(got) != len(want) {
 				t.Errorf("%d chats of %d are shown", len(got)-1, len(want)-1)
@@ -318,6 +385,11 @@ func TestThreadsOfTheInstalledAppOpenWhole(t *testing.T) {
 				takeEndedWorkers(t, got, id)
 				app.takeSenders(t, got, id)
 				asPatches(want[id])
+				if state == "killed" && slices.Contains(cutOff, byID[id]) {
+					tookUp(t, got, want, id)
+				}
+			}
+			for id := range want {
 				if !reflect.DeepEqual(got[id], want[id]) {
 					now, _ := json.Marshal(got[id])
 					was, _ := json.Marshal(want[id])
@@ -325,6 +397,10 @@ func TestThreadsOfTheInstalledAppOpenWhole(t *testing.T) {
 				}
 			}
 			h.run.Close()
+			if state == "killed" {
+				// Those that went on had their provider's program again, and this start writes down that it is gone.
+				app.open(t).run.Close()
+			}
 			first := app.sql(t, ".dump")
 			if state == "closed" && untimed(first) != stepped {
 				t.Error("opening chats that were closed well wrote more to the database than the schema's new steps")
@@ -348,6 +424,7 @@ func TestThreadsOfTheInstalledAppGoOn(t *testing.T) {
 			h := app.open(t)
 			codexHub{h, ""}.settled(t)
 			openCodeHub{h, ""}.settled(t)
+			app.rested(t, h, state)
 			// They all go on at once, each from the rows it had.
 			said, before := map[string]string{}, map[string][]claudeRow{}
 			goOn := func(title, text, route, more string) {
@@ -404,9 +481,9 @@ func TestThreadsOfTheInstalledAppGoOn(t *testing.T) {
 				t.Errorf("after a restart the chats are\n%v\nand were\n%v", now, ended)
 			}
 			h.run.Close()
-			rested := app.sql(t, ".dump")
+			atRest := app.sql(t, ".dump")
 			app.open(t).run.Close()
-			if app.sql(t, ".dump") != rested {
+			if app.sql(t, ".dump") != atRest {
 				t.Error("the start after found something to repair")
 			}
 		})

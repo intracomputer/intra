@@ -1,7 +1,7 @@
 namespace intra
 
 test "a child answers while another task writes" {
-    provide { std.sys.Net.Live, Children } {
+    provide { std.sys.Host, Own, Children } {
         let child = Processes.start(Start { program: "/bin/cat", args: [], cwd: "/tmp", env: [] })?
         defer { let _ = Processes.reap(move child) }
         std.sys.Net.send(child.io, "hello\n")?
@@ -12,7 +12,7 @@ test "a child answers while another task writes" {
 }
 
 test "a child does not inherit the signals this program ignores" {
-    provide { std.sys.Host, Children } {
+    provide { std.sys.Host, Own, Children } {
         let ask = r"print join ' ', map { $SIG{$_} || 'DEFAULT' } qw(INT PIPE TERM)"
         let watcher = std.sys.Signals.open([.Term])?
         defer { let _ = try std.sys.Signals.close(move watcher) }
@@ -25,7 +25,7 @@ test "a child does not inherit the signals this program ignores" {
 }
 
 test "a command's code, words and complaints come apart" {
-    provide { std.sys.Net.Live, Children } {
+    provide { std.sys.Host, Own, Children } {
         let child = Processes.start(Start { program: "/bin/sh", args: ["-c", "cat; echo no >&2; exit 3"], cwd: "/tmp", env: [], errors: .Read })?
         errdefer { let _ = Processes.reap(move child) }
         std.sys.Net.send(child.io, "in")?
@@ -41,7 +41,7 @@ test "a command's code, words and complaints come apart" {
 }
 
 test "a child that ended says so, and what it left goes on until it is reaped" {
-    provide { std.sys.Host, Children } {
+    provide { std.sys.Host, Own, Children } {
         let child = Processes.start(Start { program: "/bin/sh", args: ["-c", "sleep 30 & read line; exit 4"], cwd: "/tmp", env: [] })?
         errdefer { let _ = Processes.reap(move child) }
         assert !Processes.ended(child)
@@ -56,7 +56,7 @@ test "a child that ended says so, and what it left goes on until it is reaped" {
 }
 
 test "a NUL never cuts an argument short" {
-    provide { std.sys.Net.Live, Children } {
+    provide { std.sys.Host, Own, Children } {
         let code = try {
             let child = Processes.start(Start { program: "/bin/echo", args: ["a\u{0}b"], cwd: "/tmp", env: [] })?
             Processes.reap(move child)
@@ -66,15 +66,17 @@ test "a NUL never cuts an argument short" {
 }
 
 test "a child that is only stopped has not ended" {
-    provide { std.sys.Host, Children } {
+    provide { std.sys.Host, Own, Children } {
         let child = Processes.start(Start { program: "/bin/sleep", args: ["0.3"], cwd: "/tmp", env: [] })?
         defer { let _ = Processes.reap(move child) }
-        assert Processes.signal(child.pid, 17)
+        // SIGSTOP and SIGCONT, by each system's numbers.
+        let (stop, go): (i32, i32) = if std.os.target() is .MacOs { (17, 19) } else { (19, 18) }
+        assert Processes.signal(child.pid, stop)
         std.sys.Clock.sleep(std.time.millis(50))
         assert !Processes.ended(child)
         // Its wait goes on past the stop, until the end.
-        assert Processes.signal(child.pid, 19)
-        assert Processes.signal(child.pid, 17) && Processes.signal(child.pid, 19)
+        assert Processes.signal(child.pid, go)
+        assert Processes.signal(child.pid, stop) && Processes.signal(child.pid, go)
         Processes.wait(child)
         assert Processes.ended(child)
     }
@@ -83,11 +85,37 @@ test "a child that is only stopped has not ended" {
 shareable extern service Answers { fn who(pid: i32) -> i32 = "responsibility_get_pid_responsible_for_pid"; }
 
 test "macOS holds a child that is started alone answerable for itself, and any other for whom started it" {
-    provide { std.sys.Net.Live, Children, Answers } {
+    provide { std.sys.Host, Own, Children, Answers } {
         for alone in [true, false] {
             let child = Processes.start(Start { program: "/bin/cat", args: [], cwd: "/tmp", env: [], alone })?
             defer { let _ = Processes.reap(move child) }
             assert (Answers.who(child.pid) == child.pid) == alone
         }
+    }
+}
+
+test "children that are waited for, more than there are cores, leave the other tasks their turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Own, Children } {
+        let turn: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move turn)
+        let came = false
+        scope {
+            let waits = Crew.new()
+            for _ in 0..std.tasks.Tasks.width() + 1 {
+                waits.add(fork {
+                    let _: Option<()> = try {
+                        let child = Processes.start(Start { program: "/bin/sleep", args: ["2"], cwd: "/tmp", env: [] })?
+                        Processes.wait(child)
+                        let _ = Processes.finish(move child)
+                    }
+                })
+            }
+            // Each has its child by now, if it gets that far.
+            std.sys.Clock.sleep(std.time.millis(300))
+            waits.add(fork { let _ = turn.send(true) })
+            came = turn.recv_timeout(1_000_000_000) is .Ok(_)
+            Crew.finish(move waits)
+        }
+        assert came
     }
 }

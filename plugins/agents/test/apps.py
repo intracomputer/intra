@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """A stand-in MCP server with small apps of its own (MCP Apps, `ui://`), spoken over stdio. The apps are the pages in apps/:
 `tides` keeps to the standard, `board` changes something and has a tool the model never sees, `hostile` tries each thing an
 app must not do, `again` asks for a yes while the person presses again and again. APPS_LOG: each call and read it was asked for is written there, a line each, so a test sees what got through.

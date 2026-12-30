@@ -88,12 +88,10 @@ try {
     writeFileSync(join(brandTmp, rel), src);
   };
   plant("ui/screens/code/hero.blood", 'let family = "Instrument Serif"\n');
-  plant("ui/screens/code/head.blood", 'kit.lockup(mut v, cx, "x")\n');
   plant("ui/screens/code/art.blood", 'let src = "${folder}/empty-art/thread.png"\n');
   plant("ui/screens/browser/sky.blood", 'kit.scene(mut v, cx, "a", .Home, w, h, 0.0)\n');
   plant("ui/shell/back.blood", 'kit.empty_art(mut v, cx, "a", .Thread) { mut v => }\n');
   plant("ui/screens/code/home.blood", 'kit.empty_art(mut v, cx, "a", .Thread) { mut v => }\n');
-  plant("ui/shell/side.blood", 'kit.lockup(mut v, cx, "side-lockup")\n');
   plant(
     "ui/kit/empty_art.blood",
     'let at = hang(mut v, cx, "empty-art/a.png")\nif !cx.theme.dark { return all }\n',
@@ -103,15 +101,13 @@ try {
     bad.status === 1 &&
       [
         "hero.blood:1",
-        "head.blood:1",
         "art.blood:1",
         "sky.blood:1",
         "shell/back.blood:1",
         "draw nothing in light",
       ].every((h) => bad.stdout.includes(h)) &&
-      !bad.stdout.includes("home.blood:1") &&
-      !bad.stdout.includes("side.blood:1"),
-    "brand-guard: the serif, the lockup and the empty art outside their homes fail; their homes pass",
+      !bad.stdout.includes("home.blood:1"),
+    "brand-guard: the serif and the empty art outside their homes fail; their homes pass",
     bad.stdout.trim(),
   );
   const lit = (src) => {

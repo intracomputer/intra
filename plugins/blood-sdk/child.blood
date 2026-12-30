@@ -9,9 +9,9 @@ struct Actions { words: [u64; 2] }
 struct Attrs { words: [u64; 2] }
 @repr(C) @derive(Copy)
 struct Pid { value: i32 }
-/// siginfo_t; the pid is the upper half of `words[1]`.
+/// siginfo_t: the Mac's is 104 bytes, Linux's 128. Both keep si_code in the lower half of `words[1]`.
 @repr(C) @derive(Copy)
-struct Ended { words: [u64; 13] }
+struct Ended { words: [u64; 16] }
 
 pub shareable extern service Spawn {
     priv fn actions_init(mut a: Actions) -> i32 = "posix_spawn_file_actions_init";
@@ -33,6 +33,9 @@ pub shareable extern service Spawn {
     priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
     priv fn wait(pid: i32, mut status: Pid, options: i32) -> i32 = "waitpid";
     priv fn wait_info(kind: i32, pid: u32, mut info: Ended, options: i32) -> i32 = "waitid";
+    /// linux.c: the whole of a start there, as its structs and flags are not the Mac's.
+    priv fn linux_spawn(mut pid: Pid, path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64], cwd: std.ffi.CStr, log: std.ffi.CStr, @ptr fds: [i32], child_too: i32) -> i32 = "intra_spawn";
+    priv fn linux_signal_group(leader: i32, number: i32) -> i32 = "intra_signal_group";
 }
 
 /// What to run. `env` is the whole environment, as `NAME=value`.
@@ -105,6 +108,39 @@ priv struct Made { pid: i32, code: i32 }
 
 /// Starts it on descriptors of ours. `errors` -1: where `start.errors` says.
 priv fn spawn_on(start: Start, io: i32, errors: i32) -> Made needs { Spawn } {
+    if std.os.target() is .MacOs { mac_spawn_on(start, io, errors) } else {
+        linux_start(start, [io, io, if errors < 0 { FD_LOG } else { errors }, FD_NONE], false)
+    }
+}
+
+// What linux.c is told a child has as a descriptor, where that is none of this program's.
+priv const FD_NULL: i32 = -1
+priv const FD_LOG: i32 = -2
+priv const FD_KEEP: i32 = -3
+priv const FD_NONE: i32 = -4
+
+/// `fds`: what the child has as 0, 1, 2 and 3.
+priv fn linux_start(start: Start, fds: [i32; 4], child_too: bool) -> Made needs { Spawn } {
+    let pid = Pid { value: 0 }
+    let code: i32 = 0
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(start.program) ?? c""
+        let argv: Vec<u64> = [name.as_ptr()]
+        for x in start.args { argv.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        argv.push(0)
+        let env: Vec<u64> = []
+        for x in start.env { env.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+        env.push(0)
+        let file = if start.errors is .File { path } { path.clone() } else { "/dev/null" }
+        // The platform is asked here too: the compiler drops what is Linux's by function, not by who calls it.
+        if !(std.os.target() is .MacOs) {
+            code = Spawn.linux_spawn(mut pid, name, argv.view_of(), env.view_of(), std.ffi.CStr.from_str(start.cwd) ?? c"/", std.ffi.CStr.from_str(file) ?? c"/dev/null", fds, if child_too { 1 } else { 0 })
+        }
+    }
+    Made { pid: pid.value, code }
+}
+
+priv fn mac_spawn_on(start: Start, io: i32, errors: i32) -> Made needs { Spawn } {
     let a = Actions { words: [0; 2] }
     let b = Attrs { words: [0; 2] }
     let pid = Pid { value: 0 }
@@ -139,6 +175,14 @@ priv fn spawn_on(start: Start, io: i32, errors: i32) -> Made needs { Spawn } {
 /// `socket` as its descriptor 3. It is nobody's child to wait for: this program ends. Answers its pid.
 pub fn succeed(program: str, args: Vec<str>, env: Vec<str>, socket: std.os.Fd) -> i32 needs { Spawn } fails { SpawnError } {
     if has_nul(Start { program: program.clone(), args: args.clone(), cwd: "/", env: env.clone() }) { fail SpawnError { program: program.clone(), code: 22 } }
+    if std.os.target() is .MacOs { mac_succeed(program, args, env, socket)? } else {
+        let made = linux_start(Start { program: program.clone(), args: args.clone(), cwd: "", env: env.clone() }, [FD_NULL, FD_KEEP, FD_KEEP, socket.borrow().raw_fd()], false)
+        if made.code != 0 { fail SpawnError { program: program.clone(), code: made.code } }
+        made.pid
+    }
+}
+
+priv fn mac_succeed(program: str, args: Vec<str>, env: Vec<str>, socket: std.os.Fd) -> i32 needs { Spawn } fails { SpawnError } {
     let a = Actions { words: [0; 2] }
     let b = Attrs { words: [0; 2] }
     let pid = Pid { value: 0 }
@@ -174,6 +218,14 @@ pub fn succeed(program: str, args: Vec<str>, env: Vec<str>, socket: std.os.Fd) -
 /// Answers its pid. It is not waited for: a caller that stays has said `reap_unasked`.
 pub fn stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
     if has_nul(start) { fail SpawnError { program: start.program.clone(), code: 22 } }
+    if std.os.target() is .MacOs { mac_stand_alone(start)? } else {
+        let made = linux_start(start, [FD_NULL, FD_LOG, FD_LOG, FD_NONE], true)
+        if made.code != 0 { fail SpawnError { program: start.program.clone(), code: made.code } }
+        made.pid
+    }
+}
+
+priv fn mac_stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
     let a = Actions { words: [0; 2] }
     let b = Attrs { words: [0; 2] }
     let pid = Pid { value: 0 }
@@ -207,25 +259,30 @@ pub fn stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
 
 /// From here on macOS takes away each child that ends, so none is left as a zombie that still seems to run. For a
 /// program that waits for none of them.
-pub fn reap_unasked() needs { Spawn } { let _ = Spawn.on_signal(20, 1) }
+pub fn reap_unasked() needs { Spawn } {
+    // SIGCHLD, ignored.
+    let _ = Spawn.on_signal(if std.os.target() is .MacOs { 20 } else { 17 }, 1)
+}
 
 /// Whether that process still runs.
 pub fn is_running(pid: i32) -> bool needs { Spawn } { pid > 1 && Spawn.kill(pid, 0) == 0 }
 
 /// Signals the child's group. True: somebody was there.
-priv fn signal_group(pid: i32, number: i32) -> bool needs { Spawn } { pid > 1 && Spawn.kill(0 - pid, number) == 0 }
+priv fn signal_group(pid: i32, number: i32) -> bool needs { Spawn } {
+    if std.os.target() is .MacOs { pid > 1 && Spawn.kill(0 - pid, number) == 0 } else { pid > 1 && Spawn.linux_signal_group(pid, number) == 1 }
+}
 
 // waitid's: P_PID, and WNOHANG, WEXITED, WSTOPPED, WNOWAIT.
 priv const ONE_CHILD: i32 = 1
 priv const LOOK: i32 = 0x1
 priv const EXITED: i32 = 0x4
-priv const STOPPED: i32 = 0x8
-priv const KEEP: i32 = 0x20
+priv fn stopped() -> i32 { if std.os.target() is .MacOs { 0x8 } else { 0x2 } }
+priv fn keep() -> i32 { if std.os.target() is .MacOs { 0x20 } else { 0x0100_0000 } }
 
 priv fn has_ended(pid: i32) -> bool needs { Spawn } {
-    let info = Ended { words: [0; 13] }
+    let info = Ended { words: [0; 16] }
     // Its code is still there for `finish`.
-    Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, EXITED | LOOK | KEEP) < 0 || is_over(info)
+    Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, EXITED | LOOK | keep()) < 0 || is_over(info)
 }
 
 /// The Mac tells of a child that is only stopped too, though not asked to: exited, killed and dumped are 1 to 3.
@@ -234,24 +291,27 @@ priv fn is_over(info: Ended) -> bool {
     code >= 1 && code <= 3
 }
 
-priv fn wait_ended(pid: i32) needs { Spawn } {
+priv fn wait_ended(pid: i32) needs { Own, Spawn, std.sys.Net, std.sys.Poll } {
+    // What is left to wait for after it is no time at all.
+    let _ = until_gone(pid)
     // A signal can cut the wait short; a child that is no longer ours can't be waited for.
     let tries: u64 = 0
     while tries < 100 {
-        let info = Ended { words: [0; 13] }
-        if Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, EXITED | KEEP) < 0 {
+        let info = Ended { words: [0; 16] }
+        if Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, EXITED | keep()) < 0 {
             tries += 1
             continue
         }
         if is_over(info) { return }
         // Taken, or the next wait tells of the same stop at once.
-        let _ = Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, STOPPED | LOOK)
+        let _ = Spawn.wait_info(ONE_CHILD, pid.to_u32(), mut info, stopped() | LOOK)
     }
 }
 
-priv fn wait_for(move child: Child) -> i32 needs { Spawn, std.sys.Net } {
+priv fn wait_for(move child: Child) -> i32 needs { Own, Spawn, std.sys.Net, std.sys.Poll } {
     let Child { pid, io, errors } = move child
     let status = Pid { value: 0 }
+    let _ = until_gone(pid)
     // A signal can cut the wait short; a child that is no longer ours can't be waited for.
     let tries: u64 = 0
     while Spawn.wait(pid, mut status, 0) < 0 && tries < 100 { tries += 1 }
@@ -278,7 +338,7 @@ pub shareable service Processes {
     fn reap(move child: Child) -> i32;
 }
 
-pub layer Processes.Mac: Processes needs { Spawn, std.sys.Net } {
+pub layer Processes.Mac: Processes needs { Own, Spawn, std.sys.Net, std.sys.Poll } {
     fn start(start: Start) -> Child fails { SpawnError, std.sys.IoError } { Child.start(start)? }
     fn signal(pid: i32, number: i32) -> bool { signal_group(pid, number) }
     fn ended(child: Child) -> bool { has_ended(child.pid) }
@@ -290,5 +350,5 @@ pub layer Processes.Mac: Processes needs { Spawn, std.sys.Net } {
     }
 }
 
-/// What a `main` provides to start child processes.
+/// What a `main` provides to start child processes, beside `Process`.
 pub bundle Children = { Spawn, Processes.Mac }

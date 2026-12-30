@@ -95,6 +95,8 @@ type stubShell struct {
 	// sensitiveSnapshot makes browser.snapshot answer a password field (ref
 	// n1) and a plain heading (n2), so a test drives a gated step by its ref.
 	sensitiveSnapshot bool
+	// manyLines is that a snapshot asked with a selector finds the heading, as a box of several lines.
+	manyLines bool
 	// bookmarks is the stub's in-memory BookmarkModel the browser.bookmark*
 	// routes answer from, and bookmarkSeq its snapshot sequence.
 	bookmarks   []stubBookmarkFolder
@@ -116,6 +118,8 @@ type stubShell struct {
 	// evaluated is what browser.evaluate answers, a refusal when evaluateProblem is set. With neither
 	// it is a browser from before the call.
 	evaluated, evaluateProblem string
+	// actAt is where an act landed; none unless a test says.
+	actAt string
 	// showsPassword is a page with a password in plain sight.
 	showsPassword bool
 }
@@ -526,9 +530,13 @@ func (s *stubShell) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.sensitiveSnapshot {
 			nodes = `[{"ref":"n1","parent":null,"depth":0,"role":"textbox","name":"Password","value":null,"states":[]},{"ref":"n2","parent":"n1","depth":1,"role":"heading","name":"Example Domain","value":null,"states":[]}]`
 		}
+		matches := "[]"
+		if s.manyLines {
+			matches = `["n2"]`
+		}
 		shown := s.showsPassword
 		s.mu.Unlock()
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tab":%s,"nodes":%s,"passwords":{"held":%t,"shown":%t}}}`, env.ID, s.tabJSON(), nodes, shown, shown)
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tab":%s,"nodes":%s,"matches":%s,"passwords":{"held":%t,"shown":%t}}}`, env.ID, s.tabJSON(), nodes, matches, shown, shown)
 	case "browser.selection":
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"text":"selected words from the page\n"}}`, env.ID)
 	case "browser.navigate":
@@ -543,7 +551,13 @@ func (s *stubShell) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p := s.problem(); p != "" {
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"done":false,"problem":%q}}`, env.ID, p)
 		} else {
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"done":true,"problem":null}}`, env.ID)
+			s.mu.Lock()
+			at := s.actAt
+			s.mu.Unlock()
+			if at != "" {
+				at = `,"at":` + at
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"done":true,"problem":null%s}}`, env.ID, at)
 		}
 	case "browser.evaluate":
 		s.mu.Lock()
@@ -1125,7 +1139,7 @@ func TestBrowserRoutesAndPermissions(t *testing.T) {
 	t.Parallel()
 	run, stub := startBrowserPackageStub(t)
 
-	// The person: list, snapshot, navigate, click, type — the whole Phase 1 surface.
+	// The person: list, snapshot, navigate. A click and a key are a script's, which is an agent's whoever runs it.
 	if result, rerr := browserCall(t, run, run.Person, "browser.tabs", `{}`); !strings.Contains(result, `"id":"7"`) {
 		t.Fatalf("person browser.tabs: %s %s", result, rerr)
 	}

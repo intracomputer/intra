@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """A stand-in for the `claude` CLI: it speaks the CLI's stream-json protocol and replays one of T3
 Code's recorded sessions (CLAUDE_RECORDING), a turn for each message it is sent. With
 CLAUDE_HANGS it takes the message, writes its pid to that file, says "On it" and nothing more until it is

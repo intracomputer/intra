@@ -397,6 +397,34 @@ func TestAttachWithNoIdIsTheAgentsOwnTab(t *testing.T) {
 	}
 }
 
+// `intra browser run` in a terminal comes with the person's token, and is an agent's work all the same: its tab opens behind, in
+// a Space, so silent and out of their list, and the next command finds it.
+func TestAScriptFromATerminalIsAnAgents(t *testing.T) {
+	t.Parallel()
+	run, stub := startBrowserPackageStub(t)
+	stub.mu.Lock()
+	stub.opened = []stubTab{}
+	stub.mu.Unlock()
+	terminal := func(script string) string {
+		body, _ := json.Marshal(map[string]string{"script": script})
+		said, rerr := browserCall(t, run, run.Person, "browser.run", string(body))
+		if rerr != "" || strings.Contains(said, `"error"`) {
+			t.Fatalf("%s: %s %s", script, said, rerr)
+		}
+		return said
+	}
+	terminal(`await open("https://example.org/video")`)
+	if opened := stub.callWith("browser.open"); !strings.Contains(opened, `"space":"agent-`) || !strings.Contains(opened, `"background":true`) || strings.Contains(opened, `"person"`) {
+		t.Errorf("it opened as the person's: %s", opened)
+	}
+	if said := terminal(`await attach(); await page.snapshot()`); !strings.Contains(said, `"where":"Tab: 100\n`) {
+		t.Errorf("the next command lost its tab: %s", said)
+	}
+	if spaces, _ := browserCall(t, run, run.Person, "browser.space-list", `{}`); !strings.Contains(spaces, `"owner":"agent:terminal"`) {
+		t.Errorf("nobody is told whose it is: %s", spaces)
+	}
+}
+
 // A script that never ends is cut, one that prints without end is shortened, and stopping the call
 // stops its steps.
 func TestAScriptHasLimits(t *testing.T) {

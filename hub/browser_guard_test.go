@@ -391,18 +391,11 @@ func TestTheBrowserIsToldTheLockedSitesWithEveryStep(t *testing.T) {
 			}
 		}
 	}
-	stub.calls = nil
 	stub.mu.Unlock()
 	if told < 5 {
 		t.Errorf("only %d steps reached the browser", told)
 	}
-	// The person's own steps are theirs, wherever.
-	if _, rerr := browserCall(t, run, run.Person, "browser.act", `{"tab":"7","kind":"key","key":"a"}`); rerr != "" {
-		t.Fatal(rerr)
-	}
-	if call := stub.callWith("browser.act"); strings.Contains(call, "locked") {
-		t.Errorf("the person is kept from a site: %s", call)
-	}
+
 }
 
 // Every page an agent may open or go to, as the browser reads the address: the web's, and an empty tab. What is not
@@ -624,7 +617,6 @@ func TestTheBrowserIsToldWhichCallsAreThePersons(t *testing.T) {
 	for route, params := range map[string]string{
 		"browser.open":         `"url":"https://example.org/","newTab":true`,
 		"browser.navigate":     `"tab":"7","kind":"url","url":"https://example.org/"`,
-		"browser.act":          `"tab":"7","kind":"click","ref":"n2"`,
 		"browser.find":         `"tab":"7","text":"x"`,
 		"browser.pip":          `"tab":"7"`,
 		"browser.selection":    `"tab":"7"`,

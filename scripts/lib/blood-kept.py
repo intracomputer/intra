@@ -37,7 +37,7 @@ BUILT = os.environ["INTRA_BLOOD_BUILT"]
 LIMIT = float(os.environ.get("INTRA_BLOOD_BUILT_MB") or 3000) * 2**20
 PASSES = (os.environ.get("INTRA_CHECK_CACHE") or "/Volumes/IntraWork/check-cache") + "/v2"
 OWN = (".blood", ".pictures")  # Blood's store and ours
-QUIET = {"BLOOD_JOBS", "BLOOD_HOME", "BLOOD_PKG_CACHE", "BLOOD_WORKER_IDLE_MS", "BLOOD_NO_VERDICT_CACHE", "BLOOD_TEST_COHORT"}
+QUIET = {"BLOOD_JOBS", "BLOOD_HOME", "BLOOD_PKG_CACHE", "BLOOD_CACHE_DIR", "BLOOD_DB", "BLOOD_WORKER_IDLE_MS", "BLOOD_NO_VERDICT_CACHE", "BLOOD_TEST_COHORT"}
 
 
 def said(*command):
@@ -133,7 +133,7 @@ KEYCHAINS = r'(deny file-read* (regex #"[.]keychain(-db)?$"))'
 def shut(words):
     names, paths = outside(reached("test", words)[3])
     blood, home = os.path.realpath(os.environ["INTRA_BLOOD"]), os.path.realpath(os.path.expanduser("~"))
-    opened = [os.getcwd(), os.path.dirname(blood), os.environ["BLOOD_PKG_CACHE"], f"{home}/.cache/blood", test_folder(), *paths]
+    opened = [os.getcwd(), os.path.dirname(blood), os.environ["BLOOD_PKG_CACHE"], os.environ["BLOOD_CACHE_DIR"], os.environ["BLOOD_DB"], test_folder(), *paths]
     opened += [os.environ["TMPDIR"]] if os.environ.get("TMPDIR") else []  # the linker's own files; ./dev has it under /Volumes
     opened = sorted({os.path.realpath(p) for p in opened})
     above = set()  # a path is walked from the top
@@ -144,6 +144,8 @@ def shut(words):
     said = lambda how, all_of: " ".join(f"({how} {json.dumps(p, ensure_ascii=False)})" for p in sorted(all_of))
     rules = f"(version 1) (allow default) (deny file-read* {said('subpath', SHUT)}) (allow file-read-metadata {said('literal', above)})"
     rules += f" (allow file-read* {said('subpath', opened)} (regex #\"^/Applications/Xcode[^/]*[.]app\"))"
+    # A store that is not there yet: Blood looks through its folder before it makes one. Only the names of others are in that.
+    rules += f" (allow file-read* {said('literal', [os.path.realpath(os.path.dirname(os.environ['BLOOD_DB']))])})"
     rules += " " + KEYCHAINS  # the last word counts
     passed = {k: os.environ[k] for k in KNOWN if k in os.environ}
     passed |= {k: v for k, v in os.environ.items() if k.startswith("BLOOD_")} | {k: v for k, v in names.items() if v is not None}
@@ -226,7 +228,7 @@ def near(name, kind, words):
         return sum(stands[f] for f in now if then.get(f) != now[f]) + sum(f not in now for f in then)
 
     try:
-        own = far(".") if os.path.exists(".blood/store-main") else sum(stands.values())
+        own = far(".") if os.path.exists(os.environ["BLOOD_DB"]) else sum(stands.values())
     except (OSError, ValueError):
         own = sum(stands.values())  # never made here
     here, found = os.path.basename(os.getcwd()), []

@@ -176,6 +176,10 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// The atlas of a text's emoji, UI_EMOJI_DIM square, BGRA8 encoded and premultiplied, when it changed since the last call; else
+// NULL. A GlyphInst whose alpha is below 0 is in it, that opaque.
+#define UI_EMOJI_DIM 1024u
+const uint8_t *ui_text_take_emoji(UiText *t);
 // The face index in the font file at `path` for weight w (0 regular, 1 medium, 2 semibold, 3 bold): of a variable
 // font its named instance nearest on the `wght` axis (FreeType has it in bits 16 and up), else 0.
 int            ui_text_weight_index(const char *path, uint32_t w);

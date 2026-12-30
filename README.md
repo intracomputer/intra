@@ -152,7 +152,7 @@ released app. What is left takes about 5 GB, and the first time about a quarter 
 
 ```sh
 # Apple's command line tools (xcode-select --install) and Node 26 or later, then the pinned Blood:
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.27/tools/install/install.sh | sh -s -- --version 0.0.27
 
 git clone https://github.com/intracomputer/intra && cd intra
 scripts/blood.sh fetch                                      # the only step that uses the network

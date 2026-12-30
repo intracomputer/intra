@@ -122,8 +122,9 @@ def on_screen_windows() -> list[dict]:
 # noticing. Every launch carries these, and Quiet watches the whole run: what it started may
 # not become the frontmost app, show a window a person could see, get a Dock icon, raise a
 # system dialog, or call the keychain CLI. Any of those kills the group and fails the run.
+# No sound device is ever opened; --mute-audio does as much, but then the browser itself takes every page for silent.
 CHROMIUM_QUIET_FLAGS = ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", "--password-store=basic",
-                        "--mute-audio", "--disable-notifications", "--deny-permission-prompts", "--disable-breakpad",
+                        "--disable-audio-output", "--disable-notifications", "--deny-permission-prompts", "--disable-breakpad",
                         "--noerrdialogs", "--disable-default-apps", "--disable-component-update", "--disable-sync"]
 # Owners of the windows the system shows on a process's behalf: keychain and password
 # prompts, Gatekeeper and "quit unexpectedly" sheets. Notification banners are not here: his

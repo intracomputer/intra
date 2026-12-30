@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -76,10 +77,18 @@ func runStatus(t *testing.T, root, id string) string {
 	return run.Status
 }
 
+// cloneFlag is `cp`'s word for a clone where the disk can make one: each system has its own.
+func cloneFlag() string {
+	if runtime.GOOS == "darwin" {
+		return "-c"
+	}
+	return "--reflink=auto"
+}
+
 // putCommand puts the `intra` command into folder, as beside the hub in the app.
 func putCommand(t *testing.T, folder string) {
 	t.Helper()
-	if out, err := exec.Command("/bin/cp", "-c", built(t, "INTRA_CLI_PROGRAM"), filepath.Join(folder, "intra")).CombinedOutput(); err != nil {
+	if out, err := exec.Command("/bin/cp", cloneFlag(), built(t, "INTRA_CLI_PROGRAM"), filepath.Join(folder, "intra")).CombinedOutput(); err != nil {
 		t.Fatalf("the command: %v %s", err, out)
 	}
 }

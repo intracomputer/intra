@@ -1,4 +1,4 @@
-#!/usr/bin/env python3 -I
+#!/usr/bin/env -S python3 -I
 """Records a real chat with the CLI of any provider, for the stand-in of that CLI to replay (replay.py).
 
 As the CLI, it runs the real one with the person's own sign-in, whose files it never opens, and keeps

@@ -207,6 +207,10 @@ func TestAnAgentAsksThePersonAndGoesOn(t *testing.T) {
 	if raw := b.tool("ask_person", signIn); json.Unmarshal(toolAnswer(t, raw), &ask) != nil || ask.RequestID == "" || !strings.Contains(ask.Next, "Go on") {
 		t.Fatalf("ask_person: %s", raw)
 	}
+	const unseen = `{"question":"Which one? The pictures are in the chat now, just above.","options":["A","B"]}`
+	if raw := b.tool("ask_person", unseen); !strings.Contains(raw, "Not asked") {
+		t.Errorf("a question about pictures it doesn't show was asked: %s", raw)
+	}
 	contains(t, "the same ask again", toolAnswer(t, b.tool("ask_person", signIn)), ask.RequestID)
 	if raw := b.tool("threads_answer", fmt.Sprintf(`{"threadId":%q,"requestId":%q,"answers":{"answer":["Done"]}}`, chat, ask.RequestID)); !strings.Contains(raw, "Only the person") {
 		t.Errorf("an agent answered for the person: %s", raw)

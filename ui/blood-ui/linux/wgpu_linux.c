@@ -1,5 +1,5 @@
 // Owned wgpu-native (Vulkan) renderer for ui on Linux (pkg/ui/linux/wgpu_linux.c): 80-byte
-// QuadInst, 64-byte ImageInst, 64-byte StrokeInst and 32-byte GlyphInst as instanced draws through
+// QuadInst, 64-byte ImageInst, 64-byte StrokeInst and 40-byte GlyphInst as instanced draws through
 // shaders.wgsl.inc, in unified banded layer order (base then overlay; within each ascending draw
 // band: quads, tris, images, strokes, glyphs), into a Vulkan swapchain or,
 // offscreen target it can write out as a PNG. Built against wgpu-native v29 (webgpu.h + wgpu.h).
@@ -40,7 +40,11 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
 
-#define MAX_QUADS       4096u
+// The target holds encoded sRGB, so blending works on encoded values as CSS does (metal_mac.m).
+#ifndef UI_BLEND_SRGB
+#define UI_BLEND_SRGB 0
+#endif
+#define MAX_QUADS       16384u
 #define MAX_TRIS        4096u
 #define MAX_STROKES     4096u
 #define MAX_GLYPHS      32768u
@@ -48,8 +52,11 @@ UI_LINUX_DEP_LIB("wgpu_native");
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_IMAGE_INSTS 1024u
 // Image ids are 1..MAX_IMAGES; 0 names none.
-#define MAX_IMAGES      256u
+#define MAX_IMAGES      1024u
 #define MAX_IMAGE_DIM   16384u
+// Overlay quads flagged QUAD_FROST that get a frosted backdrop in one frame; the rest draw unfrosted.
+#define MAX_FROSTED     8u
+#define QUAD_FROST      16u
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -57,6 +64,8 @@ typedef struct {
     WGPUTexture     tex;
     WGPUTextureView view;
     WGPUBindGroup   group;
+    // width << 32 | height; 0 is a free place. A picture this host cannot decode has its size and no texture.
+    uint64_t        size;
 } Image;
 
 struct UiGpu {
@@ -74,6 +83,11 @@ struct UiGpu {
     WGPUPipelineLayout  image_pl;
     WGPURenderPipeline  quad_pso;
     WGPURenderPipeline  vibrancy_pso;
+    WGPURenderPipeline  vibrancy_alpha_pso;
+    WGPURenderPipeline  icon_pso;
+    WGPURenderPipeline  blur_pso;
+    WGPURenderPipeline  frost_pso;
+    WGPURenderPipeline  frost_alpha_pso;
     WGPURenderPipeline  glyph_pso;
     WGPURenderPipeline  stroke_pso;
     WGPURenderPipeline  image_pso;
@@ -92,6 +106,9 @@ struct UiGpu {
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
+    // The atlas of a text's emoji, and the two targets a blur goes through in turn.
+    Image               emoji;
+    Image               blur[2];
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
@@ -104,6 +121,10 @@ struct UiGpu {
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
+    // Set once a device was asked for: a headless window asks when it first draws.
+    bool                asked;
+    // What is painted can be read back by a blur.
+    bool                readable;
     uint32_t            width_pt, height_pt;
     uint32_t            px_w, px_h;
     float               scale;
@@ -230,16 +251,21 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void *u2
     map_wait_release(w);
 }
 
-static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUBlendState blend) {
+static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, const WGPUBlendState *blend) {
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = g->view_fmt;
-    target.blend = &blend;
+    target.blend = blend;
     target.writeMask = WGPUColorWriteMask_All;
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
     frag.module = g->shader;
     frag.entryPoint = sv(fs);
     frag.targetCount = 1;
     frag.targets = &target;
+    WGPUConstantEntry blends = WGPU_CONSTANT_ENTRY_INIT;
+    blends.key = sv("ui_blend_srgb");
+    blends.value = UI_BLEND_SRGB;
+    frag.constantCount = 1;
+    frag.constants = &blends;
     WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     desc.layout = pl;
     desc.vertex.module = g->shader;
@@ -258,7 +284,7 @@ static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *
         .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
         .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
     };
-    return make_pso_with_blend(g, pl, vs, fs, blend);
+    return make_pso_with_blend(g, pl, vs, fs, &blend);
 }
 
 static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
@@ -268,29 +294,31 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
 
-static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
-    if (f == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8UnormSrgb;
-    if (f == WGPUTextureFormat_RGBA8Unorm) return WGPUTextureFormat_RGBA8UnormSrgb;
-    return f;
+// The format the pipelines draw a swapchain of format `f` in: a plain one for blending in sRGB, else the sRGB one.
+static WGPUTextureFormat drawn_as(WGPUTextureFormat f) {
+    if (f == WGPUTextureFormat_BGRA8Unorm || f == WGPUTextureFormat_BGRA8UnormSrgb) return UI_BLEND_SRGB ? WGPUTextureFormat_BGRA8Unorm : WGPUTextureFormat_BGRA8UnormSrgb;
+    if (f == WGPUTextureFormat_RGBA8Unorm || f == WGPUTextureFormat_RGBA8UnormSrgb) return UI_BLEND_SRGB ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_RGBA8UnormSrgb;
+    return WGPUTextureFormat_Undefined;
 }
 
-// Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
+// Picks the swapchain format (the one the pipelines draw in, or an 8-bit one drawn through a view of it) and
 // an opaque alpha mode, before any pipeline is made for that format.
 static void choose_surface_format(UiGpu *g) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
     WGPUTextureFormat pick = WGPUTextureFormat_Undefined;
     for (size_t i = 0; i < caps.formatCount && pick == WGPUTextureFormat_Undefined; i++) {
-        if (caps.formats[i] == WGPUTextureFormat_BGRA8UnormSrgb || caps.formats[i] == WGPUTextureFormat_RGBA8UnormSrgb) pick = caps.formats[i];
+        if (drawn_as(caps.formats[i]) == caps.formats[i]) pick = caps.formats[i];
     }
     for (size_t i = 0; i < caps.formatCount && pick == WGPUTextureFormat_Undefined; i++) {
-        if (srgb_of(caps.formats[i]) != caps.formats[i]) pick = caps.formats[i];
+        if (drawn_as(caps.formats[i]) != WGPUTextureFormat_Undefined) pick = caps.formats[i];
     }
     if (pick == WGPUTextureFormat_Undefined && caps.formatCount > 0) pick = caps.formats[0];
     if (pick != WGPUTextureFormat_Undefined) {
         g->surface_fmt = pick;
-        g->view_fmt = srgb_of(pick);
+        g->view_fmt = drawn_as(pick) != WGPUTextureFormat_Undefined ? drawn_as(pick) : pick;
     }
+    g->readable = (caps.usages & WGPUTextureUsage_TextureBinding) != 0;
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
         if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
@@ -328,7 +356,7 @@ static bool configure_targets(UiGpu *g) {
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
-    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    cfg.usage = WGPUTextureUsage_RenderAttachment | (g->readable ? WGPUTextureUsage_TextureBinding : 0);
     cfg.width = pw;
     cfg.height = ph;
     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
@@ -385,17 +413,28 @@ static bool make_pipelines(UiGpu *g) {
     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
     if (!g->frame_pl || !g->image_pl) return false;
 
-    WGPUBlendState vib_blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+    // The pairs of draws shaders.wgsl.inc names at its top: the first lays colour and clears alpha, the second adds alpha.
+    WGPUBlendState lay = {
+        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
         .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
     };
+    WGPUBlendState add_alpha = {
+        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_One },
+        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_One },
+    };
     g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
-    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
+    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", &lay);
+    g->vibrancy_alpha_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_alpha_fs", &add_alpha);
     g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
+    g->icon_pso = make_pso(g, g->image_pl, "glyph_vs", "icon_fs");
     g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
     g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
     g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+    g->blur_pso = make_pso_with_blend(g, g->image_pl, "blur_vs", "blur_fs", NULL);
+    g->frost_pso = make_pso_with_blend(g, g->image_pl, "frost_vs", "frost_fs", &lay);
+    g->frost_alpha_pso = make_pso_with_blend(g, g->image_pl, "frost_vs", "frost_alpha_fs", &add_alpha);
+    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->vibrancy_alpha_pso && g->glyph_pso && g->icon_pso && g->stroke_pso &&
+           g->image_pso && g->blur_pso && g->frost_pso && g->frost_alpha_pso;
 }
 
 static bool make_resources(UiGpu *g) {
@@ -446,6 +485,23 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
+static void drop_renderer(UiGpu *g);
+static bool ask_device(UiGpu *g, const UiSurface *surf);
+
+// Whether there is a renderer. A headless window has it from its first drawing on: most only measure and lay out, and on
+// a machine with no Vulkan driver that is all it does.
+static bool gpu_ready(UiGpu *g) {
+    if (!g) return false;
+    if (!g->asked && g->headless) {
+        g->asked = true;
+        if (!ask_device(g, NULL)) {
+            fprintf(stderr, "ui wgpu: no renderer, so this window measures and lays out, and draws nothing\n");
+            drop_renderer(g);
+        }
+    }
+    return g->device != NULL;
+}
+
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
@@ -453,12 +509,21 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->height_pt = height_pt > 0 ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
-    g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
-    g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+    g->readable = g->headless;
+    g->surface_fmt = WGPUTextureFormat_BGRA8Unorm;
+    g->view_fmt = drawn_as(g->surface_fmt);
+    g->text = ui_text_create(g->scale);
+    if (!g->text) { ui_gpu_destroy(g); return NULL; }
+    if (g->headless) return g;
+    g->asked = true;
+    if (!ask_device(g, surf)) { ui_gpu_destroy(g); return NULL; }
+    return g;
+}
 
+static bool ask_device(UiGpu *g, const UiSurface *surf) {
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     g->instance = wgpuCreateInstance(&idesc);
-    if (!g->instance) { free(g); return NULL; }
+    if (!g->instance) return false;
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
@@ -473,14 +538,12 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             sd.nextInChain = &xcb.chain;
         } else {
             fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
-            ui_gpu_destroy(g);
-            return NULL;
+            return false;
         }
         g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
         if (!g->surface) {
             fprintf(stderr, "ui wgpu: no surface for the window\n");
-            ui_gpu_destroy(g);
-            return NULL;
+            return false;
         }
     }
 
@@ -488,7 +551,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     aopts.backendType = WGPUBackendType_Vulkan;
     aopts.compatibleSurface = g->surface;
     AdapterWait *aw = calloc(1, sizeof(*aw));
-    if (!aw) { ui_gpu_destroy(g); return NULL; }
+    if (!aw) return false;
     atomic_init(&aw->refs, 2u);
     atomic_init(&aw->done, false);
     WGPURequestAdapterCallbackInfo aci = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
@@ -508,12 +571,12 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
         aw->adapter = NULL;
     }
     adapter_wait_release(aw);
-    if (!g->adapter) { ui_gpu_destroy(g); return NULL; }
+    if (!g->adapter) return false;
 
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
     DeviceWait *dw = calloc(1, sizeof(*dw));
-    if (!dw) { ui_gpu_destroy(g); return NULL; }
+    if (!dw) return false;
     atomic_init(&dw->refs, 2u);
     atomic_init(&dw->done, false);
     WGPURequestDeviceCallbackInfo dci = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
@@ -533,17 +596,15 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
         dw->device = NULL;
     }
     device_wait_release(dw);
-    if (!g->device) { ui_gpu_destroy(g); return NULL; }
+    if (!g->device) return false;
     g->queue = wgpuDeviceGetQueue(g->device);
 
     if (!g->headless) choose_surface_format(g);
-    g->text = ui_text_create(g->scale);
-    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
+    if (!g->queue || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
         fprintf(stderr, "ui wgpu: could not build the renderer\n");
-        ui_gpu_destroy(g);
-        return NULL;
+        return false;
     }
-    return g;
+    return true;
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -560,7 +621,7 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
         ui_text_set_scale(g->text, next_sc);
     }
     g->surface_ok = false;
-    configure_targets(g);
+    if (g->device) configure_targets(g);
 }
 
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
@@ -579,6 +640,31 @@ static void drop_image(Image *im) {
     memset(im, 0, sizeof(*im));
 }
 
+// What image_tex reads: `view` through the linear sampler.
+static WGPUBindGroup texture_group(UiGpu *g, WGPUTextureView view) {
+    if (!view) return NULL;
+    WGPUBindGroupEntry be[2];
+    memset(be, 0, sizeof(be));
+    be[0].binding = 0; be[0].textureView = view;
+    be[1].binding = 1; be[1].sampler = g->linear;
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+    return wgpuDeviceCreateBindGroup(g->device, &bgd);
+}
+
+// A texture of w by h and the group that reads it, both empty when there is no room for it.
+static Image make_image(UiGpu *g, WGPUTextureFormat format, WGPUTextureUsage usage, uint32_t w, uint32_t h) {
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.usage = WGPUTextureUsage_TextureBinding | usage;
+    td.size = (WGPUExtent3D){ w, h, 1 };
+    td.format = format;
+    Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td), .size = (uint64_t)w << 32 | h };
+    im.view = im.tex ? wgpuTextureCreateView(im.tex, NULL) : NULL;
+    im.group = texture_group(g, im.view);
+    if (!im.group) drop_image(&im);
+    return im;
+}
+
 // External slots are disjoint from persistent still images, including auto allocation.
 static uint32_t image_index(uint32_t id) {
     uint32_t slot = id & ~UI_IMAGE_EXTERNAL;
@@ -586,46 +672,46 @@ static uint32_t image_index(uint32_t id) {
     return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
 }
 
+// A free place in the table, or UINT32_MAX.
+static uint32_t free_place(const UiGpu *g) {
+    for (uint32_t i = 0; i < MAX_IMAGES; i++) if (g->images[i].size == 0uLL) return i;
+    return UINT32_MAX;
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!g || !g->device || !rgba || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
+    if (!g || !rgba || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
     if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
-    uint32_t slot;
-    if (image == 0) {
-        slot = MAX_IMAGES;
-        for (uint32_t i = 0; i < MAX_IMAGES; i++) {
-            if (!g->images[i].tex) { slot = i; break; }
-        }
-        if (slot == MAX_IMAGES) return 0;
-    } else {
-        slot = image_index(image);
-        if (slot == UINT32_MAX) return 0;
+    uint32_t slot = image == 0 ? free_place(g) : image_index(image);
+    if (slot == UINT32_MAX) return 0;
+    Image im = { .size = (uint64_t)w << 32 | h };
+    if (gpu_ready(g)) {
+        // A new texture every upload: the one a submitted frame still reads is never written.
+        im = make_image(g, WGPUTextureFormat_RGBA8UnormSrgb, WGPUTextureUsage_CopyDst, w, h);
+        if (!im.tex) return 0;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = im.tex;
+        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        lay.bytesPerRow = w * 4u;
+        lay.rowsPerImage = h;
+        WGPUExtent3D ext = { w, h, 1 };
+        wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
     }
-    // A new texture every upload: the one a submitted frame still reads is never written.
-    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-    td.size = (WGPUExtent3D){ w, h, 1 };
-    td.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
-    if (!im.tex) return 0;
-    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    dst.texture = im.tex;
-    WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-    lay.bytesPerRow = w * 4u;
-    lay.rowsPerImage = h;
-    WGPUExtent3D ext = { w, h, 1 };
-    wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
-    im.view = wgpuTextureCreateView(im.tex, NULL);
-    WGPUBindGroupEntry be[2];
-    memset(be, 0, sizeof(be));
-    be[0].binding = 0; be[0].textureView = im.view;
-    be[1].binding = 1; be[1].sampler = g->linear;
-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
-    im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
-    if (!im.group) { drop_image(&im); return 0; }
     drop_image(&g->images[slot]);
     g->images[slot] = im;
     return image ? image : slot + 1;
+}
+
+// Nothing here decodes a picture yet: it has its place and its size, and draws nothing.
+uint32_t ui_gpu_open_picture(UiGpu *g, const uint8_t *src, uint64_t len) {
+    uint32_t slot = g ? free_place(g) : UINT32_MAX;
+    if (slot == UINT32_MAX) return 0;
+    g->images[slot].size = ui_picture_size_of(src, len);
+    return slot + 1;
+}
+
+uint64_t ui_gpu_picture_size(UiGpu *g, uint32_t image) {
+    uint32_t slot = image_index(image);
+    return g && slot != UINT32_MAX && g->images[slot].size != 0uLL ? g->images[slot].size : UI_PICTURE_FAILED;
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
@@ -668,10 +754,86 @@ static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint3
         bool is_vib = g->quads[i].kind == 1u;
         uint32_t j = i + 1;
         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        wgpuRenderPassEncoderSetPipeline(rp, is_vib ? g->vibrancy_pso : g->quad_pso);
-        wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        if (!is_vib) {
+            wgpuRenderPassEncoderSetPipeline(rp, g->quad_pso);
+            wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        }
+        for (; is_vib && i < j; i++) {
+            wgpuRenderPassEncoderSetPipeline(rp, g->vibrancy_pso);
+            wgpuRenderPassEncoderDraw(rp, 6, 1, 0, i);
+            wgpuRenderPassEncoderSetPipeline(rp, g->vibrancy_alpha_pso);
+            wgpuRenderPassEncoderDraw(rp, 6, 1, 0, i);
+        }
         i = j;
     }
+}
+
+// Runs of letters and runs of emoji in turn: an emoji's alpha is below 0 (text_linux.c).
+static void draw_glyphs(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
+    uint32_t i = first, end = first + count;
+    while (i < end) {
+        bool emoji = (float)g->glyphs[i].color[3] < 0.0f;
+        uint32_t j = i + 1;
+        while (j < end && ((float)g->glyphs[j].color[3] < 0.0f) == emoji) j++;
+        if (!emoji || g->emoji.group) {
+            wgpuRenderPassEncoderSetPipeline(rp, emoji ? g->icon_pso : g->glyph_pso);
+            if (emoji) wgpuRenderPassEncoderSetBindGroup(rp, 1, g->emoji.group, 0, NULL);
+            wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        }
+        i = j;
+    }
+}
+
+// An overlay quad that frosts what the base layer drew under it (metal_mac.m).
+static bool quad_frosts(const QuadInst *q) {
+    return (q->flags & QUAD_FROST) != 0u && q->kind != 1u && !(q->kind == 0u && (float)q->fill[3] >= 0.996f) &&
+           (float)q->border[3] > 0.004f && q->rect[2] >= 1.0f && q->rect[3] >= 1.0f;
+}
+
+static WGPURenderPassEncoder begin_pass(WGPUCommandEncoder enc, WGPUTextureView view, WGPULoadOp load, WGPUColor clear) {
+    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    ca.view = view;
+    ca.loadOp = load;
+    ca.storeOp = WGPUStoreOp_Store;
+    ca.clearValue = clear;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &ca;
+    return wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+}
+
+static void end_pass(WGPURenderPassEncoder rp) {
+    wgpuRenderPassEncoderEnd(rp);
+    wgpuRenderPassEncoderRelease(rp);
+}
+
+// Blurs what `view` holds for the quads that frost it, the first of which is `first`: one blur a frame, and that quad says
+// which (blur_vs). Leaves it in g->blur[1].
+static bool blur_painted(UiGpu *g, WGPUCommandEncoder enc, WGPUTextureView view, uint32_t first) {
+    bool plain = g->quads[first].kind == 0u && (float)g->quads[first].border[1] > 0.0f;
+    uint32_t part = plain ? 1u : 2u;
+    uint32_t w = g->width_pt / part ? g->width_pt / part : 1u, h = g->height_pt / part ? g->height_pt / part : 1u;
+    for (int i = 0; i < 2; i++) {
+        if (g->blur[i].size == ((uint64_t)w << 32 | h)) continue;
+        drop_image(&g->blur[i]);
+        g->blur[i] = make_image(g, g->view_fmt, WGPUTextureUsage_RenderAttachment, w, h);
+        if (!g->blur[i].group) return false;
+    }
+    WGPUBindGroup painted = texture_group(g, view);
+    if (!painted) return false;
+    bool ok = true;
+    for (uint32_t p = plain ? 0u : 2u, end = plain ? 2u : 8u, n = 0u; ok && p < end; p++, n++) {
+        WGPURenderPassEncoder rp = begin_pass(enc, g->blur[n & 1u].view, WGPULoadOp_Clear, (WGPUColor){0});
+        ok = rp != NULL;
+        if (!ok) break;
+        wgpuRenderPassEncoderSetPipeline(rp, g->blur_pso);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+        wgpuRenderPassEncoderSetBindGroup(rp, 1, n == 0u ? painted : g->blur[(n - 1u) & 1u].group, 0, NULL);
+        wgpuRenderPassEncoderDraw(rp, 3, 1, 3u * p, first);
+        end_pass(rp);
+    }
+    wgpuBindGroupRelease(painted);
+    return ok;
 }
 
 // Whether strokes[0..sn) can upload directly without partitioning: base before overlay, every clip
@@ -759,11 +921,11 @@ static void draw_layer(
         draw_quads(g, rp, q_start, q_count);
         if (t_count) {
             wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
-            wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
+            wgpuRenderPassEncoderDraw(rp, 6, t_count, 0, t_start);
         }
         draw_images(g, rp, i_start, i_count);
         draw(rp, g->stroke_pso, s_start, s_count);
-        draw(rp, g->glyph_pso, g_start, g_count);
+        draw_glyphs(g, rp, g_start, g_count);
         return;
     }
     uint32_t qi = q_start, qe = q_start + q_count;
@@ -780,7 +942,7 @@ static void draw_layer(
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
             if (t_end > ti) {
                 wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
-                wgpuRenderPassEncoderDraw(rp, 3, t_end - ti, 0, ti);
+                wgpuRenderPassEncoderDraw(rp, 6, t_end - ti, 0, ti);
             }
             ti = t_end;
         }
@@ -795,7 +957,7 @@ static void draw_layer(
             si = s_end;
         }
         if (ui_band_mask_has(g_mask, b)) {
-            draw(rp, g->glyph_pso, g_first[b], g_count_by_band[b]);
+            draw_glyphs(g, rp, g_first[b], g_count_by_band[b]);
         }
     }
 }
@@ -848,7 +1010,7 @@ uint64_t ui_gpu_render_scene(
     const ClipRect *clips, uint32_t clip_count,
     float sidebar_w_pt
 ) {
-    if (!g || !g->device || !configure_targets(g)) return 0;
+    if (!gpu_ready(g) || !configure_targets(g)) return 0;
     ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -999,6 +1161,19 @@ uint64_t ui_gpu_render_scene(
         WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
         wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
     }
+    const uint8_t *emoji = ui_text_take_emoji(g->text);
+    if (emoji) {
+        if (!g->emoji.tex) g->emoji = make_image(g, WGPUTextureFormat_BGRA8Unorm, WGPUTextureUsage_CopyDst, UI_EMOJI_DIM, UI_EMOJI_DIM);
+        if (g->emoji.tex) {
+            WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+            dst.texture = g->emoji.tex;
+            WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+            lay.bytesPerRow = UI_EMOJI_DIM * 4u;
+            lay.rowsPerImage = UI_EMOJI_DIM;
+            WGPUExtent3D ext = { UI_EMOJI_DIM, UI_EMOJI_DIM, 1 };
+            wgpuQueueWriteTexture(g->queue, &dst, emoji, (size_t)UI_EMOJI_DIM * UI_EMOJI_DIM * 4u, &lay, &ext);
+        }
+    }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
     if (qn) wgpuQueueWriteBuffer(g->queue, g->quad_buf, 0, g->quads, (size_t)qn * sizeof(QuadInst));
@@ -1014,16 +1189,9 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
 
-    // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
-    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    ca.view = view;
-    ca.loadOp = WGPULoadOp_Clear;
-    ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
-    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    rpd.colorAttachmentCount = 1;
-    rpd.colorAttachments = &ca;
-    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    // Nothing lies behind a window here, so it has an opaque backing (sRGB 22, 22, 24). A headless one is clear, as the Mac's.
+    double back = UI_BLEND_SRGB ? 22.0 / 255.0 : (double)srgb_to_lin(22), back_b = UI_BLEND_SRGB ? 24.0 / 255.0 : (double)srgb_to_lin(24);
+    WGPURenderPassEncoder rp = begin_pass(enc, view, WGPULoadOp_Clear, g->headless ? (WGPUColor){0} : (WGPUColor){ back, back, back_b, 1.0 });
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
@@ -1034,11 +1202,31 @@ uint64_t ui_gpu_render_scene(
     draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
         base_max_band, base_mask, base_g_mask,
         base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
+    uint32_t frosted[MAX_FROSTED], frost_n = 0u;
+    for (uint32_t i = base_q; g->readable && i < base_q + ov_q && frost_n < MAX_FROSTED; i++) {
+        if (quad_frosts(&g->quads[i])) frosted[frost_n++] = i;
+    }
+    if (frost_n > 0u) {
+        // The base layer is blurred, and the blur laid inside each quad that frosts before the overlay draws.
+        end_pass(rp);
+        bool blurred = blur_painted(g, enc, view, frosted[0]);
+        rp = begin_pass(enc, view, WGPULoadOp_Load, (WGPUColor){0});
+        if (!rp) {
+            wgpuCommandEncoderRelease(enc);
+            if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
+            return 0;
+        }
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+        if (blurred) wgpuRenderPassEncoderSetBindGroup(rp, 1, g->blur[1].group, 0, NULL);
+        for (uint32_t i = 0; blurred && i < frost_n; i++) {
+            draw(rp, g->frost_pso, frosted[i], 1);
+            draw(rp, g->frost_alpha_pso, frosted[i], 1);
+        }
+    }
     draw_layer(g, rp, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s, base_g, ov_g,
         ov_max_band, ov_mask, ov_g_mask,
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
-    wgpuRenderPassEncoderEnd(rp);
-    wgpuRenderPassEncoderRelease(rp);
+    end_pass(rp);
     if (g->post_next) {
         UiLinuxPostPass fn = g->post_next;
         void *ctx = g->post_ctx;
@@ -1286,7 +1474,7 @@ static void drop_readback_buf(UiGpu *g) {
 }
 
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
-    if (!g || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
+    if (!g || !g->headless || !gpu_ready(g) || !configure_targets(g)) return 0uLL;
     if (dst_cap == 0uLL) {
         return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
     }
@@ -1399,11 +1587,8 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
         free(px);
         return false;
     }
-    // ui_gpu_read_pixels returns tight BGRA linear-premultiplied texels (sRGB-encoded when view_fmt
-    // is *_sRGB, or raw linear when unorm). Un-premultiply in linear space and encode to straight
-    // gamma-sRGB RGBA8 so translucent pixels are neither darkened nor blown out.
-    bool is_srgb = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb ||
-                   g->view_fmt == WGPUTextureFormat_RGBA8UnormSrgb;
+    // ui_gpu_read_pixels returns tight BGRA texels, premultiplied and then encoded, or encoded and then premultiplied
+    // under UI_BLEND_SRGB. Un-premultiply in the space they are in, to straight sRGB RGBA8 (metal_mac.m).
     for (size_t i = 0; i < (size_t)total; i += 4u) {
         uint8_t bl = px[i + 0u];
         uint8_t gr = px[i + 1u];
@@ -1411,16 +1596,13 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
         uint8_t al = px[i + 3u];
         if (al == 0u) {
             px[i + 0u] = 0u; px[i + 1u] = 0u; px[i + 2u] = 0u; px[i + 3u] = 0u;
-        } else if (al == 255u && is_srgb) {
+        } else if (al == 255u) {
             px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
         } else {
             float af = (float)al / 255.0f;
-            float rl = is_srgb ? srgb_to_lin(r)  : ((float)r  / 255.0f);
-            float gl = is_srgb ? srgb_to_lin(gr) : ((float)gr / 255.0f);
-            float bll = is_srgb ? srgb_to_lin(bl) : ((float)bl / 255.0f);
-            px[i + 0u] = lin_to_srgb_u8(rl / af);
-            px[i + 1u] = lin_to_srgb_u8(gl / af);
-            px[i + 2u] = lin_to_srgb_u8(bll / af);
+            px[i + 0u] = UI_BLEND_SRGB ? (uint8_t)fminf(255.0f, roundf((float)r / af))  : lin_to_srgb_u8(srgb_to_lin(r) / af);
+            px[i + 1u] = UI_BLEND_SRGB ? (uint8_t)fminf(255.0f, roundf((float)gr / af)) : lin_to_srgb_u8(srgb_to_lin(gr) / af);
+            px[i + 2u] = UI_BLEND_SRGB ? (uint8_t)fminf(255.0f, roundf((float)bl / af)) : lin_to_srgb_u8(srgb_to_lin(bl) / af);
             px[i + 3u] = al;
         }
     }
@@ -1429,44 +1611,55 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
     return ok;
 }
 
-void ui_gpu_destroy(UiGpu *g) {
-    if (!g) return;
+#define DROP(of, release) do { if (of) { release(of); (of) = NULL; } } while (0)
+// Lets go of all but the text and the images' sizes.
+static void drop_renderer(UiGpu *g) {
     // Let every submitted frame finish before its buffers and textures go away.
     if (g->device) wgpuDevicePoll(g->device, true, NULL);
     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
     // wgpu destroys a surface that still points at them.
     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
-    for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) drop_image(&g->images[i]);
+    for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) {
+        uint64_t size = g->images[i].size;
+        drop_image(&g->images[i]);
+        g->images[i].size = size;
+    }
+    drop_image(&g->emoji);
+    drop_image(&g->blur[0]);
+    drop_image(&g->blur[1]);
+    void **kept[] = { (void **)&g->tris, (void **)&g->quads, (void **)&g->glyphs, (void **)&g->clips, (void **)&g->strokes, (void **)&g->imgs };
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) { free(*kept[i]); *kept[i] = NULL; }
+    WGPUBuffer *bufs[] = { &g->uni_buf, &g->quad_buf, &g->glyph_buf, &g->clip_buf, &g->stroke_buf, &g->image_buf, &g->tri_buf, &g->readback_buf };
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) DROP(*bufs[i], wgpuBufferRelease);
+    WGPURenderPipeline *psos[] = { &g->quad_pso, &g->vibrancy_pso, &g->vibrancy_alpha_pso, &g->glyph_pso, &g->icon_pso, &g->tri_pso,
+                                   &g->stroke_pso, &g->image_pso, &g->blur_pso, &g->frost_pso, &g->frost_alpha_pso };
+    for (size_t i = 0; i < sizeof(psos) / sizeof(psos[0]); i++) DROP(*psos[i], wgpuRenderPipelineRelease);
+    DROP(g->target_view, wgpuTextureViewRelease);
+    DROP(g->target_tex, wgpuTextureRelease);
+    DROP(g->frame_bg, wgpuBindGroupRelease);
+    DROP(g->linear, wgpuSamplerRelease);
+    DROP(g->nearest, wgpuSamplerRelease);
+    DROP(g->atlas_view, wgpuTextureViewRelease);
+    DROP(g->atlas_tex, wgpuTextureRelease);
+    DROP(g->image_pl, wgpuPipelineLayoutRelease);
+    DROP(g->frame_pl, wgpuPipelineLayoutRelease);
+    DROP(g->image_bgl, wgpuBindGroupLayoutRelease);
+    DROP(g->frame_bgl, wgpuBindGroupLayoutRelease);
+    DROP(g->shader, wgpuShaderModuleRelease);
+    DROP(g->queue, wgpuQueueRelease);
+    DROP(g->device, wgpuDeviceRelease);
+    DROP(g->adapter, wgpuAdapterRelease);
+    DROP(g->surface, wgpuSurfaceRelease);
+    DROP(g->instance, wgpuInstanceRelease);
+}
+
+void ui_gpu_destroy(UiGpu *g) {
+    if (!g) return;
+    drop_renderer(g);
 #if UI_LINUX_MEASURE_DIRECT_HB
     ui_measure_forget_text(g->text);
 #endif
     ui_text_destroy(g->text);
-    free(g->tris);
-    if (g->tri_buf) wgpuBufferRelease(g->tri_buf);
-    if (g->tri_pso) wgpuRenderPipelineRelease(g->tri_pso);
-    free(g->quads); free(g->glyphs); free(g->clips); free(g->strokes); free(g->imgs);
-    if (g->readback_buf) wgpuBufferRelease(g->readback_buf);
-    if (g->target_view) wgpuTextureViewRelease(g->target_view);
-    if (g->target_tex) wgpuTextureRelease(g->target_tex);
-    if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
-    if (g->linear) wgpuSamplerRelease(g->linear);
-    if (g->nearest) wgpuSamplerRelease(g->nearest);
-    if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
-    if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
-    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
-    for (int i = 0; i < 6; i++) if (bufs[i]) wgpuBufferRelease(bufs[i]);
-    WGPURenderPipeline psos[5] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso };
-    for (int i = 0; i < 5; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
-    if (g->image_pl) wgpuPipelineLayoutRelease(g->image_pl);
-    if (g->frame_pl) wgpuPipelineLayoutRelease(g->frame_pl);
-    if (g->image_bgl) wgpuBindGroupLayoutRelease(g->image_bgl);
-    if (g->frame_bgl) wgpuBindGroupLayoutRelease(g->frame_bgl);
-    if (g->shader) wgpuShaderModuleRelease(g->shader);
-    if (g->queue) wgpuQueueRelease(g->queue);
-    if (g->device) wgpuDeviceRelease(g->device);
-    if (g->adapter) wgpuAdapterRelease(g->adapter);
-    if (g->surface) wgpuSurfaceRelease(g->surface);
-    if (g->instance) wgpuInstanceRelease(g->instance);
     free(g);
 }
 
@@ -1638,6 +1831,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "emoji_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -1675,6 +1869,8 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
+    MeasureFaceFile   emoji;
+    hb_buffer_t      *emoji_buf;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -1771,6 +1967,8 @@ static bool ui_measure_ensure_init_locked(void) {
         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
         g_measure.fallback = g_measure.sys_faces[0];
     }
+    ui_measure_fc_find(FC_FAMILY, UI_EMOJI_FAMILY, FC_WEIGHT_REGULAR, true, &g_measure.emoji);
+    g_measure.emoji_buf = hb_buffer_create();
     if (!g_measure.sys_faces[0].set) {
         g_measure.failed = true;
         return false;
@@ -1988,6 +2186,14 @@ float ui_text_measure(
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
+        uint32_t from, to;
+        unsigned int past = ui_emoji_cluster(info, count, i, text, (uint32_t)text_len, fb ? fb->ft : NULL, &from, &to);
+        MeasureSizedFont *em = past > i ? ui_measure_get_sized_locked(&g_measure.emoji, px_q4) : NULL;
+        uint32_t gids[UI_EMOJI_PARTS];
+        float adv[UI_EMOJI_PARTS];
+        uint32_t parts = em ? ui_emoji_shape(em->hb, em->ft, g_measure.emoji_buf, text + from, to - from, (float)px_q4 * 0.25f, gids, adv) : 0u;
+        for (uint32_t k = 0; k < parts; k++) w_px += (double)adv[k];
+        if (parts > 0u) { i = past - 1u; continue; }
         if (info[i].codepoint == 0u && fb && fb->used) {
             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster));
             if (fg != 0u && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {

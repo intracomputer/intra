@@ -1,0 +1,148 @@
+/// Noise_IK_25519_AESGCM_SHA256, as the Noise specification has it (revision 34; the names are its own), and nothing of Noise that
+/// this doesn't need. relay/LINE.md says what it is for.
+namespace line
+
+priv const NAME: str = "Noise_IK_25519_AESGCM_SHA256"
+
+/// One way of a line that is up. A line ends before its counter gets to where a key should be changed.
+pub struct Way { priv key: Vec<u8>, priv n: u64 = 0 }
+
+priv const MOST_MESSAGES: u64 = 4_294_967_296
+
+pub fn Way.seal(mut way: Way, plain: [u8]) -> Vec<u8> needs { Suite } fails { Refused } {
+    if way.n >= MOST_MESSAGES { fail Refused {} }
+    let out = Suite.seal(way.key, way.n, [], plain)?
+    way.n += 1
+    out
+}
+
+/// Fails for what is not exactly the next message; the counter then stays, and the line is to end.
+pub fn Way.open(mut way: Way, sealed: [u8]) -> Vec<u8> needs { Suite } fails { Refused } {
+    if way.n >= MOST_MESSAGES { fail Refused {} }
+    let out = Suite.open(way.key, way.n, [], sealed)?
+    way.n += 1
+    out
+}
+
+/// What a handshake leaves: the two ways, and its hash, which nobody else has and which names this one handshake.
+pub struct Agreed { pub out: Way, pub in_: Way, pub hash: Vec<u8> }
+
+/// The specification's SymmetricState, with the key and counter of its CipherState.
+priv struct Mix { ck: Vec<u8>, h: Vec<u8>, key: Vec<u8> = [], n: u64 = 0 }
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.append_move(b.to_vec())
+    out
+}
+
+/// HKDF with two outputs.
+priv fn stretched(ck: [u8], from: [u8]) -> (Vec<u8>, Vec<u8>) needs { Suite } fails { Refused } {
+    let temp = Suite.hmac(ck, from)?
+    let one = Suite.hmac(temp, [1])?
+    let two = Suite.hmac(temp, joined(one, [2]))?
+    (one, two)
+}
+
+/// InitializeSymmetric, the prologue, and the pre-message: `hub` is the static key the client knew before.
+priv fn Mix.begin(prologue: [u8], hub: [u8]) -> Mix needs { Suite } fails { Refused } {
+    // The name has 28 bytes: as it is at most 32, it is filled up with zeros and not hashed.
+    let h = std.bytes.of_str(NAME)
+    while h.len() < KEY { h.push(0) }
+    let mix = Mix { ck: h.clone(), h }
+    mix.hash(prologue)?
+    mix.hash(hub)?
+    mix
+}
+
+priv fn Mix.hash(mut mix: Mix, bytes: [u8]) needs { Suite } fails { Refused } { mix.h = Suite.hash(joined(mix.h, bytes))? }
+
+priv fn Mix.key(mut mix: Mix, from: [u8]) needs { Suite } fails { Refused } {
+    let (ck, key) = stretched(mix.ck, from)?
+    mix.ck = ck
+    mix.key = key
+    mix.n = 0
+}
+
+/// EncryptAndHash. In IK a key is there by the first thing sealed.
+priv fn Mix.seal(mut mix: Mix, plain: [u8]) -> Vec<u8> needs { Suite } fails { Refused } {
+    let out = Suite.seal(mix.key, mix.n, mix.h, plain)?
+    mix.n += 1
+    mix.hash(out)?
+    out
+}
+
+priv fn Mix.open(mut mix: Mix, sealed: [u8]) -> Vec<u8> needs { Suite } fails { Refused } {
+    let out = Suite.open(mix.key, mix.n, mix.h, sealed)?
+    mix.n += 1
+    mix.hash(sealed)?
+    out
+}
+
+/// Split: the client's way first.
+priv fn Mix.split(mix: Mix) -> (Way, Way) needs { Suite } fails { Refused } {
+    let (one, two) = stretched(mix.ck, [])?
+    (Way { key: one }, Way { key: two })
+}
+
+/// The first message, with nothing in it, and the sealed static key in it.
+pub const FIRST_BYTES: u64 = 96
+
+/// A client that waits for the hub's answer.
+pub struct Asking { priv mix: Mix, priv own: Pair, priv once: Pair }
+
+/// `-> e, es, s, ss`. A line's first message has an empty payload, as anybody can send it again.
+pub fn ask(prologue: [u8], own: Pair, hub: [u8], payload: [u8]) -> (Asking, Vec<u8>) needs { Suite } fails { Refused } { ask_with(prologue, own, hub, payload, Suite.new_key()?)? }
+
+fn ask_with(prologue: [u8], own: Pair, hub: [u8], payload: [u8], once: Pair) -> (Asking, Vec<u8>) needs { Suite } fails { Refused } {
+    let mix = Mix.begin(prologue, hub)?
+    let out = once.public.clone()
+    mix.hash(once.public)?
+    mix.key(Suite.agree(once.secret, hub)?)?
+    out.append_move(mix.seal(own.public)?)
+    mix.key(Suite.agree(own.secret, hub)?)?
+    out.append_move(mix.seal(payload)?)
+    (Asking { mix, own: own.clone(), once: once.clone() }, out)
+}
+
+/// `<- e, ee, se`. What isn't the answer changes nothing: the client goes on waiting.
+pub fn Asking.answered(asking: Asking, message: [u8]) -> (Agreed, Vec<u8>) needs { Suite } fails { Refused } {
+    if message.len < KEY + TAG { fail Refused {} }
+    let mix = asking.mix.clone()
+    let theirs = message[0..KEY].to_vec()
+    mix.hash(theirs)?
+    mix.key(Suite.agree(asking.once.secret, theirs)?)?
+    mix.key(Suite.agree(asking.own.secret, theirs)?)?
+    let payload = mix.open(message[KEY..message.len])?
+    let (out, in_) = mix.split()?
+    (Agreed { out, in_, hash: mix.h.clone() }, payload)
+}
+
+/// A hub that read a first message: whose it says it is, and what was in it. Until the client's first transport message opens this
+/// may be an old one, sent again.
+pub struct Asked { priv mix: Mix, priv once: Vec<u8>, pub client: Vec<u8>, pub payload: Vec<u8> }
+
+pub fn read_ask(prologue: [u8], own: Pair, message: [u8]) -> Asked needs { Suite } fails { Refused } {
+    if message.len < FIRST_BYTES { fail Refused {} }
+    let mix = Mix.begin(prologue, own.public)?
+    let once = message[0..KEY].to_vec()
+    mix.hash(once)?
+    mix.key(Suite.agree(own.secret, once)?)?
+    let client = mix.open(message[KEY..2 * KEY + TAG])?
+    mix.key(Suite.agree(own.secret, client)?)?
+    let payload = mix.open(message[2 * KEY + TAG..message.len])?
+    Asked { mix, once, client, payload }
+}
+
+pub fn Asked.answer(asked: Asked, payload: [u8]) -> (Agreed, Vec<u8>) needs { Suite } fails { Refused } { asked.answer_with(payload, Suite.new_key()?)? }
+
+fn Asked.answer_with(asked: Asked, payload: [u8], once: Pair) -> (Agreed, Vec<u8>) needs { Suite } fails { Refused } {
+    let mix = asked.mix.clone()
+    let out = once.public.clone()
+    mix.hash(once.public)?
+    mix.key(Suite.agree(once.secret, asked.once)?)?
+    mix.key(Suite.agree(once.secret, asked.client)?)?
+    out.append_move(mix.seal(payload)?)
+    let (in_, back) = mix.split()?
+    (Agreed { out: back, in_, hash: mix.h.clone() }, out)
+}

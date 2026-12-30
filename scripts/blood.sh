@@ -10,6 +10,7 @@
 #   scripts/blood.sh test <plug-in> [<package>] [-k <words>]   the tests, of all, of one package or by name
 #   scripts/blood.sh check|test ui [<package>]      the same for the UI
 #                                                   tests go a few files at a time, each time a process of its own
+#   scripts/blood.sh web ui <out.wasm>              the page's wasm (ui/webchat); scripts/web-screen.sh makes the whole folder
 #   scripts/blood.sh build ui [<out>]               the library Chromium loads (ui/host), ui/librune_window.dylib or <out>
 #   scripts/blood.sh build ui <out> --quick         the same for a test app: less optimised, and in its load command it calls itself
 #                                                   quick_window.dylib, whatever <out> is, so that no update takes it (deploy.sh)
@@ -33,9 +34,8 @@
 # checkout it came from is gone. A copy with no store begins with a clone of the one another checkout used last for the same program
 # (warm). One that fell behind, as after a merge of main, goes on from a clone of the nearest one: Blood cuts a program into other
 # pieces after every step of its history, so no cache of pieces helps two checkouts, and a merge made most of them again. Blood
-# never trims a store (`blood cache prune` empties what the whole Mac shares), so the lists of old builds go after every command
-# (scripts/lib/blood-lists.py), and a store past INTRA_BLOOD_STORE_MB starts fresh at the next command, unless another command is
-# using it (use_store). All of them together stay under INTRA_BLOOD_STORES_MB: the store used longest ago goes first, its copy
+# never trims a store (`blood cache prune` empties what the whole Mac shares), so a store past INTRA_BLOOD_STORE_MB starts fresh
+# at the next command, unless another command is using it (use_store). All of them together stay under INTRA_BLOOD_STORES_MB: the store used longest ago goes first, its copy
 # stays (trim).
 # Nothing is made twice: a program, a green test and a green check are kept for all checkouts by the content of what goes
 # in (scripts/lib/blood-kept.py), the programs up to INTRA_BLOOD_BUILT_MB. DEV_CACHE=0 makes it again.
@@ -55,18 +55,24 @@ if [[ ! -x $blood ]]; then
   exit 1
 fi
 export BLOOD_PKG_CACHE="${INTRA_BLOOD_PKG_CACHE:-$HOME/Library/Caches/intra-blood/pkgs}"
+# What Blood shares between workspaces (its compiled standard tables). Its stores are not here: each copy names its own (db_of).
+export BLOOD_CACHE_DIR="${BLOOD_PKG_CACHE:h}/blood"
 # On a busy Mac Blood falls to one compile step at a time, which made a two-minute build take over ten.
 # All its builds together still share one pool of steps, as many as there are cores.
 export BLOOD_JOBS="${BLOOD_JOBS:-$(getconf _NPROCESSORS_ONLN)}"
 copies="${BLOOD_PKG_CACHE:h}/work"
+# The first clang with `#embed`, which takes the shader in (scripts/cloud-setup.sh installs it). The Mac's own has it.
+[[ $OSTYPE == darwin* || ! -x /usr/bin/clang-19 ]] || export BLOOD_CC="${BLOOD_CC:-/usr/bin/clang-19}"
 # A copy that shares its blocks with the first one, where the disk can.
 clone=(-c)
 [[ $OSTYPE == darwin* ]] || clone=(--reflink=auto)
 free_gb() { df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }'; }
 export INTRA_BLOOD_BUILT="${BLOOD_PKG_CACHE:h}/built" INTRA_BLOOD="$blood"
+# A copy's store. Blood refuses one inside the workspace it is of, so it stands beside the copies.
+db_of() { print -rn -- "${copies:h}/db/${1:t}"; }
 for from in "$copies"/*/.from(N); do
   at="$(<"$from")" 2>/dev/null || continue
-  [[ -z $at || -d $at ]] || rm -rf "${from:h}"
+  [[ -z $at || -d $at ]] || rm -rf "${from:h}" "$(db_of "${from:h}")"
 done
 # Whole at once: read half written, it named no folder, and another command deleted the copy.
 from_is() { print -r -- "$2" > "$1/.from.$$"; mv -f "$1/.from.$$" "$1/.from"; }
@@ -96,17 +102,23 @@ stage() {
   mkdir -p "$dir/sdk" "$dir/git"
   from_is "$dir" "${plugin:-$repo}"
   if [[ -f $program/workspace.blood ]]; then
-    rsync -a --delete --exclude=/sdk --exclude=/git --exclude=/package.lock --exclude=/state/defaults.blood --exclude=/main/purple.blood --exclude=.blood --include='*/' --include='*.blood' --include='*.sql' --include='*.m' --include='*.h' --exclude='*' "$program/" "$dir/"
+    rsync -a --delete --exclude=/sdk --exclude=/git --exclude=/package.lock --exclude=/state/defaults.blood --exclude=/main/purple.blood --exclude=/line/mac --exclude=.blood --include='*/' --include='*.blood' --include='*.sql' --include='*.m' --include='*.c' --include='*.h' --exclude='*' "$program/" "$dir/"
     [[ $program != $repo/hub/blood ]] || python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/state/defaults.blood" hub
+    # CryptoKit has no names Blood can call: a few lines of Swift give it some (hub/blood/line).
+    if [[ $program == $repo/hub/blood && $OSTYPE == darwin* && ( ! -f $dir/line/mac/libintra_line.a || $program/line/mac.swift -nt $dir/line/mac/libintra_line.a || $repo/scripts/blood.sh -nt $dir/line/mac/libintra_line.a ) ]]; then
+      mkdir -p "$dir/line/mac"
+      xcrun swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library -emit-library -static -module-name intra_line -o "$dir/line/mac/lib.$$" "$program/line/mac.swift"
+      mv -f "$dir/line/mac/lib.$$" "$dir/line/mac/libintra_line.a"
+    fi
     [[ $program != $repo/plugins/computer/blood ]] || python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/main/purple.blood" purple
   else
     mkdir -p "$dir/program"
     rsync -a "$sdk/workspace.blood" "$dir/"
     if [[ -n $program ]]; then
-      rsync -a --delete --include='*/' --include='*.blood' --exclude='*' "$program/" "$dir/program/"
+      rsync -a --delete --include='*/' --include='*.blood' --include='*.c' --exclude='*' "$program/" "$dir/program/"
     fi
   fi
-  rsync -a --delete --exclude=/workspace.blood --exclude=/served.blood --include='*/' --include='*.blood' --exclude='*' "$sdk/" "$dir/sdk/"
+  rsync -a --delete --exclude=/workspace.blood --exclude=/served.blood --include='*/' --include='*.blood' --include='*.c' --exclude='*' "$sdk/" "$dir/sdk/"
   rsync -a --delete --include='*/' --include='*.blood' --exclude='*' "$repo/plugins/blood-git/" "$dir/git/"
   python3 -I "$repo/scripts/lib/blood-served.py" "$repo" "${plugin:-}" "$dir/sdk/served.blood"
   python3 -I "$repo/scripts/lib/blood-lock.py" "$sdk/package.lock" "$dir" ${(M)cmd:#fetch}
@@ -120,26 +132,30 @@ use_store() {
   local limit=${INTRA_BLOOD_STORE_MB:-} mb=0 use
   # The UI's holds 7 GB after its app, tests and stories. With little room left on the disk one stays smaller.
   [[ -n $limit ]] || limit=$(( $(free_gb) < 50 ? 8000 : 12000 ))
-  mkdir -p .blood
+  export BLOOD_DB="$(db_of "$dir")"
+  mkdir -p .blood "${BLOOD_DB:h}"
   exec {use}>>.blood/store-use
   store_lock $use LOCK_SH
   local -a nearer=()
   (( ! $# )) || nearer=("${(@f)$(kept near "$@")}") || true
   nearer=(${nearer:#})
-  if [[ ! -d .blood/store-main ]]; then
+  if [[ ! -d $BLOOD_DB ]]; then
     warm $(( limit * 3 / 4 ))
   elif (( $#nearer )); then
     if store_lock $use 'LOCK_EX | LOCK_NB'; then
       mkdir -p .blood/behind.$$
-      mv .blood/store-main .blood/behind.$$/
+      mv "$BLOOD_DB" .blood/behind.$$/db
       [[ ! -d .blood/went ]] || mv .blood/went .blood/behind.$$/
       warm $(( limit * 3 / 4 ))
-      if [[ -d .blood/store-main ]]; then rm -f .blood/store-size; else mv .blood/behind.$$/*(D) .blood/; fi
+      if [[ -d $BLOOD_DB ]]; then rm -f .blood/store-size; else
+        mv .blood/behind.$$/db "$BLOOD_DB"
+        [[ ! -d .blood/behind.$$/went ]] || mv .blood/behind.$$/went .blood/
+      fi
     fi
     store_lock $use LOCK_SH
   fi
-  if [[ -d .blood/store-main && -z .blood/store-size(#qNmm-10) ]]; then
-    measure .blood
+  if [[ -d $BLOOD_DB && -z .blood/store-size(#qNmm-10) ]]; then
+    measure "$dir"
     # What takes time here is not the command's: it goes on by itself, and keeps no lock or pipe of ours open.
     trim </dev/null >/dev/null 2>&1 3>&- {use}>&- &!
   fi
@@ -148,7 +164,7 @@ use_store() {
     if store_lock $use 'LOCK_EX | LOCK_NB'; then
       mb=$(store_mb)
       if (( mb > limit )); then
-        mv .blood/store-main .blood/old-store.$$
+        mv "$BLOOD_DB" .blood/old-store.$$
         rm -f .blood/store-size
         warm $(( limit * 3 / 4 ))
         print -u2 "blood: this checkout's build store had grown to $mb MB (limit $limit); it starts fresh, so this run may be slower"
@@ -162,12 +178,12 @@ use_store() {
 }
 # Files of a running command go while they are counted.
 measure() {
-  local mb="$(python3 -I "$repo/scripts/lib/blood-size.py" "$1/store-main" 2>/dev/null || true)"
-  local new="$1/store-size.$sysparams[pid]"  # $$ is the same in every part of a command
+  local mb="$(python3 -I "$repo/scripts/lib/blood-size.py" "$(db_of "$1")" 2>/dev/null || true)" of="$1/.blood"
+  local new="$of/store-size.$sysparams[pid]"  # $$ is the same in every part of a command
   print -r -- "${mb#* }" > "$new"
-  mv -f "$new" "$1/store-own"
+  mv -f "$new" "$of/store-own"
   print -r -- "${mb% *}" > "$new"
-  mv -f "$new" "$1/store-size"
+  mv -f "$new" "$of/store-size"
 }
 # A store of the same program is cloned that no command uses now: Blood names what is in one by its content, so what does not fit this
 # checkout is only not found. What was used last is nearest to today's code; one under a quarter as full as the fullest has done too little.
@@ -178,18 +194,18 @@ warm() {
   local turn
   exec {turn}>>.blood/warming
   store_lock $turn LOCK_EX
-  [[ -d .blood/store-main ]] || { rm -rf .blood/went; clone_nearest "$1"; }
+  [[ -d $BLOOD_DB ]] || { rm -rf .blood/went; clone_nearest "$1"; }
   exec {turn}>&-
 }
 clone_nearest() {
-  local from size one use no most=0 kind of="${plugin#$repo/}"
+  local from size one theirs use no most=0 kind of="${plugin#$repo/}"
   [[ -n $of ]] || return 0
   local -a found=()
   # Of the same program; when none has one yet, of its workspace, this checkout's too: most of what it is made of is there.
   for kind in "${${dir:t}%-*}-" ""; do
     for from in "$copies"/$kind*/.from(N); do
       one="${from:h}/.blood" size=0
-      [[ ${from:h} != $dir && "$(<"$from")" == */$of && -d $one/store-main && -f $one/store-size && -n $from(#qNmh-24) ]] || continue
+      [[ ${from:h} != $dir && "$(<"$from")" == */$of && -d $(db_of "${from:h}") && -f $one/store-size && -n $from(#qNmh-24) ]] || continue
       read -r size < "$one/store-size" || continue
       (( size > 50 && size <= $1 )) || continue
       found+=("$(zstat +mtime "$from") $size $one")
@@ -204,6 +220,7 @@ clone_nearest() {
   [[ ! -d .blood/behind.$$ ]] || found=(${(M)found:#* (${(~j:|:)nearer})/.blood})
   for one in "${found[@]}"; do
     one="${one#* }" size="${one%% *}" one="${one#* }"
+    theirs="$(db_of "${one:h}")"
     (( size * 4 >= most )) || continue
     { exec {use}>>"$one/store-use" } 2>/dev/null || continue
     no=0
@@ -214,11 +231,11 @@ clone_nearest() {
     done
     touch "$one/copied"
     [[ ! -d $one/went ]] || /bin/cp $clone -R "$one/went" .blood/went 2>/dev/null || true
-    if /bin/cp $clone -R "$one/store-main" ".blood/warm.$$" 2>/dev/null; then
+    if /bin/cp $clone -R "$theirs" ".blood/warm.$$" 2>/dev/null; then
       rm -f "$one/copied"
       exec {use}>&-
       # Not mv: a command beside this one may have made the store first, and it would put this one inside.
-      perl -e 'exit !rename($ARGV[0], $ARGV[1])' .blood/warm.$$ .blood/store-main || rm -rf .blood/warm.$$
+      perl -e 'exit !rename($ARGV[0], $ARGV[1])' .blood/warm.$$ "$BLOOD_DB" || rm -rf .blood/warm.$$
       return 0
     fi
     rm -f "$one/copied"
@@ -249,11 +266,11 @@ trim() {
   # Every command writes its .from, so the newest was used last.
   for from in "$copies"/*/.from(N.om); do
     at="${from:h}/.blood" name="${${from:h:t}%-*}" size=0
-    [[ -d $at/store-main ]] || continue
+    [[ -d $(db_of "${from:h}") ]] || continue
     # A whole checkout's, for fetch alone, is named by its folder.
     [[ ! -d "$(<"$from")/plugins" ]] || name=/fetch
     if [[ -z $from(#qNmm-10) ]] && (( $(zstat +mtime "$at/store-size" 2>/dev/null || print 0) < $(zstat +mtime "$from") + 600 )) ||
-      [[ -n $at/store-own(#qNmm+60) ]]; then measure "$at"; fi
+      [[ -n $at/store-own(#qNmm+60) ]]; then measure "${from:h}"; fi
     { read -r size < "$at/store-size" } 2>/dev/null || size=0
     { read -r own < "$at/store-own" } 2>/dev/null || own=$size
     all=$(( all + own ))
@@ -267,7 +284,7 @@ trim() {
     (( all > limit )) || break
     own="${one%% *}" at="${one#* }"
     { exec {use}>>"$at/store-use" } || continue
-    if store_lock $use 'LOCK_EX | LOCK_NB' && mv "$at/store-main" "$at/old-store.$$"; then
+    if store_lock $use 'LOCK_EX | LOCK_NB' && mv "$(db_of "${at:h}")" "$at/old-store.$$"; then
       rm -f "$at"/store-{size,own}
       all=$(( all - own ))
     fi
@@ -276,7 +293,7 @@ trim() {
   done
 }
 store_lock() { perl -e 'use Fcntl ":flock"; open(my $f, ">>&=", $ARGV[0]) or die "blood: store lock: $!\n"; exit(flock($f, eval $ARGV[1]) ? 0 : 1)' "$1" "$2"; }
-store_mb() { local mb=""; [[ -d .blood/store-main && -f .blood/store-size ]] && read -r mb < .blood/store-size; print -r -- "${mb:-0}"; }
+store_mb() { local mb=""; [[ -d $BLOOD_DB && -f .blood/store-size ]] && read -r mb < .blood/store-size; print -r -- "${mb:-0}"; }
 
 # Every Blood command goes through here, by its name: all of them, of every checkout, share the memory of the Mac
 # (scripts/lib/blood-memory.py). It speaks on 3, past what is kept for the end.
@@ -299,7 +316,7 @@ if [[ $cmd == fetch ]]; then
   "$blood" pkg fetch
   exit
 fi
-[[ $cmd == (build|check|test|lock|live|stage|pictures|stories) && $# -ge 2 ]] || { print -u2 "usage: scripts/blood.sh fetch | build <plug-in> [<out> [<package>]] | check <plug-in> [<package>] | test <plug-in> [<package>] [-k <words>] | live ui <name>"; exit 2; }
+[[ $cmd == (build|check|test|lock|live|stage|pictures|stories|web) && $# -ge 2 ]] || { print -u2 "usage: scripts/blood.sh fetch | build <plug-in> [<out> [<package>]] | check <plug-in> [<package>] | test <plug-in> [<package>] [-k <words>] | live ui <name>"; exit 2; }
 plugin="${2:A}"
 id="${plugin:t}"
 program="$plugin/program" entry=program.main package=program
@@ -325,6 +342,7 @@ case $cmd in
   stories) own=judge ;;
   pictures) own=gallery ;;
   live | stage) own=reload ;;
+  web) own=web ;;
   build) [[ ${4:-} == --quick ]] || own="${4:-}" ;;
 esac
 dir="$(copy_of "$plugin" $own)"
@@ -352,13 +370,12 @@ checked() {
 }
 # One Blood command, for real; what it said is told when it fails, and a test's last line always.
 make() {
-  local log rc=0 tries=0 of="$1" mark=".blood/at-work/$sysparams[pid]"; local -a shut=(); shift
+  local log rc=0 tries=0 of="$1"; local -a shut=(); shift
   [[ -n $using ]] || { use_store "$1 $of" "$@"; using=1; }
   # A test sees no more of the Mac than its key does.
   [[ $1 != test ]] || shut=("${(@f)$(kept shut "${@:2}")}")
   (( $#shut )) || [[ $1 != test ]] || return 1
-  mkdir -p "${mark:h}" && : > "$mark"
-  [[ $1 != test ]] || log="$(checked "$of")" || { rc=$?; lists "$mark"; print -ru2 -- "$log"; return $rc; }
+  [[ $1 != test ]] || log="$(checked "$of")" || { rc=$?; print -ru2 -- "$log"; return $rc; }
   # Blood refuses tests when another command moved the store meanwhile: the packages of one run do so to each other, the first time
   # after an edit. What refused them is over by then, so they are asked for again.
   while :; do
@@ -370,7 +387,6 @@ make() {
   if [[ $1 == test && -n ${(M)@:#-k} && $log != *"no matching tests"* ]] && (( $(cat ${(M)@:#*_tests.blood} | grep -c '^test ') > 128 )); then
     print -u3 "blood: without -k the whole of $of is likely cheaper: in ui/app five tests by name took 190 s of processor, the whole package 77"
   fi
-  if (( rc )) || [[ -n ${(M)@:#-k} ]]; then lists "$mark"; else lists "$mark" "$1 $of"; fi
   if (( rc )); then
     print -ru2 -- "$log"
     [[ $1 != test || $log != *"superseded K2 test"* ]] || print -u2 "blood: this says nothing of your change: Blood refused the tests of $of five times, as other commands were changing this checkout's store. Run them again."
@@ -385,7 +401,6 @@ make() {
 }
 
 kept() { python3 -I "$repo/scripts/lib/blood-kept.py" "$@"; }
-lists() { python3 -I "$repo/scripts/lib/blood-lists.py" .blood/store-main "$@" || true; }  # those of old builds go
 key="" turn=""
 # What this makes is looked for first (`there`), and looked for again once no other command makes the same.
 first() {
@@ -510,6 +525,12 @@ find_live() {
 case $cmd in
   check) part="$named"; run check ${named:-} ;;
   stage) ;;
+  web)
+    [[ $plugin == $repo/ui && -n ${3:-} ]] || { print -u2 "blood: web ui <out.wasm>"; exit 2; }
+    out="${3:a}"
+    # For its size: it is downloaded.
+    build webchat "$out" --emit cdylib --target wasm32-unknown-unknown --opt z
+    ;;
   live)
     name="" picture="" theme=dark once=()
     for (( n = 3; n <= $#; n++ )); do
@@ -537,7 +558,7 @@ case $cmd in
     at="$dir/.pictures"
     mkdir -p "$out" "$at"
     "$repo/scripts/app-fonts.sh" "$at/fonts"
-    build gallery.main "$at/gallery" --dev
+    build pictures.main "$at/gallery" --dev
     # The list is drawn in four parts beside each other.
     parts=() lines=("${(@f)$(<"$4")}")
     for i in 1 2 3 4; do
@@ -552,7 +573,7 @@ case $cmd in
     at="$dir/.pictures"
     mkdir -p "$at"
     "$repo/scripts/app-fonts.sh" "$at/fonts"
-    build judge.main "$at/judge" --dev
+    build judging.main "$at/judge" --dev
     trap 'rm -f "$at"/judge.$$*' EXIT
     ln "$at/judge" "$at/judge.$$"
     words=("${@:3}") pictures="" at_picture=${${@:3}[(i)--picture]}

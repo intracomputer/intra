@@ -1,6 +1,6 @@
 """blood-icons.py <repo> <kit> [--fonts]: the kit's icons as a font, and their names in Blood.
 
-ui/assets/icons/phosphor.json is the one source. Writes <kit>/Icons.ttf and <kit>/icons.blood. As text, an icon takes
+ui/assets/icons/fluent.json is the one source. Writes <kit>/Icons.ttf and <kit>/icons.blood. As text, an icon takes
 the ink, the opacity and the reuse that words already have. A glyph fills a box as wide and tall as its size.
 <kit>/Keys.ttf is the sans for `t.keys`, a menu's shortcuts, whose letters stand further apart, and <kit>/Heads.ttf the one
 for headings, whose letters stand closer: the engine spaces no words itself.
@@ -16,7 +16,7 @@ import sys
 
 repo, kit = sys.argv[1:3]
 fonts_only = sys.argv[3:] == ["--fonts"]
-with open(f"{repo}/ui/assets/icons/phosphor.json") as file:
+with open(f"{repo}/ui/assets/icons/fluent.json") as file:
     table = json.load(file)
 # The brand's mark, beside "Intra" in the sidebar.
 BLOOM = [{"d": "M135.2 150.25A82.48 82.48 0 0 0 128 12.8A82.48 82.48 0 0 0 120.8 150.25L128 105.25ZM128.51 163.64A82.48 82.48 0 0 0 251.17 226.13A82.48 82.48 0 0 0 135.73 151.16L171.11 179.92ZM120.27 151.16A82.48 82.48 0 0 0 4.83 226.13A82.48 82.48 0 0 0 127.49 163.64L84.89 179.92Z"}]
@@ -125,10 +125,6 @@ def contours(d):
     return [c for c in out if c[1]]
 
 
-def rounded(x, y, w, h, r):
-    return contours(f"M{x + r} {y}h{w - 2 * r}a{r} {r} 0 0 1 {r} {r}v{h - 2 * r}a{r} {r} 0 0 1 {-r} {r}h{2 * r - w}a{r} {r} 0 0 1 {-r} {-r}v{2 * r - h}a{r} {r} 0 0 1 {r} {-r}z")
-
-
 def flat(c):
     """A contour as a polygon, close enough to ask what is inside what."""
     out = [c[0]]
@@ -165,7 +161,7 @@ def glyph(pieces):
     """One glyph in the font's units, y up."""
     cs = []
     for p in pieces:
-        own = rounded(*p["rect"]) if "rect" in p else contours(p["d"])
+        own = contours(p["d"])
         cs += alternate(own) if p.get("evenodd") else own
     ends, flags, pts = [], bytearray(), []
     for start, segs in cs:
@@ -280,7 +276,7 @@ for key in sorted(table):
 
 rows = lambda xs: "\n".join(xs)
 listed = rows("    " + ", ".join(names[i : i + 8]) + "," for i in range(0, len(names), 8))
-names_table = f"""/// Written by scripts/lib/blood-icons.py from ui/assets/icons/phosphor.json, with Icons.ttf.
+names_table = f"""/// Written by scripts/lib/blood-icons.py from ui/assets/icons/fluent.json, with Icons.ttf.
 namespace kit
 
 @derive(Copy, Eq, Hash, Show)

@@ -1,0 +1,269 @@
+/// The line through the relay, as the person sees and sets it (relay/LINE.md): whether it is on, where, and how it stands. `line_keeper.blood`
+/// keeps it up, `line_road.blood` is one connection of it.
+namespace trust
+
+/// What is kept of it: remote/line.json. Nothing in it is a secret.
+@derive(std.Json, Eq)
+pub struct LineFile {
+    pub on: bool = false,
+    /// `https://…` and `wss://…`, without a slash at the end.
+    pub accounts: str = "",
+    pub relay: str = "",
+    /// Whose the credential is, this hub's device there, and the session it hosts.
+    pub account: str = "",
+    pub device: str = "",
+    pub session: str = "",
+}
+
+/// As phone.get tells it.
+@derive(std.Json)
+pub struct ToldLine {
+    /// off, signing-in, connecting, on or stopped.
+    pub state: str,
+    pub accounts: str,
+    pub relay: str,
+    @std.Json(omit_empty: true) pub account: Option<str> = .None,
+    /// While it signs in: the code to type, and the page to open.
+    @std.Json(omit_empty: true) pub code: Option<str> = .None,
+    @std.Json(omit_empty: true) pub page: Option<str> = .None,
+    @std.Json(omit_empty: true) pub why: Option<str> = .None,
+}
+
+/// For the keeper: something to look at.
+pub enum LineNews {
+    /// The person turned it on or off, or the hub ends.
+    Changed,
+    /// The connection is over: the relay's close code, 0 with none.
+    Broke { code: u64, why: str },
+    /// Nothing came in time.
+    Late,
+}
+
+pub shareable service Line {
+    fn told() -> Option<ToldLine>;
+    /// What the person set. Without addresses it keeps those it had, at first our own.
+    fn turn(on: bool, accounts: str, relay: str) fails { contracts.Refusal };
+    fn is_up() -> bool;
+    /// What a phone is given to pair; none while the line isn't up.
+    fn link(offer: Offer) -> Option<str>;
+
+    fn file() -> LineFile;
+    fn keep(file: LineFile) fails { contracts.Refusal };
+    /// This hub's key pair, made the first time.
+    fn own() -> line.Pair fails { contracts.Refusal };
+    fn say(state: str, why: str);
+    fn sign_in(code: str, page: str);
+    fn is_over() -> bool;
+    fn news(within_ns: Option<u64>) -> LineNews;
+    fn tell(news: LineNews);
+
+    /// Where the connection is woken; -1 once nobody reads it.
+    fn told_at(to: i32);
+    /// A token for the connection to show the relay.
+    fn give(token: str);
+    fn take() -> str;
+    /// A connection begins: from here on `hang_up` is for this one.
+    fn pick_up();
+    fn hang_up();
+    fn is_hung_up() -> bool;
+    /// A phone was unpaired.
+    fn look_again();
+    fn end();
+}
+
+priv struct LineBook {
+    file: LineFile,
+    own: Option<line.Pair> = .None,
+    state: str = "off",
+    why: str = "",
+    code: str = "",
+    page: str = "",
+    token: str = "",
+    hung_up: bool = false,
+    to: i32 = -1,
+    over: bool = false,
+}
+
+/// Ours, unless the person names their own (accounts/README.md and relay/README.md say how to run them).
+const OUR_ACCOUNTS: str = "https://accounts.intra.computer"
+const OUR_RELAY: str = "wss://relay.intra.computer"
+
+priv fn line_path() -> str needs { contracts.Here } { "${contracts.Here.setup().root}/remote/line.json" }
+
+/// One that can't be read is kept aside: the line is off until the person turns it on again.
+priv fn read_line() -> LineFile needs { contracts.Kept, contracts.Log, contracts.Here } {
+    try {
+        let .Some(bytes) = contracts.Kept.read(line_path())? else { return LineFile {} }
+        std.json.decode_bytes<LineFile>(bytes)?
+    } catch { _ => {
+        contracts.Log.line("hub: line: line.json was unreadable; ${kept_aside(line_path())}, and the line is off")
+        LineFile {}
+    } }
+}
+
+priv fn save_line(file: LineFile) needs { contracts.Kept, contracts.Here } fails { contracts.Refusal } {
+    let text = std.json.encode(file)
+    contracts.Kept.replace(line_path(), std.bytes.of_str(std.json.format_pretty(text) ?? text)) catch { contracts.KeptError { cause, .. } => fail contracts.unavailable("phone.line: that could not be saved: $cause") }
+}
+
+/// `wss://name[:port]` as host and port. None: it is something else, or not encrypted.
+fn relay_at(address: str) -> Option<(str, u16)> {
+    if !address.starts_with("wss://") { return .None }
+    let .Some(at) = safe_address("https://${address[6..address.len()]}") else { return .None }
+    if !at.path.is_empty() || at.origin.len() != address.len() + 2 { return .None }
+    let host = at.origin[8..at.origin.len()].clone()
+    // An IPv6 address has colons of its own: a relay has a name.
+    if host.starts_with("[") { return .None }
+    let colon = host.find(":") catch { _ => return .Some((host, 443)) }
+    let port = std.num.parse_u64(host[colon + 1..host.len()]) ?? 0
+    if port == 0 || port > 65_535 { .None } else { .Some((host[0..colon].clone(), port.to_u16())) }
+}
+
+priv fn trimmed(address: str) -> str { if address.ends_with("/") { address[0..address.len() - 1].clone() } else { address.clone() } }
+
+priv fn LineBook.turn(mut book: LineBook, on: bool, accounts: str, relay: str) needs { contracts.Kept, contracts.Here } fails { contracts.Refusal } {
+    let next = LineFile { on, ..book.file.clone() }
+    if on && next.accounts.is_empty() { next.accounts = OUR_ACCOUNTS.clone() }
+    if on && next.relay.is_empty() { next.relay = OUR_RELAY.clone() }
+    if !accounts.is_empty() {
+        next.accounts = trimmed(accounts)
+        let at = safe_address(next.accounts)
+        if !(at is .Some(it) && it.secure && it.path.is_empty() && it.origin == std.text.lower(next.accounts)) { fail contracts.bad_input("phone.line: accounts is an address like https://accounts.example.com") }
+    }
+    if !relay.is_empty() {
+        next.relay = trimmed(relay)
+        if relay_at(next.relay).is_none() { fail contracts.bad_input("phone.line: relay is an address like wss://relay.example.com") }
+    }
+    // Another service knows nothing of this hub.
+    if next.accounts != book.file.accounts {
+        next.account = ""
+        next.device = ""
+        next.session = ""
+    }
+    if next != book.file { save_line(next)? }
+    book.file = next
+    book.state = if on { "connecting" } else { "off" }
+    book.why = ""
+    book.hung_up = true
+}
+
+priv fn some(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+priv fn LineBook.told(book: LineBook) -> Option<ToldLine> {
+    if book.file.accounts.is_empty() { return .None }
+    let signs_in = book.state == "signing-in"
+    .Some(ToldLine {
+        state: book.state.clone(), accounts: book.file.accounts.clone(), relay: book.file.relay.clone(), account: some(book.file.account),
+        code: if signs_in { some(book.code) } else { .None }, page: if signs_in { some(book.page) } else { .None }, why: some(book.why),
+    })
+}
+
+/// Wakes the connection, which then looks at everything. Its socket holds more words than anybody can want to say.
+priv fn LineBook.wake(book: LineBook) needs { Network } {
+    if book.to >= 0 { let _ = Network.write(book.to, Told { number: 0, kind: ASKED, it: 0, more: 0 }, std.ffi.CSize.from_u64(TOLD_BYTES)) }
+}
+
+priv fn new_line_book() -> std.sync.Shared<std.sync.Mutex<LineBook>> needs { contracts.Kept, contracts.Log, contracts.Here } {
+    let file = read_line()
+    std.sync.Shared.new_mutex(LineBook { state: if file.on { "connecting" } else { "off" }, file })
+}
+
+pub layer Line.Live: Line needs { Secrets, line.Suite, Network, contracts.Kept, contracts.Log, contracts.Here } {
+    let book: std.sync.Shared<std.sync.Mutex<LineBook>> = new_line_book()
+    let told_news: std.sync.Channel<LineNews> = std.sync.Channel.unbounded()
+    defer drop_news(move told_news)
+
+    fn told() -> Option<ToldLine> { book.with_mutex { mut it => it.told() } }
+    fn turn(on: bool, accounts: str, relay: str) fails { contracts.Refusal } {
+        book.with_mutex { mut it =>
+            it.turn(on, accounts, relay)?
+            it.wake()
+        }
+        let _ = told_news.send(.Changed)
+    }
+    fn is_up() -> bool { book.with_mutex { mut it => it.state == "on" } }
+    fn link(offer: Offer) -> Option<str> {
+        book.with_mutex { mut it =>
+            if it.state != "on" { return .None }
+            let .Some(own) = it.own else { return .None }
+            .Some(line.link(it.file.session, own.public, offer.code, offer.secret))
+        }
+    }
+
+    fn file() -> LineFile { book.with_mutex { mut it => it.file.clone() } }
+    fn keep(file: LineFile) fails { contracts.Refusal } {
+        book.with_mutex { mut it =>
+            // What the person set meanwhile stays: only the rest is the keeper's.
+            if it.file.accounts != file.accounts { return }
+            let next = LineFile { on: it.file.on, relay: it.file.relay.clone(), ..file.clone() }
+            save_line(next)?
+            it.file = next
+        }
+    }
+    fn own() -> line.Pair fails { contracts.Refusal } { book.with_mutex { mut it => it.own_pair()? } }
+    fn say(state: str, why: str) {
+        let told = book.with_mutex { mut it => {
+            if it.state == state && it.why == why || !it.file.on && state != "off" { return false }
+            it.state = state.clone()
+            it.why = why.clone()
+            true
+        } }
+        if told { contracts.Log.line("hub: line: $state${if why.is_empty() { "" } else { ": ${plain(why, 200)}" }}") }
+    }
+    fn sign_in(code: str, page: str) {
+        book.with_mutex { mut it =>
+            it.code = code.clone()
+            it.page = page.clone()
+        }
+    }
+    fn is_over() -> bool { book.with_mutex { mut it => it.over } }
+    fn news(within_ns: Option<u64>) -> LineNews {
+        if within_ns is .Some(ns) { return if told_news.recv_timeout(ns) is .Ok(it) { it } else { .Late } }
+        told_news.recv() ?? .Changed
+    }
+    fn tell(it: LineNews) { let _ = told_news.send(it.clone()) }
+
+    fn told_at(to: i32) { book.with_mutex { mut it => it.to = to } }
+    fn give(token: str) {
+        book.with_mutex { mut it =>
+            it.token = token.clone()
+            it.wake()
+        }
+    }
+    fn take() -> str { book.with_mutex { mut it => std.mem.replace(mut it.token, "") } }
+    fn pick_up() { book.with_mutex { mut it => it.hung_up = it.over || !it.file.on } }
+    fn hang_up() {
+        book.with_mutex { mut it =>
+            it.hung_up = true
+            it.wake()
+        }
+    }
+    fn is_hung_up() -> bool { book.with_mutex { mut it => it.hung_up } }
+    fn look_again() { book.with_mutex { mut it => it.wake() } }
+    fn end() {
+        book.with_mutex { mut it =>
+            it.over = true
+            it.hung_up = true
+            it.wake()
+        }
+        let _ = told_news.send(.Changed)
+    }
+}
+
+priv fn drop_news(move news: std.sync.Channel<LineNews>) { std.sync.Channel.release(move news) }
+
+priv fn LineBook.own_pair(mut book: LineBook) -> line.Pair needs { Secrets, line.Suite } fails { contracts.Refusal } {
+    if book.own is .Some(own) { return own.clone() }
+    try {
+        let own = if Secrets.read("key")? is .Some(secret) { line.Suite.pair_of(secret)? } else {
+            let made = line.Suite.new_key()?
+            Secrets.keep("key", made.secret)?
+            made
+        }
+        book.own = .Some(own.clone())
+        own
+    } catch {
+        line.Refused { .. } => fail contracts.unavailable("this hub's key for the line can't be made or read"),
+        refusal => fail refusal,
+    }
+}
