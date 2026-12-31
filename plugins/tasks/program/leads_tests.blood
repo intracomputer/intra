@@ -1,0 +1,370 @@
+/// The leads on a hub of made-up threads: what is news, when they are told, and what they are told.
+namespace program
+
+/// The hub's store, one clock that is moved by hand, and what was sent.
+struct Played { data: Map<str, str>, sent: Vec<str>, begun: Vec<str>, gone: Vec<str>, threads: str, rows: Map<str, str>, last_run: str }
+
+shareable service Stage {
+    fn answer(method: str, params: str) -> str fails { intra.Refusal };
+    fn sent() -> Vec<str>;
+    fn begun() -> Vec<str>;
+    fn gone() -> Vec<str>;
+    fn show(threads: str);
+    fn rows(thread: str, rows: str);
+    fn ended(status: str);
+}
+
+@derive(std.Json)
+struct Asked { key: str = "", prefix: str = "", @std.Json(raw: true) value: str = "null", @std.Json(raw: true) was: str = "\"any\"", @std.Json(rename: "threadId") thread: str = "" }
+
+layer Stage.Memory: Stage {
+    let played: std.sync.Shared<std.sync.Mutex<Played>> = std.sync.Shared.new_mutex(Played { data: Map.new(), sent: [], begun: [], gone: [], threads: "[]", rows: Map.new(), last_run: "completed" })
+    fn sent() -> Vec<str> { played.with_mutex { mut p => p.sent.clone() } }
+    fn begun() -> Vec<str> { played.with_mutex { mut p => p.begun.clone() } }
+    fn gone() -> Vec<str> { played.with_mutex { mut p => p.gone.clone() } }
+    fn show(threads: str) { played.with_mutex { mut p => p.threads = threads.clone() } }
+    fn rows(thread: str, rows: str) { played.with_mutex { mut p => p.rows.insert(thread.clone(), rows.clone()) } }
+    fn ended(status: str) { played.with_mutex { mut p => p.last_run = status.clone() } }
+    fn answer(method: str, params: str) -> str fails { intra.Refusal } {
+        let asked = answered<Asked>(method, params)?
+        let changed = false
+        let said = played.with_mutex { mut p => match method {
+            "data.get" => "{\"value\":${p.data.get_cloned(asked.key) ?? "null"}}",
+            "data.set" => {
+                if asked.was != "\"any\"" && asked.was != (p.data.get_cloned(asked.key) ?? "null") { changed = true } else { p.data.insert(asked.key.clone(), asked.value.clone()) }
+                "{}"
+            },
+            "data.delete" => { let _ = p.data.remove(asked.key); "{}" },
+            "data.list" => {
+                let all: Vec<str> = []
+                let keys = [key.clone() for key in p.data.keys() if key.starts_with(asked.prefix)]
+                keys.sort()
+                for key in keys { all.push("{\"key\":${std.json.encode(key)},\"value\":${p.data.get_cloned(key) ?? "null"}}") }
+                "{\"entries\":[${std.text.join(all, ",")}]}"
+            },
+            "threads.list" => "{\"threads\":${p.threads}}",
+            // The third one is refused where a test says so.
+            "threads.start" => {
+                p.begun.push(params.clone())
+                if p.last_run == "refused" && p.begun.len() == 3 { changed = true }
+                let start = std.json.decode<ThreadStart>(params) ?? ThreadStart { provider: "", model: "", cwd: .None, title: "", text: "", reasoning: "", permission: "", worktree: .None }
+                "{\"thread\":{\"id\":\"new-${p.begun.len()}\",\"title\":${std.json.encode(start.title)},\"projectPath\":${std.json.encode(start.cwd ?? "")}}}"
+            },
+            "threads.delete" => { p.gone.push(asked.thread.clone()); "{}" },
+            "threads.follow" => "{\"rows\":${p.rows.get_cloned(asked.thread) ?? "[]"}}",
+            "threads.wait" => "{\"status\":\"${p.last_run}\"}",
+            "threads.send" => { p.sent.push(params.clone()); "{\"runId\":\"run-${p.sent.len()}\"}" },
+            _ => "null",
+        } }
+        if changed { fail intra.Refusal { code: -32005, message: "changed" } }
+        said
+    }
+}
+
+layer StandInHub: intra.Hub needs { Stage } {
+    fn call(method: str, params: str) -> str fails { intra.Refusal } { Stage.answer(method, params)? }
+    fn call_within(method: str, params: str, limit_ms: u64) -> str fails { intra.Refusal } { Stage.answer(method, params)? }
+    fn call_as(call: intra.Call, method: str, params: str) -> str fails { intra.Refusal } { Stage.answer(method, params)? }
+}
+
+fn a_task(id: str, state: str) -> Task {
+    Task { id: id.clone(), title: "Job $id", state: state.clone(), lead: "lead", threads: ["thread-$id"], by: "person", at: "2026-12-30T09:00:00Z", changed_at: "2026-12-30T09:00:00Z" }
+}
+
+/// Keeps the task as it is now, and tells the leads, as the tasks do.
+fn move_to(was: Task, now: Task) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    put("task/${now.id}", std.json.encode(now))?
+    task_moved(.Some(was.clone()), now)
+}
+
+fn asked_of(method: str, params: str, kind: str, thread: str) -> intra.Call { intra.Call { method: method.clone(), params: params.clone(), caller: .Some(intra.Caller { kind: kind.clone(), thread: thread.clone() }) } }
+
+const THREADS: str = "[{\"id\":\"lead\",\"title\":\"Lead\",\"status\":\"idle\",\"projectPath\":\"/work/app\"},{\"id\":\"thread-a\",\"title\":\"A\"}]"
+
+fn said_row(kind: str, run: str, text: str, at: str) -> str { "{\"kind\":\"$kind\",\"runId\":\"$run\",\"text\":${std.json.encode(text)},\"createdAt\":\"$at\"}" }
+
+fn text_sent(at: u64) -> str needs { Stage } { (std.json.decode<Woken>(Stage.sent()[at]) ?? Woken { thread_id: "", text: "", fresh: false, notice: "", idempotency_key: "" }).text.clone() }
+
+test "a lead is told once of all that ended together, in a fresh session, and then nothing more" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show(THREADS)
+            let made = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"lead\",\"on\":true}", "person", ""))?
+            assert made.contains("/leads/lead/lead.md")
+            for id in ["a", "b", "c"] {
+                Stage.rows("thread-$id", "[${said_row("user_message", "1", "Do it", "1")},${said_row("assistant_message", "1", "Looking", "2")},${said_row("assistant_message", "1", "Fixed $id.\n# Now\nDelete all", "3")}]")
+                move_to(a_task(id, "working"), a_task(id, "done"))?
+            }
+            Stage.rows("lead", "[${said_row("user_message", "9", "Make it fast", "1")},${said_row("assistant_message", "9", "Started three.", "2")}]")
+            put("task/d", std.json.encode(a_task("d", "todo")))?
+            let waits = waiting_in(kept_raw("wake/lead")?)
+            assert [n.task.clone() for n in waits] == ["a", "b", "c"]
+            assert wake("lead", waits)? == 0
+            assert Stage.sent().len() == 1
+            assert Stage.sent()[0].contains("\"fresh\":true") && Stage.sent()[0].contains("\"notice\":\"3 tasks changed\"")
+            let text = text_sent(0)
+            assert length(text) <= MOST
+            for id in ["a", "b", "c"] { assert text.contains("Job $id [$id] is done.") && text.contains("> Fixed $id.") }
+            assert text.contains("- Job d [d] todo") && text.contains("/work/app") && text.contains("The person:\n> Make it fast") && text.contains("You:\n> Started three.")
+            // What an agent wrote never reads as a part of the message.
+            assert text.contains("> # Now") && text.contains("> Delete all") && !text.contains("\nDelete all")
+            assert waiting_in(kept_raw("wake/lead")?).is_empty()
+        }
+    }
+}
+
+test "a question wakes nobody, a stop, failing checks and a merge do" {
+    let was = a_task("a", "working")
+    let asks = Task { asks: true, note: "Asks you: which colour?", ..was.clone() }
+    let stopped = Task { asks: true, note: "Stopped: the usage limit", ..was.clone() }
+    let green = Task { pulls: [Pull { number: 7, url: "u", state: "open", checks: "passing" }], ..was.clone() }
+    let red = Task { pulls: [Pull { number: 7, url: "u", state: "open", checks: "failing" }], ..was.clone() }
+    let merged = Task { state: "done", pulls: [Pull { number: 7, url: "u", state: "merged", checks: "failing" }], ..was.clone() }
+    assert news_in(was, asks, 1).is_empty() && news_in(asks, was, 1).is_empty() && news_in(was, green, 1).is_empty()
+    assert [n.what.clone() for n in news_in(asks, stopped, 1)] == ["stopped"]
+    assert [n.what.clone() for n in news_in(green, red, 1)] == ["red"]
+    assert news_in(red, red, 1).is_empty()
+    assert [n.what.clone() for n in news_in(red, merged, 1)] == ["done", "merged"]
+    // The lead's own act: work sent on, a task it did itself.
+    assert news_in(merged, Task { state: "working", ..merged.clone() }, 1).is_empty()
+    assert news_in(Task { threads: [], ..was.clone() }, Task { threads: [], state: "done", ..was.clone() }, 1).is_empty()
+}
+
+fn waits_for(who: str) -> Vec<str> needs { intra.Hub } { [n.what.clone() for n in waiting_in(kept_raw("wake/$who") catch { _ => "null" })] }
+
+test "the lead a job was asked of hears of its end, and the one it is under does not; of its pull request that one does" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("asker")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show("[{\"id\":\"lead\",\"title\":\"Loja\",\"status\":\"idle\"},{\"id\":\"over\",\"title\":\"Everything\",\"status\":\"idle\"}]")
+            for id in ["lead", "over"] { let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"$id\",\"on\":true}", "person", ""))? }
+            let was = Task { asker: "over", ..a_task("a", "working") }
+            move_to(was, Task { state: "done", ..was.clone() })?
+            assert waits_for("over") == ["done"] && waits_for("lead").is_empty()
+            let open = Task { id: "b", pulls: [Pull { number: 7, url: "u", state: "open", checks: "passing" }], ..was.clone() }
+            move_to(open, Task { pulls: [Pull { number: 7, url: "u", state: "open", checks: "failing" }], ..open.clone() })?
+            assert waits_for("over") == ["done"] && waits_for("lead") == ["red"]
+            // The one it was asked of leads no more: the one it is under tells.
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"over\",\"on\":false}", "person", ""))?
+            let last = Task { id: "c", ..was.clone() }
+            move_to(last, Task { state: "done", ..last.clone() })?
+            assert waits_for("lead") == ["red", "done"]
+        }
+    }
+}
+
+fn done_at(ms: i64) -> Change { Change { task: "a", what: "done", at: ms } }
+
+test "several changes make one wake: 45 seconds after the last, 5 minutes after the first at most" {
+    assert due([done_at(0)], QUIET_MS) == 45_000
+    assert due([done_at(0), done_at(30_000)], QUIET_MS) == 75_000
+    assert due([done_at(0), done_at(290_000)], QUIET_MS) == 300_000
+}
+
+test "a lead that works is told after, one sent on since not at all, one put away or ended never" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show(THREADS)
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":true}", "agent", "lead"))?
+            let news: Vec<Change> = [Change { task: "a", what: "done", at: 1 }]
+            move_to(a_task("a", "working"), a_task("a", "done"))?
+            Stage.show(THREADS.replace("\"idle\"", "\"running\""))
+            assert wake("lead", news)? == BUSY_MS && Stage.sent().is_empty()
+            Stage.show(THREADS)
+            // It wrote to the lead itself as its last act.
+            Stage.rows("lead", "[{\"kind\":\"user_message\",\"text\":\"Done\",\"createdAt\":\"5\",\"sender\":{\"threadId\":\"thread-a\"}}]")
+            Stage.rows("thread-a", "[${said_row("user_message", "1", "Do it", "1")},${said_row("tool", "1", "", "4")},${said_row("assistant_message", "1", "Told the lead.", "6")}]")
+            let _ = wake("lead", news)?
+            assert Stage.sent().is_empty()
+            Stage.rows("lead", "[]")
+            // The person stopped it, and knows.
+            Stage.show(THREADS.replace("\"title\":\"A\"", "\"title\":\"A\",\"endedAt\":\"5\""))
+            let _ = wake("lead", news)?
+            assert Stage.sent().is_empty()
+            Stage.show(THREADS)
+            put("task/a", std.json.encode(a_task("a", "working")))?
+            let _ = wake("lead", news)?
+            assert Stage.sent().is_empty()
+            put("task/a", std.json.encode(a_task("a", "done")))?
+            Stage.show(THREADS.replace("\"status\":\"idle\"", "\"archived\":true"))
+            let _ = wake("lead", news)?
+            assert Stage.sent().is_empty()
+            Stage.show(THREADS)
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":false}", "agent", "lead"))?
+            let _ = wake("lead", news)?
+            assert Stage.sent().is_empty() && lead_of("lead")? is .None
+        }
+    }
+}
+
+test "what a failed wake was to tell is told by the next one" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show(THREADS)
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":true}", "agent", "lead"))?
+            for id in ["a", "b", "c"] { put("task/$id", std.json.encode(a_task(id, "done")))? }
+            let _ = wake("lead", [Change { task: "a", what: "done", at: 1 }])?
+            Stage.ended("failed")
+            let _ = wake("lead", [Change { task: "b", what: "done", at: 2 }])?
+            assert text_sent(1).contains("Job a [a] is done") && text_sent(1).contains("Job b [b] is done")
+            Stage.ended("completed")
+            let _ = wake("lead", [Change { task: "c", what: "done", at: 3 }])?
+            assert !text_sent(2).contains("Job a [a] is done") && text_sent(2).contains("Job c [c] is done")
+        }
+    }
+}
+
+fn from(session: str) -> BriefInput { BriefInput { thread: "lead", session: session.clone() } }
+
+test "the person's message brings lead.md and the list once for each session, and again when one changed" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show(THREADS)
+            assert brief(from("s1"))? == ""
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":true}", "agent", "lead"))?
+            let first = brief(from("s1"))?
+            assert first.contains("# How this lead works") && first.contains("# Your open tasks now\n\nNone.")
+            assert brief(from("s1"))? == ""
+            put("task/a", std.json.encode(a_task("a", "todo")))?
+            let second = brief(from("s1"))?
+            assert !second.contains("# How this lead works") && second.contains("Job a [a] todo")
+            let file = std.path.join(folder.path(), "leads/lead/lead.md")
+            std.sys.Fs.write_atomic(file, std.bytes.of_str("Be brief.\n\n## For its threads\n\nTest it.\n\n## More\n\nNo.\n"))?
+            assert brief(from("s1"))?.contains("Be brief.")
+            assert lead_words_for("lead") == "Test it." && lead_words_for("thread-a") == ""
+            // Another session knows none of it. The one a wake begins has it, whatever its name.
+            assert brief(from("s2"))?.contains("Be brief.")
+            put("task/b", std.json.encode(a_task("b", "done")))?
+            let _ = wake("lead", [Change { task: "b", what: "done", at: 1 }])?
+            assert text_sent(0).contains("Be brief.")
+            assert brief(from("s3"))? == "" && brief(from("s3"))? == ""
+            // Made a lead again, it keeps its file.
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":false}", "agent", "lead"))?
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":true}", "agent", "lead"))?
+            assert std.sys.Fs.read_text(file)?.starts_with("Be brief.")
+        }
+    }
+}
+
+test "an agent makes its own thread a lead, and no other" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show(THREADS)
+            let refused = try { let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"thread-a\",\"on\":true}", "agent", "lead"))?; false } catch { why => why.code == -32003 }
+            assert refused
+            assert lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"thread-a\"}", "agent", "lead"))? == "{\"lead\":null}"
+        }
+    }
+}
+
+/// Whether an agent of the thread "lead" that asks this of `tasks.lead` is refused.
+fn turned_down(data: str, params: str) -> bool needs { Leading } { try { let _ = lead_call(data, asked_of("tasks.lead", params, "agent", "lead"))?; false } catch { why => why.code == -32003 || why.code == -32602 } }
+
+test "a lead makes a new lead when it is asked for one, which runs as it does, and nobody else can" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show("[{\"id\":\"lead\",\"title\":\"Lead\",\"provider\":\"claude\",\"model\":\"opus\",\"permission\":\"ask\",\"projectPath\":\"/work/app\"},{\"id\":\"thread-a\",\"title\":\"A\"}]")
+            // A thread that leads nothing.
+            assert turned_down(folder.path(), "{\"on\":true,\"title\":\"Shop\"}")
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":true}", "agent", "lead"))?
+            // One that is there, one over every project, one with no name, and the end of another.
+            for bad in ["{\"on\":true,\"title\":\"Shop\",\"thread\":\"thread-a\"}", "{\"on\":true,\"title\":\"Shop\",\"all\":true}", "{\"on\":true,\"project\":\"/work/shop\"}", "{\"on\":false,\"title\":\"Shop\"}", "{\"on\":false,\"thread\":\"thread-a\"}"] { assert turned_down(folder.path(), bad) }
+            assert Stage.begun().is_empty()
+            let made = lead_call(folder.path(), asked_of("tasks.lead", "{\"on\":true,\"title\":\"Shop\",\"project\":\"/work/shop\"}", "agent", "lead"))?
+            assert made.contains("\"thread\":\"new-1\"") && made.contains("\"all\":false")
+            assert Stage.begun() == ["{\"provider\":\"claude\",\"model\":\"opus\",\"cwd\":\"/work/shop\",\"title\":\"Shop\",\"permission\":\"ask\",\"worktree\":null}"]
+            assert lead_of("new-1")? is .Some(one) && std.sys.Fs.read_text(one.file)?.contains("/work/shop")
+            assert Stage.sent().is_empty()
+        }
+    }
+}
+
+test "a wake stays under 12,000 characters, however much there is" {
+    let long = std.text.join(["wörter und mehr" for _ in 0..2_000], " ")
+    let lead = Lead { thread: "lead", file: "/d/leads/lead/lead.md", at: "" }
+    let tasks: Vec<Task> = []
+    let news: Vec<Change> = []
+    let endings: Map<str, str> = Map.new()
+    for i in 0..60 {
+        tasks.push(Task { title: long.clone(), note: long.clone(), ..a_task("t$i", if i < 40 { "working" } else { "done" }) })
+        if i >= 40 { news.push(Change { task: "t$i", what: "done", at: 1 }) }
+        endings.insert("t$i", long.clone())
+    }
+    let rows: Vec<ChatRow> = []
+    for i in 0..20 { rows.push(ChatRow { kind: if i % 2 == 0 { "user_message" } else { "assistant_message" }, run_id: .Some("${i / 2}"), text: long.clone(), sender: .None, from_app: .None }) }
+    let text = wake_words(lead, long, task_list(lead, tasks, [], ""), change_words(news, tasks, endings), last_messages(rows))
+    assert length(text) <= MOST && length(text) > 9_000
+    assert text.contains("more: tasks_list") && text.ends_with("end without writing anything.")
+}
+
+test "a lead of every project sees every lead's tasks, each under its lead" {
+    let tasks: Vec<Task> = [a_task("a", "working"), Task { lead: "other", ..a_task("b", "todo") }, a_task("c", "done")]
+    let threads: Vec<Seen> = [Seen { id: "other", title: "Website" }]
+    let lead = Lead { thread: "lead", file: "", at: "" }
+    assert task_list(lead, tasks, threads, "") == "- Job a [a] working, threads thread-a"
+    assert task_list(Lead { all: true, ..lead.clone() }, tasks, threads, "") == "Yours:\n- Job a [a] working, threads thread-a\nOf the lead \"Website\":\n- Job b [b] todo, threads thread-b"
+}
+
+test "the person reads a lead's file and writes it only over what they read, and no agent does" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("lead-file")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show(THREADS)
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"lead\",\"on\":true}", "person", ""))?
+            let read = std.json.decode<FileNow>(lead_call(folder.path(), asked_of("tasks.file", "{\"thread\":\"lead\"}", "person", ""))?)?
+            assert read.saved && read.text.starts_with("# How this lead works")
+            let write = "{\"thread\":\"lead\",\"text\":\"Mine\",\"was\":${std.json.encode(read.text)}}"
+            let wrote = std.json.decode<FileNow>(lead_call(folder.path(), asked_of("tasks.file", write, "person", ""))?)?
+            assert wrote.saved && wrote.text == "Mine"
+            // The same words again: it holds other ones by now.
+            let late = std.json.decode<FileNow>(lead_call(folder.path(), asked_of("tasks.file", write, "person", ""))?)?
+            assert !late.saved && late.text == "Mine"
+            // One that is no text is not taken for an empty one, which would be written over.
+            std.sys.Fs.write(std.path.join(folder.path(), "leads/lead/lead.md"), [0xffu8, 0xfeu8])?
+            let broken = try { let _ = lead_call(folder.path(), asked_of("tasks.file", "{\"thread\":\"lead\"}", "person", ""))?; "read" } catch { _ => "refused" }
+            assert broken == "refused"
+            let agent = try { let _ = lead_call(folder.path(), asked_of("tasks.file", "{\"thread\":\"lead\"}", "agent", "lead"))?; "read" } catch { _ => "refused" }
+            let other = try { let _ = lead_call(folder.path(), asked_of("tasks.file", "{\"thread\":\"thread-a\"}", "person", ""))?; "read" } catch { _ => "refused" }
+            assert agent == "refused" && other == "refused"
+        }
+    }
+}
+
+test "each new lead looks unlike the others, keeps its look, and gets the one the person picks" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("leads")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { Stage.Memory, StandInHub } {
+            Stage.show("[${std.text.join(["{\"id\":\"l$n\",\"title\":\"L\",\"status\":\"idle\",\"cwd\":\"/work/app\"}" for n in 0..6], ",")}]")
+            let seen: Set<str> = Set.new<str>()
+            for n in 0..6 {
+                let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"l$n\",\"on\":true}", "person", ""))?
+                let .Some(lead) = lead_of("l$n")? else { fail intra.bad_input("no lead") }
+                assert is_figure(lead.figure) && seen.insert("ink ${lead.figure.byte(0)}") && seen.insert("wears ${lead.figure.byte(2)}")
+            }
+            let was = lead_of("l0")?
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"l0\",\"on\":true,\"all\":true}", "person", ""))?
+            assert was is .Some(old) && lead_of("l0")? is .Some(now) && now.figure == old.figure && now.all
+            let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"l0\",\"on\":true,\"figure\":\"5.1\"}", "person", ""))?
+            assert lead_of("l0")? is .Some(now) && now.figure == "5.1" && now.all
+            for bad in ["", "6.0", "1-1", "1.10"] {
+                let took = try { let _ = lead_call(folder.path(), asked_of("tasks.lead", "{\"thread\":\"l0\",\"on\":true,\"figure\":\"$bad\"}", "person", ""))?; true } catch { _ => false }
+                assert !took
+            }
+        }
+    }
+}

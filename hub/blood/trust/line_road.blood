@@ -6,14 +6,15 @@ namespace trust
 pub bundle RoadNeeds = { Line, Secrets, Phones, Tokens, Mac, line.Suite, Network, contracts.Sockets, contracts.Log, std.sys.Net, std.sys.Poll, std.sys.Clock }
 
 /// Where it goes, and as whom. `relay`: `host[:port]`.
-pub struct Dial { pub relay: str, pub session: str, pub token: str, pub own: line.Pair }
+/// `grants`: the secret by which the accounts service says that a phone is the person's.
+pub struct Dial { pub relay: str, pub session: str, pub token: str, pub own: line.Pair, pub grants: Vec<u8> }
 
 @derive(Copy, Eq)
 priv enum Standing {
     /// Its key is paired, but this may be an old first message sent again.
     Answered,
-    /// Its key is unknown, and the person has an offer open.
-    Pairing,
+    /// Its key is unknown: it may ask to be let in, and nothing else.
+    Unknown,
     Up,
 }
 
@@ -57,6 +58,7 @@ priv struct LineCall {
 priv struct Road {
     session: str,
     own: line.Pair,
+    grants: Vec<u8>,
     poller: std.sys.Poller,
     io: i32,
     wire: Wire,
@@ -98,6 +100,8 @@ priv const SILENT_NS: u64 = 75_000_000_000
 priv const FIRST_WORD_NS: u64 = 10_000_000_000
 priv const PACE_NS: u64 = 50_000_000
 priv const MOST_CLIENTS: u64 = 64
+/// Of those, whose key is unknown: they leave the paired ones their room.
+priv const MOST_UNKNOWN: u64 = 8
 /// The relay's largest frame, with its own head.
 priv const MOST_FRAME: u64 = 262_400
 /// More than this unsent to the relay, and no call adds to it: what comes next is chosen when it can go.
@@ -126,9 +130,9 @@ priv fn carried_line(dial: Dial, io: std.os.Fd) -> (u64, str) needs { RoadNeeds 
     std.sys.Net.set_nonblocking(waker, true)?
     let wire = Wire.ask(dial.relay, "/v1/session/${dial.session}", "Sec-WebSocket-Protocol: intra.relay.v1, intra.token.${dial.token}\r\n", MOST_FRAME)?
     let road = Road {
-        session: dial.session.clone(), own: dial.own.clone(), poller: std.sys.Poll.open()?, io: io.borrow().raw_fd(), wire, interest: std.sys.Interest.empty(),
-        // 90 a second and 900 KiB: the relay closes at 100 and 1 MiB.
-        ping_at: now + PING_NS, heard_at: now, pace: Pace.new(90, 360, 921_600, 3_686_400, now), greeted: Pace.new(20, 100, 0, 0, now),
+        session: dial.session.clone(), own: dial.own.clone(), grants: dial.grants.clone(), poller: std.sys.Poll.open()?, io: io.borrow().raw_fd(), wire, interest: std.sys.Interest.empty(),
+        // 90 a second and 3.5 MiB: the relay closes at 100 and 4 MiB.
+        ping_at: now + PING_NS, heard_at: now, pace: Pace.new(90, 360, 3_670_016, 14_680_064, now), greeted: Pace.new(20, 100, 0, 0, now),
     }
     std.sys.Poll.register_fd(mut road.poller, woken.borrow(), std.sys.Token { raw: WOKEN }, std.sys.Interest.of(.Readable))?
     Line.told_at(waker.borrow().raw_fd())
@@ -184,14 +188,14 @@ priv fn Road.end_late(mut road: Road) needs { RoadNeeds } {
     }
     let late: Vec<str> = []
     for it in road.clients { if it.standing != .Up && it.until <= now { late.push(it.id.clone()) } }
-    for id in late { road.drop(id) }
+    for id in late { road.dismiss(id, "it said nothing in time") }
 }
 
 /// A fresh token, a phone unpaired, or the end.
 priv fn Road.look_again(mut road: Road) needs { RoadNeeds } {
     let gone: Vec<str> = []
-    for it in road.clients { if it.standing != .Pairing && Phones.find_key(it.key).is_none() { gone.push(it.id.clone()) } }
-    for id in gone { road.dismiss(id, "this device was removed at the hub") }
+    for it in road.clients { if it.standing != .Unknown && Phones.find_key(it.key).is_none() { gone.push(it.id.clone()) } }
+    for id in gone { road.dismiss(id, REMOVED) }
     let token = Line.take()
     if !token.is_empty() && road.wire.open { road.tell_relay("{\"t\":\"token\",\"token\":${std.json.encode(token)}}") }
     if Line.is_hung_up() {
@@ -221,7 +225,7 @@ priv fn Road.from_relay(mut road: Road) needs { RoadNeeds } {
         }
         for one in all {
             match one {
-                .Opened => Line.say("on", ""),
+                .Opened => tell_line("on", ""),
                 .Text { text } => road.noticed(text),
                 .Bytes { bytes } => road.body(bytes),
                 .Closed { code } => return road.end(code, ""),
@@ -257,19 +261,21 @@ priv fn Road.body(mut road: Road, frame: Vec<u8>) needs { RoadNeeds } {
 }
 
 /// As the relay's own rule has it.
-fn is_id(id: str) -> bool {
-    if id.is_empty() || id.len() > 64 { return false }
-    for i in 0..id.len() {
-        let c = id.byte(i)
-        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+fn is_id(id: str) -> bool { !id.is_empty() && id.len() <= 64 && !id.contains(".") && is_token(id) }
+
+/// The letters of a JWT, and nothing a line of HTTP could end at.
+fn is_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 4096 { return false }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false }
     }
     true
 }
 
 priv fn Road.client(road: Road, id: str) -> Option<u64> { road.clients.find_index(|it: Client| -> bool { it.id == id }) }
 
-/// A first message. It is answered whoever sent it, for only the hub's own link or a paired phone knows the key it is sealed for; an
-/// unknown key learns that it is unknown.
+/// A first message. An unknown key learns that it is unknown, and has a few seconds to show that it is the person's.
 priv fn Road.greet(mut road: Road, id: str, message: [u8]) needs { RoadNeeds } {
     let now = std.sys.Clock.now()
     if road.clients.len() >= MOST_CLIENTS { return }
@@ -283,12 +289,19 @@ priv fn Road.greet(mut road: Road, id: str, message: [u8]) needs { RoadNeeds } {
             road.greeted.fill(now)
             if road.greeted.left < 1000 { return }
             road.greeted.left -= 1000
+            if road.unknown() >= MOST_UNKNOWN { return }
         }
         let (ways, answer) = asked.answer([if known { 0 } else { 1 }])?
         road.give(id, answer)
-        if !known && !Phones.is_offering(now_ms()) { return }
-        road.clients.push(Client { id: id.clone(), standing: if known { .Answered } else { .Pairing }, until: now + FIRST_WORD_NS, ways, key, frames: std.bytes.Bytes.new() })
+        road.clients.push(Client { id: id.clone(), standing: if known { .Answered } else { .Unknown }, until: now + FIRST_WORD_NS, ways, key, frames: std.bytes.Bytes.new() })
     } catch { line.Refused { .. } => {} }
+}
+
+/// Those that haven't shown yet whose they are.
+priv fn Road.unknown(road: Road) -> u64 {
+    let n: u64 = 0
+    for it in road.clients { if it.standing == .Unknown { n += 1 } }
+    n
 }
 
 /// One Noise message for one client; the relay's frame to all of them is never used.
@@ -328,7 +341,7 @@ priv fn Road.frames(mut road: Road, id: str, plain: Vec<u8>) -> bool needs { Roa
     let at = road.client(id) ?? return false
     match road.clients[at].standing {
         .Up => {},
-        .Pairing => return all.len() == 1 && road.pair(id, all[0]),
+        .Unknown => return all.len() == 1 && road.asks(id, all[0]),
         .Answered => if !road.let_in(id) { return false },
     }
     for frame in all { if !road.frame(id, frame) { return false } }
@@ -340,22 +353,29 @@ priv fn Road.let_in(mut road: Road, id: str) -> bool needs { RoadNeeds } {
     let at = road.client(id) ?? return false
     let .Some(device) = Phones.find_key(road.clients[at].key) else { return false }
     let token = Tokens.add(.Device { id: device.id.clone() }) catch { _ => return false }
+    Phones.came(device.id, id)
     road.clients[at].token = token
     road.clients[at].standing = .Up
     // Unpaired since it was looked up: the token came too late to be ended with the others.
     Phones.find_key(road.clients[at].key).is_some()
 }
 
-priv fn Road.pair(mut road: Road, id: str, frame: line.Frame) -> bool needs { RoadNeeds } {
+/// It asks to be let in: what the accounts service says of its key, and its name.
+priv fn Road.asks(mut road: Road, id: str, frame: line.Frame) -> bool needs { RoadNeeds } {
     let at = road.client(id) ?? return false
     let n = frame.bytes.len()
-    if frame.kind != line.PAIR || frame.call != 0 || n <= line.KEY || n > line.KEY + 256 { return false }
-    let name = std.text.from_utf8_slice(frame.bytes[line.KEY..n]) catch { _ => return false }
-    let paired = try Phones.pair_key(road.clients[at].key, name, frame.bytes[0..line.KEY].to_vec(), road.clients[at].ways.hash, now_ms())
-    if paired is .Err(refusal) {
-        road.dismiss(id, refusal.message)
+    if frame.kind != line.ASK || frame.call != 0 || n <= GRANT || n > GRANT + 256 { return false }
+    let name = std.text.from_utf8_slice(frame.bytes[GRANT..n]) catch { _ => return false }
+    let key = road.clients[at].key.clone()
+    let now = now_ms()
+    if !is_granted(road.grants, frame.bytes[0..GRANT], id, key, now / 1000) {
+        road.dismiss(id, "it is not of this computer's account")
         return true
     }
+    Phones.let_in(key, name, id, now) catch { refusal => {
+        road.dismiss(id, refusal.message)
+        return true
+    } }
     if !road.let_in(id) { return false }
     line.put_frame(mut road.clients[at].frames, line.PAIRED, 0, [])
     true

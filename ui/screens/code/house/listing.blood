@@ -7,22 +7,30 @@ struct Listing {
     moves: u64 = 0
     /// The chats with a row, the last one made first: the pinned ones, those that wait for the person or rest, and those that work.
     pins: Vec<u64> = []
+    /// The leads, the first one made first. They are in no other list.
+    leads: Vec<u64> = []
     rows: Vec<u64> = []
     at_work: Vec<u64> = []
     /// Those of each group, in the person's order; one that is not here has none that shows.
     groups: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
-    /// The threads each one started, which stand under it.
+    /// The threads under each chat, which stand under its row.
     subs: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    /// The one each of those stands under.
+    nested: Map<str, str> = Map.new<str, str>()
     /// Those that were put by, the one that changed last first.
     snoozed: Vec<u64> = []
     settled: Vec<u64> = []
     /// Those of a project that is not shown, and whether one of them waits for the person.
     out: Vec<u64> = []
     out_asks: bool = false
-    /// Each chat's agents at work and its threads at work, and the chats one of whose agents or threads waits for the person.
+    /// Each chat's agents at work and its threads at work, and the chats one of whose agents or threads waits for the person:
+    /// `asking` is all of them, then by what waits, an agent, or a thread that asks or one that failed.
     working: Map<str, u64> = Map.new<str, u64>()
     busy: Map<str, u64> = Map.new<str, u64>()
     asking: Set<str> = Set.new<str>()
+    agents_ask: Set<str> = Set.new<str>()
+    under_asks: Set<str> = Set.new<str>()
+    under_failed: Set<str> = Set.new<str>()
 }
 
 fn listing_of(s: code.Shared) -> Listing {
@@ -38,44 +46,62 @@ fn listing_of(s: code.Shared) -> Listing {
         if t.child_kind != .Some(.Subagent) { order.push(i); continue }
         if t.parent_id is .Some(p) {
             if code.live(t) { add_one(mut l.working, p) }
-            if t.pending_request is .Some(_) || s.asks_in_work(t.id) { let _ = l.asking.insert(p.clone()) }
+            if t.pending_request is .Some(_) || s.asks_in_work(t.id) { let _ = l.asking.insert(p.clone()); let _ = l.agents_ask.insert(p.clone()) }
         }
     }
     let grouped = Map.new<str, str>()
     for g in s.groups() { for id in g.threads { grouped.insert(id.clone(), g.id.clone()) } }
-    let heads = order.map({ i => head_of(s, here, grouped, i) })
-    for n in 0..order.len() {
-        let (i, head) = (order[n], heads[n])
-        if head == i || l.away(s, all[i]) { continue }
-        if l.needs(s, all[i]) { let _ = l.asking.insert(all[head].id.clone()) }
-        if code.live(all[i]) { add_one(mut l.busy, all[head].id) }
+    let over = leads_of(s, here, grouped)
+    for i in order {
+        if l.away(s, all[i]) { continue }
+        let (needs, live) = (l.needs(s, all[i]), code.live(all[i]))
+        let own = s.state_of(all[i])
+        let failed = own is .Some(o) && o.0 == .Failed
+        let asked = l.under_asks.contains(all[i].id) || l.agents_ask.contains(all[i].id) || (asks(own) && !failed)
+        let at = over[i]
+        while at is .Some(lead) {
+            if needs { let _ = l.asking.insert(all[lead].id.clone()) }
+            if asked { let _ = l.under_asks.insert(all[lead].id.clone()) }
+            if failed { let _ = l.under_failed.insert(all[lead].id.clone()) }
+            if live { add_one(mut l.busy, all[lead].id) }
+            at = over[lead]
+        }
     }
 
     let shown = s.shown_id()
     // What is seen shows whatever is chosen, and so does the chat it stands under.
     let seen: Option<u64> = .None
-    for n in 0..order.len() { if all[order[n]].id == shown { seen = .Some(heads[n]) } }
-    for n in 0..order.len() {
-        let (i, head) = (order[n], heads[n])
+    for i in order {
+        if all[i].id != shown { continue }
+        let at = i
+        while l.stands_under(s, over, at) is .Some(lead) { at = lead }
+        seen = .Some(at)
+    }
+    for i in order {
         let t = all[i]
         let needs = l.needs(s, t)
-        let pinned = s.pinned.contains(t.id)
+        let lead = s.leads.contains(t.id)
+        let pinned = !lead && s.pinned.contains(t.id)
         // A side chat comes up only when it needs the person, or is what they look at.
         let beside = code.under(t) is .Some(p) && here.get_cloned(p) is .Some(at) && all[at].parent_id != .Some(t.id.clone())
-        if beside && !pinned && !grouped.contains(t.id) && !needs && t.id != shown { continue }
+        if beside && !lead && !pinned && !grouped.contains(t.id) && !needs && t.id != shown { continue }
         let away = l.away(s, t)
-        if !away && head != i && !l.away(s, all[head]) {
-            let has = l.subs.remove(all[head].id) ?? []
+        // Put by or not, it is where the one over it is, and in no other list.
+        if l.stands_under(s, over, i) is .Some(lead) {
+            let has = l.subs.remove(all[lead].id) ?? []
             has.push(i)
-            l.subs.insert(all[head].id.clone(), move has)
+            l.nested.insert(t.id.clone(), all[lead].id.clone())
+            l.subs.insert(all[lead].id.clone(), move has)
             continue
         }
-        let works = !needs && l.said(s, t) is .Some(now) && (now.0 == .Working || now.0 == .Waiting)
-        if !s.in_scope(t) && seen != .Some(i) {
-            if !away && (pinned || grouped.contains(t.id) || !works) { l.out.push(i); if needs { l.out_asks = true } }
+        // One with threads at work under it stays among the others: it does not jump between the lists.
+        let works = !needs && !l.busy.contains(t.id) && l.said(s, t, false) is .Some(now) && (now.0 == .Working || now.0 == .Waiting)
+        if !s.shows(t) && seen != .Some(i) {
+            if !away && (lead || pinned || grouped.contains(t.id) || !works) { l.out.push(i); if needs { l.out_asks = true } }
             continue
         }
         if away { if s.sleeps(t) { l.snoozed.push(i) } else { l.settled.push(i) } }
+        else if lead { l.leads.push(i) }
         else if pinned { l.pins.push(i) }
         else if grouped.get_cloned(t.id) is .Some(g) {
             let has = l.groups.remove(g) ?? []
@@ -93,6 +119,8 @@ fn listing_of(s: code.Shared) -> Listing {
         }
     }
     last_made(all, mut l.pins)
+    last_made(all, mut l.leads)
+    l.leads.reverse()
     last_made(all, mut l.rows)
     last_made(all, mut l.at_work)
     for t in all { if l.subs.remove(t.id) is .Some(has) { let own = has.clone(); last_made(all, mut own); l.subs.insert(t.id.clone(), move own) } }
@@ -108,19 +136,46 @@ fn last_made(all: [hub.Thread], mut rows: Vec<u64>) {
     })
 }
 
-/// The chat whose row this one's stands under: the first that led to it, or a pinned or grouped one on the way there. Its own when
-/// it is one of those, when nobody leads it, and when who did is gone.
-fn head_of(s: code.Shared, here: Map<str, u64>, grouped: Map<str, str>, i: u64) -> u64 {
+/// The chat over each one, none when there is none or it is gone. A lead stands by itself, so does what is pinned, and so does
+/// what is in a group, unless it was put under a chat by hand.
+fn leads_of(s: code.Shared, here: Map<str, u64>, grouped: Map<str, str>) -> Vec<Option<u64>> {
     let all = s.threads()
-    let at = i
-    for _ in 0..all.len {
-        if s.pinned.contains(all[at].id) || grouped.contains(all[at].id) { return at }
-        let .Some(p) = code.lead_of(all[at]) else { return at }
-        let .Some(next) = here.get_cloned(p) else { return at }
-        at = next
+    let over: Vec<Option<u64>> = []
+    for t in all {
+        let lead = if s.leads.contains(t.id) || s.pinned.contains(t.id) || (grouped.contains(t.id) && s.led_by_hand(t) is .None) { Option<str>.None } else { code.lead_of(t) }
+        // A sub-agent and a side chat have no row there: the chat they are a part of stands for them.
+        let hops: u64 = 0
+        while lead is .Some(p) && here.get_cloned(p) is .Some(at) && code.under(all[at]) is .Some(whole) && hops < all.len { lead = .Some(whole); hops += 1 }
+        over.push(if lead is .Some(p) { here.get_cloned(p) } else { .None })
     }
-    // They lead each other.
-    i
+    // Of some that lead each other in a ring, one leads.
+    for i in 0..all.len {
+        let at = over[i]
+        let hops: u64 = 0
+        while at is .Some(lead) && lead != i && hops < all.len { at = over[lead]; hops += 1 }
+        if at == .Some(i) { over[i] = .None }
+    }
+    over
+}
+
+/// The chat whose row this one's stands under: the nearest over it that has one. A chat of a project that shows does not go
+/// out of sight with a lead of one that doesn't, and one that is not put by does not with a lead that is.
+fn Listing.stands_under(l: Listing, s: code.Shared, over: Vec<Option<u64>>, i: u64) -> Option<u64> {
+    let all = s.threads()
+    let at = over[i]
+    while at is .Some(lead) {
+        if (!l.away(s, all[lead]) || l.away(s, all[i])) && (s.shows(all[lead]) || !s.shows(all[i])) { return .Some(lead) }
+        at = over[lead]
+    }
+    .None
+}
+
+/// Those under a chat, and those under them.
+fn Listing.beneath(l: Listing, all: [hub.Thread], id: str) -> Vec<u64> {
+    let out = l.subs.get_cloned(id) ?? []
+    let next: u64 = 0
+    while next < out.len() { out.append_move(l.subs.get_cloned(all[out[next]].id) ?? []); next += 1 }
+    out
 }
 
 /// Whether a chat is put by: it was settled or snoozed, and nothing in it is new. What is pinned is only when it was settled by hand.
@@ -140,35 +195,25 @@ fn newest_first(s: code.Shared) -> Vec<u64> {
     order
 }
 
-/// What a chat is doing, as its row says it. None when it rests and nothing in it is new.
-fn Listing.state(l: Listing, s: code.Shared, t: hub.Thread) -> Option<(kit.State, str)> {
-    if s.asks_in_work(t.id) { return .Some((.Approval, "Pending Approval")) }
-    // It asked and went on, or its turn is over: it needs the person all the same.
-    if t.pending_request == .Some(.Input) { return .Some((.Input, "Awaiting Input")) }
-    match t.status {
-        .Waiting => { return .Some(if t.pending_request == .Some(.Approval) { (.Approval, "Pending Approval") } else { (.Input, "Awaiting Input") }) }
-        .Running => { return .Some(if t.waits == .Some(true) { (.Waiting, "Waiting") } else { (.Working, "Working") }) }
-        .Failed => { if !t.archived && s.open_id() != .Some(t.id) && s.has_news(t) { return .Some((.Failed, "Failed")) } }
-        .Idle | .Unknown => ()
-    }
-    // What it found so far is not its result yet, so this goes before what is new.
-    if t.waits == .Some(true) { return .Some((.Waiting, "Waiting")) }
-    if s.unseen(t) { .Some((.Done, if s.woke(t) { "Woke" } else { "Completed" })) } else { .None }
-}
-
 fn asks(state: Option<(kit.State, str)>) -> bool {
     let .Some(at) = state else { return false }
     at.0 == .Input || at.0 == .Approval || at.0 == .Failed
 }
 
 /// It waits for the person, or one of its agents or threads does.
-fn Listing.needs(l: Listing, s: code.Shared, t: hub.Thread) -> bool { asks(l.state(s, t)) || l.asking.contains(t.id) }
+fn Listing.needs(l: Listing, s: code.Shared, t: hub.Thread) -> bool { asks(s.state_of(t)) || l.asking.contains(t.id) }
 
-/// The same of a chat that stands for its agents and its threads.
-fn Listing.said(l: Listing, s: code.Shared, t: hub.Thread) -> Option<(kit.State, str)> {
-    let mine = l.state(s, t)
-    if l.asking.contains(t.id) && !asks(mine) { return .Some((.Input, NEEDS_YOU)) }
-    if mine is .None && ((l.working.get_cloned(t.id) ?? 0) > 0 || l.busy.contains(t.id)) { .Some((.Waiting, "Waiting")) } else { mine }
+/// The same of a chat that stands for its agents, and, while it is `closed`, for the threads under it: then the most urgent
+/// of all of them, its own question first, then one of theirs, then what failed, then what works.
+fn Listing.said(l: Listing, s: code.Shared, t: hub.Thread, closed: bool) -> Option<(kit.State, str)> {
+    let mine = s.state_of(t)
+    if mine is .Some(m) && (m.0 == .Input || m.0 == .Approval) { return mine }
+    if (l.agents_ask.contains(t.id) && !asks(mine)) || (closed && l.under_asks.contains(t.id)) { return .Some((.Input, NEEDS_YOU)) }
+    if closed && l.under_failed.contains(t.id) { return .Some((.Failed, "One of its threads failed")) }
+    if asks(mine) || (mine is .Some(m) && (m.0 == .Working || m.0 == .Waiting)) { return mine }
+    if closed && l.busy.contains(t.id) { return .Some((.Working, "One of its threads is working")) }
+    if mine is .None && (l.working.get_cloned(t.id) ?? 0) > 0 { return .Some((.Waiting, "Waiting")) }
+    mine
 }
 
 const NEEDS_YOU: str = "One of its threads needs you"

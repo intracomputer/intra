@@ -1,0 +1,75 @@
+/// Following a route that streams, a line at a time: `Hub.call` answers once, this hears on.
+namespace intra
+
+/// Calls a route that streams and hands `each` every line of it, as the hub wrote it, until the route ends, `each`
+/// answers false or `reader`, for whom it is, leaves. `each` also hears `.None` when more was told in `came`. A refusal
+/// is a line too.
+pub fn follow(door: Door, method: str, params: str, reader: Option<Listener>, came: News, each: |Option<str>| -> bool) needs { std.sys.Net, std.sys.Poll } fails { Refusal } {
+    let host = door.url.replace("http://", "")
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode(method)},\"params\":${or_null(params)}}"
+    let io = try { std.sys.Net.connect(std.sys.SocketAddr.parse(host)?, .None)? } catch { _ => fail broke("the hub did not answer $method") }
+    defer std.sys.Net.close_quiet(move io)
+    let ask = "POST /rpc HTTP/1.0\r\nHost: $host\r\nAuthorization: Bearer ${door.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    try { std.sys.Net.send(io, std.bytes.of_str(ask))? } catch { _ => fail broke("the hub did not answer $method") }
+    let poller = std.sys.Poll.open() catch { _ => fail broke("the hub's $method cannot be waited for") }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: FOLLOWED }, std.sys.Interest.of(.Readable))?
+        if reader is .Some(who) { who.hear_end(mut poller, LEFT)? }
+    } catch { _ => fail broke("the hub's $method cannot be waited for") }
+    let waker = poller.waker(std.sys.Token { raw: CAME }) catch { _ => fail broke("the hub's $method cannot be waited for") }
+    defer std.sys.Waker.release(move waker)
+    let heard = came.count()
+    let armed = false
+    let events: Vec<std.sys.PollEvent> = []
+    let left = std.bytes.Bytes.new()
+    let headed = false
+    loop {
+        if !armed {
+            armed = came.wakes(heard, waker)
+            let now = came.count()
+            if !armed && now > heard {
+                heard = now
+                if !each(.None) { return }
+                continue
+            }
+        }
+        events.clear()
+        if (std.sys.Poll.wait(mut poller, mut events, .None) ?? 0) == 0 { continue }
+        let spoke = false
+        for event in events {
+            if event.token.raw == LEFT { return }
+            if event.token.raw == CAME { armed = false } else { spoke = true }
+        }
+        if !spoke { continue }
+        let read = std.sys.Net.recv_upto(io, mut left, 65_536) catch { _ => 0 }
+        if !headed {
+            let end = std.bytes.find(left.view_of(), 0, left.len(), "\r\n\r\n")
+            if end == left.len() {
+                if read == 0 { fail broke("the hub did not answer $method") }
+                continue
+            }
+            headed = true
+            left.consume(end + 4)
+        }
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find(left.view_of(), from, left.len(), "\n")
+            if end == left.len() { break }
+            // The hub sends a stream in chunks, a line in each: their sizes and ends are no line of the route.
+            let line = if end > from && left.view_of()[from] == '{' { Option<str>.Some(std.text.from_utf8_lossy(left.view_range(from, end))) } else { Option<str>.None }
+            from = end + 1
+            if line is .Some(_) && !each(line) { return }
+        }
+        if read == 0 {
+            if from < left.len() && left.view_of()[from] == '{' { let _ = each(.Some(std.text.from_utf8_lossy(left.view_range(from, left.len())))) }
+            return
+        }
+        if from > 0 { left.consume(from) }
+    }
+}
+
+/// Who a stream's wait heard from.
+priv const FOLLOWED: u64 = 1
+priv const LEFT: u64 = 2
+priv const CAME: u64 = 3

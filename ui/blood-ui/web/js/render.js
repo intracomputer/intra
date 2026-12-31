@@ -158,32 +158,43 @@ function orderedQuads(frame, clipCount) {
 }
 const orderedRuns = frame => ordered(frame.runs?.length ?? 0, i => (frame.runs[i].overlay ? OVER : 0) + frame.runs[i].band)
 
-// Answers the painter's name, `draw(frame, width, height, scale)`, what ends it, and with WebGPU `picture(image, source)`: the
-// `ImageBitmap` that stands for an image id of the frames, or null when it goes.
-export async function renderer(back, fail, overlay = null) {
-  if (typeof navigator !== 'undefined' && navigator.gpu) {
-    let device = null, destroyed = false
-    try {
-      const adapter = await navigator.gpu.requestAdapter()
-      if (!adapter) throw Error('No WebGPU adapter')
-      device = await adapter.requestDevice()
-      const code = await (await load(new URL('ui.wgsl', import.meta.url))).text()
-      const paint = await painter(device, code, navigator.gpu.getPreferredCanvasFormat(), back, overlay)
-      device.lost.then(() => {
-        if (!destroyed) fail(Error('Graphics device lost. Reload to reconnect.'))
-      })
-      const destroy = () => {
-        if (destroyed) return
-        destroyed = true
-        paint.destroy()
-        try { device.destroy() } catch {}
-      }
-      return ['WebGPU', (...frame) => destroyed ? false : paint(...frame), destroy, paint.picture]
-    } catch (err) {
-      destroyed = true
-      try { device?.destroy?.() } catch {}
-      console.warn('Using Canvas 2D:', err.message)
+// Answers the painter's name, `draw(frame, width, height, scale)`, what ends it, and `picture(image, source)`: the `ImageBitmap` that
+// stands for an image id of the frames, or null when it goes. It is the painter's from then on, which closes it.
+// A browser takes the graphics away when it likes: Android does so to a page in the background. They are then made again, and
+// `again()` asks for a frame, or `again(err)` says that nothing here can draw. Graphics lost as soon as they are made are Canvas
+// 2D's turn.
+export async function renderer(back, again, overlay = null) {
+  let paint = null, end = () => {}, ended = false
+  const pictures = new Map()
+  const gpu = async () => {
+    const adapter = await navigator.gpu.requestAdapter()
+    if (!adapter) throw Error('No WebGPU adapter')
+    const device = await adapter.requestDevice()
+    let mine = true
+    end = () => {
+      if (!mine) return
+      mine = false
+      made?.destroy()
+      try { device.destroy() } catch {}
     }
+    let made = null
+    try {
+      const code = await (await load(new URL('ui.wgsl', import.meta.url))).text()
+      made = await painter(device, code, navigator.gpu.getPreferredCanvasFormat(), back, overlay)
+    } catch (err) {
+      end()
+      throw err
+    }
+    const since = performance.now()
+    device.lost.then(() => {
+      if (!mine) return
+      end()
+      paint = null
+      return make(performance.now() - since > SETTLED_MS).then(() => { if (!ended) again() }, again)
+    })
+    paint = made
+    for (const [image, source] of pictures) made.picture(image, source)
+    return 'WebGPU'
   }
   // A canvas that has given a WebGPU context gives no other.
   const fresh = canvas => {
@@ -191,10 +202,29 @@ export async function renderer(back, fail, overlay = null) {
     canvas.replaceWith(next)
     return next.getContext('2d')
   }
-  const ctx = fresh(back), over = overlay ? fresh(overlay) : null
-  return ['Canvas 2D', (frame, w, h, scale) => { paint2d(ctx, over, frame, w, h, scale); return false }, () => {}]
+  const make = async wanted => {
+    if (wanted && typeof navigator !== 'undefined' && navigator.gpu) {
+      try { return await gpu() } catch (err) { console.warn('Using Canvas 2D:', err.message) }
+    }
+    if (ended) return ''
+    const ctx = fresh(back), over = overlay ? fresh(overlay) : null
+    // What was on a canvas that was taken away is gone when it comes back.
+    for (const one of [ctx, over]) one?.canvas?.addEventListener('contextrestored', () => { if (!ended) again() })
+    paint = (frame, w, h, scale) => { paint2d(ctx, over, frame, w, h, scale, pictures); return false }
+    return 'Canvas 2D'
+  }
+  const kind = await make(true)
+  return [kind, (...frame) => ended || !paint ? false : paint(...frame), () => { ended = true; end() },
+    (image, source) => {
+      pictures.get(image)?.close()
+      if (source) pictures.set(image, source)
+      else pictures.delete(image)
+      paint?.picture?.(image, source)
+    }]
 }
 
+// Graphics that lived this long were taken away, and were not broken from the start.
+const SETTLED_MS = 5000
 const MAX_FROSTED = 8
 const LETTERS_FORMAT = 'r8unorm', COLOURS_FORMAT = 'rgba8unorm'
 
@@ -223,8 +253,9 @@ async function painter(device, code, format, back, overlay) {
   const pipeline = (layout, vertex, fragment, blend = { color: over, alpha: over }) => device.createRenderPipelineAsync({
     layout,
     vertex: { module, entryPoint: vertex },
-    // The target holds encoded sRGB, so blending works on encoded values as CSS does.
-    fragment: { module, entryPoint: fragment, constants: { ui_blend_srgb: 1 }, targets: [blend ? { format, blend } : { format }] },
+    // The target holds encoded sRGB, so blending works on encoded values as CSS does. What lays no colour never reads that, and
+    // Chrome before 125 refuses a constant its shader leaves unread.
+    fragment: { module, entryPoint: fragment, constants: blend && blend !== addAlpha ? { ui_blend_srgb: 1 } : {}, targets: [blend ? { format, blend } : { format }] },
   })
   const [quads, vibrancy, vibrancyAlpha, tris, strokes, letters, colours, images, blur, frost, frostAlpha] = await Promise.all([
     pipeline(plain, 'quad_vs', 'quad_fs'), pipeline(plain, 'quad_vs', 'vibrancy_fs', lay), pipeline(plain, 'quad_vs', 'vibrancy_alpha_fs', addAlpha),
@@ -245,11 +276,12 @@ async function painter(device, code, format, back, overlay) {
   const begin = (command, view, loadOp = 'clear') => command.beginRenderPass({ colorAttachments: [{ view, loadOp, clearValue: [0, 0, 0, 0], storeOp: 'store' }] })
   // A browser may offer WebGPU and yet have no way to show its canvas: it then drops the device at the first texture of one.
   // So that is asked before the page counts on it.
+  device.pushErrorScope('validation')
   const trial = device.createCommandEncoder()
   begin(trial, base.getCurrentTexture().createView()).end()
   device.queue.submit([trial.finish()])
-  const lost = await Promise.race([device.lost, device.queue.onSubmittedWorkDone()])
-  if (lost) throw Error('WebGPU cannot show a canvas here')
+  const wrong = await Promise.race([device.lost, Promise.all([device.popErrorScope(), device.queue.onSubmittedWorkDone()]).then(([err]) => err)])
+  if (wrong) throw Error('WebGPU cannot show a canvas here')
 
   const glyphs = new Glyphs()
   const texture = (w, h, form, usage) => device.createTexture({ size: [w, h], format: form, usage: GPUTextureUsage.TEXTURE_BINDING | usage })
@@ -485,19 +517,44 @@ function frosts(data, p) {
 
 // For a browser without WebGPU: the boxes with their edges and shadows, and the words, on both canvases. No blur, no soft
 // edge, no stroke or triangle.
-export function paint2d(base, over, frame, width, height, scale) {
+export function paint2d(base, over, frame, width, height, scale, pictures = new Map()) {
   const clipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
   const quads = orderedQuads(frame, clipCount), runs = orderedRuns(frame)
   const data = viewOf(frame.quads, validCount(frame.quads, frame.count, STRIDE.quad), STRIDE.quad)
+  const shots = viewOf(frame.images, validCount(frame.images, frame.imageCount, STRIDE.image), STRIDE.image)
+  const images = ordered(validCount(frame.images, frame.imageCount, STRIDE.image), i => {
+    const flags = shots.getUint32(i * STRIDE.image + IMAGE.flags, true)
+    return instClipOk(flags, clipCount) ? placeOf(flags) : -1
+  })
   for (const ctx of over ? [base, over] : [base]) {
     ctx.setTransform(scale, 0, 0, scale, 0, 0)
     ctx.clearRect(0, 0, width, height)
   }
   for (let at = 0; at < PLACES; at++) {
     const ctx = at >= OVER && over ? over : base
-    const [quad, quadCount] = span(quads, at), [run, runCount] = span(runs, at)
+    const [quad, quadCount] = span(quads, at), [run, runCount] = span(runs, at), [shot, shotCount] = span(images, at)
     for (let i = quad; i < quad + quadCount; i++) paintQuad(ctx, frame, data, quads.items[i] * STRIDE.quad, clipCount, scale)
+    for (let i = shot; i < shot + shotCount; i++) paintImage(ctx, frame, shots, images.items[i] * STRIDE.image, clipCount, pictures)
     for (let i = run; i < run + runCount; i++) paintRun(ctx, frame.runs[runs.items[i]], scale)
+  }
+}
+
+function paintImage(ctx, frame, data, p, clipCount, pictures) {
+  const source = pictures.get(data.getUint32(p + IMAGE.image, true)), flags = data.getUint32(p + IMAGE.flags, true)
+  const at = k => data.getFloat32(p + k, true), [x, y, w, h] = [0, 4, 8, 12].map(at)
+  if (!source || !(w > 0 && h > 0)) return
+  ctx.save()
+  try {
+    reset2dPaintState(ctx)
+    if (flags & QUAD_CLIP_INDEX) {
+      const c = readClipSlot(frame.clips, clipCount, flags >>> 16)
+      clip(ctx, c.rect, c.radii)
+    } else clip(ctx, [16, 20, 24, 28].map(at))
+    ctx.globalAlpha = Math.min(1, finiteNonNeg(decodeHalf(data.getUint16(p + IMAGE.alpha, true))))
+    const [u0, v0, u1, v1] = [32, 36, 40, 44].map(at)
+    ctx.drawImage(source, u0 * source.width, v0 * source.height, (u1 - u0) * source.width, (v1 - v0) * source.height, x, y, w, h)
+  } finally {
+    ctx.restore()
   }
 }
 
@@ -640,7 +697,11 @@ function paintRun(ctx, run, scale) {
     for (const { pieces, at, y } of place(run, scale, cut.scrolled)) {
       const level = Math.round(y) / scale
       if (!lit[3] && !(run.meltAt > 0)) {
-        if (pieces.length) ctx.fillText(pieces.join(''), at[0] / scale, level)
+        // Only letters of our own fonts may be set by the browser in one go. It would turn words that read from the right round again, and
+        // an emoji is wider at some sizes than it was measured: those go where they were placed.
+        const words = pieces.join('')
+        if (/^[\x00-\u017f]*$/.test(words)) { if (words) ctx.fillText(words, at[0] / scale, level) }
+        else pieces.forEach((piece, i) => piece !== ' ' && ctx.fillText(piece, at[i] / scale, level))
         continue
       }
       // A light runs along it, or its end melts: letter by letter.

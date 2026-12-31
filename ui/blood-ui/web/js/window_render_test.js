@@ -736,6 +736,7 @@ function makeMockDom({ moveBefore = false, getContext = null } = {}) {
     activeElement: null,
     getElementById(id) { return byId.get(id) ?? null },
     createElement(tag) { return makeEl(tag, '') },
+    hidden: false, addEventListener() {}, removeEventListener() {},
   }
   function unregister(node) {
     if (node.id && byId.get(node.id) === node) byId.delete(node.id)
@@ -2356,12 +2357,10 @@ function makeMockWindow() {
     assert.equal(fake.calls.steps.length, before)
   })
 
-  // Device loss routes through failRuntime(err, true): active rAF/timer is cancelled, lastFrame is
-  // cleared (no repaint on toggle), error is surfaced, and the host tears down once.
-  const makeHostWebGpu = ({ resolveLostRef, onLostHandler } = {}) => {
-    let destroyed = 0, textures = 0, resolveLost
-    const lost = new Promise(r => { resolveLost = r })
-    const device = {
+  // Graphics that are lost are made again, each time a new device, and the page asks for a frame. Nothing is torn down.
+  const makeHostWebGpu = () => {
+    let destroyed = 0, textures = 0, devices = 0, resolveLost
+    const make = () => { devices++; return {
       createShaderModule() { return {} },
       createBindGroupLayout() { return {} },
       createPipelineLayout() { return {} },
@@ -2377,19 +2376,13 @@ function makeMockWindow() {
         }
       },
       queue: { writeBuffer() {}, writeTexture() {}, submit() {}, async onSubmittedWorkDone() {} },
+      pushErrorScope() {},
+      async popErrorScope() { return null },
       destroy() { destroyed++ },
-      lost: onLostHandler ? {
-        then(fn) {
-          lost.then(() => {
-            try { fn() } catch (err) { onLostHandler.err = err }
-            onLostHandler.done = true
-          })
-        },
-      } : lost,
-    }
-    if (resolveLostRef) resolveLostRef.get = () => resolveLost
+      lost: new Promise(r => { resolveLost = r }),
+    } }
     const gpu = {
-      async requestAdapter() { return { async requestDevice() { return device } } },
+      async requestAdapter() { return { async requestDevice() { return make() } } },
       getPreferredCanvasFormat() { return 'bgra8unorm' },
     }
     const getContext = (_node, kind) => {
@@ -2412,6 +2405,7 @@ function makeMockWindow() {
       gpu, getContext, resolveLost: reason => resolveLost(reason),
       getDestroyed: () => destroyed,
       getTextures: () => textures,
+      getDevices: () => devices,
     }
   }
   globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 }
@@ -2421,264 +2415,39 @@ function makeMockWindow() {
     async arrayBuffer() { return new Uint8Array(0).buffer },
     async text() { return '' },
   })
-  for (const mode of ['raf', 'timer']) {
-    const origUsage = globalThis.GPUBufferUsage
-    globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
-    try {
+  const origUsage = globalThis.GPUBufferUsage, origNow = performance.now, origWarn = console.warn
+  globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+  const settle = async () => { for (let i = 0; i < 200; i++) await Promise.resolve() }
+  try {
+    // Lost at `after` ms: taken away, so made again; or broken from the start, so Canvas 2D's turn.
+    for (const [after, devices] of [[60_000, 2], [20, 1]]) {
       const env = makeHostWebGpu()
-      await withHostEnv({ getContext: env.getContext, gpu: env.gpu, fetch: webGpuFetch }, async ({
-        doc, surface, fake, rafs, timers, cancelledRafs, cancelledTimers, setNow, getClosed, getDisconnected,
-      }) => {
-        if (mode === 'raf') {
-          fake.headerState.flags = FLAG_ANIMATING
-        } else {
-          fake.headerState.flags = FLAG_HAS_DEADLINE
-          fake.headerState.deadlineNs = 5_000_000_000n
-          setNow(1000)
-        }
+      await withHostEnv({ getContext: env.getContext, gpu: env.gpu, fetch: webGpuFetch }, async ({ doc, fake, setNow, getClosed }) => {
         const stop = await start()
-        const errEl = doc.getElementById('error')
-        let errText = errEl.textContent, failCalls = 0
-        Object.defineProperty(errEl, 'textContent', {
-          configurable: true,
-          get: () => errText,
-          set: v => { errText = v; failCalls++ },
-        })
-        let activeId, activeCb
-        if (mode === 'raf') {
-          assert.equal(rafs.size, 1)
-          const entry = [...rafs.entries()][0]
-          activeId = entry[0]
-          activeCb = entry[1]
-        } else {
-          assert.equal(timers.size, 1)
-          const entry = [...timers.entries()][0]
-          activeId = entry[0]
-          activeCb = entry[1].cb
-        }
-        const stepsBefore = fake.calls.steps.length
-        const texturesBefore = env.getTextures()
-        env.resolveLost({ reason: 'destroyed' })
-        for (let i = 0; i < 8; i++) await Promise.resolve()
-        if (mode === 'raf') {
-          assert.ok(cancelledRafs.includes(activeId))
-          assert.equal(rafs.size, 0)
-        } else {
-          assert.ok(cancelledTimers.includes(activeId))
-          assert.equal(timers.size, 0)
-        }
-        assert.equal(errEl.hidden, false)
-        assert.equal(errEl.textContent, 'Graphics device lost. Reload to reconnect.')
-        assert.equal(failCalls, 1)
+        const steps = fake.calls.steps.length, textures = env.getTextures()
+        assert.equal(env.getDevices(), 1)
+        setNow(performance.now() + after)
+        console.warn = () => {}
+        env.resolveLost({ reason: 'unknown' })
+        await settle()
+        assert.equal(env.getDevices(), devices)
         assert.equal(env.getDestroyed(), 1)
-        assert.equal(getDisconnected(), 1)
-        assert.equal(getClosed(), 1)
-        assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
-        activeCb()
-        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: false } })
-        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: false } })
-        assert.equal(fake.calls.steps.length, stepsBefore)
-        assert.equal(env.getTextures(), texturesBefore)
-        stop()
-        assert.equal(fake.calls.steps.length, stepsBefore)
-        assert.equal(env.getTextures(), texturesBefore)
-        assert.equal(rafs.size, 0)
-        assert.equal(timers.size, 0)
-        assert.equal(failCalls, 1)
-        assert.equal(getClosed(), 1)
-        assert.equal(env.getDestroyed(), 1)
-      })
-    } finally {
-      if (origUsage === undefined) delete globalThis.GPUBufferUsage
-      else globalThis.GPUBufferUsage = origUsage
-    }
-  }
-
-  // Device loss before openWindow resolves rejects start(), destroys the renderer, and removes overlays.
-  {
-    const origUsage = globalThis.GPUBufferUsage
-    globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
-    try {
-      const ref = {}
-      const env = makeHostWebGpu({ resolveLostRef: ref })
-      let releaseWasm
-      const wasmGate = new Promise(r => { releaseWasm = r })
-      const fetch = async url => {
-        if (String(url).includes('surface.wasm')) await wasmGate
-        return {
-          ok: true,
-          async arrayBuffer() { return new Uint8Array(0).buffer },
-          async text() { return '' },
-        }
-      }
-      await withHostEnv({ getContext: env.getContext, gpu: env.gpu, fetch }, async ({
-        doc, surface, fake, rafs, timers,
-      }) => {
-        const startPromise = start()
-        const rejected = assert.rejects(() => startPromise, /Graphics device lost. Reload to reconnect./)
-        for (let i = 0; i < 100 && !ref.get?.(); i++) await Promise.resolve()
-        // Once the painter stands: a device lost before that is Canvas 2D's turn.
-        for (let i = 0; i < 100; i++) await Promise.resolve()
-        env.resolveLost({ reason: 'startup' })
-        for (let i = 0; i < 8; i++) await Promise.resolve()
-        releaseWasm()
-        await rejected
-        assert.equal(env.getDestroyed(), 1)
-        assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
-        assert.equal(rafs.size, 0)
-        assert.equal(timers.size, 0)
-        assert.equal(fake.calls.steps.length, 0)
+        assert.equal(env.getTextures() > textures, devices === 2)
+        assert.ok(fake.calls.steps.length > steps, 'a frame is asked for once there is something to draw with')
         assert.equal(doc.getElementById('error').hidden, true)
-      })
-    } finally {
-      if (origUsage === undefined) delete globalThis.GPUBufferUsage
-      else globalThis.GPUBufferUsage = origUsage
-    }
-  }
-
-  // Device loss while WebAssembly.instantiate is pending resolves openWindow and hits the
-  // post-openWindow startup-loss branch: start() rejects with the device-loss error, close runs
-  // once, the renderer is destroyed, and created overlays are removed.
-  {
-    const origUsage = globalThis.GPUBufferUsage
-    globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
-    try {
-      const ref = {}
-      const env = makeHostWebGpu({ resolveLostRef: ref })
-      await withHostEnv({ getContext: env.getContext, gpu: env.gpu, fetch: webGpuFetch }, async ({
-        doc, surface, fake, rafs, timers, getClosed,
-      }) => {
-        const instantiate = WebAssembly.instantiate
-        let releaseInstantiate, instantiateReached
-        const reached = new Promise(r => { instantiateReached = r })
-        WebAssembly.instantiate = (...args) => new Promise(resolve => {
-          releaseInstantiate = () => resolve(instantiate(...args))
-          instantiateReached()
-        })
-        try {
-          const startPromise = start()
-          const rejected = assert.rejects(() => startPromise, /Graphics device lost. Reload to reconnect./)
-          await reached
-          assert.ok(ref.get?.(), 'renderer device lost handler should be installed')
-          env.resolveLost({ reason: 'startup' })
-          for (let i = 0; i < 8; i++) await Promise.resolve()
-          releaseInstantiate()
-          await rejected
-          assert.equal(env.getDestroyed(), 1)
-          assert.equal(getClosed(), 1)
-          assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
-          assert.equal(rafs.size, 0)
-          assert.equal(timers.size, 0)
-          assert.equal(fake.calls.steps.length, 0)
-          assert.equal(doc.getElementById('error').hidden, true)
-        } finally {
-          WebAssembly.instantiate = instantiate
-        }
-      })
-    } finally {
-      if (origUsage === undefined) delete globalThis.GPUBufferUsage
-      else globalThis.GPUBufferUsage = origUsage
-    }
-  }
-
-  // Post-openWindow startup device loss with a throwing close_surface still destroys the
-  // renderer, removes created overlays, and rejects start() with the original device-loss error.
-  {
-    const origUsage = globalThis.GPUBufferUsage
-    globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
-    try {
-      const ref = {}
-      const env = makeHostWebGpu({ resolveLostRef: ref })
-      let closeCalls = 0
-      await withHostEnv({
-        getContext: env.getContext, gpu: env.gpu, fetch: webGpuFetch,
-        fakeOverrides: { close_surface() { closeCalls++; throw new Error('close boom') } },
-      }, async ({
-        doc, surface, fake, rafs, timers,
-      }) => {
-        const instantiate = WebAssembly.instantiate
-        let releaseInstantiate, instantiateReached
-        const reached = new Promise(r => { instantiateReached = r })
-        WebAssembly.instantiate = (...args) => new Promise(resolve => {
-          releaseInstantiate = () => resolve(instantiate(...args))
-          instantiateReached()
-        })
-        try {
-          const startPromise = start()
-          const rejected = assert.rejects(() => startPromise, err => {
-            assert.equal(err.message, 'Graphics device lost. Reload to reconnect.')
-            return true
-          })
-          await reached
-          assert.ok(ref.get?.(), 'renderer device lost handler should be installed')
-          env.resolveLost({ reason: 'startup' })
-          for (let i = 0; i < 8; i++) await Promise.resolve()
-          releaseInstantiate()
-          await rejected
-          assert.equal(env.getDestroyed(), 1)
-          assert.equal(closeCalls, 1)
-          assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
-          assert.equal(rafs.size, 0)
-          assert.equal(timers.size, 0)
-          assert.equal(fake.calls.steps.length, 0)
-          assert.equal(doc.getElementById('error').hidden, true)
-        } finally {
-          WebAssembly.instantiate = instantiate
-        }
-      })
-    } finally {
-      if (origUsage === undefined) delete globalThis.GPUBufferUsage
-      else globalThis.GPUBufferUsage = origUsage
-    }
-  }
-
-  // Runtime device loss with a throwing close_surface still cancels scheduling, destroys the
-  // renderer, surfaces the original device-loss error, and does not reject the lost handler.
-  {
-    const origUsage = globalThis.GPUBufferUsage
-    globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
-    try {
-      const outcome = { done: false, err: null }
-      const env = makeHostWebGpu({ onLostHandler: outcome })
-      let closeCalls = 0
-      await withHostEnv({
-        getContext: env.getContext, gpu: env.gpu, fetch: webGpuFetch,
-        fakeOverrides: { close_surface() { closeCalls++; throw new Error('close boom') } },
-      }, async ({
-        doc, surface, fake, rafs, cancelledRafs,
-      }) => {
-        fake.headerState.flags = FLAG_ANIMATING
-        const stop = await start()
-        const errEl = doc.getElementById('error')
-        let errText = errEl.textContent, failCalls = 0
-        Object.defineProperty(errEl, 'textContent', {
-          configurable: true,
-          get: () => errText,
-          set: v => { errText = v; failCalls++ },
-        })
-        assert.equal(rafs.size, 1)
-        const activeId = [...rafs.keys()][0]
-        env.resolveLost({ reason: 'destroyed' })
-        for (let i = 0; i < 8; i++) await Promise.resolve()
-        assert.ok(outcome.done, 'device.lost handler settled')
-        assert.equal(outcome.err, null, 'device.lost handler must not reject')
-        assert.ok(cancelledRafs.includes(activeId))
-        assert.equal(rafs.size, 0)
-        assert.equal(errEl.hidden, false)
-        assert.equal(errEl.textContent, 'Graphics device lost. Reload to reconnect.')
-        assert.equal(failCalls, 1)
-        assert.equal(env.getDestroyed(), 1)
-        assert.equal(closeCalls, 1)
-        assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
+        assert.equal(getClosed(), 0)
         stop()
-        assert.equal(closeCalls, 1)
-        assert.equal(env.getDestroyed(), 1)
-        assert.equal(failCalls, 1)
+        await settle()
+        assert.equal(getClosed(), 1)
+        assert.equal(env.getDestroyed(), devices)
+        assert.equal(env.getDevices(), devices)
       })
-    } finally {
-      if (origUsage === undefined) delete globalThis.GPUBufferUsage
-      else globalThis.GPUBufferUsage = origUsage
     }
+  } finally {
+    console.warn = origWarn
+    performance.now = origNow
+    if (origUsage === undefined) delete globalThis.GPUBufferUsage
+    else globalThis.GPUBufferUsage = origUsage
   }
 }
 

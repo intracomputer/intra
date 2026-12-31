@@ -17,7 +17,8 @@ const DAY_MS: u64 = 60000
 pub enum Into { Here, Behind, Front, Window }
 
 /// `DeleteDay` names its day by a moment of it.
-pub enum PastAct { More, Open(str, Into), Step(bool), Menu(str), Copy(str), Delete(str), DeleteDay(u64), NoSearch, Threads(bool) }
+/// `PickTo` chooses all from the row chosen last up to this one.
+pub enum PastAct { More, Open(str, Into), Step(bool), Menu(str), Copy(str), Delete(str), DeleteDay(u64), NoSearch, Threads(bool), Pick(str), PickTo(str), Unpick, DeletePicked }
 
 /// What the page keeps, also while another tab is shown, until its own is closed.
 pub struct Past {
@@ -33,6 +34,9 @@ pub struct Past {
     /// The address of the row the list was last brought to: the lit one, or the first that an Undo put back. It stays where it is
     /// when others go.
     seen: str = ""
+    /// The addresses of the rows that are chosen, to be deleted at once, and of the one that was chosen last.
+    picked: Vec<str> = []
+    from: str = ""
     /// The words the rows are looked up by.
     sought: str = ""
     /// Rows are read from before this moment. 0: from the newest.
@@ -176,12 +180,28 @@ fn Browser.wrote_history(mut s: Browser, e: ui.InputEvent, mut out: kit.Out<Msg>
 fn Browser.seek_history(mut s: Browser) {
     if s.past.field.text == s.past.sought { return }
     s.past.sought = s.past.field.text.clone()
+    s.past.unpick()
     s.past.lit = ""
     s.past.seen = ""
     s.past.before = 0
     s.past.done = false
     s.past.waiting = false
     s.past.heard = false
+}
+
+fn Past.unpick(mut p: Past) { p.picked = []; p.from = "" }
+
+fn Past.pick(mut p: Past, url: str) {
+    if p.picked.contains(url) { p.picked.retain(|x: str| -> bool { x != url }) } else { p.picked.push(url.clone()) }
+    p.from = url.clone()
+}
+
+/// All from the row chosen last to this one, whichever is above; this one alone when none was.
+fn Past.pick_to(mut p: Past, url: str) {
+    let .Some(to) = p.at(url) else { return }
+    let from = p.at(p.from) ?? to
+    for i in std.num.min(from, to)..std.num.max(from, to) + 1 { if !p.picked.contains(p.rows[i].url) { p.picked.push(p.rows[i].url.clone()) } }
+    if p.from.is_empty() { p.from = url.clone() }
 }
 
 fn Past.at(p: Past, url: str) -> Option<u64> { p.rows.find_index(|h: hub.HistoryRow| -> bool { h.url == url }) }
@@ -225,8 +245,20 @@ fn Browser.on_history(mut s: Browser, act: PastAct, mut out: kit.Out<Msg>) {
             let these = s.past.rows.filter(|h: hub.HistoryRow| -> bool { h.visited_at_ms >= from && h.visited_at_ms < to })
             s.delete_past(these, says, .Some((from, to)), hub.BrowserHistoryDeleteInput { from_ms: .Some(from), to_ms: .Some(to), profile: .Some(s.profile.clone()), private: OWN }, mut out)
         }
+        .Pick(url) => s.past.pick(url)
+        .PickTo(url) => s.past.pick_to(url)
+        .Unpick => s.past.unpick()
+        .DeletePicked => {
+            let these = s.past.rows.filter(|h: hub.HistoryRow| -> bool { s.past.picked.contains(h.url) })
+            if these.is_empty() { return s.past.unpick() }
+            if these.len() == 1 { return s.on_history(.Delete(these[0].url.clone()), mut out) }
+            let input = hub.BrowserHistoryDeleteInput { urls: .Some(these.map(|h: hub.HistoryRow| -> str { h.url.clone() })), profile: .Some(s.profile.clone()), private: OWN }
+            let says = "Deleted ${these.len()} pages from history"
+            s.delete_past(these, says, .None, input, mut out)
+        }
         .Threads(on) => {
             s.past_threads = on
+            s.past.unpick()
             out.focus(HISTORY_FIELD)
         }
         .NoSearch => {
@@ -251,6 +283,7 @@ fn Browser.delete_past(mut s: Browser, move these: Vec<hub.HistoryRow>, says: st
     let n = s.past.rows.len()
     let part = day is .Some(d) && !s.past.done && n > 0 && s.past.rows[n - 1].visited_at_ms < d.1
     s.past.rows.retain(|h: hub.HistoryRow| -> bool { !going.contains(h.url) })
+    s.past.picked.retain(|url: str| -> bool { !going.contains(url) })
     s.past_n += 1
     let key = "${s.past_n}"
     s.past_gone.push(PastGone { key: key.clone(), says: says.clone(), sought: s.past.sought.clone(), rows: move these, day, part })
@@ -334,7 +367,7 @@ fn Past.day_ends(p: Past, ms: u64) -> (u64, u64) {
 /// A page that was visited. `day`: the day's name over the first of it, and `ends`, a moment of it, when it can be deleted
 /// whole.
 @derive(Hash)
-struct HistoryLine { url: str, title: str, icon: str, comes: bool, words: str, day: str, ends: Option<u64>, lit: bool }
+struct HistoryLine { url: str, title: str, icon: str, comes: bool, words: str, day: str, ends: Option<u64>, lit: bool, picked: bool, picking: bool }
 
 fn HistoryLine.to(h: HistoryLine, into: Into) -> Msg { .Past(.Open(h.url.clone(), into)) }
 
@@ -348,8 +381,10 @@ impl kit.Part<Msg> for HistoryLine {
                     }
                 }
             }
-            let does = kit.Does<Msg> { press: h.to(.Here), middle: .Some(h.to(.Behind)), command: .Some(h.to(.Behind)), front: .Some(h.to(.Front)), right: .Some(.Past(.Menu(h.url.clone()))) }
-            kit.item_does(mut v, cx, "$key-row", h.title, kit.Item { lead: site_mark(h.title, h.icon, h.url, h.comes), meta: h.words.clone(), selected: h.lit, acts: 2 }, move does) { mut v =>
+            let picks = Msg.Past(.Pick(h.url.clone()))
+            let tick = kit.Tick<Msg> { on: h.picked, held: h.picking, label: "Select ${h.title}", msg: picks.clone() }
+            let does = kit.Does<Msg> { press: if h.picking { picks.clone() } else { h.to(.Here) }, tick: .Some(move tick), shift: .Some(.Past(.PickTo(h.url.clone()))), middle: .Some(h.to(.Behind)), command: .Some(h.to(.Behind)), front: .Some(h.to(.Front)), right: .Some(.Past(.Menu(h.url.clone()))) }
+            kit.item_does(mut v, cx, "$key-row", h.title, kit.Item { lead: site_mark(h.title, h.icon, h.url, h.comes), meta: h.words.clone(), selected: h.lit || h.picked, acts: 2 }, move does) { mut v =>
                 kit.acts(mut v, cx, "$key-acts", 2) { mut v =>
                     kit.act(mut v, cx, "$key-delete", .Trash, "Delete from history", .Past(.Delete(h.url.clone())))
                     kit.act(mut v, cx, "$key-new-tab", .Plus, "Open in new tab", h.to(.Behind))
@@ -372,6 +407,8 @@ fn Browser.history_line(s: Browser, i: u64) -> HistoryLine {
         icon: h.favicon.clone() ?? ""
         comes: s.past.icons_late
         lit: s.past.lit == h.url
+        picked: s.past.picked.contains(h.url)
+        picking: !s.past.picked.is_empty()
         url: h.url.clone()
     }
 }
@@ -381,16 +418,24 @@ fn Browser.draw_history(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>>) {
     let threads = s.past_threads
     kit.col(mut v, cx, "history-page", .{ h: if threads { .Hug } else { .Fill } }) { mut v =>
         v.name("history-page", .Group, "", 0)
+        if !s.past.picked.is_empty() { v.key(.Escape, ui.Mods {}, .Say(.Past(.Unpick))) }
         if !threads { for down in [false, true] { v.key(if down { .Down } else { .Up }, ui.Mods {}, .Say(.Past(.Step(down)))) } }
         kit.row(mut v, cx, "history-head", .{ px: .Some(.S8), pt: .Some(.S8), pb: .Some(.S4), gap: .S2 }) { mut v =>
             kit.page_header(mut v, cx, "history-header", "History", .{ text: if threads { "Every thread, newest first, settled and archived ones too." } else { "Every page this browser kept, newest first. Search covers all of it." } })
             if !threads { kit.icon_button(mut v, cx, "history-clear", .Trash, "Clear browsing data", .{ variant: .Ghost }, .Clear(.Open)) }
         }
-        kit.row(mut v, cx, "history-kinds", .{ px: .Some(.S8), pb: .Some(.S4) }) { mut v =>
+        kit.row(mut v, cx, "history-kinds", .{ px: .Some(.S8), pb: .Some(.S4), gap: .S2, align: .Center }) { mut v =>
+            if !s.past.picked.is_empty() {
+                let n = s.past.picked.len()
+                kit.text(mut v, cx, "history-picked", if n == 1 { "1 page selected" } else { "$n pages selected" }, .{ w: .Fill })
+                kit.button(mut v, cx, "history-picked-delete", "Delete", .{ variant: .Destructive }, .Past(.DeletePicked))
+                kit.button(mut v, cx, "history-picked-none", "Cancel", .{ variant: .Ghost }, .Past(.Unpick))
+                return
+            }
             kit.tabs_list(mut v, cx, "history-kind", "History of", [kit.Tab { id: "pages", label: "Pages", icon: .Some(.Globe) }, kit.Tab { id: "threads", label: "Threads", icon: .Some(.ChatDots) }], if threads { "threads" } else { "pages" }, .{}, { id => Msg.Past(.Threads(id == "threads")) })
         }
         kit.row(mut v, cx, "history-search-row", .{ px: .Some(.S8), pb: .Some(.S2) }) { mut v =>
-            let escape: Option<Msg> = if s.past.field.text.is_empty() { .None } else { .Some(.Past(.NoSearch)) }
+            let escape: Option<Msg> = if !s.past.picked.is_empty() { .Some(.Past(.Unpick)) } else if s.past.field.text.is_empty() { .None } else { .Some(.Past(.NoSearch)) }
             kit.search_field(mut v, cx, HISTORY_FIELD, s.past.field, if threads { "Search threads" } else { "Search history" }, Msg.WrotePast, .Past(.NoSearch), move escape)
         }
         if threads { return }
@@ -430,6 +475,7 @@ fn Browser.draw_history_menus(s: Browser, cx: kit.Cx, mut v: ui.View<kit.Ev<Msg>
     if cx.open(HISTORY_MENU) is .Some(url) {
         kit.menu(mut v, cx, HISTORY_MENU, "Page", .Pointer) { mut v =>
             kit.menu_item(mut v, cx, "open-new", "Open in new tab", .{ icon: .Some(.Plus) }, .Past(.Open(url.clone(), .Behind)))
+            kit.menu_item(mut v, cx, "select", if s.past.picked.contains(url) { "Deselect" } else { "Select" }, .{ icon: .Some(.Check) }, .Past(.Pick(url.clone())))
             kit.menu_item(mut v, cx, "copy", "Copy address", .{ icon: .Some(.Copy) }, .Past(.Copy(url.clone())))
             kit.menu_item(mut v, cx, "delete", "Delete from history", .{ icon: .Some(.Trash), danger: true }, .Past(.Delete(url.clone())))
         }

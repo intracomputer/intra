@@ -1,13 +1,24 @@
 namespace trust
 
-/// `state`'s memory of phone access: the file "phone" in the test's folder is the choice, "full" makes a save fail.
-layer Remembered: contracts.Notes needs { contracts.Kept, contracts.Here } {
-    fn phone() -> bool fails { contracts.KeptError } { contracts.Kept.read("${contracts.Here.setup().root}/phone")? is .Some(bytes) && bytes.len() == 2 }
-    fn set_phone(on: bool) fails { contracts.KeptError } { contracts.Kept.replace("${contracts.Here.setup().root}/phone", std.bytes.of_str(if on { "on" } else { "off" }))? }
-    fn back_up(delivery: contracts.Delivery) fails { contracts.KeptError } {}
-    fn served(version: str, engine: str, digests: Vec<contracts.Offered>) {}
-    fn plugin_refused(line: str) {}
-    fn delivery_refused(line: str) {}
+/// `state`'s followers: who follows is a line in the test's file "told", and so is what is told.
+layer Follows.Told: contracts.Follows needs { contracts.Here, std.sys.Fs } {
+    fn add(number: u64, topic: str) { note_told("follow $number $topic") }
+    fn tell(topic: str, name: str, data: str) { note_told("$topic $name $data") }
+}
+priv fn note_told(what: str) needs { contracts.Here, std.sys.Fs } {
+    let path = "${contracts.Here.setup().root}/told"
+    let before = std.sys.Fs.read_text(path) catch { _ => "" }
+    let _ = try std.sys.write_text(path, "$before$what\n")
+}
+
+/// A call as the person makes it: what it answers, or "no: " and why.
+priv fn phone_route(route: str, params: str) -> str needs { contracts.TrustRoutes } {
+    let by = contracts.Admitted { caller: contracts.Caller { kind: "person" } }
+    let answer = contracts.TrustRoutes.call(contracts.Call { number: 7, route: route.clone(), params: params.clone(), by }) catch { refusal => return "no: ${refusal.message}" }
+    match answer {
+        .Result { json } => json.clone(),
+        .Follow { first } => "${first.name} ${first.data}",
+    }
 }
 
 test "a phone's name is one plain line" {
@@ -18,75 +29,73 @@ test "a phone's name is one plain line" {
     assert device_name("x$long").len() == 63 && device_name(long).len() == 64
 }
 
-test "a code is for one phone, five tries and five minutes" {
-    provide { std.sys.Host, Keys } {
-        let made = new_offer(1000)?
-        assert made.code.len() == 6 && std.num.parse_u64(made.code)? < 1_000_000 && six_digits(7) == "000007" && six_digits(999_999) == "999999"
-        // The right one, once.
-        let offer: Option<Offer> = .Some(made.clone())
-        try_offer(mut offer, made.code, 1000)?
-        assert offer.is_none() && refusal_of(mut offer, made.code, 1000).contains("no pairing offer")
-        // Five wrong ones end it, even for the right one.
-        offer = .Some(made.clone())
-        for _ in 0..5 { assert refusal_of(mut offer, "12345", 1000).contains("not the pairing code") }
-        assert refusal_of(mut offer, made.code, 1000).contains("too many") && offer.is_none()
-        // Its last moment, and the one after.
-        offer = .Some(made.clone())
-        assert made.open(300_999) && !made.open(301_000)
-        assert refusal_of(mut offer, made.code, 301_000).contains("expired") && offer.is_none()
-        offer = .Some(made.clone())
-        try_offer(mut offer, made.code, 300_999)?
-    }
-}
-priv fn refusal_of(mut offer: Option<Offer>, code: str, now_ms: i64) -> str needs { Mac } {
-    try {
-        try_offer(mut offer, code, now_ms)?
-        ""
-    } catch { refusal => refusal.message.clone() }
+test "a grant is of one key, one sign-in and one while" {
+    provide { std.sys.Host, Libraries } { provide { Mac.Live, line.Suite.System } {
+        let secret: Vec<u8> = Vec.filled(32, 7)
+        // As the accounts service makes it (accounts/test/accounts.test.js has the same).
+        let grant = std.enc.base64_decode_vec(std.bytes.of_str("M8WW6SlenkETQYfS74HnbfdKfWmV0erFQ2hcRkCjHxkAAAAAdzWUAA"), .UrlNoPad)?
+        assert is_granted(secret, grant, "web-a", "K", 1_999_999_999)
+        assert !is_granted(secret, grant, "web-a", "K", 2_000_000_000) && !is_granted(secret, grant, "web-b", "K", 5) && !is_granted(secret, grant, "web-a", "L", 5)
+        let other: Vec<u8> = Vec.filled(32, 8)
+        assert !is_granted(other, grant, "web-a", "K", 5) && !is_granted([], grant, "web-a", "K", 5) && !is_granted(secret, grant[0..39], "web-a", "K", 5)
+        for i in 0..grant.len() {
+            let bad = grant.clone()
+            bad[i] = bad[i] ^ 1
+            assert !is_granted(secret, bad, "web-a", "K", 5)
+        }
+    } }
 }
 
-test "the phones are read as the Go hub writes them, and only the token opens" {
-    provide { std.sys.Host, Keys, Network, line.Native } {
+test "a phone is let in once, and one that is removed needs another sign-in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Libraries } {
         let dir = std.r#test.TempDir.with_prefix("phones")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
-        std.sys.Fs.make_dir_all("$root/remote")?
-        let token = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-        let digest = digest_of(token)
-        assert digest_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        let text = "{\n  \"devices\": [\n    {\n      \"id\": \"device-1\",\n      \"name\": \"iPhone\",\n      \"digest\": \"$digest\",\n      \"createdMs\": 1700000000000\n    }\n  ]\n}"
-        std.sys.write_text("$root/remote/devices.json", text)?
-        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Tokens.Live, Tls.Mac, line.Suite.System, Secrets.Live, Line.Live, Phones.Live } {
-            assert Phones.find(token) is .Some(it) && it.id == "device-1"
-            for wrong in [digest.clone(), "", token[0..63].clone()] { assert Phones.find(wrong).is_none() }
-            save_devices(Phones.list())?
-            assert std.sys.Fs.read_text("$root/remote/devices.json")? == text
-            // An unpairing that can't be saved says so, and the phone is out all the same.
+        let kept = "$root/remote/devices.json"
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Parts } {
+            assert phone_route("phone.get", "{\"watch\":true}") == "snapshot {\"devices\":[]}"
+            Phones.let_in("K", "Chrome\non Android", "web-a", 5)?
+            let first = Phones.find_key("K") ?? Device {}
+            let told = "{\"devices\":[{\"id\":\"${first.id}\",\"name\":\"Chrome on Android\",\"createdMs\":5}]}"
+            assert first.by == "web-a" && phone_route("phone.get", "{}") == told && std.sys.Fs.read_text("$root/told")? == "follow 7 phone\nphone phone.changed $told\n"
+            Phones.let_in("K", "Again", "web-a", 6)?
+            assert Phones.list().len() == 1 && (try Phones.let_in("L", " \n", "web-a", 5)).is_err() && Phones.find_key("L").is_none() && Phones.find_key("").is_none()
+            // It signed in anew, with the key it had. That is the sign-in that is out when the person removes it.
+            Phones.came(first.id, "web-b")
+            assert std.sys.Fs.read_text(kept)?.contains("web-b")
+            assert phone_route("phone.unpair", "{\"id\":\"${first.id}\"}") == "{\"devices\":[]}" && Phones.find_key("K").is_none()
+            for key in ["K", "L"] { assert (try Phones.let_in(key, "Eve", "web-b", 7)) is .Err(why) && why.message == REMOVED }
+            Phones.let_in("K", "Chrome", "web-c", 8)?
+            assert Phones.find_key("K").is_some()
+            // Two keys of one sign-in are out together, and one of another stays.
+            Phones.let_in("P", "One", "web-p", 8)?
+            Phones.let_in("Q", "Two", "web-p", 8)?
+            let _ = Phones.unpair((Phones.find_key("P") ?? Device {}).id)?
+            assert Phones.find_key("P").is_none() && Phones.find_key("Q").is_none() && Phones.find_key("K").is_some()
+            // Not saved, not let in.
             std.sys.write_text("$root/full", "")?
-            assert (try Phones.unpair("device-1")).is_err() && Phones.find(token).is_none() && Phones.list().is_empty()
-            assert std.sys.Fs.read_text("$root/remote/devices.json")? == text
+            assert (try Phones.let_in("M", "Chrome", "web-c", 9)).is_err() && Phones.find_key("M").is_none()
             std.sys.Fs.remove("$root/full")?
-            assert !Phones.unpair("device-1")?
+            for i in 1..50 { Phones.let_in("N$i", "Many", "web-c", 9)? }
+            assert (try Phones.let_in("M", "Chrome", "web-c", 9)) is .Err(why) && why.message.contains("too many phones")
         } }
-        std.sys.write_text("$root/remote/devices.json", "{ not json")?
-        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Tokens.Live, Tls.Mac, line.Suite.System, Secrets.Live, Line.Live, Phones.Live } {
-            assert Phones.list().is_empty() && std.sys.Fs.read_text("$root/remote/devices.json.corrupt-1")? == "{ not json"
+        // Who was out stays out when the hub starts again. One of the time phones came over the local network has no key, and is no phone any more.
+        std.sys.write_text(kept, "{\"devices\":[{\"id\":\"old\",\"name\":\"a\",\"digest\":\"ab\",\"createdMs\":1},{\"id\":\"new\",\"name\":\"b\",\"digest\":\"\",\"createdMs\":2,\"key\":\"K\"}],\"out\":[\"web-b\"]}")?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Parts } {
+            assert Phones.list().len() == 1 && Phones.find_key("K") is .Some(it) && it.id == "new" && (try Phones.let_in("L", "Eve", "web-b", 7)).is_err()
+            Phones.came("new", "web-d")
+            // Removed where that can't be saved: it is out all the same, with its sign-in, and stands there to be tried again.
+            std.sys.write_text("$root/full", "")?
+            assert phone_route("phone.unpair", "{\"id\":\"new\"}").contains("that phone is out") && Phones.find_key("K").is_none() && Phones.state().devices.len() == 1
+            std.sys.Fs.remove("$root/full")?
+            assert (try Phones.let_in("K", "Eve", "web-d", 7)).is_err()
+            assert phone_route("phone.unpair", "{\"id\":\"new\"}") == "{\"devices\":[]}" && !std.sys.Fs.read_text(kept)?.contains("\"new\"")
+            Line.turn(true, "", "")?
+        } }
+        // Who was out is lost with the file, so the line is off until the person turns it on again.
+        std.sys.write_text(kept, "{ not json")?
+        provide { Shelf(root), Diary(root), contracts.Here.At(setup_in(root)) } { provide { Parts } {
+            assert Phones.list().is_empty() && !Line.file().on && Line.told() is .Some(it) && it.state == "off"
         } }
     }
-}
-
-test "a request is read as one thing or not at all" {
-    let asked = ask_of("POST /remote/pair?x=1 HTTP/1.1\r\nHost: a\r\ncontent-LENGTH: 12\r\nAuthorization: Bearer t \r\n\r\nbody")
-    assert asked is .Request { asked: it } && it.method == "POST" && it.path == "/remote/pair" && it.length == 12 && it.authorization == "Bearer t"
-    for more in ["", "GET", "GET /remote HTTP/1.1\r\nHost: a\r\n"] { assert ask_of(more) is .More }
-    for bad in ["GET /remote\r\n\r\n", "GET  /remote HTTP/1.1\r\n\r\n", "GET http://a/remote HTTP/1.1\r\n\r\n", "GET /remote HTTP/2\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"] { assert ask_of(bad) is .Bad }
-    let long = "GET /"
-    while long.len() <= LONGEST_HEAD { long.push("aaaaaaaaaaaaaaaa") }
-    assert ask_of(long) is .Bad && ask_of("$long HTTP/1.1\r\n\r\n") is .Bad
-}
-priv fn ask_of(text: str) -> Heard { read_request(std.bytes.of_str(text)) }
-
-test "a phone finds this Mac by a private address" {
-    for yes in ["10.0.0.1", "192.168.1.7", "172.16.0.1", "172.31.255.1"] { assert is_private(yes) }
-    for no in ["127.0.0.1", "169.254.1.1", "172.15.0.1", "172.32.0.1", "8.8.8.8", "192.169.0.1", "100.64.0.1"] { assert !is_private(no) }
 }

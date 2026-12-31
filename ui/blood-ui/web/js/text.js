@@ -194,6 +194,45 @@ function advance(m, piece) {
   return w
 }
 
+/** How wide `text` is in `face` for one point, set as `place` sets it. */
+export function widthOf(face, text) {
+  const m = measured(face)
+  return split(text).reduce((n, piece) => n + advance(m, piece), 0)
+}
+
+const RIGHT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/, LETTER = /\p{L}/u, NUMBER = /\p{N}/u
+/**
+ * The pieces of one line from left to right: words of a script written from the right stand in that order (the Unicode bidirectional
+ * algorithm for words, numbers and what is between them; a line begins on the side of its first word).
+ */
+export function visual(pieces) {
+  if (!pieces.some(p => RIGHT.test(p))) return pieces
+  const kinds = pieces.map(p => RIGHT.test(p) ? 'R' : LETTER.test(p) ? 'L' : NUMBER.test(p) ? 'N' : '')
+  const base = kinds.find(k => k === 'R' || k === 'L') === 'R' ? 1 : 0
+  const own = { R: 1, L: base * 2 }
+  let strong = base ? 'R' : 'L'
+  // A number goes from the left, inside the words of the side it is in.
+  const levels = kinds.map(k => { if (k === 'R' || k === 'L') strong = k; return k === 'N' ? (strong === 'R' ? 2 : own.L) : own[k] })
+  const side = i => kinds[i] === undefined ? (base ? 'R' : 'L') : kinds[i] === 'N' ? (levels[i] === 2 && (base || strong === 'R') ? 'R' : 'L') : kinds[i]
+  for (let i = 0; i < pieces.length; i++) {
+    if (kinds[i]) continue
+    let end = i
+    while (end < pieces.length && !kinds[end]) end++
+    const [before, after] = [side(i - 1), side(end)]
+    levels.fill(before === after ? own[before] : base, i, end)
+    i = end - 1
+  }
+  const order = pieces.map((_, i) => i)
+  for (let level = 2; level > 0; level--) {
+    for (let i = 0; i < order.length; i++) {
+      let end = i
+      while (end < order.length && levels[order[end]] >= level) end++
+      if (end > i) { order.splice(i, end - i, ...order.slice(i, end).reverse()); i = end }
+    }
+  }
+  return order.map(i => pieces[i])
+}
+
 const MAX_LINES = 64
 // A run's lines at rest, in device pixels: each its pieces, where each begins and the baseline. `emit_line` and
 // `emit_wrapped` of text_linux.c.
@@ -203,6 +242,7 @@ export function place(run, scale, scrolled) {
   const inset = w => run.align === 1 ? Math.max(room - w, 0) / 2 : run.align === 2 ? Math.max(room - w, 0) : 0
   const line = (pieces, wide, y) => {
     let x = left + inset(wide)
+    pieces = visual(pieces)
     const at = pieces.map(p => { const here = x; x += advance(m, p) * px; return here })
     return { pieces, at, y }
   }

@@ -13,6 +13,7 @@
 # TRY=several.py: several rows are picked, dragged and changed together; it records the drags, with ffmpeg. Then it quits,
 #   starts again and compares the bookmarks.
 # TRY=icons.py: five bookmarks show the icon they showed before the app was quit and started again. On every cut; it needs ffmpeg.
+# TRY=characters.py: a lead's character stands in its place at once with nothing touched, on a Mac new to its shader. It needs ffmpeg.
 # TRY=native.py is the browser's own answers: where an act landed, and its bookmarks by profile.
 # TRY=uploads.py: a page asks for one file, several or a folder, and what it gets.
 # TRY=full.py: a page in full screen has every key, Escape too.
@@ -124,6 +125,10 @@ if [[ ${TRY:-} == prompts.py ]]; then
   clang -dynamiclib -fobjc-arc -Wall -Wextra -Wno-unused-parameter -framework Foundation -framework CoreLocation -framework UserNotifications "$here/prompts.m" -o "$out/prompts.dylib"
   with=":$out/prompts.dylib"
 fi
+if [[ ${TRY:-} == *characters.py ]]; then
+  clang -dynamiclib -fobjc-arc -Wall -Wextra -Wno-unused-parameter -framework Foundation -framework Metal "$here/new_mac.m" -o "$out/new_mac.dylib"
+  with=":$out/new_mac.dylib"
+fi
 run=$(mktemp -d "$work/runs/window.XXXXXX")  # short: a socket lives in it
 : > "$out/parts"
 trap '"$here/end-hubs.sh" "$run/app/root"; cp "$run"/app/frame.log "$run"/app/browser.log "$run"/app/*.png "$out" 2>/dev/null; rm -rf "$run"' EXIT
@@ -146,7 +151,7 @@ if [[ -n ${TRY:-} ]]; then
   none=(DRIVE_ENV=INTRA_CLAUDE_BINARY=/nonexistent/claude)  # no provider runs; the mock does not keep it from asking claude its version (#2534)
   [[ ${TRY:t} != welcome.py ]] || none+=(DRIVE_NEW=1)
   # By its name: the signed app's walks are given by a path, and were never started again (2026-12-24).
-  [[ ${TRY:t} == (clear|held|icons|kept|keys|modes|preferences|private|quits|several|unsent|windows).py ]] || { rc=0; start DRIVE_KEEP=0 $none || rc=$?; ends $rc; }
+  [[ ${TRY:t} == (characters|clear|held|icons|kept|keys|modes|preferences|private|quits|several|unsent|windows).py ]] || { rc=0; start DRIVE_KEEP=0 $none || rc=$?; ends $rc; }
   # All starts are played also when the first one finds something: its rows are one table. The walk quit the app itself.
   rc=0; start DRIVE_KEEP=1 $none || rc=$?
   rm -f "$run/app/root/hub"

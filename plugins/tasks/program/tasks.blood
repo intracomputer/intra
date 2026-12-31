@@ -1,0 +1,331 @@
+/// The tasks' routes. Their state is not set here but by what their threads do (state.blood), except by hand.
+namespace program
+
+const DONE_SHOWN: u64 = 10
+
+fn tasks_call(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    take_turn(book)
+    let moves: Vec<Moved> = []
+    let answer = try {
+        load(book)?
+        match call.method {
+            "tasks.list" => list_tasks(book, call)?,
+            "tasks.add" => add_task(book, call, mut moves)?,
+            "tasks.suggest" => suggest_task(book, call, mut moves)?,
+            "tasks.change" => change_task(book, call, mut moves)?,
+            "tasks.start" => start_task(book, call, mut moves)?,
+            _ => fail intra.no_route(call.method),
+        }
+    }
+    give_turn(book)
+    // What was kept is told also when what came after it was refused.
+    tell_moved(moves)
+    answer?
+}
+
+fn is_person(call: intra.Call) -> bool {
+    if call.caller is .Some(by) { by.kind == "person" || by.kind == "device" } else { false }
+}
+
+/// The thread the caller works in; empty for the person and for a program.
+fn own_thread(call: intra.Call) -> str { if call.caller is .Some(by) { by.thread.clone() } else { "" } }
+
+/// The caller's own thread, when it is a lead.
+fn own_lead(call: intra.Call) -> Option<Lead> needs { intra.Hub } fails { intra.Refusal } { lead_of(own_thread(call))? }
+
+fn line(text: str) -> str { text.replace("\r", " ").replace("\n", " ").trim().clone() }
+
+fn title_of(given: Option<str>) -> str fails { intra.Refusal } {
+    let title = line(given ?? "")
+    if title.is_empty() { fail intra.bad_input("title: what was asked, on one line") }
+    title
+}
+
+fn lead_named(id: str) -> str needs { intra.Hub } fails { intra.Refusal } {
+    if lead_of(id)?.is_none() { fail intra.bad_input("lead: $id is no lead") }
+    id.clone()
+}
+
+/// The folder a new task is for: the named one, the lead's, or the caller's own.
+fn project_of(book: Book, call: intra.Call, named: Option<str>, lead: str) -> str needs { intra.Hub } fails { intra.Refusal } {
+    if named is .Some(folder) && !folder.is_empty() { return folder.clone() }
+    for id in [lead.clone(), own_thread(call)] {
+        if thread_now(book, id)? is .Some(thread) && !thread.project_path.is_empty() { return thread.project_path.clone() }
+    }
+    ""
+}
+
+/// A thread was started for this task, which works from then on; state.blood says whether it goes on doing so.
+fn begin(mut task: Task, thread: str, now: str) {
+    if task.threads.contains(thread) { return }
+    task.threads.push(thread.clone())
+    task.state = "working"
+    task.changed_at = now.clone()
+    add_happened(mut task, "started", "Thread started", now)
+}
+
+/// Puts a thread that was there already on the task. One at rest did nothing for it yet: the task is to do, until that thread goes on.
+fn join(mut task: Task, thread: Seen, now: str) {
+    if task.threads.contains(thread.id) { return }
+    task.threads.push(thread.id.clone())
+    let how = doing_of(thread, "").how.clone()
+    // One that works already goes on, whoever does it: another thread, or an open pull request.
+    if task.state != "working" { task.state = if how == "ended" || how == "failed" { "todo" } else { "working" } }
+    task.changed_at = now.clone()
+    let name = line(thread.title)
+    add_happened(mut task, "started", if name.is_empty() { "Joined to a thread" } else { "Joined to “${one_line(name, 60)}”" }, now)
+}
+
+/// Keeps a task that was joined or set, as its threads have it now.
+fn settle(book: Book, was: Option<Task>, task: Task, fresh: Vec<Pull>, mut moves: Vec<Moved>) -> Task needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let out = stands(task, doing(book, task), merged(task.pulls, fresh), now_text())
+    keep(book, out)?
+    moves.push(Moved { was: was.clone(), now: out.clone() })
+    out
+}
+
+/// The pull requests of a thread that had ended already when it was joined.
+fn pulls_of_ended(book: Book, thread: str) -> Vec<Pull> needs { intra.Hub } {
+    let found = seen(book, thread)
+    if found is .Some(one) && doing_of(one, "").how == "ended" { thread_pulls(thread) } else { [] }
+}
+
+/// The task the app made for a thread that now gets one of its own: one ask is one task.
+fn made_for(all: Vec<Task>, thread: str) -> Option<Task> {
+    all.find({ one => one.by == "app" && one.threads == [thread.clone()] })
+}
+
+@derive(std.Json)
+struct AddInput { title: Option<str>, body: str = "", when: str = "", lead: str = "", project: Option<str>, thread: str = "" }
+
+fn add_task(book: Book, call: intra.Call, mut moves: Vec<Moved>) -> str needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let input = intra.input<AddInput>(call)?
+    let title = title_of(input.title)?
+    let lead = if !input.lead.is_empty() { lead_named(input.lead)? } else if own_lead(call)? is .Some(own) { own.thread.clone() } else { "" }
+    let joins = if input.thread.is_empty() { Option<Seen>.None } else { thread_now(book, input.thread)? }
+    if !input.thread.is_empty() && joins.is_none() { fail intra.bad_input("thread: there is no thread ${input.thread}") }
+    let now = now_text()
+    let all = tasks_of(book)
+    let by = if is_person(call) { "person" } else { "agent" }
+    let had = if input.thread.is_empty() { Option<Task>.None } else { made_for(all, input.thread) }
+    let project = project_of(book, call, input.project, lead)?
+    let task = had ?? Task { id: new_id(all, project), title: title.clone(), state: "todo", by: by.clone(), at: now.clone(), changed_at: now.clone() }
+    task.title = title
+    task.body = input.body.clone()
+    task.when = input.when.clone()
+    task.by = by.clone()
+    if !lead.is_empty() { task.lead = lead.clone() }
+    if own_lead(call)? is .Some(own) { task.asker = if own.thread != lead { own.thread.clone() } else { "" } }
+    if !project.is_empty() { task.project = project }
+    add_happened(mut task, "made", "You asked for it", now)
+    if joins is .Some(thread) { join(mut task, thread, now) }
+    let fresh = if input.thread.is_empty() { [] } else { pulls_of_ended(book, input.thread) }
+    std.json.encode(OneTask { task: settle(book, had, task, fresh, mut moves)? })
+}
+
+@derive(std.Json)
+struct SuggestInput { title: Option<str>, why: str = "", body: str = "", project: Option<str> }
+
+@derive(std.Json)
+struct Suggested { task: Task, dismissed: bool }
+
+fn suggest_task(book: Book, call: intra.Call, mut moves: Vec<Moved>) -> str needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let input = intra.input<SuggestInput>(call)?
+    let title = title_of(input.title)?
+    let why = line(input.why)
+    if why.is_empty() { fail intra.bad_input("why: why it is worth doing, in a few words") }
+    let lead = if own_lead(call)? is .Some(own) { own.thread.clone() } else { "" }
+    let project = project_of(book, call, input.project, lead)?
+    let all = tasks_of(book)
+    let same = gist(title)
+    // A dismissed one first: it stays away, whatever else is called so.
+    let had = all.find({ one => one.state == "dismissed" && one.project == project && gist(one.title) == same })
+    if had is .None { had = all.find({ one => one.project == project && gist(one.title) == same }) }
+    if had is .Some(one) { return std.json.encode(Suggested { task: one.clone(), dismissed: one.state == "dismissed" }) }
+    let now = now_text()
+    let task = Task { id: new_id(all, project), title, body: input.body.clone(), state: "suggested", note: why, lead, project, by: if is_person(call) { "person" } else { "agent" }, at: now.clone(), changed_at: now.clone() }
+    add_happened(mut task, "made", "Suggested", now)
+    keep(book, task)?
+    moves.push(Moved { was: .None, now: task.clone() })
+    std.json.encode(Suggested { task, dismissed: false })
+}
+
+@derive(std.Json)
+struct ChangeInput { task: str = "", title: Option<str>, body: Option<str>, when: Option<str>, thread: str = "", state: str = "" }
+
+const BY_ITSELF: str = "A task's state follows its threads: it is done by itself once they end and no pull request is open. Send the thread on: the task is working again by itself."
+const PERSONS: str = "Only done is yours to set, on a task no thread works on. Back to todo and dismissing are the person's."
+const NOT_STARTED: str = "It is only suggested: the person starts it or dismisses it. Don't begin before."
+
+fn change_task(book: Book, call: intra.Call, mut moves: Vec<Moved>) -> str needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let input = intra.input<ChangeInput>(call)?
+    let was = task_of(book, input.task)?
+    let person = is_person(call)
+    let states: Vec<str> = ["", "suggested", "todo", "done", "dismissed"]
+    if !states.contains(input.state) { fail intra.bad_input("state: suggested, todo, done or dismissed") }
+    if !person {
+        // Nor its words: what the person read is what they start.
+        if was.state == "suggested" { fail refused(-32003, NOT_STARTED) }
+        if was.state == "dismissed" { fail refused(-32003, "The person dismissed it: leave it be.") }
+        if !input.state.is_empty() && input.state != "done" { fail refused(-32003, PERSONS) }
+        if input.state == "done" && (!was.threads.is_empty() || !input.thread.is_empty()) { fail refused(-32003, BY_ITSELF) }
+    }
+    let joins = if input.thread.is_empty() { Option<Seen>.None } else { thread_now(book, input.thread)? }
+    if !input.thread.is_empty() && joins.is_none() { fail intra.bad_input("thread: there is no thread ${input.thread}") }
+    let now = now_text()
+    let task = was.clone()
+    if input.title is .Some(_) { task.title = title_of(input.title)? }
+    if input.body is .Some(body) { task.body = body.clone() }
+    if input.when is .Some(when) { task.when = line(when) }
+    let fresh: Vec<Pull> = []
+    if !input.thread.is_empty() {
+        if made_for(tasks_of(book), input.thread) is .Some(made) && made.id != task.id { forget(book, made.id)? }
+        if joins is .Some(thread) { join(mut task, thread, now) }
+        fresh = pulls_of_ended(book, input.thread)
+    }
+    if !input.state.is_empty() && input.state != task.state {
+        task.state = input.state.clone()
+        task.asks = false
+        // Why it was suggested stays through a dismissal, so that Undo gives it back whole.
+        if input.state != "suggested" && !(input.state == "dismissed" && was.state == "suggested") { task.note = "" }
+        task.changed_at = now.clone()
+        let (kind, what) = match input.state { "done" => ("done", "Done"), "todo" => ("todo", "Back to do"), "suggested" => ("made", "Suggested again"), _ => ("dismissed", "Dismissed") }
+        add_happened(mut task, kind, what, now)
+        // Set by hand: kept as set, not worked out.
+        keep(book, task)?
+        moves.push(Moved { was: .Some(was.clone()), now: task.clone() })
+        return std.json.encode(OneTask { task })
+    }
+    if input.thread.is_empty() {
+        if task != was { keep(book, task)? }
+        return std.json.encode(OneTask { task })
+    }
+    std.json.encode(OneTask { task: settle(book, .Some(was), task, fresh, mut moves)? })
+}
+
+@derive(std.Json)
+struct ListInput { lead: str = "", project: str = "", done: Option<u64> }
+
+fn list_tasks(book: Book, call: intra.Call) -> str needs { intra.Hub } fails { intra.Refusal } {
+    let input = intra.input<ListInput>(call)?
+    let lead = input.lead.clone()
+    if lead.is_empty() && own_lead(call)? is .Some(own) && !own.all { lead = own.thread.clone() }
+    let shown = tasks_of(book).filter { one => one.state != "dismissed" && (lead.is_empty() || one.lead == lead) && (input.project.is_empty() || one.project == input.project) }
+    std.json.encode(AllTasks { tasks: in_order(shown, input.done ?? DONE_SHOWN) })
+}
+
+fn rank(task: Task) -> u64 {
+    if task.asks { return 0 }
+    match task.state {
+        "working" => 1,
+        "todo" => 2,
+        "suggested" => 3,
+        _ => 4,
+    }
+}
+
+/// Those that ask first, then working, to do, suggested and `done` of the done ones; in each the newest change first.
+fn in_order(tasks: Vec<Task>, done: u64) -> Vec<Task> {
+    let all = tasks.clone()
+    all.sort_by(newest_first)
+    let out: Vec<Task> = []
+    for wanted in 0..5u64 {
+        let many: u64 = 0
+        for task in all {
+            if rank(task) != wanted || (wanted == 4 && many >= done) { continue }
+            out.push(task.clone())
+            many += 1
+        }
+    }
+    out
+}
+
+fn newest_first(a: Task, b: Task) -> Ordering { std.text.cmp(b.changed_at, a.changed_at) }
+
+@derive(std.Json)
+struct StartInput { task: str = "", text: str = "", provider: str = "", model: str = "", reasoning: str = "", permission: str = "", branch: str = "" }
+
+@derive(std.Json)
+struct Worktree { branch: str }
+
+@derive(std.Json)
+struct ThreadStart {
+    provider: str,
+    @std.Json(omit_empty: true) model: str,
+    cwd: Option<str>,
+    title: str,
+    @std.Json(omit_empty: true) text: str,
+    @std.Json(omit_empty: true) reasoning: str,
+    @std.Json(omit_empty: true) permission: str,
+    worktree: Option<Worktree>,
+}
+
+@derive(std.Json)
+struct ThreadStarted { thread: Seen }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Under { thread_id: str, lead_id: str }
+
+@derive(std.Json)
+struct Anything {}
+
+@derive(std.Json)
+struct Provider { id: str }
+
+@derive(std.Json)
+struct Providers { providers: Vec<Provider> = [] }
+
+@derive(std.Json)
+struct Started { task: Task, thread: str }
+
+/// The thread a new one takes after: the lead's, the caller's own, else the one that changed last.
+fn take_after(book: Book, call: intra.Call, lead: str) -> Option<Seen> needs { intra.Hub } fails { intra.Refusal } {
+    for id in [lead.clone(), own_thread(call)] { if thread_now(book, id)? is .Some(thread) { return .Some(thread) } }
+    let listed = ask<NoInput, Listed>("threads.list", NoInput {})?.threads.clone()
+    listed.get_cloned(0)
+}
+
+fn start_task(book: Book, call: intra.Call, mut moves: Vec<Moved>) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+    let input = intra.input<StartInput>(call)?
+    let was = task_of(book, input.task)?
+    let person = is_person(call)
+    if was.state == "suggested" && !person { fail refused(-32003, NOT_STARTED) }
+    if was.state == "dismissed" { fail intra.bad_input("task: it was dismissed") }
+    let lead = if !was.lead.is_empty() { was.lead.clone() } else if own_lead(call)? is .Some(own) { own.thread.clone() } else { "" }
+    let after = take_after(book, call, lead)?
+    let provider = input.provider.clone()
+    if provider.is_empty() && after is .Some(one) { provider = one.provider.clone() }
+    if provider.is_empty() {
+        let all = ask<NoInput, Providers>("providers.list", NoInput {})?.providers.clone()
+        let .Some(first) = all.get_cloned(0) else { fail intra.bad_input("provider: there is none to run it on") }
+        provider = first.id.clone()
+    }
+    let model = input.model.clone()
+    let permission = input.permission.clone()
+    let folder = was.project.clone()
+    if after is .Some(one) {
+        if model.is_empty() && one.provider == provider { model = one.model.clone() }
+        if permission.is_empty() { permission = one.permission.clone() }
+        if folder.is_empty() { folder = one.project_path.clone() }
+    }
+    if !input.branch.is_empty() && folder.is_empty() { fail intra.bad_input("branch: the task has no project to make a worktree of") }
+    let words: Vec<str> = [lead_words_for(lead), was.title.clone(), was.body.clone(), input.text.clone()]
+    let start = ThreadStart {
+        provider, model, cwd: if folder.is_empty() { .None } else { .Some(folder.clone()) }, title: was.title.clone(),
+        text: std.text.join(words.filter { one => !one.trim().is_empty() }, "\n\n"), reasoning: input.reasoning.clone(), permission,
+        worktree: if input.branch.is_empty() { .None } else { .Some(Worktree { branch: input.branch.clone() }) },
+    }
+    // An agent starts it as itself: nobody gets more than they may.
+    let thread = if person { ask<ThreadStart, ThreadStarted>("threads.start", start)?.thread.clone() } else { ask_as<ThreadStart, ThreadStarted>(call, "threads.start", start)?.thread.clone() }
+    see(book, thread)
+    // It runs either way: a lead that was put away since leaves it standing by itself.
+    if !lead.is_empty() && lead != thread.id { let _ = try ask<Under, Anything>("threads.lead", Under { thread_id: thread.id.clone(), lead_id: lead.clone() }) }
+    let now = now_text()
+    let task = was.clone()
+    task.lead = lead
+    if task.project.is_empty() { task.project = folder }
+    if task.state == "suggested" { task.note = "" }
+    begin(mut task, thread.id, now)
+    std.json.encode(Started { task: settle(book, .Some(was), task, [], mut moves)?, thread: thread.id.clone() })
+}

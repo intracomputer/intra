@@ -37,9 +37,11 @@ function toBasisU64(basis, fallback) {
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-export async function openWindow(bytes, width, height, reduced, boot = null) {
-  const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, {})
-  if (WebAssembly.Module.imports(module).length) throw Error('Unexpected imports')
+export async function openWindow(bytes, width, height, reduced, boot = null, lends = null) {
+  // `lends(memory)`: the functions a page of ours lends its wasm, which reads and calls nothing else of the page.
+  const lent = lends?.(() => e.memory.buffer) ?? {}
+  const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, { env: lent })
+  if (WebAssembly.Module.imports(module).some(one => one.module !== 'env' || !(one.name in lent))) throw Error('Unexpected imports')
   let dead = false
   let lastFocus = 0n
   let lastFocusRev = 0n

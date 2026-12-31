@@ -1,80 +1,47 @@
-/// The person's own hold on phone access: phone.get, set, line, pair and unpair, and over HTTP what is paired, for `intra pair`.
+/// The person's own hold on phone access: phone.get, line and unpair, and over HTTP what is paired, for `intra pair`.
 namespace trust
 
 @derive(std.Json)
-priv struct PhoneSet { enabled: Option<bool> = .None }
+priv struct PhoneGet { watch: bool = false }
 @derive(std.Json)
 priv struct PhoneUnpair { id: str = "" }
 @derive(std.Json)
-priv struct DevicesOutput { devices: Vec<ToldDevice>, fingerprint: str, remote: bool, url: str }
+priv struct DevicesOutput { devices: Vec<ToldDevice>, remote: bool }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
-const PHONE_ROUTES: [str; 5] = ["phone.get", "phone.set", "phone.line", "phone.pair", "phone.unpair"]
+const PHONE_ROUTES: [str; 3] = ["phone.get", "phone.line", "phone.unpair"]
 
 @derive(std.Json)
 priv struct LineSet { on: Option<bool> = .None, accounts: str = "", relay: str = "" }
 
-/// The result, as JSON text: phone access as it is after the call.
-fn phone_call(route: str, params: str) -> str needs { Phones, Line, contracts.Notes, std.sys.Clock } fails { contracts.Refusal } {
-    match route {
-        "phone.get" => {}
-        "phone.set" => {
-            let it: PhoneSet = std.json.decode(params) catch { _ => fail contracts.bad_input("phone.set: enabled is true or false") }
-            let .Some(on) = it.enabled else { fail contracts.bad_input("phone.set: enabled is true or false") }
-            set_phones(on)?
+/// Phone access as it is after the call.
+fn phone_call(call: contracts.Call) -> contracts.Answer needs { Phones, Line, std.sys.Clock } fails { contracts.Refusal } {
+    match call.route {
+        "phone.get" => {
+            let it: PhoneGet = std.json.decode(call.params) catch { _ => fail contracts.bad_input("phone.get: watch is true or false") }
+            if it.watch { return .Follow { first: contracts.Event { name: "snapshot", data: std.json.encode(Phones.follow(call.number)) } } }
         }
         "phone.line" => {
-            let it: LineSet = std.json.decode(params) catch { _ => fail contracts.bad_input("phone.line: on is true or false") }
+            let it: LineSet = std.json.decode(call.params) catch { _ => fail contracts.bad_input("phone.line: on is true or false") }
             let .Some(on) = it.on else { fail contracts.bad_input("phone.line: on is true or false") }
+            // Phone control is not out yet: nothing turns the line on, and what was kept as on is read as off (line_book.blood).
+            if on { fail contracts.unavailable("phone.line: this version has no phone control") }
             Line.turn(on, it.accounts, it.relay)?
+            Phones.tell()
         }
-        "phone.pair" => { let _ = Phones.offer(now_ms()) catch { error => fail contracts.unavailable("phone.pair: ${error.message}") } }
         "phone.unpair" => {
-            let it: PhoneUnpair = std.json.decode(params) catch { _ => fail contracts.bad_input("phone.unpair: an id") }
+            let it: PhoneUnpair = std.json.decode(call.params) catch { _ => fail contracts.bad_input("phone.unpair: an id") }
             if it.id.is_empty() { fail contracts.bad_input("phone.unpair: id is empty") }
             let _ = Phones.unpair(it.id) catch { error => fail contracts.unavailable("phone.unpair: ${error.message}") }
         }
-        _ => fail contracts.refusal(contracts.NO_ROUTE, "no route \"$route\"")
+        _ => fail contracts.refusal(contracts.NO_ROUTE, "no route \"${call.route}\"")
     }
-    std.json.encode(Phones.state(now_ms()))
-}
-
-/// Opens or closes the door and keeps the choice for the next start. What can't be kept leaves it closed.
-priv fn set_phones(on: bool) needs { Phones, contracts.Notes, std.sys.Clock } fails { contracts.Refusal } {
-    turn_phones(on) catch { error => fail contracts.unavailable("phone.set: ${error.message}") }
-    contracts.Notes.set_phone(on) catch {
-        error => {
-            try Phones.turn(false)
-            fail contracts.unavailable(if on { "phone.set: the choice could not be saved, so phone access is off: ${error.cause}" } else { "phone.set: phone access is off, but only until Intra is opened again, for that could not be saved: ${error.cause}" })
-        },
-    }
-}
-
-/// The door's own task may be just starting.
-priv fn turn_phones(on: bool) needs { Phones, std.sys.Clock } fails { contracts.Refusal } {
-    for _ in 0..200 {
-        if !on || Phones.is_ready() { break }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-    Phones.turn(on)?
-}
-
-/// Opens the door when the person's choice says so, or the start did. Fails only for the second: a phone that finds
-/// nobody doesn't stop the hub.
-pub fn open_phones() needs { Phones, contracts.Notes, contracts.Here, contracts.Log, std.sys.Clock } fails { contracts.Refusal } {
-    if contracts.Here.setup().remote_asked { return turn_phones(true)? }
-    let on = contracts.Notes.phone() catch {
-        error => {
-            contracts.Log.line("hub: remote: phone access stays off: settings.json is unreadable (${error.cause})")
-            false
-        },
-    }
-    if on { turn_phones(true) catch { error => contracts.Log.line("hub: remote: phone access could not open its door: ${error.message}") } }
+    .Result { json: std.json.encode(Phones.state()) }
 }
 
 /// GET /remote/devices and DELETE /remote/devices/<id>. A refusal is a JSON-RPC error.
-fn remote_page(get: contracts.Get) -> contracts.Page needs { Phones, Tokens, std.sys.Clock } {
+fn remote_page(get: contracts.Get) -> contracts.Page needs { Phones, Tokens } {
     let said = try {
         if get.path == "/remote/devices" && get.method == "GET" { devices_answer(get)? }
         else if get.path.starts_with("/remote/devices/") && get.method == "DELETE" { unpair_answer(get)? }
@@ -83,10 +50,10 @@ fn remote_page(get: contracts.Get) -> contracts.Page needs { Phones, Tokens, std
     json_page(200, said)
 }
 
-priv fn devices_answer(get: contracts.Get) -> str needs { Phones, Tokens, std.sys.Clock } fails { contracts.Refusal } {
+priv fn devices_answer(get: contracts.Get) -> str needs { Phones, Tokens } fails { contracts.Refusal } {
     only_the_person(get, "only the person may see paired devices")?
-    let now = Phones.state(now_ms())
-    std.json.encode(DevicesOutput { devices: now.devices, fingerprint: now.fingerprint, remote: now.enabled, url: now.address })
+    let now = Phones.state()
+    std.json.encode(DevicesOutput { devices: now.devices, remote: now.line is .Some(line) && line.state != "off" && line.state != "stopped" })
 }
 
 priv fn unpair_answer(get: contracts.Get) -> str needs { Phones, Tokens } fails { contracts.Refusal } {

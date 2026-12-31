@@ -48,7 +48,7 @@ func contractCaller(t *testing.T, run *Running) func(token, method, params strin
 }
 
 // codeHouseAlone is Code's manifest without its use of the viewer, the Terminal
-// and Files packages and Git, its provides and its routes program: these tests deliver only its House,
+// and Files packages, Git and Tasks, its provides and its routes program: these tests deliver only its House,
 // with none of those to serve and no routes.json beside it, so it provides nothing.
 func codeHouseAlone(t *testing.T, repo string) []byte {
 	t.Helper()
@@ -62,10 +62,10 @@ func codeHouseAlone(t *testing.T, repo string) []byte {
 	}
 	uses := manifest["uses"].(map[string]any)
 	uses["routes"] = slices.DeleteFunc(uses["routes"].([]any), func(r any) bool {
-		return r == "viewer@0" || r == "terminal@0" || r == "git@0" || r == "files@0"
+		return r == "viewer@0" || r == "terminal@0" || r == "git@0" || r == "files@0" || r == "tasks@0"
 	})
 	manifest["permissions"] = slices.DeleteFunc(manifest["permissions"].([]any), func(p any) bool {
-		return p == "viewer.open" || p == "terminal.use" || p == "git.read" || p == "git.write" || p == "files.read" || p == "files.write"
+		return p == "viewer.open" || p == "terminal.use" || p == "git.read" || p == "git.write" || p == "files.read" || p == "files.write" || p == "tasks.write"
 	})
 	delete(manifest, "programs")
 	delete(manifest, "provides")

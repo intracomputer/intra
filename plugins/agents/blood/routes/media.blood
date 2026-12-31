@@ -1,0 +1,146 @@
+/// threads.media: a picture or a film the chat itself shows, a piece at a time. A phone has it by the path a reply, a step or an
+/// attachment of the chat names, as the window has, and nothing else on this machine. What a person wrote names none by itself:
+/// else a phone could name what it likes.
+namespace routes
+
+/// How much one answer brings: small enough that others on the phone's line are not kept waiting.
+const MEDIA_PIECE: u64 = 393_216
+const MOST_PICTURE_BYTES: u64 = 33_554_432
+/// The longer side of a small copy, in pixels: the width of a phone's chat on the sharpest screens.
+const SMALL_SIDE: u64 = 1280
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct MediaInput { thread_id: Option<str>, path: Option<str>, from: Option<u64> = .None, small: Option<bool> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct MediaPiece { mime_type: str, data: str, bytes: u64, copy: bool = false }
+
+fn begins(bytes: [u8], at: u64, mark: str) -> bool {
+    if bytes.len() < at + mark.len() { return false }
+    for i in 0..mark.len() { if bytes[at + i] != mark.byte(i) { return false } }
+    true
+}
+
+/// What the bytes are, whatever the file is called. A drawing is words, so it takes its name to tell it from another page.
+fn sniff(bytes: [u8], name: str) -> Option<str> {
+    if bytes.len() > 3 && bytes[0] == 0x89 && begins(bytes, 1, "PNG") { return .Some("image/png") }
+    if bytes.len() > 2 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff { return .Some("image/jpeg") }
+    if begins(bytes, 0, "GIF8") { return .Some("image/gif") }
+    if begins(bytes, 0, "RIFF") && begins(bytes, 8, "WEBP") { return .Some("image/webp") }
+    if begins(bytes, 4, "ftypavif") { return .Some("image/avif") }
+    if begins(bytes, 4, "ftyphei") || begins(bytes, 4, "ftypmif1") { return .Some("image/heic") }
+    if begins(bytes, 4, "ftyp") { return .Some("video/mp4") }
+    if bytes.len() > 3 && bytes[0] == 0x1a && bytes[1] == 0x45 && bytes[2] == 0xdf && bytes[3] == 0xa3 { return .Some("video/webm") }
+    if std.text.lower(name).ends_with(".svg") && (begins(bytes, 0, "<svg") || begins(bytes, 0, "<?xml") || begins(bytes, 0, "<!--")) { return .Some("image/svg+xml") }
+    .None
+}
+
+/// A path as two that lead to one place are the same words. `cwd`: where the chat works, for one written from there.
+fn placed(path: str, cwd: str) -> str {
+    let said = path.trim()
+    if said.is_empty() || said.contains("://") { return "" }
+    if said.starts_with("/") { return std.path.normalize(said) }
+    if cwd.is_empty() { "" } else { std.path.normalize(std.path.join(cwd, said)) }
+}
+
+priv fn is_of(b: u8, all: str) -> bool {
+    for i in 0..all.len() { if all.byte(i) == b { return true } }
+    false
+}
+
+/// Whether the words have the path whole, as a question names a file: nothing of a longer one before or after it.
+fn has_whole(text: str, path: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let from = text.find_from(path, at) catch { _ => return false }
+        let end = from + path.len()
+        // By bytes: what stands beside it may be a letter of several, which must not be cut.
+        let before = from == 0 || is_of(text.byte(from - 1), " \n\t()<>`\"'*")
+        let after = end == text.len() || is_of(text.byte(end), " \n\t()<>`\"'*.,:;?!]")
+        if before && after { return true }
+        at = end
+    }
+}
+
+/// Whether what the chat draws of `row` shows the file at `path`.
+fn names(row: Row, path: str, cwd: str) -> bool {
+    if row.attachments is .Some(files) && files.any({ f => placed(f.path, "") == path }) { return true }
+    if row.kind == "user_message" { return false }
+    if contracts.files_in(row.text).any({ f => placed(f, cwd) == path }) { return true }
+    if row.tool is .Some(tool) {
+        if tool.picture is .Some(at) && placed(at, "") == path { return true }
+        if tool.detail is .Some(at) && placed(at, cwd) == path { return true }
+    }
+    if row.request is .Some(card) && card.questions is .Some(all) { for q in all { if has_whole(q.text, path) || contracts.files_in(q.text).any({ f => placed(f, cwd) == path }) { return true } } }
+    false
+}
+
+fn shown_in(chat: contracts.ThreadShell, path: str) -> bool needs { Writing } fails { intra.Refusal } {
+    let kept = try { contracts.Threads.records(chat.id, [.TurnItems], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
+    let cwd = thread_of(chat)?.cwd ?? ""
+    let n = kept.turn_items.len()
+    // The newest are the ones a person looks at.
+    for i in 0..n { if row_of(kept.turn_items[n - 1 - i], .None, .None) is .Some(row) && names(row, path, cwd) { return true } }
+    false
+}
+
+/// Whether something may show through the picture, which a JPEG would paint white.
+fn may_be_clear(mime_type: str, head: [u8]) -> bool {
+    // Byte 25 of a PNG says what its colours are: 4 and 6 have an alpha.
+    if mime_type == "image/png" { return head.len() > 25 && (head[25] == 4 || head[25] == 6) }
+    mime_type != "image/jpeg" && mime_type != "image/heic"
+}
+
+/// The picture no longer than a phone shows it in a chat, by the Mac's own `sips`: its type and bytes. None when that made none that goes
+/// in one piece; then the picture itself comes.
+fn small_copy(path: str, clear: bool) -> Option<(str, Vec<u8>)> needs { contracts.Environment, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let id = try { std.Uuid.text(std.Uuid.v4()?) } catch { std.os.Errno { .. } => return .None }
+    let to = std.path.join(contracts.Environment.var("TMPDIR") ?? "/tmp", "intra-small-$id")
+    defer { let _ = try std.sys.Fs.remove(to) }
+    let ways: Vec<(str, Vec<str>)> = if clear { [("image/png", ["-s", "format", "png"])] } else { [] }
+    for quality in ["70", "35"] { ways.push(("image/jpeg", ["-s", "format", "jpeg", "-s", "formatOptions", quality.clone()])) }
+    for (mime_type, how) in ways {
+        let command = std.sys.command("/usr/bin/sips")
+        command.args = how.clone()
+        let rest: Vec<str> = ["-Z", "$SMALL_SIDE", path.clone(), "--out", to.clone()]
+        for one in rest { command.args.push(one.clone()) }
+        command.cwd = "/"
+        command.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        // All three ways together end before the call must.
+        command.timeout_ns = 1_500_000_000
+        let out = std.sys.run_bytes(command, 65_536) catch { _ => return .None }
+        if out.timed_out || !(out.status is .Code { code } && code == 0) { return .None }
+        let made = std.sys.Fs.read(to) catch { _ => return .None }
+        if made.len() > 0 && made.len() <= MEDIA_PIECE { return .Some((mime_type.clone(), move made)) }
+    }
+    .None
+}
+
+fn thread_media(call: intra.Call) -> str needs { Writing } fails { intra.Refusal } {
+    let input = read<MediaInput>(call)?
+    let chat = shell_of(need(input.thread_id, "threadId")?)?
+    let asked = need(input.path, "path")?
+    let path = placed(asked, "")
+    if path.is_empty() || !shown_in(chat, path)? { fail invalid("$asked is not a picture or a film this chat shows") }
+    let (head, piece) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let from = input.from ?? 0
+    let bytes = try {
+        let file = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.read_at(file, 0, 16, mut head)?
+        let size = std.sys.Fs.size(file)?
+        if from < size { let _ = std.sys.Fs.read_at(file, from, MEDIA_PIECE, mut piece)? }
+        size
+    } catch { std.sys.IoError { .. } => fail broke("could not read $asked") }
+    let .Some(mime_type) = sniff(head.view_of(), path) else { fail invalid("${file_name(path)} is not a picture or a film") }
+    if mime_type.starts_with("image/") && bytes > MOST_PICTURE_BYTES { fail invalid("$asked is over 32 MB") }
+    if (input.small ?? false) && bytes > MEDIA_PIECE && mime_type.starts_with("image/") && mime_type != "image/svg+xml" {
+        if small_copy(path, may_be_clear(mime_type, piece)) is .Some((made, small)) {
+            return std.json.encode(MediaPiece { mime_type: made, bytes: small.len(), data: std.enc.base64_str(small.view_of(), .Standard), copy: true })
+        }
+    }
+    std.json.encode(MediaPiece { mime_type, data: std.enc.base64_str(piece, .Standard), bytes })
+}

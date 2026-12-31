@@ -233,6 +233,23 @@ func TestAnAgentAsksThePersonAndGoesOn(t *testing.T) {
 		t.Fatalf("another card after a restart: %s and %s", ask.RequestID, id)
 	}
 	contains(t, "the card's tab", json.RawMessage(rowsOf(h, chat)), `"tab":"7"`)
+	// Asked before another reply, it stands above the page: the chat still brings it, and the list still says so.
+	h.must("threads.send", fmt.Sprintf(`{"threadId":%q,"text":"go on"}`, chat))
+	until(t, "the question above the page", func() bool {
+		page := h.must("threads.follow", fmt.Sprintf(`{"threadId":%q,"limit":1}`, chat))
+		var now struct {
+			Thread struct {
+				Status, PendingRequest string
+				Asks                   []struct{ Request struct{ RequestID string } }
+			}
+			Rows []struct{ Kind string }
+		}
+		if err := json.Unmarshal(page, &now); err != nil {
+			t.Fatal(err)
+		}
+		return now.Thread.Status == "idle" && now.Thread.PendingRequest == "input" && len(now.Rows) == 1 && now.Rows[0].Kind != "request" &&
+			len(now.Thread.Asks) == 1 && now.Thread.Asks[0].Request.RequestID == ask.RequestID
+	})
 	answer(t, h, chat, ask.RequestID, `"answers":{"answer":["Done"]}`)
 	until(t, "the chat to go on", func() bool { return strings.Contains(woken(h, chat), "Sign in to Harbour with your passkey") })
 	contains(t, "what it was told", json.RawMessage(rowsOf(h, chat)), "Done")

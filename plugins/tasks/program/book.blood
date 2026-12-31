@@ -1,0 +1,148 @@
+/// What the program holds: the tasks, which it alone writes, and the threads as they were last heard of. Whoever changes
+/// a task takes the turn first and gives it back after, so a route and the follower never write over each other.
+namespace program
+
+/// A thread as far as a task asks: the fields of the contract's Thread that move one, or that a new thread takes on.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+struct Seen {
+    id: str,
+    title: str = "",
+    provider: str = "",
+    model: str = "",
+    permission: str = "",
+    status: str = "idle",
+    pending_request: str = "",
+    waits: bool = false,
+    ended_at: str = "",
+    result_at: str = "",
+    archived: bool = false,
+    parent_id: str = "",
+    child_kind: str = "",
+    lead_id: Option<str> = .None,
+    project_path: str = "",
+    created_at: str = "",
+}
+
+struct Held {
+    loaded: bool = false,
+    tasks: Vec<Task> = [],
+    threads: Map<str, Seen> = Map.new(),
+    /// The question of one that asks, why one failed.
+    whys: Map<str, str> = Map.new(),
+}
+
+struct Book { held: std.sync.Shared<std.sync.Mutex<Held>>, turns: std.sync.Shared<std.sync.Channel<u64>> }
+
+fn new_book() -> Book {
+    let turns: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let _ = turns.send(1)
+    Book { held: std.sync.Shared.new_mutex(Held {}), turns: std.sync.Shared.new(turns) }
+}
+
+fn share_book(book: Book) -> Book { Book { held: book.held.share(), turns: book.turns.share() } }
+
+fn drop_book(move book: Book) {
+    let Book { held, turns } = move book
+    std.sync.Shared.release_mutex(move held)
+    std.sync.Shared.release_with(move turns) { move last => std.sync.Channel.release(move last) }
+}
+
+fn take_turn(book: Book) { book.turns.with { turns => { let _ = try turns.recv() } } }
+fn give_turn(book: Book) { book.turns.with { turns => { let _ = turns.send(1) } } }
+
+@derive(std.Json)
+struct Prefix { prefix: str }
+
+@derive(std.Json)
+struct Entry { key: str, value: Task }
+
+@derive(std.Json)
+struct Entries { entries: Vec<Entry> = [] }
+
+@derive(std.Json)
+struct Kept { key: str, value: Task }
+
+@derive(std.Json)
+struct Key { key: str }
+
+@derive(std.Json)
+struct HeldLead { value: Option<Lead> }
+
+/// The tasks as they are kept; read once.
+fn load(book: Book) needs { intra.Hub } fails { intra.Refusal } {
+    if (book.held.with_mutex { mut now => now.loaded }) { return }
+    let all = ask<Prefix, Entries>("data.list", Prefix { prefix: "task/" })?
+    let tasks = [one.value.clone() for one in all.entries]
+    book.held.with_mutex { mut now => {
+        now.tasks = tasks.clone()
+        now.loaded = true
+    } }
+}
+
+fn tasks_of(book: Book) -> Vec<Task> { book.held.with_mutex { mut now => now.tasks.clone() } }
+
+fn task_of(book: Book, id: str) -> Task fails { intra.Refusal } {
+    let found = tasks_of(book).find({ one => one.id == id })
+    let .Some(task) = found else { fail intra.bad_input("task: there is no task $id") }
+    task.clone()
+}
+
+fn keep(book: Book, task: Task) needs { intra.Hub } fails { intra.Refusal } {
+    let _ = intra.Hub.call("data.set", std.json.encode(Kept { key: "task/${task.id}", value: task.clone() }))?
+    book.held.with_mutex { mut now =>
+        if now.tasks.find_index({ one => one.id == task.id }) is .Some(at) { now.tasks[at] = task.clone() } else { now.tasks.push(task.clone()) }
+    }
+}
+
+fn forget(book: Book, id: str) needs { intra.Hub } fails { intra.Refusal } {
+    let _ = intra.Hub.call("data.delete", std.json.encode(Key { key: "task/$id" }))?
+    book.held.with_mutex { mut now => now.tasks.retain(|one: Task| -> bool { one.id != id }) }
+}
+
+fn lead_of(thread: str) -> Option<Lead> needs { intra.Hub } fails { intra.Refusal } {
+    if thread.is_empty() { return .None }
+    ask<Key, HeldLead>("data.get", Key { key: "lead/$thread" })?.value.clone()
+}
+
+fn seen(book: Book, id: str) -> Option<Seen> { book.held.with_mutex { mut now => now.threads.lookup(id) } }
+
+fn see(book: Book, thread: Seen) { book.held.with_mutex { mut now => now.threads.insert(thread.id.clone(), thread.clone()) } }
+
+@derive(std.Json)
+struct Listed { threads: Vec<Seen> = [] }
+
+@derive(std.Json)
+struct NoInput {}
+
+/// A thread by its id; asked for when it has not been heard of yet.
+fn thread_now(book: Book, id: str) -> Option<Seen> needs { intra.Hub } fails { intra.Refusal } {
+    if id.is_empty() { return .None }
+    if seen(book, id) is .Some(thread) { return .Some(thread) }
+    for thread in ask<NoInput, Listed>("threads.list", NoInput {})?.threads {
+        if thread.id == id {
+            see(book, thread)
+            return .Some(thread.clone())
+        }
+    }
+    .None
+}
+
+fn why_of_thread(book: Book, id: str) -> str { book.held.with_mutex { mut now => now.whys.lookup(id) ?? "" } }
+
+/// What the threads of a task do; those that are gone are left out.
+fn doing(book: Book, task: Task) -> Vec<Doing> {
+    let out: Vec<Doing> = []
+    for id in task.threads { if seen(book, id) is .Some(thread) { out.push(doing_of(thread, why_of_thread(book, id))) } }
+    out
+}
+
+/// A task that may have moved, to tell the leads of once the turn is given back.
+struct Moved { was: Option<Task>, now: Task }
+
+fn tell_moved(all: Vec<Moved>) needs { intra.Hub, std.sys.Clock } {
+    for one in all {
+        if one.was is .Some(was) && !moved(was, one.now) { continue }
+        task_moved(one.was.clone(), one.now.clone())
+    }
+}

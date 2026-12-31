@@ -963,7 +963,7 @@ static void Frames(NSView* v, int n, int ms, NSString* dir, NSString* prefix) {
 
 // Open-ended variant of Frames: captures every `ms` until frames-stop sets gFramesStop, then
 // writes the same .times.
-static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix) {
+static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix, BOOL sharp) {
   if (gOpenFrames) {
     gFramesStop = 1;
     dispatch_group_wait(gOpenFrames, DISPATCH_TIME_FOREVER);
@@ -984,7 +984,7 @@ static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix) {
       double now = CACurrentMediaTime();
       if (due > now) usleep((useconds_t)((due - now) * 1e6));
       if (gFramesStop) break;
-      CGImageRef img = WithPointer(gCapture ? gCapture(CGRectNull, 1 << 3, wid, (1 << 0) | (1 << 4)) : NULL, 0, 0, 1);
+      CGImageRef img = WithPointer(gCapture ? gCapture(CGRectNull, 1 << 3, wid, (1 << 0) | (sharp ? 1 << 3 : 1 << 4)) : NULL, 0, 0, sharp ? w.backingScaleFactor : 1);
       if (!img) {
         i++;
         continue;
@@ -1515,19 +1515,22 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
   // carry X Y PATH: a file from the Finder is held over that point, and stays in the hand. let-go drops it there. The view
   // under the point is told, the first upward that takes any drag, as macOS does.
   if ([cmd isEqualToString:@"carry"]) {
-    if (a.count < 3) { *err = @"carry X Y PATH"; return nil; }
+    if (a.count < 3) { *err = @"carry X Y PATH, or a link's address"; return nil; }
     NSString* path = [[a subarrayWithRange:NSMakeRange(2, a.count - 2)] componentsJoinedByString:@" "];
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) { *err = [@"no file " stringByAppendingString:path]; return nil; }
+    BOOL link = [path hasPrefix:@"http"];
+    if (!link && ![NSFileManager.defaultManager fileExistsAtPath:path]) { *err = [@"no file " stringByAppendingString:path]; return nil; }
     NSPoint p = WinPt(v, a[0].doubleValue, a[1].doubleValue);
     NSView* root = v.window.contentView.superview;
     NSView* to = [root hitTest:[root convertPoint:p fromView:nil]];
     while (to && !to.registeredDraggedTypes.count) to = to.superview;
+    // The strip that hears of links lies over the window and takes no press, so no hit finds it (edge.m).
+    if (link) for (NSView* one in v.subviews) if (!one.hidden && [one.registeredDraggedTypes containsObject:NSPasteboardTypeURL] && NSPointInRect([one convertPoint:p fromView:nil], one.bounds)) to = one;
     if (!to) { *err = @"nothing there takes a file"; return nil; }
     if (gOver && gOver != to) [gOver draggingExited:gFile];
     BOOL there = gOver == to;
     if (!gFile) gFile = [Drop new], gFile.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
     [gFile.draggingPasteboard clearContents];
-    [gFile.draggingPasteboard writeObjects:@[ [NSURL fileURLWithPath:path] ]];
+    [gFile.draggingPasteboard writeObjects:@[ link ? [NSURL URLWithString:path] : [NSURL fileURLWithPath:path] ]];
     gFile.draggingLocation = p, gFile.draggingDestinationWindow = v.window;
     gOver = (id)to;
     gTakes = there ? [gOver draggingUpdated:gFile] : [gOver draggingEntered:gFile];
@@ -1628,7 +1631,7 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     return @"started";
   }
   if ([cmd isEqualToString:@"frames-open"]) {
-    FramesOpen(v, a[0].intValue, a[1], a[2]);
+    FramesOpen(v, a[0].intValue, a[1], a[2], a.count > 3 && [a[3] isEqualToString:@"2x"]);
     return @"started";
   }
   if ([cmd isEqualToString:@"ocr"]) return Ocr(v, CGRectMake(a[0].doubleValue, a[1].doubleValue, a[2].doubleValue, a[3].doubleValue));
@@ -1892,7 +1895,7 @@ static void Rest(double quiet, double none, double max, void (^reply)(NSString*)
 //                                (3) frames in a row (with `changed`: after first differing from
 //                                the last mark), or at MAXSECS (always ok: "ok <ms> settled|moving")
 //   frames-wait                  the running `frames` capture has written its pictures
-//   frames-open MS DIR PREFIX    capture until frames-stop (an owner-watched recording runs
+//   frames-open MS DIR PREFIX [2x]  capture until frames-stop (an owner-watched recording runs
 //                                however long its action does, then settles plus a 600 ms tail)
 //   frames-stop                  end the open capture once written; answers with the last
 //                                input's ms since the capture started (check.py `record`)

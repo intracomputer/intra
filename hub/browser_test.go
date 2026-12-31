@@ -927,6 +927,7 @@ func browserPackageBundle(t *testing.T) string {
 		"terminal": filepath.Join(repo, "plugins/terminal"),
 		"files":    filepath.Join(repo, "plugins/files"),
 		"git":      filepath.Join(repo, "plugins/git"),
+		"tasks":    filepath.Join(repo, "plugins/tasks"),
 	} {
 		if err := os.Symlink(src, filepath.Join(plugins, id)); err != nil {
 			t.Fatal(err)

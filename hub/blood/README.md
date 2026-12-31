@@ -14,7 +14,7 @@ before it can open the folder again.
 | `door`      | The socket, routes, calls and streams, `/mcp`, files as they go out                    | door  |
 | `programs`  | The route registry, plug-ins read and checked, and their programs' runs                | door  |
 | `state`     | Everything kept or followed, files over HTTP, timings                                  | state |
-| `trust`     | Tokens, permission, devices, the remote door and the line, signatures                  | trust |
+| `trust`     | Tokens, permission, devices, the line, signatures                                      | trust |
 | `line`      | The line's handshake (Noise IK) and frames, over the system's own primitives           | trust |
 
 A file has one owner. A part depends on `contracts` and `intra` (the SDK), never on another part, but `door` and `deliver` on `programs`, and `trust` on `line`, which knows of no hub. A change to `contracts` is
@@ -45,7 +45,6 @@ A flag nobody passes isn't there.
 | `--root`                    | the app, `scripts/dev-serve.sh`, the tests. A folder named `.intra` is the person's own, whatever HOME says: only `/Applications/Intra.app`, on its own profile, gets it |
 | `--listen`                  | the same; only 127.0.0.1 is taken                                                                                                                                        |
 | `--seed`                    | the same: the app's bundle, copied in when it is newer than what is served                                                                                               |
-| `--remote-listen`           | `hub/trust_doors_test.go`: the phones' door on a port of its own                                                                                                         |
 | `share <before> <building>` | `scripts/share-guard.sh`, as a version is built                                                                                                                          |
 | `INTRA_WALK`                | the drives: a hub on a throwaway root that shows no dialog                                                                                                               |
 | `INTRA_ATTACH_WITHIN`       | the drive that quits: how long the hub the browser started waits for its shell                                                                                           |

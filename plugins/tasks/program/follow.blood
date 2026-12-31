@@ -1,0 +1,345 @@
+/// What the threads and their pull requests do, followed. Nothing is asked for again and again: the hub says when a
+/// thread changes, and pull requests are looked at when a thread ends and, while one is open, every few minutes.
+namespace program
+
+/// How long after the stream ended it is asked for again.
+const AGAIN_MS: i64 = 1_000
+/// Between two looks at the open pull requests.
+const PULLS_EVERY_MS: i64 = 300_000
+/// The most GitHub is asked about at once (code.pr-states).
+const MOST_ASKED: u64 = 50
+/// How long Code may take to say a thread's pull requests.
+const CHANGES_MS: u64 = 20_000
+
+@derive(std.Json)
+struct Line { params: Option<Said> }
+
+@derive(std.Json)
+struct Said { event: str = "", @std.Json(raw: true) data: str = "null" }
+
+@derive(std.Json)
+struct One { thread: Seen }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Gone { thread_id: str }
+
+/// Follows the threads for as long as the program runs.
+fn follow_threads(book: Book, door: intra.Door) needs { intra.Hub, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    while true {
+        let came = intra.News.new()
+        let _ = try intra.follow(door.clone(), "threads.list", "{\"watch\":true}", .None, came, |heard| {
+            if heard is .Some(text) { try { hear(book, text)? } catch { why => std.sys.Stdio.eprintln("tasks: ${why.message}") } }
+            true
+        })
+        intra.News.release(move came)
+        std.sys.Clock.sleep(std.time.millis(AGAIN_MS))
+    }
+}
+
+fn hear(book: Book, text: str) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let line = answered<Line>("threads.list", text)?
+    let .Some(said) = line.params else { return }
+    match said.event {
+        "snapshot" => heard_all(book, answered<Listed>("threads.list", said.data)?.threads.clone())?,
+        "thread.updated" => heard_one(book, answered<One>("threads.list", said.data)?.thread.clone())?,
+        "thread.removed" => heard_gone(book, answered<Gone>("threads.list", said.data)?.thread_id.clone())?,
+        _ => {},
+    }
+}
+
+/// A task with its turn taken.
+fn loaded(book: Book) needs { intra.Hub } fails { intra.Refusal } {
+    take_turn(book)
+    let done = try load(book)
+    give_turn(book)
+    done?
+}
+
+/// Every thread there is, after a start: what changed meanwhile is settled, and what is as it was moves nothing. The
+/// list may be a moment old by now, older than a thread a route has just started, so it adds and never takes away.
+fn heard_all(book: Book, all: Vec<Seen>) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    loaded(book)?
+    let before = book.held.with_mutex { mut now => now.threads.clone() }
+    let changed: Vec<(Seen, Option<Seen>)> = []
+    for one in all {
+        see(book, one)
+        changed.push((one.clone(), before.lookup(one.id)))
+    }
+    let ids = [one.id.clone() for one in all]
+    let missing: Vec<str> = []
+    for task in tasks_of(book) { for id in task.threads { if !ids.contains(id) && !missing.contains(id) { missing.push(id.clone()) } } }
+    if !missing.is_empty() {
+        // Asked again, now: only one that is not there now was deleted.
+        let there = ask<NoInput, Listed>("threads.list", NoInput {})?.threads.clone()
+        for one in there { if missing.contains(one.id) { see(book, one) } }
+        for id in missing { if !there.any({ one => one.id == id }) { heard_gone(book, id)? } }
+    }
+    heard(book, changed)?
+}
+
+fn heard_one(book: Book, thread: Seen) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let had = seen(book, thread.id)
+    // Most changes of a thread are none to a task.
+    if had == Option<Seen>.Some(thread.clone()) { return }
+    loaded(book)?
+    see(book, thread)
+    heard(book, [(thread.clone(), had)])?
+}
+
+fn holds(tasks: Vec<Task>, thread: str) -> bool { tasks.any({ one => one.threads.contains(thread) }) }
+
+/// The lead that started this thread, when it has no task and so gets one: not a sub-agent, side chat or fork, nor one
+/// the person put under it by hand. A chat nobody has written to is no job yet, and one that leads is none of another lead's.
+fn starter(tasks: Vec<Task>, thread: Seen, had: Option<Seen>) -> Option<Lead> needs { intra.Hub } fails { intra.Refusal } {
+    if thread.child_kind != "started" || thread.parent_id.is_empty() || thread.lead_id.is_some() || holds(tasks, thread.id) { return .None }
+    if !has_run(thread) { return .None }
+    if had is .Some(one) && one.parent_id == thread.parent_id && has_run(one) { return .None }
+    let .Some(lead) = lead_of(thread.parent_id)? else { return .None }
+    // To the second: a lead's time may be said without milliseconds.
+    if thread.created_at.len() < 19 || lead.at.len() < 19 || thread.created_at[0..19] < lead.at[0..19] { return .None }
+    if lead_of(thread.id)? is .Some(_) { return .None }
+    .Some(lead.clone())
+}
+
+fn has_run(t: Seen) -> bool { t.status != "idle" || !t.ended_at.is_empty() }
+
+struct News { thread: Seen, had: Option<Seen>, lead: Option<Lead> }
+
+/// What threads do now, taken to their tasks. What is slow to ask (a question, a failure, pull requests) is asked
+/// before the turn is taken.
+fn heard(book: Book, changed: Vec<(Seen, Option<Seen>)>) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let tasks = tasks_of(book)
+    let news: Vec<News> = []
+    let pulls: Map<str, Vec<Pull>> = Map.new()
+    for pair in changed {
+        let (thread, had) = (pair.0.clone(), pair.1.clone())
+        let lead = starter(tasks, thread, had)?
+        let held = holds(tasks, thread.id)
+        if !held && lead.is_none() { continue }
+        let how = doing_of(thread, "").how.clone()
+        if how == "asks" || how == "failed" {
+            let why = why_from(thread.id, how)
+            book.held.with_mutex { mut now => now.whys.insert(thread.id.clone(), why.clone()) }
+        }
+        let ended = how == "ended" && (if had is .Some(one) { doing_of(one, "").how != "ended" } else { true })
+        // At a start only those that may have changed: a task that is done stays so without asking GitHub.
+        if ended && (lead.is_some() || tasks.any({ one => one.state == "working" && one.threads.contains(thread.id) })) { pulls.insert(thread.id.clone(), thread_pulls(thread.id)) }
+        news.push(News { thread: thread.clone(), had: had.clone(), lead })
+    }
+    if news.is_empty() { return }
+    take_turn(book)
+    let moves: Vec<Moved> = []
+    let done = try apply(book, news, pulls, mut moves)
+    give_turn(book)
+    tell_moved(moves)
+    done?
+}
+
+fn apply(book: Book, news: Vec<News>, pulls: Map<str, Vec<Pull>>, mut moves: Vec<Moved>) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let touched: Vec<str> = []
+    for one in news {
+        let all = tasks_of(book)
+        // Asked again with the turn: a route may have given it a task meanwhile.
+        if one.lead is .Some(lead) && !holds(all, one.thread.id) {
+            let now = now_text()
+            let task = Task { id: new_id(all, one.thread.project_path), title: line(one.thread.title), state: "todo", lead: lead.thread.clone(), project: one.thread.project_path.clone(), by: "app", at: now.clone(), changed_at: now.clone() }
+            begin(mut task, one.thread.id, now)
+            let _ = settle(book, .None, task, pulls.lookup(one.thread.id) ?? [], mut moves)?
+            continue
+        }
+        for task in all { if task.threads.contains(one.thread.id) && !touched.contains(task.id) { touched.push(task.id.clone()) } }
+    }
+    for id in touched {
+        let was = task_of(book, id)?
+        let task = was.clone()
+        let fresh: Vec<Pull> = []
+        for one in news {
+            if !task.threads.contains(one.thread.id) { continue }
+            // A title the app gave follows its thread's, which is often named a moment later.
+            if task.by == "app" && one.had is .Some(had) && had.title == task.title && !one.thread.title.is_empty() { task.title = line(one.thread.title) }
+            for pull in pulls.lookup(one.thread.id) ?? [] { fresh.push(pull.clone()) }
+        }
+        let out = stands(task, doing(book, task), merged(task.pulls, fresh), now_text())
+        if out == was { continue }
+        keep(book, out)?
+        moves.push(Moved { was: .Some(was.clone()), now: out })
+    }
+}
+
+/// A thread that was deleted. A task that is done stays done; another loses it, and with its last one is to do again. So is
+/// one whose thread gave no result: deleted while it ran, it ends first and is gone a moment later.
+fn heard_gone(book: Book, id: str) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let was_cut = book.held.with_mutex { mut now => {
+        let _ = now.whys.remove(id)
+        now.threads.remove(id) is .Some(one) && one.result_at.is_empty()
+    } }
+    take_turn(book)
+    let moves: Vec<Moved> = []
+    let done = try drop_thread(book, id, was_cut, mut moves)
+    give_turn(book)
+    tell_moved(moves)
+    done?
+}
+
+fn drop_thread(book: Book, id: str, was_cut: bool, mut moves: Vec<Moved>) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    load(book)?
+    for was in tasks_of(book) {
+        if !was.threads.contains(id) || was.state == "dismissed" { continue }
+        let task = was.clone()
+        if was.state == "done" {
+            if !was_cut || was.threads.len() > 1 { continue }
+            task.state = "working"
+        }
+        task.threads.retain({ one => one != id })
+        // Its pull requests go with the last of its threads.
+        let out = stands(task, doing(book, task), if task.threads.is_empty() { [] } else { task.pulls.clone() }, now_text())
+        keep(book, out)?
+        moves.push(Moved { was: .Some(was.clone()), now: out })
+    }
+}
+
+// --- why a thread asks or failed -----------------------------------------------------------------
+
+@derive(std.Json)
+struct ReadInput { thread: str, limit: u64 }
+
+@derive(std.Json)
+struct Question { question: str = "" }
+
+@derive(std.Json)
+struct Failure { message: str = "" }
+
+@derive(std.Json)
+struct ItemData { r#type: str = "", status: str = "", questions: Vec<Question> = [], prompt: str = "", failure: Option<Failure> = .None }
+
+@derive(std.Json)
+struct Item { data: ItemData }
+
+@derive(std.Json)
+struct Items { items: Vec<Item> = [] }
+
+/// The newest question that waits, or the newest failure; empty when the chat says none.
+fn why_from(thread: str, how: str) -> str needs { intra.Hub } {
+    let read = ask<ReadInput, Items>("threads.read", ReadInput { thread: thread.clone(), limit: 30 }) catch { intra.Refusal { .. } => return "" }
+    let i = read.items.len()
+    while i > 0 {
+        i -= 1
+        let item = read.items[i].data
+        if how == "failed" {
+            if item.r#type == "error" && item.failure is .Some(failure) { return failure.message.clone() }
+        } else if item.status == "waiting" || item.status == "pending" {
+            if item.r#type == "user_input_request" && !item.questions.is_empty() { return item.questions[0].question.clone() }
+            if item.r#type == "approval_request" { return if item.prompt.is_empty() { "may it go on?" } else { item.prompt.clone() } }
+        }
+    }
+    ""
+}
+
+// --- pull requests -------------------------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OfThread { thread_id: str }
+
+@derive(std.Json)
+struct Linked { number: i64, url: Option<str>, repository: str = "", state: str = "", checks: str = "" }
+
+@derive(std.Json)
+struct Links { prs: Vec<Linked> = [] }
+
+@derive(std.Json)
+struct Changes { links: Links }
+
+/// The pull requests of a thread as Code finds them now; none when it can't say.
+fn thread_pulls(thread: str) -> Vec<Pull> needs { intra.Hub } {
+    let changes = ask_within<OfThread, Changes>("code.changes", OfThread { thread_id: thread.clone() }, CHANGES_MS) catch { intra.Refusal { .. } => return [] }
+    let out: Vec<Pull> = []
+    for one in changes.links.prs {
+        let url = one.url.clone() ?? ""
+        if url.is_empty() && !one.repository.is_empty() { url = "https://github.com/${one.repository}/pull/${one.number}" }
+        if url.is_empty() { continue }
+        let state = if one.state == "merged" || one.state == "closed" { one.state.clone() } else { "open" }
+        let checks = match one.checks {
+            "pending" => "pending",
+            "success" => "passing",
+            "failure" => "failing",
+            _ => "",
+        }
+        out.push(Pull { number: one.number, url, state, checks: checks.clone() })
+    }
+    out
+}
+
+/// `had` with what is known anew; a new one goes last.
+fn merged(had: Vec<Pull>, fresh: Vec<Pull>) -> Vec<Pull> {
+    let out = had.clone()
+    for one in fresh {
+        if out.find_index({ old => old.url == one.url }) is .Some(at) { out[at] = one.clone() } else { out.push(one.clone()) }
+    }
+    out
+}
+
+@derive(std.Json)
+struct AskedUrl { url: str }
+
+@derive(std.Json)
+struct AskedAll { prs: Vec<AskedUrl> }
+
+@derive(std.Json)
+struct Check { status: str = "" }
+
+@derive(std.Json)
+struct Stands { url: str, number: i64, state: str, checks: Vec<Check> = [] }
+
+@derive(std.Json)
+struct Read { pr: Option<Stands> }
+
+@derive(std.Json)
+struct States { prs: Vec<Read> = [] }
+
+fn checks_word(checks: Vec<Check>) -> str {
+    if checks.any({ one => one.status == "failure" }) { return "failing" }
+    if checks.any({ one => one.status == "pending" }) { return "pending" }
+    if checks.any({ one => one.status == "success" }) { "passing" } else { "" }
+}
+
+fn watch_pulls(book: Book) needs { intra.Hub, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        std.sys.Clock.sleep(std.time.millis(PULLS_EVERY_MS))
+        try { check_pulls(book)? } catch { why => std.sys.Stdio.eprintln("tasks: ${why.message}") }
+    }
+}
+
+/// All the open ones in one request; none open, no request.
+fn check_pulls(book: Book) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let urls: Vec<str> = []
+    for task in tasks_of(book) {
+        if task.state != "working" { continue }
+        for pull in task.pulls { if pull.state == "open" && urls.len() < MOST_ASKED && !urls.contains(pull.url) { urls.push(pull.url.clone()) } }
+    }
+    if urls.is_empty() { return }
+    let states = ask<AskedAll, States>("code.pr-states", AskedAll { prs: [AskedUrl { url: url.clone() } for url in urls] })?
+    let fresh: Vec<Pull> = []
+    // In the order asked: the address stays the one the task has.
+    for i in 0..states.prs.len() {
+        if i < urls.len() && states.prs[i].pr is .Some(pr) { fresh.push(Pull { number: pr.number, url: urls[i].clone(), state: pr.state.clone(), checks: checks_word(pr.checks) }) }
+    }
+    take_turn(book)
+    let moves: Vec<Moved> = []
+    let done = try apply_pulls(book, fresh, mut moves)
+    give_turn(book)
+    tell_moved(moves)
+    done?
+}
+
+fn apply_pulls(book: Book, fresh: Vec<Pull>, mut moves: Vec<Moved>) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    for was in tasks_of(book) {
+        let own = fresh.filter { one => was.pulls.any({ had => had.url == one.url }) }
+        if own.is_empty() { continue }
+        let out = stands(was, doing(book, was), merged(was.pulls, own), now_text())
+        if out == was { continue }
+        keep(book, out)?
+        moves.push(Moved { was: .Some(was.clone()), now: out })
+    }
+}

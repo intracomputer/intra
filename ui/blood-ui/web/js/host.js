@@ -559,7 +559,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     c.onkeydown = onKeyDown
   }
 
-  const sync = (frame, pointerDown) => {
+  // `typing`: a finger is down while our own field has the DOM's focus. It keeps it until the finger let go, for a phone shuts its
+  // keyboard as soon as a field is left.
+  const sync = (frame, pointerDown, typing) => {
     const prevSyncing = syncing
     syncing = true
     let clearedParkedFocus = false
@@ -761,7 +763,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           focusDom(surfaceEl)
         }
       }
-      if (pointerDown) {
+      if (typing) {
+        syncedFocus = 0n
+      } else if (pointerDown) {
         if (targetUsable) {
           target.focus({ preventScroll: true })
           syncedFocus = nextFocus
@@ -855,25 +859,16 @@ export async function start(opts = {}) {
     throw err
   }
 
-  let startupLoss = null
-  let runtimeReady = false
-  const onDeviceLost = err => {
-    if (!runtimeReady) {
-      startupLoss ??= err
-      return
-    }
-    failRuntime(err, true)
-  }
+  let again = () => {}
   const [wasmRes, renRes] = await Promise.allSettled([
     load('surface.wasm').then(r => r.arrayBuffer()),
-    renderer(back, onDeviceLost, overlayBack),
+    renderer(back, err => again(err), overlayBack),
   ])
   let destroyRenderer = renRes.status === 'fulfilled' ? renRes.value[2] : () => {}
   if (wasmRes.status === 'rejected') { destroyRenderer(); removeCreatedOverlays(); throw wasmRes.reason }
   if (renRes.status === 'rejected') { removeCreatedOverlays(); throw renRes.reason }
-  if (startupLoss) { destroyRenderer(); removeCreatedOverlays(); throw startupLoss }
   const bytes = wasmRes.value
-  const [kind, draw] = renRes.value
+  const [kind, draw, , picture] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
@@ -904,20 +899,15 @@ export async function start(opts = {}) {
   // What the page knows of its own application (ui/webchat/web/boot.js): the field that is written in, and what a finger does.
   let ui, app = null, written = null, touch = null, tapped = null
   try {
-    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches, opts?.boot)
+    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches, opts?.boot, opts?.lends)
     app = opts?.app ?? null
+    if (app) Object.assign(app, { picture, scale: () => scale })
   } catch (err) {
     destroyRenderer()
     removeCreatedOverlays()
     throw err
   }
-  if (startupLoss) {
-    destroyRenderer()
-    removeCreatedOverlays()
-    try { ui?.close() } catch {}
-    throw startupLoss
-  }
-  runtimeReady = true
+  again = err => { if (err) failRuntime(err, true); else send() }
 
   function clearSchedule() {
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
@@ -991,7 +981,7 @@ export async function start(opts = {}) {
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
-      sync(frame, type === ev.down)
+      sync(frame, type === ev.down, !!tapped?.typing)
       if (!tapped?.pressing) followWritten(frame)
       app?.after?.(frame)
     } catch (err) {
@@ -1039,10 +1029,11 @@ export async function start(opts = {}) {
     const over = c => at.x >= c.rect[0] && at.x <= c.rect[0] + c.rect[2] && at.y >= c.rect[1] && at.y <= c.rect[1] + c.rect[3]
     const around = c => c.rect[0] <= x && c.rect[1] <= y && c.rect[0] + c.rect[2] >= x + w && c.rect[1] + c.rect[3] >= y + h
     const near = () => at.x >= x - 16 && at.x <= x + w + 16 && at.y >= y - 16 && at.y <= y + h + 16 && !reached(frame.controls, frame).some(c => over(c) && !around(c))
-    // A box that opens under the finger moves its words away from it: what counts then is that the tap, on no button, is what gave it the focus.
-    const gave = () => at.free && !at.on.some(c => over(c) && c.role !== ROLE.group)
+    // The tap is what gave it the focus: on the box, whose words may have moved from under the finger, or on what asks for words, as New
+    // thread does. What opens a chat gives it none (`Out.offer`).
+    const gave = () => at.free
     const asked = at
-      ? near() || gave()
+      ? at.typing || near() || gave()
       : !fingers && (document.activeElement === document.body || surface.contains(document.activeElement))
     if (asked) area.focus({ preventScroll: true })
   }
@@ -1147,6 +1138,8 @@ export async function start(opts = {}) {
         return false
       }
     }, () => lastInputWasPointer)
+    // What a hidden page showed may be gone when it is shown again.
+    listen(document, 'visibilitychange', () => { if (!document.hidden) send() })
     if (app) {
       const area = document.createElement('textarea')
       area.id = 'written'
@@ -1162,16 +1155,24 @@ export async function start(opts = {}) {
         if (!code) return false
         send(ev.key, e.shiftKey ? 2 : 0, code)
         return true
-      })
+      }, () => send(ev.key, 0, EDIT_KEYS.Enter))
       written = { area, field }
       cleanups.push(() => field.destroy())
       const press = (kind, mods = 0) => (x, y) => send(kind, mods, pt(x), pt(y))
       const right = 1 << 16
       touch = bindTouch({
         // The focus is followed once the finger let go: a button that gives it back to the field does not shut the keyboard between.
-        down: (x, y) => { tapped = { x, y, pressing: true, free: !app.written(), on: lastFrame?.controls ?? [] }; press(ev.down)(x, y) },
+        down: (x, y) => { tapped = { x, y, pressing: true, free: !app.written(), typing: document.activeElement === area }; press(ev.down)(x, y) },
         move: press(ev.move),
-        up: (x, y) => { if (tapped) tapped.pressing = false; press(ev.up)(x, y); tapped = null },
+        up: (x, y) => {
+          press(ev.up)(x, y)
+          // What has the focus now has it a frame after the finger let go: a screen that opened, or the field a button gave it back to.
+          // A phone brings its keyboard only within the tap, and shuts it when the field is left for even one frame.
+          if (!app.written()) send()
+          if (tapped) tapped.pressing = false
+          if (lastFrame && !tornDown) followWritten(lastFrame)
+          tapped = null
+        },
         cancel: () => { tapped = null; send(ev.cancel) },
         held: (x, y) => { press(ev.down, right)(x, y); press(ev.up, right)(x, y) },
         words: app.words,

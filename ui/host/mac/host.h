@@ -43,7 +43,8 @@ bool shell_menu_ours(int64_t tag);
 bool shell_menu(uint64_t shell, int64_t tag, bool run);
 bool shell_page_pressed(uint64_t shell, float x, float y);
 // edge_panel.blood: a link is held over the window, how wide a side is asked about, and a press let go; whether that needs a step.
-void shell_carried(uint64_t shell, float x, float y, bool over);
+bool shell_carried(uint64_t shell, float x, float y, bool over, const uint8_t* link, uint64_t n);
+bool shell_let_in(uint64_t shell);
 float shell_edge(uint64_t shell);
 bool shell_released(uint64_t shell, float x, float y);
 void shell_page_used(uint64_t shell);

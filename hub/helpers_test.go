@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
-
+	"slices"
 	"testing"
 )
 
@@ -15,16 +15,14 @@ func pluginsFolder(t *testing.T, repo string, plugins ...string) string {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Agents, Terminal, Files and Git serve providers@0, terminal@0, files@0 and git@0 for every Code delivery.
-	for _, always := range []string{"agents", "terminal", "files", "git"} {
-		if err := os.Symlink(filepath.Join(repo, "plugins", always), filepath.Join(dir, always)); err != nil {
-			t.Fatal(err)
-		}
+	// Agents, Terminal, Files and Git serve providers@0, terminal@0, files@0 and git@0 for every Code delivery, and Code is
+	// refused without Tasks: whoever asks for Code gets it.
+	all := append([]string{"plugins/agents", "plugins/terminal", "plugins/files", "plugins/git"}, plugins...)
+	if slices.Contains(plugins, "plugins/code") {
+		all = append(all, "plugins/tasks")
 	}
-	for _, plugin := range plugins {
-		if plugin == "plugins/agents" || plugin == "plugins/terminal" || plugin == "plugins/files" || plugin == "plugins/git" {
-			continue
-		}
+	slices.Sort(all)
+	for _, plugin := range slices.Compact(all) {
 		if err := os.Symlink(filepath.Join(repo, plugin), filepath.Join(dir, filepath.Base(plugin))); err != nil {
 			t.Fatal(err)
 		}

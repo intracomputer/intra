@@ -142,6 +142,59 @@ func TestAThreadAnAgentStartsNamesItsLead(t *testing.T) {
 	}
 }
 
+// An agent puts threads under each other, as deep as it likes, and takes them out again. Whoever leads another hears from it,
+// so an agent moves only what it may message.
+func TestAnAgentPutsThreadsUnderALead(t *testing.T) {
+	t.Parallel()
+	h := startClaudeHub(t, "t3code/command_output_streaming/claude_transcript", "CLAUDE_ASKS="+filepath.Join(t.TempDir(), "told"))
+	chat := func(title, permission string) string {
+		t.Helper()
+		return startedIn(t, h.must("threads.start", fmt.Sprintf(`{"provider":"claude-code","cwd":null,"title":%q,"permission":%q}`, title, permission)))
+	}
+	general, project, agent, asks := chat("General", "full"), chat("Project", "full"), chat("Agent", "full"), chat("Asks", "ask")
+	token := chatToken(t, h, general)
+	under := func(as, thread, lead string) string {
+		t.Helper()
+		if lead == "" {
+			return toolAs(t, h, as, "threads_lead", fmt.Sprintf(`{"threadId":%q}`, thread))
+		}
+		return toolAs(t, h, as, "threads_lead", fmt.Sprintf(`{"threadId":%q,"leadId":%q}`, thread, lead))
+	}
+	toolAnswer(t, under(token, agent, project))
+	toolAnswer(t, under(token, project, general))
+	leads := func() map[string]string {
+		t.Helper()
+		var all struct {
+			Threads []struct{ ID, LeadID string }
+		}
+		if err := json.Unmarshal(h.must("threads.list", `{}`), &all); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, one := range all.Threads {
+			if one.LeadID != "" {
+				out[one.ID] = one.LeadID
+			}
+		}
+		return out
+	}
+	if got := leads(); got[agent] != project || got[project] != general || len(got) != 2 {
+		t.Fatalf("the threads stand under %v", got)
+	}
+	if said := under(token, general, agent); !strings.Contains(said, "Take it out from there first") {
+		t.Errorf("a lead went under one that it leads: %s", said)
+	}
+	for _, said := range []string{under(chatToken(t, h, asks), agent, asks), under(chatToken(t, h, asks), asks, general)} {
+		if !strings.Contains(said, "more than this chat may do") {
+			t.Errorf("an ask-first chat moved a thread with full access: %s", said)
+		}
+	}
+	toolAnswer(t, under(token, agent, ""))
+	if got := leads(); got[agent] != "" || got[project] != general {
+		t.Errorf("taken out, the threads stand under %v", got)
+	}
+}
+
 func startedIn(t *testing.T, raw json.RawMessage) string {
 	t.Helper()
 	var out struct{ Thread struct{ ID string } }

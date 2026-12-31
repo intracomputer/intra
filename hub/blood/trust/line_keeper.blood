@@ -13,10 +13,18 @@ priv const LONGEST_REST_S: u64 = 60
 priv enum Trouble {
     /// It may pass: try again after a rest.
     Later { why: str },
+    /// The relay's limit of the day: it passes at midnight, UTC.
+    Spent,
     /// Only the person can do something.
     Stopped { why: str },
     /// The person changed something, or the hub ends.
     Changed,
+}
+
+/// How the line stands, to the person.
+fn tell_line(state: str, why: str) needs { Line, Phones } {
+    Line.say(state, why)
+    Phones.tell()
 }
 
 /// In a task of its own, until the hub ends.
@@ -32,7 +40,7 @@ fn line_work() needs { LineNeeds } {
             epoch = .None
             continue
         }
-        Line.say("connecting", "")
+        tell_line("connecting", "")
         let began = std.sys.Clock.now()
         try { up_once(mut epoch)? } catch {
             Trouble.Changed => {
@@ -41,13 +49,24 @@ fn line_work() needs { LineNeeds } {
                 continue
             },
             Trouble.Stopped { why } => {
-                Line.say("stopped", why)
+                tell_line("stopped", why)
                 stopped = true
                 continue
             },
+            Trouble.Spent => {
+                let left = left_today()
+                let hours = (left + 3599) / 3600
+                tell_line("connecting", "it reached the limit for today, and tries again in ${if hours == 1 { "an hour" } else { "$hours hours" }}")
+                // By chance some minutes later, as everybody's day begins at once. What it says is right again each hour.
+                let until = if left > 3600 { left % 3600 + 1 } else { left + 1 }
+                if Line.news(.Some(until * SECOND + if left > 3600 { 0 } else { rest_ns(6) })) is .Changed {
+                    tries = 0
+                    epoch = .None
+                }
+            },
             Trouble.Later { why } => {
                 if std.sys.Clock.now() - began > 60 * SECOND { tries = 0 }
-                Line.say("connecting", why)
+                tell_line("connecting", why)
                 if Line.news(.Some(rest_ns(tries))) is .Changed {
                     tries = 0
                     epoch = .None
@@ -56,6 +75,9 @@ fn line_work() needs { LineNeeds } {
         }
     }
 }
+
+/// Seconds until the next day begins, UTC.
+priv fn left_today() -> u64 needs { std.sys.Clock } { 86_400 - (now_ms() / 1000).to_u64() % 86_400 }
 
 /// 1, 2, 4 … 60 seconds, each half as long again or half of it by chance: many hubs whose relay came back don't come at once.
 fn rest_ns(tries: u64) -> u64 needs { Mac } {
@@ -72,6 +94,8 @@ priv fn up_once(mut epoch: Option<i64>) needs { LineNeeds } fails { Trouble } {
     let session = Line.file().session
     if session.is_empty() {
         let made: MadeSession = said_by(ask_accounts(at, "/v1/sessions", credential, "{}")?)?
+        // It goes into an address and into the handshake.
+        if !is_id(made.id) { fail .Later { why: "the accounts service answered something else" } }
         let file = LineFile { session: made.id.clone(), ..Line.file() }
         Line.keep(file) catch { refusal => fail .Stopped { why: refusal.message.clone() } }
         session = made.id
@@ -82,10 +106,11 @@ priv fn up_once(mut epoch: Option<i64>) needs { LineNeeds } fails { Trouble } {
     let file = Line.file()
     let own = Line.own() catch { refusal => fail .Stopped { why: refusal.message.clone() } }
     let .Some((host, port)) = relay_at(file.relay) else { fail .Stopped { why: "the relay has no address" } }
+    let grants = std.enc.base64_decode_vec(std.bytes.of_str(lease.grants), .UrlNoPad) ?? fail .Later { why: "the accounts service answered something else" }
     let (inner, outer) = socket_pair() catch { _ => fail .Later { why: "no socket" } }
     // A task takes no descriptor of ours: each closes the number it is given.
     let (to_road, to_pump) = (std.os.into_raw(move inner), std.os.into_raw(move outer))
-    let road = Dial { relay: file.relay[6..file.relay.len()].clone(), session: session.clone(), token: lease.token.clone(), own }
+    let road = Dial { relay: file.relay[6..file.relay.len()].clone(), session: session.clone(), token: lease.token.clone(), own, grants }
     Line.pick_up()
     let end: Option<Trouble> = .None
     scope {
@@ -110,6 +135,11 @@ priv fn up_once(mut epoch: Option<i64>) needs { LineNeeds } fails { Trouble } {
                         .Ok(fresh) => {
                             until = fresh.exp
                             Line.give(fresh.token)
+                            // The service has another secret, perhaps because the old one leaked: what the old one says counts no more.
+                            if fresh.grants != lease.grants {
+                                end = .Some(.Later { why: "the accounts service has a new secret" })
+                                Line.hang_up()
+                            }
                         },
                         .Err(.Later { .. }) => until += 20,
                         .Err(trouble) => {
@@ -136,6 +166,7 @@ priv fn until_ns(exp: i64) -> u64 needs { std.sys.Clock } {
 fn after(code: u64, why: str) -> Trouble {
     match code {
         4002 | 4003 | 4004 => .Stopped { why: "another hub took this one's place" },
+        4010 => .Spent,
         0 => .Later { why: why.clone() },
         _ => .Later { why: "the relay closed the connection ($code)" },
     }
@@ -146,9 +177,10 @@ fn after(code: u64, why: str) -> Trouble {
 @derive(std.Json)
 priv struct MadeSession { id: str }
 @derive(std.Json)
-priv struct Lease { epoch: i64, token: str, exp: i64 }
+/// `grants`: with it the service says which phones are the person's (`line_grant.blood`). It is of the session.
+priv struct Lease { epoch: i64, token: str, exp: i64, grants: str }
 @derive(std.Json)
-priv struct Begun { device_code: str, user_code: str, verification_uri_complete: str, expires_in: i64, interval: i64 }
+priv struct Begun { device_code: str, user_code: str, verification_uri_complete: str, expires_in: i64, interval: i64, service_key: str }
 @derive(std.Json)
 priv struct Account { email: str = "" }
 @derive(std.Json)
@@ -156,7 +188,7 @@ priv struct SignedIn { device_id: str, credential: str, account: Account }
 @derive(std.Json)
 priv struct Refusing { error: str = "" }
 @derive(std.Json)
-priv struct AskIn { device_code: str, name: str, public_key: str }
+priv struct AskIn { device_code: str, name: str, public_key: str, proof: str }
 
 /// One question, without following anybody elsewhere: the credential goes to this address and no other.
 priv fn ask_accounts(at: str, path: str, credential: str, body: str) -> Reply needs { LineNeeds } fails { Trouble } {
@@ -173,6 +205,8 @@ priv fn ask_accounts(at: str, path: str, credential: str, body: str) -> Reply ne
 priv fn error_of(reply: Reply) -> str { (std.json.decode<Refusing>(reply.body) ?? Refusing {}).error.clone() }
 
 priv fn said_by<T: std.Json>(reply: Reply) -> T fails { Trouble } {
+    if one_of(["too_many_devices", "too_many_sessions"], error_of(reply)) { fail .Stopped { why: "your account has as many computers as it can. Remove one at the accounts page" } }
+    if reply.status == 429 { fail .Later { why: "the accounts service was asked too often, and is asked again in a while" } }
     if reply.status >= 300 { fail .Later { why: "the accounts service answered ${reply.status} ${plain(error_of(reply), 40)}" } }
     std.json.decode<T>(reply.body) catch { _ => fail .Later { why: "the accounts service answered something else" } }
 }
@@ -193,6 +227,8 @@ priv fn leased(at: str, session: str, credential: str, epoch: Option<i64>) -> Le
         fail .Later { why: "the session was removed" }
     }
     let lease: Lease = said_by(reply)?
+    // It goes into a header.
+    if !is_token(lease.token) { fail .Later { why: "the accounts service answered something else" } }
     // A time out of all reason is none to count with.
     let now = now_ms() / 1000
     Lease { exp: std.num.clamp(lease.exp, now, now + LONGEST_LEASE_S), ..lease }
@@ -203,8 +239,9 @@ priv fn signed_in(at: str) -> str needs { LineNeeds } fails { Trouble } {
     let own = Line.own() catch { refusal => fail .Stopped { why: refusal.message.clone() } }
     let begun: Begun = said_by(ask_accounts(at, "/v1/device/code", "", "{}")?)?
     Line.sign_in(begun.user_code, begun.verification_uri_complete)
-    Line.say("signing-in", "")
-    let body = std.json.encode(AskIn { device_code: begun.device_code.clone(), name: this_name(), public_key: line.base64url(own.public) })
+    tell_line("signing-in", "")
+    let proof = held(own, at, begun.service_key, begun.device_code) catch { line.Refused { .. } => fail .Later { why: "the accounts service answered something else" } }
+    let body = std.json.encode(AskIn { device_code: begun.device_code.clone(), name: this_name(), public_key: line.base64url(own.public), proof })
     let every = std.num.clamp(begun.interval, 1, 60).to_u64()
     let until = std.sys.Clock.now() + std.num.clamp(begun.expires_in, 1, 3600).to_u64() * SECOND
     while std.sys.Clock.now() < until {
@@ -221,7 +258,7 @@ priv fn signed_in(at: str) -> str needs { LineNeeds } fails { Trouble } {
                     Secrets.keep("credential", std.bytes.of_str(it.credential))?
                     Line.keep(LineFile { account: it.account.email.clone(), device: it.device_id.clone(), session: "", ..Line.file() })?
                 } catch { refusal => fail .Stopped { why: refusal.message.clone() } }
-                Line.say("connecting", "")
+                tell_line("connecting", "")
                 return it.credential
             },
             why => fail .Stopped { why: "the accounts service said ${plain(why, 40)}" },
@@ -230,5 +267,14 @@ priv fn signed_in(at: str) -> str needs { LineNeeds } fails { Trouble } {
     fail .Stopped { why: "nobody let it in, in time" }
 }
 
-/// As the person sees this hub in the list of their devices.
-priv fn this_name() -> str { if std.os.target() is .MacOs { "Intra on a Mac" } else { "Intra on Linux" } }
+/// That this hub holds the key it names, for this service and code alone (accounts/src/holds.ts).
+priv fn held(own: line.Pair, at: str, service: str, code: str) -> str needs { line.Suite } fails { line.Refused } {
+    let theirs = std.enc.base64_decode_vec(std.bytes.of_str(service), .UrlNoPad) ?? fail line.Refused {}
+    line.base64url(line.Suite.hmac(line.Suite.agree(own.secret, theirs)?, std.bytes.of_str("intra.accounts.v1 device ${std.text.lower(at)} $code"))?)
+}
+
+/// As the person sees this hub in the list of their computers: by its own name, "Adas-MacBook-Pro.local" as "Adas MacBook Pro".
+priv fn this_name() -> str needs { contracts.Here } {
+    let name = device_name(contracts.Here.setup().computer.split(".")[0].replace("-", " "))
+    if !name.is_empty() { name } else if std.os.target() is .MacOs { "Intra on a Mac" } else { "Intra on Linux" }
+}

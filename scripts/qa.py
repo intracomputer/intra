@@ -15,6 +15,7 @@
   key CHORD...               enter, esc, tab, up, cmd+k, cmd+shift+n ...
   drag WHAT TO [--rest]      TO is another WHAT, or +DX,+DY (--rest: stays there for a moment before
                              it lets go, as a hand does to put a row in another)
+                             WHAT may be a link's address, as from another app: --rest lets it go there
   scroll WHAT DY [--mods cmd]   DY in lines: negative goes down the page
   pinch WHAT SCALE           two fingers on the trackpad: 2 makes it twice as large, 0.5 half
   resize W H                 the window's size (1440 900 at the start)
@@ -299,6 +300,13 @@ def act(app, args, verb):
         rests = flag(args, "--rest", False)
         if len(args) != 2:
             raise Miss('usage: ./dev qa drag WHAT TO (quote a label with spaces; TO is another WHAT or +DX,+DY)')
+        if args[0].startswith("http"):  # a link from another app, held there for a moment and let go
+            tx, ty = find(before, args[1])[:2]
+            for _ in range(6):
+                said = app.ask(f"carry {tx} {ty} {args[0]}")
+                time.sleep(0.1)
+            print(said, app.ask("let-go") if rests else "held: drag it again with --rest to let it go")
+            return
         x, y, _ = find(before, args[0])
         by = re.fullmatch(r"\+?(-?\d+),\+?(-?\d+)", args[1]) if args[1][0] in "+-" else None
         tx, ty = (x + int(by[1]), y + int(by[2])) if by else find(before, args[1])[:2]

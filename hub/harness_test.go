@@ -22,7 +22,6 @@ import (
 
 type Config struct {
 	Listen, Contract, Root, Plugins, Deliveries, Path, Backups string
-	RemoteListen, RemoteDefault                                string
 	Env                                                        map[string][]string
 	Limits                                                     Limits
 	Log                                                        io.Writer `json:"-"`
@@ -34,13 +33,12 @@ type Limits struct{ IdleMs, StartMs, AnswerMs, StopMs, ShellMs int }
 var ErrRunning = errors.New("another hub is running on this root")
 
 type Running struct {
-	URL, RemoteURL, Person string
-	Hub                    *Hub
-	Programs               *hubPrograms
-	book                   *hubBook
-	remote                 *remoteDoor
-	root                   string
-	line                   *hubLine
+	URL, Person string
+	Hub         *Hub
+	Programs    *hubPrograms
+	book        *hubBook
+	root        string
+	line        *hubLine
 }
 
 // line is the hub process and its control line.
@@ -118,14 +116,12 @@ func Start(_ context.Context, cfg Config) (*Running, error) {
 	}
 	l := &hubLine{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 1<<20)}
 	run := &Running{root: cfg.Root, line: l, Hub: &Hub{line: l}, Programs: &hubPrograms{l}, book: &hubBook{l}}
-	var ready struct{ URL, RemoteURL, Person, Print string }
+	var ready struct{ URL, Person string }
 	if err := l.tell(hubAsk{"Config": cfg}, &ready); err != nil {
 		l.end()
 		return nil, err
 	}
-	run.URL, run.RemoteURL, run.Person = ready.URL, ready.RemoteURL, ready.Person
-	run.Hub.Remote = &remoteDoor{line: l, print: ready.Print}
-	run.remote = run.Hub.Remote
+	run.URL, run.Person = ready.URL, ready.Person
 	if cfg.Contract != "" {
 		if run.Hub.Registry, _, err = LoadRegistry(cfg.Contract); err != nil {
 			run.Close()
@@ -279,20 +275,6 @@ func (p *hubPrograms) Remove(plugin string) {
 type Hub struct {
 	line     *hubLine
 	Registry *Registry
-	Remote   *remoteDoor
-}
-
-type remoteDoor struct {
-	line  *hubLine
-	print string
-}
-
-func (d *remoteDoor) listening() (url, print string) {
-	var got struct{ URL, Print string }
-	if err := d.line.tell(hubAsk{"op": "remote"}, &got); err != nil {
-		panic(err)
-	}
-	return got.URL, got.Print
 }
 
 // Handler gives the hub one request as if from r.RemoteAddr.

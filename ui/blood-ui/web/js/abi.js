@@ -143,7 +143,7 @@ export const GLYPH = Object.freeze({
 // `meta` of a triangle is its clip's slot, then its flags; of a stroke, the slot, the dash, its flags and its kind.
 export const TRI = Object.freeze({ meta: 48 })
 export const STROKE = Object.freeze({ meta: 48 })
-export const IMAGE = Object.freeze({ image: 56, flags: 60 })
+export const IMAGE = Object.freeze({ alpha: 54, image: 56, flags: 60 })
 
 export const CLIP = Object.freeze({
   rect: 0,

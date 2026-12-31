@@ -5,9 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,17 +39,6 @@ const filesList = "files.sha256.gz"
 type digests struct {
 	Engine  string            `json:"engine"`
 	Plugins map[string]string `json:"plugins"`
-}
-
-type device struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Digest    string `json:"digest"`
-	CreatedMs int64  `json:"createdMs"`
-}
-
-type devicesFile struct {
-	Devices []device `json:"devices"`
 }
 
 const (
@@ -215,8 +201,6 @@ type Route struct {
 	Access      string `json:"access"`
 	Agents      bool   `json:"agents"`
 
-	Devices bool `json:"devices"`
-
 	HubOnly    bool   `json:"hubOnly"`
 	Permission string `json:"permission"`
 	BudgetMs   int    `json:"budgetMs"`
@@ -328,20 +312,6 @@ func (reg *Registry) all() []*Route {
 	return routes
 }
 
-const (
-	pairCodeLength = 6
-	pairCodeTries  = 5
-	pairCodeLife   = 5 * time.Minute
-
-	defaultRemoteListen = "0.0.0.0:7443"
-
-	deviceBreathe = 250 * time.Millisecond
-)
-
-func fingerprintOf(cert *x509.Certificate) string {
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	return hex.EncodeToString(sum[:])
-}
 func isFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()

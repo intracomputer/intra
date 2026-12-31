@@ -13,6 +13,7 @@ for age in old new; do
   mkdir -p "$in" "$T/$age/Chromium.app/Contents/MacOS" $T/$age/bundle
   ln -s A "${in:h}/Current"
   xcrun clang -dynamiclib -o "$in/Chromium Framework" $T/$age.c
+  mkdir "$in/Resources"; plutil -create xml1 "$in/Resources/Info.plist"
   print '#!/bin/sh' > "$T/$age/Chromium.app/Contents/MacOS/Chromium"; chmod +x "$T/$age/Chromium.app/Contents/MacOS/Chromium"
   plutil -create xml1 "$T/$age/Chromium.app/Contents/Info.plist"
   plutil -insert CFBundleExecutable -string Chromium "$T/$age/Chromium.app/Contents/Info.plist"
@@ -25,15 +26,24 @@ xcrun clang -dynamiclib -o $T/window.dylib $T/old.c
 goes() {  # goes <browser> <hub> <the exit status> [<words it says>]
   local rc=0 out app=$T/made/$1-$2/Intra.app
   out=$("$repo/scripts/build-app.sh" $T/$1/Chromium.app $T/$2/bundle $app $T/window.dylib 2>&1) || rc=$?
+  [[ $out != *made-up-key* ]] || { print -u2 "FAIL: the key is told"; fails=$(( fails + 1 )); }
   if (( rc == $3 )) && [[ $out == *"${4-}"* ]] && { (( rc == 0 )) || [[ ! -e $app ]]; }; then return; fi
   print -u2 "FAIL: a browser that is $1 with a hub that is $2: exit $rc, said: $out"; fails=$(( fails + 1 ))
 }
-goes old old 0
+export INTRA_GOOGLE_KEY=$T/key
+goes old old 0 "no Google key"
+print 'GOOGLE_API_KEY=made-up-key-of-a-test-0123' > $T/key
 goes old new 0
 goes new new 0
 goes new old 1 "merge main first"
 said() { plutil -extract $1 raw "$T/made/new-new/Intra.app/Contents/Info.plist"; }
 [[ $(said CFBundleShortVersionString) == 7.8.9 && $(said CFBundleVersion) == 1766448000 ]] || { print -u2 "FAIL: the app does not say its bundle's version"; fails=$(( fails + 1 )); }
+kept() { plutil -extract GOOGLE_API_KEY raw "$T/made/$1/Intra.app/Contents/Frameworks/Chromium Framework.framework/Versions/A/Resources/Info.plist" 2>/dev/null; }
+[[ $(kept new-new) == made-up-key-of-a-test-0123 && -z $(kept old-old) ]] || { print -u2 "FAIL: the key is not where Chromium looks for it"; fails=$(( fails + 1 )); }
+count=$T/made/new-new/Intra.app/Contents/Resources/intra/count
+[[ ! -e $count ]] || { print -u2 "FAIL: an app that is not for the public would be counted"; fails=$(( fails + 1 )); }
+rm -r $T/made/new-new; INTRA_COUNT=https://count.example/v1/day goes new new 0
+[[ $(<$count) == https://count.example/v1/day ]] || { print -u2 "FAIL: the app does not say where it is counted"; fails=$(( fails + 1 )); }
 rm -r $T/made/new-new; print 7.8 > $T/new/bundle/app-version
 goes new new 1 "the bundle says version"
 print 7.8.9 > $T/new/bundle/app-version

@@ -188,6 +188,7 @@ func TestCodeKeepsASecretOnlyInItsFile(t *testing.T) {
 	}
 	w.refused(t, "code.secret-answer", answer(`{"DEPLOY_KEY":"again"}`), "already answered")
 	until(t, "the agent to hear that it is saved", func() bool { return strings.Contains(woken(w.engineHub, chat), "DEPLOY_KEY saved in .env.") })
+	contains(t, "the row of the answer", json.RawMessage(rowsOf(w.engineHub, chat)), `"secret":{"requestId":"`+id+`","status":"saved"`, `"savedFields":["DEPLOY_KEY"]`)
 	if strings.Contains(rowsOf(w.engineHub, chat), secret) {
 		t.Fatal("the chat holds the secret")
 	}

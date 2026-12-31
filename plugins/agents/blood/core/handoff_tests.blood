@@ -59,6 +59,97 @@ test "a chat goes on with another account, which is told what it missed, and bac
     } } }
 }
 
+fn fresh(command: contracts.Command) -> contracts.Command {
+    let .MessageDispatch(c) = command else { return command.clone() }
+    .MessageDispatch(contracts.MessageDispatchCommand { fresh_context: .Some(true), created_by: .Agent, creation_source: .Server, by_person: false, dispatch_mode: .QueueAfterActive, ..c.clone() })
+}
+
+test "a fresh message goes to a new session that is told nothing, and the chat goes on there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(fresh(message("c2", "t1", "hello")), .None)?
+        let p = once("t1", { p => over(p, 1) })?
+        assert p.runs[1].status is .Completed && p.runs[1].fresh_context is .Some(true)
+        assert p.runs[1].provider_thread_id != p.runs[0].provider_thread_id
+        assert p.provider_threads.len() == 2 && p.provider_threads[0].provider_session_id != p.provider_threads[1].provider_session_id
+        assert prompt_of(p.runs[1], p) == "hello" && p.context_handoffs.is_empty()
+        assert !p.turn_items.any({ i => i.kind is .Handoff(_) })
+        // The next one stays there.
+        let _ = contracts.Orchestrator.dispatch(message("c3", "t1", "hello"), .None)?
+        let q = once("t1", { p => over(p, 2) })?
+        assert q.runs[2].provider_thread_id == p.runs[1].provider_thread_id
+        assert Script.calls().filter({ c => c == "ensure" }).len() == 2 && Script.calls().contains("close")
+        // Another account is told only what was said since.
+        let _ = contracts.Orchestrator.dispatch(on_instance(message("c4", "t1", "hello"), "fixed"), .None)?
+        let r = once("t1", { p => over(p, 3) && p.context_handoffs.any({ h => h.delivery is .Some(_) }) })?
+        assert r.context_handoffs[0].covered_run_ordinals.from == 2 && r.context_handoffs[0].covered_run_ordinals.to == 3
+    } } }
+}
+
+test "a wake with nothing to say is no news in the list, and one that says something is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "hello", "fake"), .None)?
+        let p = once("t1", { p => over(p, 0) })?
+        let notice = contracts.Notification { source: contracts.NotificationSource { kind: "plugin", work: .None, task_ids: .None, child_thread_id: .None, pull_request: .None, other_pull_requests: .None }, source_run_id: .None, outcome: .Updated, summary: "3 tasks changed", detail: .None }
+        for (command, words) in [("c2", "mute"), ("c3", "hello")] {
+            let .MessageDispatch(c) = fresh(message(command, "t1", words)) else { return }
+            let _ = contracts.Orchestrator.dispatch(.MessageDispatch(contracts.MessageDispatchCommand { notification: .Some(notice.clone()), ..c.clone() }), .None)?
+            let at: u64 = if words == "mute" { 1 } else { 2 }
+            let q = once("t1", { q => over(q, at) })?
+            assert q.runs[at].status is .Completed
+            assert q.turn_items.any({ i => i.kind is .Notification(n) && n.summary == "3 tasks changed" && i.base.run_id == Option<str>.Some(q.runs[at].id.clone()) })
+            let shell = contracts.Threads.shell("t1")?
+            assert shell is .Some(s) && s.latest_run_id == Option<str>.Some(if words == "mute" { p.runs[0].id.clone() } else { q.runs[2].id.clone() })
+        }
+    } } }
+}
+
+test "a fresh message sent during a turn waits for its end and still begins a new session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
+        let folder = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move folder)
+        provide { contracts.Folders.At(folder.path()), contracts.Environment.At([("HOME", folder.path())]), Bench } { scope {
+        let work = fork { run() }
+        defer {
+            stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        make_project()?
+        let _ = contracts.Orchestrator.dispatch(create("c1", "t1", "ask", "fake"), .None)?
+        let asking = once("t1", { p => p.runtime_requests.any({ r => r.status is .Pending }) })?
+        let _ = contracts.Orchestrator.dispatch(fresh(message("c2", "t1", "hello")), .None)?
+        let waits = once("t1", { p => p.runs.len() == 2 })?
+        assert waits.runs[1].status is .Queued && waits.provider_threads.len() == 1
+        let _ = contracts.Orchestrator.dispatch(stop_and_hold("c3", "t1", asking.runs[0].id), .None)?
+        let _ = once("t1", { p => over(p, 0) })?
+        let _ = contracts.Orchestrator.dispatch(resume("c4", "t1"), .None)?
+        let p = once("t1", { p => over(p, 1) })?
+        assert p.runs[1].status is .Completed && p.provider_threads.len() == 2
+        assert p.runs[1].provider_thread_id != p.runs[0].provider_thread_id
+        assert p.attempts.all({ a => a.run_id != p.runs[1].id || p.runs[1].provider_thread_id == Option.Some(a.provider_thread_id.clone()) })
+        assert prompt_of(p.runs[1], p) == "hello" && p.context_handoffs.is_empty()
+    } } }
+}
+
 test "a message for another account waits for the turn, and one that takes history gets it as history" {
     provide { std.sys.Host, std.tasks.PoolTasks, native.Sqlite } {
         let folder = std.test.TempDir.with_prefix("core")?

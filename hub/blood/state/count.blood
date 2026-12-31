@@ -1,0 +1,195 @@
+/// Counts this Mac as active, once a day at most, so that Intra's makers know how many use it (`count/` is the other end). It sends a
+/// random number made here, the versions of Intra and macOS, the chip, and whether the browser and an agent were used. Only a build
+/// that says where to (`count` in the delivery, which `scripts/build-app.sh` puts there for a public release alone) sends anything, and only after
+/// the person was told and as long as they leave it on.
+namespace state
+
+const COUNT: str = "count.json"
+
+/// It waits this long after the day's first use, so that what comes later that day is in the one message.
+const COUNT_WAITS_MS: i64 = 7_200_000
+/// The day's last chance: days are the same everywhere, in UTC.
+const COUNT_LAST_MS: i64 = 900_000
+const COUNT_LOOKS_NS: u64 = 300_000_000_000
+const DAY_MS: i64 = 86_400_000
+
+/// `<root>/count.json`. `on` is none until the person was told. `day`, `browser` and `agent`: what was used that day, from `first` on.
+/// `sent`: the last day it was sent.
+@derive(std.Json, Eq)
+struct Counted {
+    @std.Json(omit_empty: true) on: Option<bool> = .None,
+    number: str = "",
+    sent: i64 = 0,
+    day: i64 = 0,
+    first: i64 = 0,
+    browser: bool = false,
+    agent: bool = false,
+}
+
+/// What Settings and the notice go by. `Never`: this build sends nothing. `Refused`: DO_NOT_TRACK is set. `Asks`: the person was not told yet.
+@derive(Copy, Eq)
+enum Standing { Never, Refused, Asks, On, Off }
+
+@derive(std.Json)
+priv struct CountInput { on: bool = false }
+
+pub shareable service Counts {
+    /// count.get, count.set and count.used.
+    fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal };
+    /// The person sent an agent something.
+    fn agent();
+    /// Sends when it is time to. `last`: the hub ends, so it waits for nothing.
+    fn look(last: bool);
+    /// Until the next look; false once the hub ends.
+    fn waits() -> bool;
+    fn end();
+}
+
+fn count_routes() -> Vec<str> { ["count.get", "count.set", "count.used"] }
+
+layer Counts.Kept: Counts needs { Houses, contracts.Here, contracts.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let one: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    let ending: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let to: str = count_address()
+    fn call(call: contracts.Call) -> contracts.Answer fails { contracts.Refusal } {
+        match call.route {
+            "count.set" => {
+                let on = strict_input<CountInput>(call, ["on"], ["on"])?.on
+                let done = one.with_mutex { mut _n => try set_count(on) }
+                if done is .Err(error) { fail broke(error) }
+            }
+            "count.used" => one.with_mutex { mut _n => used(to, true) }
+            _ => ()
+        }
+        let now = one.with_mutex { mut _n => standing(to) }
+        .Result { json: "{\"state\":\"${now.word()}\"}" }
+    }
+    fn agent() { one.with_mutex { mut _n => used(to, false) } }
+    fn look(last: bool) {
+        let due = one.with_mutex { mut _n => take_due(to, last) }
+        let .Some(body) = due else { return }
+        if last { post_behind(to, body); return }
+        if !post_count(to, body) { one.with_mutex { mut _n => give_back() } }
+    }
+    fn waits() -> bool { !ending.with { flag => flag.wait_timeout(COUNT_LOOKS_NS) } }
+    fn end() { ending.with { flag => flag.notify_all() } }
+}
+
+/// The hub's own work until it ends.
+fn count_days() needs { Counts } {
+    while Counts.waits() { Counts.look(false) }
+    Counts.look(true)
+}
+
+fn Standing.word(s: Standing) -> str { match s { .Never => "never", .Refused => "refused", .Asks => "asks", .On => "on", .Off => "off" } }
+
+/// Where this build sends to; "" for every build but a public one, and for a hub that is not the person's own.
+priv fn count_address() -> str needs { contracts.Here, std.sys.Fs, std.sys.Clock } {
+    let setup = contracts.Here.setup()
+    if setup.deliveries == "" || setup.walk || (std.path.file_name(std.path.normalize(setup.root)) ?? "") != ".intra" { return "" }
+    let t = Tally {}
+    let text = (try { read_words(mut t, std.path.join(setup.deliveries, "current/count"))? ?? "" } catch { Trouble { .. } => "" }).trim()
+    if text.starts_with("https://") || text.starts_with("http://127.0.0.1:") { text.clone() } else { "" }
+}
+
+priv fn standing(to: str) -> Standing needs { contracts.Here, std.sys.Fs, std.sys.Clock } {
+    if to == "" { return .Never }
+    if contracts.Here.setup().no_tracking { return .Refused }
+    // One that doesn't read is never written over, so nothing is sent.
+    let it = kept<Counted>(COUNT) catch { Trouble { .. } => return .Never }
+    match it.on { .None => .Asks, .Some(on) => if on { .On } else { .Off } }
+}
+
+priv fn today_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Off forgets the number and what was used. The day it was last sent stays, so that on again is not a second one that day.
+priv fn set_count(on: bool) needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let was = kept<Counted>(COUNT)?
+    if was.on == .Some(on) { return }
+    keep(COUNT, written(Counted { on: .Some(on), sent: was.sent }))?
+}
+
+/// Notes a use, once a day for each kind.
+priv fn used(to: str, browser: bool) needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if standing(to) != .On { return }
+    let it = kept<Counted>(COUNT) catch { Trouble { .. } => return }
+    let now = today_ms()
+    let day = now / DAY_MS
+    let next = if it.day == day { it.clone() } else { Counted { on: it.on, number: it.number.clone(), sent: it.sent, day, first: now } }
+    if browser { next.browser = true } else { next.agent = true }
+    if next != it { let _ = try keep(COUNT, written(next)) }
+}
+
+/// The message when one is to go now. It is taken for sent before it leaves: rather a day not counted than counted twice.
+priv fn take_due(to: str, last: bool) -> Option<str> needs { Houses, contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if standing(to) != .On { return .None }
+    let it = kept<Counted>(COUNT) catch { Trouble { .. } => return .None }
+    let now = today_ms()
+    let day = now / DAY_MS
+    if it.day != day || it.sent >= day { return .None }
+    let is_time = last || it.browser && it.agent || now - it.first >= COUNT_WAITS_MS || DAY_MS - now % DAY_MS <= COUNT_LAST_MS
+    if !is_time { return .None }
+    // The first start is still being gone through.
+    let shell = Houses.shell() catch { Trouble { .. } => return .None }
+    if (shell.welcome ?? "") != "" { return .None }
+    let .Some(about) = this_mac() else { return .None }
+    let number = if it.number == "" { hex_of(std.sys.Random.bytes(16) catch { _ => return .None }) } else { it.number.clone() }
+    let next = Counted { number, sent: day, ..it }
+    keep(COUNT, written(next)) catch { Trouble { .. } => return .None }
+    .Some("{\"number\":${contracts.quoted(next.number)},$about,\"browser\":${next.browser},\"agent\":${next.agent}}")
+}
+
+/// Nothing was reached, so it was not sent: it may be tried again today.
+priv fn give_back() needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let it = kept<Counted>(COUNT) catch { Trouble { .. } => return }
+    if it.on == .Some(true) { let _ = try keep(COUNT, written(Counted { sent: 0, ..it })) }
+}
+
+/// The versions of Intra and macOS and the chip's family, without Pro or Max: "0.1.5", "27.0", "M3".
+priv fn this_mac() -> Option<str> needs { contracts.Here, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t = Tally {}
+    let version = (try { read_words(mut t, std.path.join(contracts.Here.setup().deliveries, "current/app-version"))? ?? "" } catch { Trouble { .. } => "" }).trim().clone()
+    let cmd = std.sys.command("/usr/sbin/sysctl")
+    for arg in ["-n", "kern.osproductversion", "machdep.cpu.brand_string"] { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 2_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096) catch { _ => return .None }
+    let lines = (std.text.from_utf8_slice(out.stdout) ?? "").trim().split("\n")
+    if version == "" || lines.len() != 2 { return .None }
+    let macos = lines[0].split(".")
+    let minor = if macos.len() > 1 { macos[1].clone() } else { "0" }
+    .Some("\"version\":${contracts.quoted(version)},\"macos\":${contracts.quoted("${macos[0]}.$minor")},\"chip\":\"${chip_of(lines[1])}\"")
+}
+
+fn chip_of(brand: str) -> str {
+    for word in brand.split(" ") {
+        if word.len() < 2 || word.len() > 3 || word.byte(0) != 'M' { continue }
+        if (std.num.parse_u64(word[1..word.len()]) catch { _ => continue }) > 0 { return word.clone() }
+    }
+    "other"
+}
+
+/// -q: the person's own .curlrc says nothing here. The name it gives itself is no version's.
+priv fn curl_of(to: str, body: str, most: str) -> Vec<str> {
+    [
+        "-q", "--silent", "--max-time", most.clone(), "--proto", if to.starts_with("https:") { "=https" } else { "=http" },
+        "--user-agent", "Intra", "--header", "content-type: application/json", "--data-binary", body.clone(), "--url", to.clone(),
+    ]
+}
+
+/// False when it surely did not arrive: there was no network, or nobody answered the door.
+priv fn post_count(to: str, body: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = curl_of(to, body, "10")
+    cmd.timeout_ns = 12_000_000_000
+    let out = std.sys.run_bytes(cmd, 4096) catch { _ => return true }
+    match out.status { .Code { code } => code != 6 && code != 7, _ => true }
+}
+
+/// Lets a curl go on by itself, so that quitting waits for nothing.
+priv fn post_behind(to: str, body: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "/usr/bin/curl \"$$@\" >/dev/null 2>&1 </dev/null &", "count"]
+    cmd.args.append_move(curl_of(to, body, "5"))
+    cmd.timeout_ns = 1_000_000_000
+    let _ = try std.sys.run_bytes(cmd, 64)
+}

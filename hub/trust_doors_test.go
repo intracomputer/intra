@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -272,7 +271,7 @@ func TestAYesTakesAPressInTheBrowser(t *testing.T) {
 	t.Parallel()
 	h := startHub(t)
 	for method, params := range map[string]string{
-		"phone.pair": `{}`, "phone.set": `{"enabled":true}`, "mcpservers.resolve-request": `{"id":"r1","decision":"allow"}`,
+		"phone.line": `{"on":false}`, "mcpservers.resolve-request": `{"id":"r1","decision":"allow"}`,
 		"providers.install":             `{"provider":"no-such","confirmed":true}`,
 		"browser-native.download-retry": `{"id":"7"}`,
 		"threads.app-yes":               `{"threadId":"t1","rowId":"i1","text":"Move it"}`,
@@ -457,69 +456,13 @@ func (h *hubProcess) mint(body string) string {
 	return out.Token
 }
 
-// phone is what a phone knows: the address and the certificate the offer named, then its token.
-type phone struct {
-	t               *testing.T
-	address, print  string
-	code, id, token string
-}
-
-func (h *hubProcess) offer() phone {
-	h.t.Helper()
-	state := h.mustPress("phone.pair", `{}`)
-	offer, _ := state["offer"].(map[string]any)
-	if offer == nil {
-		h.t.Fatalf("no offer: %v", state)
-	}
-	return phone{t: h.t, address: offer["address"].(string), print: offer["fingerprint"].(string), code: offer["code"].(string)}
-}
-
-func (p phone) post(body string) map[string]any {
-	p.t.Helper()
-	resp, err := pinned(p.print).Post(p.address+"/remote/pair", "application/json", strings.NewReader(body))
-	if err != nil {
-		p.t.Fatalf("pair: %v", err)
-	}
-	defer resp.Body.Close()
-	var answer map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
-		p.t.Fatalf("pair: %v", err)
-	}
-	return answer
-}
-
-func (p phone) pair(name string) phone {
-	p.t.Helper()
-	body, _ := json.Marshal(map[string]string{"code": p.code, "name": name})
-	answer := p.post(string(body))
-	p.token, _ = answer["token"].(string)
-	p.id, _ = answer["device"].(string)
-	if p.token == "" || p.id == "" {
-		p.t.Fatalf("pair: %v", answer)
-	}
-	return p
-}
-
-func (p phone) dial(headers map[string]string) (*websocket.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	header := http.Header{"Authorization": {"Bearer " + p.token}}
-	for name, value := range headers {
-		header.Set(name, value)
-	}
-	conn, _, err := websocket.Dial(ctx, p.address+"/remote", &websocket.DialOptions{HTTPClient: pinned(p.print), HTTPHeader: header})
-	if err == nil {
-		p.t.Cleanup(func() { _ = conn.CloseNow() })
-	}
-	return conn, err
-}
-
 // Nothing the hub keeps can be read by another account of this Mac, even under an umask that takes
 // nothing away: every file it writes is the person's alone, and so is every folder.
 func TestWhatTheHubKeepsIsThePersonsAlone(t *testing.T) {
 	t.Parallel()
-	h := startHub(t, "--remote-listen", "127.0.0.1:0")
-	h.offer().pair("iPhone")
+	h := startHub(t)
+	h.mustPress("phone.line", `{"on":true,"accounts":"https://accounts.invalid","relay":"wss://relay.invalid"}`)
+	waitFor(t, "the line has its key", func() bool { return isFile(filepath.Join(h.root, "remote", "line-key")) })
 	h.must("mcpservers.add", `{"name":"Linear","kind":"remote","url":"https://mcp.example/mcp","auth":"bearer"}`)
 	seen := map[string]bool{}
 	err := filepath.WalkDir(h.root, func(path string, entry fs.DirEntry, err error) error {
@@ -544,7 +487,7 @@ func TestWhatTheHubKeepsIsThePersonsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"hub", "hub.lock", "mcpservers.json", "remote", "remote/devices.json", "remote/remote-key.pem"} {
+	for _, name := range []string{"hub", "hub.lock", "mcpservers.json", "remote", "remote/line.json", "remote/line-key"} {
 		if !seen[name] {
 			t.Errorf("%s was not there to check", name)
 		}
@@ -567,14 +510,11 @@ func TestGrantsOthersCouldReadAreMadePrivate(t *testing.T) {
 }
 
 // Neither the hub's log nor what it answers carries a credential: not the person's token, the app's
-// key, an agent's token, a phone's token or its digest, a pairing code, or a server's key.
+// key, an agent's token, or a server's key.
 func TestNoCredentialReachesTheLog(t *testing.T) {
 	t.Parallel()
-	h := startHub(t, "--remote-listen", "127.0.0.1:0")
+	h := startHub(t)
 	agent := h.mint(`{"agent":true}`)
-	first := h.offer()
-	first.post(`{"code":"nope","name":"iPhone"}`)
-	paired := first.pair("iPhone")
 	server := h.must("mcpservers.add", `{"name":"Linear","kind":"remote","url":"https://mcp.example/mcp","auth":"bearer"}`)["server"].(map[string]any)
 	connected := h.must("mcpservers.connect-key", fmt.Sprintf(`{"serverId":%q,"key":"key-made-by-this-test"}`, server["id"]))
 	if _, refused := h.call(agent, "mcpservers.connect-key", `{"serverId":"x","key":"key-made-by-this-test"}`); refused == "" {
@@ -592,11 +532,6 @@ func TestNoCredentialReachesTheLog(t *testing.T) {
 	if n := strings.Count(h.log.String(), words); n != 1 {
 		t.Errorf("the log says it %d times", n)
 	}
-	raw, _ := os.ReadFile(filepath.Join(h.root, "remote", "devices.json"))
-	digest := regexp.MustCompile(`[0-9a-f]{64}`).FindString(string(raw))
-	if digest == "" || digest == paired.token || strings.Contains(string(raw), paired.token) {
-		t.Fatalf("devices.json keeps more than a digest, or none: %s", raw)
-	}
 	_, devices := h.send(http.MethodGet, "/remote/devices", h.addr.Token, "", nil)
 	told := map[string]string{
 		"the log": h.log.String(), "the devices": devices, "the connected server": fmt.Sprint(connected),
@@ -604,8 +539,7 @@ func TestNoCredentialReachesTheLog(t *testing.T) {
 	}
 	for where, text := range told {
 		for what, secret := range map[string]string{
-			"the person's token": h.addr.Token, "an agent's token": agent, "a phone's token": paired.token,
-			"a phone's digest": digest, "a pairing code": first.code, "a server's key": "key-made-by-this-test", "an unknown token": "token-nobody-has",
+			"the person's token": h.addr.Token, "an agent's token": agent, "a server's key": "key-made-by-this-test", "an unknown token": "token-nobody-has",
 		} {
 			if strings.Contains(text, secret) {
 				t.Errorf("%s holds %s", where, what)
@@ -682,111 +616,6 @@ func TestNoDoorAnswersAPageLedHere(t *testing.T) {
 	}
 }
 
-// The network door speaks TLS 1.3 and nothing older, with the certificate the offer named.
-func TestTheRemoteDoorRefusesOldTLS(t *testing.T) {
-	t.Parallel()
-	h := startHub(t, "--remote-listen", "127.0.0.1:0")
-	at := strings.TrimPrefix(h.offer().address, "https://")
-	shake := func(newest uint16) (uint16, error) {
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", at, &tls.Config{InsecureSkipVerify: true, MaxVersion: newest})
-		if err != nil {
-			return 0, err
-		}
-		defer conn.Close()
-		return conn.ConnectionState().Version, nil
-	}
-	if version, err := shake(tls.VersionTLS12); err == nil {
-		t.Fatalf("the door spoke %s", tls.VersionName(version))
-	}
-	if version, err := shake(tls.VersionTLS13); err != nil || version != tls.VersionTLS13 {
-		t.Fatalf("TLS 1.3: %s %v", tls.VersionName(version), err)
-	}
-}
-
-// A phone is a phone whatever it puts on the wire: the person's cookie, sent beside its token,
-// opens no route a phone may not call.
-func TestAPhoneCannotPassForTheApp(t *testing.T) {
-	t.Parallel()
-	h := startHub(t, "--remote-listen", "127.0.0.1:0")
-	p := h.offer().pair("iPhone")
-	conn, err := p.dial(map[string]string{"Cookie": "intra-session=" + h.addr.Token, "X-Intra-Delegate": "made-up"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := errorOf(ask(t, conn, "theme.get", `{}`)); !strings.Contains(got, "marked for a device") {
-		t.Errorf("theme.get: %q", got)
-	}
-	// The person's own token is this Mac's: the network door does not know it.
-	person := p
-	person.token = h.addr.Token
-	if _, err := person.dial(nil); err == nil {
-		t.Error("the person's token opened the network door")
-	}
-}
-
-// What a stranger on the network may send is bounded, and the name a phone gives itself is one short
-// line of text wherever it is read, the log among them.
-func TestWhatAPhoneSendsToPairIsBounded(t *testing.T) {
-	t.Parallel()
-	h := startHub(t, "--remote-listen", "127.0.0.1:0")
-	p := h.offer()
-	long, _ := json.Marshal(map[string]string{"name": strings.Repeat("a", 8<<10), "code": p.code})
-	if answer := p.post(string(long)); answer["error"] == nil {
-		t.Errorf("an 8 KiB request paired: %v", answer)
-	}
-	for _, body := range []string{fmt.Sprintf(`{"code":%q,"name":" \n\t "}`, p.code), fmt.Sprintf(`{"code":%q}`, p.code), `[]`, ``} {
-		if answer := p.post(body); answer["error"] == nil {
-			t.Errorf("%q paired: %v", body, answer)
-		}
-	}
-	p.pair("My\nphone\x1b[31m\u0000 " + strings.Repeat("x", 100))
-	devices, _ := h.must("phone.get", `{}`)["devices"].([]any)
-	if len(devices) != 1 {
-		t.Fatalf("devices: %v", devices)
-	}
-	name, _ := devices[0].(map[string]any)["name"].(string)
-	if !strings.HasPrefix(name, "My phone [31m xxx") || len(name) != 64 {
-		t.Errorf("the phone is called %q (%d bytes)", name, len(name))
-	}
-	if strings.ContainsAny(h.log.String(), "\x1b\x00") {
-		t.Error("a phone's name put control bytes in the log")
-	}
-}
-
-// A certificate that cannot be read is never quietly replaced: every paired phone pinned it, so the
-// hub says so, keeps both files as they are and opens no network door.
-func TestAnUnreadableCertificateIsNotReplaced(t *testing.T) {
-	t.Parallel()
-	for _, broken := range []string{"remote-cert.pem", "remote-key.pem"} {
-		for _, gone := range []bool{false, true} {
-			bundle, root := testApp(t), t.TempDir()
-			bundleFolder(t, bundle, "aaaaaaa", 1, map[string]string{"page": "A"})
-			seed := filepath.Join(bundle, "aaaaaaa")
-			first := launchHub(t, hubProgram(t), root, seed, "--remote-listen", "127.0.0.1:0").waitUp()
-			first.stop()
-			path := filepath.Join(root, "remote", broken)
-			if gone {
-				_ = os.Remove(path)
-			} else if err := os.WriteFile(path, []byte("not a certificate"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			before := folderBytes(t, filepath.Join(root, "remote"))
-			next := launchHub(t, hubProgram(t), root, seed, "--remote-listen", "127.0.0.1:0")
-			select {
-			case <-next.done:
-			case <-time.After(20 * time.Second):
-				t.Errorf("%s (gone: %v): the hub serves", broken, gone)
-			}
-			if !strings.Contains(next.log.String(), "this Mac's certificate for phones is unreadable") {
-				t.Errorf("%s (gone: %v): the hub said:\n%s", broken, gone, next.log)
-			}
-			if after := folderBytes(t, filepath.Join(root, "remote")); after != before {
-				t.Errorf("%s (gone: %v): the files changed:\n%s\n%s", broken, gone, before, after)
-			}
-		}
-	}
-}
-
 func (h *hubProcess) stop() {
 	h.t.Helper()
 	raw, _ := exec.Command("/usr/bin/pgrep", "-f", "--", "--root "+h.root+" ").Output()
@@ -808,20 +637,6 @@ func (h *hubProcess) stop() {
 	h.t.Fatalf("the hub did not stop:\n%s", h.log)
 }
 
-func folderBytes(t *testing.T, dir string) string {
-	t.Helper()
-	var all strings.Builder
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		raw, _ := os.ReadFile(filepath.Join(dir, entry.Name()))
-		fmt.Fprintf(&all, "%s %x\n", entry.Name(), sha256.Sum256(raw))
-	}
-	return all.String()
-}
-
 // Who is paired is never lost in silence: a file that cannot be read is kept
 // aside byte for byte, and the hub starts trusting nobody it named.
 func TestUnreadableTrustFilesAreKeptAside(t *testing.T) {
@@ -836,7 +651,7 @@ func TestUnreadableTrustFilesAreKeptAside(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h := launchHub(t, hubProgram(t), root, filepath.Join(bundle, "aaaaaaa"), "--remote-listen", "127.0.0.1:0").waitUp()
+	h := launchHub(t, hubProgram(t), root, filepath.Join(bundle, "aaaaaaa")).waitUp()
 	for _, name := range files {
 		aside, _ := filepath.Glob(filepath.Join(root, name+".corrupt-*"))
 		if len(aside) != 1 {
@@ -1039,10 +854,10 @@ func TestAHubHandsOverAndBack(t *testing.T) {
 		scriptPlugin(t, dir, ran)
 		_ = os.WriteFile(filepath.Join(dir, "digests.json"), []byte(fmt.Sprintf(`{"engine":%q,"plugins":{}}`, v.sha)), 0o644)
 	}
-	h := launchHub(t, hubProgram(t), root, filepath.Join(bundle, "aaaaaaa"), "--remote-listen", "127.0.0.1:0").waitUp()
+	pairPhones(t, root, "phone-1")
+	h := launchHub(t, hubProgram(t), root, filepath.Join(bundle, "aaaaaaa")).waitUp()
 	t.Cleanup(func() { h.stopAll() })
 	before := h.addr
-	h.offer().pair("iPhone")
 	page := func() string {
 		_, body := h.send(http.MethodGet, "/files/page/index.html", h.addr.Token, "", nil)
 		return body

@@ -35,10 +35,8 @@ plug-in's `routes.json` — it is `{ set, version, description, types, routes }`
   `browser.download-pause`); it is the JSON-RPC method.
 - `description`: one line on what it does and when to use it. A set with a route, input, output, event or property
   without one does not load.
-- `access`: `read`, `write` or `delete`; `agents`: whether agents may call it (it becomes an MCP tool);
-  `devices`: `true` on the routes a paired phone away from this machine may call (the hub's own contract sets
-  it, never a plug-in's `routes.json`; left out on every other route, so a device's reach is closed by default
-  and widened only here).
+- `access`: `read`, `write` or `delete`; `agents`: whether agents may call it (it becomes an MCP tool). A phone the person paired calls what the person may, but for
+  what is done at the computer itself: `hub/blood/trust/phone_may.blood` is that rule, whole.
 - `hubOnly`: `true` for a guard the hub asks itself: no token may call it (the person's, an agent's or a plug-in's
   all refuse), so a program's verdict can only come from the hub asking on a caller's behalf.
 - `atHand`: `true` on the few tools an agent has whole from its first word. It knows the others by name and looks one up

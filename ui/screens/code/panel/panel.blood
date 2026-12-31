@@ -22,6 +22,10 @@ pub enum PanelMsg {
     /// Cmd-P: the folder's tree, to pick a file from.
     Tree
     Show(Linked)
+    /// A task named in the chat: its tab, with it open.
+    Task(str)
+    /// "Open lead.md": the same tab, with the lead's file.
+    LeadFile
     /// A page of the chat, in the Preview tab.
     Paper(Paper)
     /// The app with this name goes back to its line of the chat.
@@ -38,6 +42,7 @@ pub enum PanelMsg {
     Kept(kit.Answer)
     Disk(kit.Answer)
     Files(kit.Ev<FilesMsg>)
+    Tasks(kit.Ev<tasks.Msg>)
     Changes(kit.Ev<ChangesMsg>)
     Shell(kit.Ev<ShellMsg>)
     Preview(kit.Ev<PreviewMsg>)
@@ -45,6 +50,8 @@ pub enum PanelMsg {
     /// "Run in terminal" under a chat's code: this line, in this folder.
     Run { command: str, cwd: str }
     Ran(kit.Answer)
+    /// The chat's bar says how much changed, whether the panel is out or not.
+    Counted
     /// The same line may be asked for again.
     Cooled
     Split(shell.Size)
@@ -52,12 +59,17 @@ pub enum PanelMsg {
 
 pub struct Panel {
     desks: Vec<Desk> = []
+    /// The tasks of the lead in view, or of the one that was.
+    tasks: kit.Slot<tasks.Tasks, tasks.Msg>
+    /// How many of them wait for the person.
+    asking: u64 = 0
     /// The open thread's; none while no thread is open.
     at: Option<u64> = .None
     /// The tabs of the last run, until a thread takes them.
     saved: Option<hub.RightpanelGetOutput> = .None
     touched: bool = false
     wide: bool = false
+    pub counted: bool = false
     split: Split = Split {}
     /// `Rail.large`.
     large: u64 = 0
@@ -81,7 +93,7 @@ struct Running { thread: str, command: str, cwd: str }
 /// How long a press on the same line does nothing after one.
 const RUN_AGAIN_MS: u64 = 800
 
-pub fn Panel.new() -> Panel { Panel {} }
+pub fn Panel.new() -> Panel { Panel { tasks: kit.Slot.of("panel-tasks", tasks.Tasks.new()) } }
 
 fn Panel.save(p: Panel, mut out: kit.Out<PanelMsg>) {
     let .Some(i) = p.at else { return }
@@ -246,6 +258,7 @@ fn Panel.rail_act(mut p: Panel, act: shell.RailAct, mut out: kit.Out<PanelMsg>) 
             let tab = if kind == "shell" { p.desks[i].new_shell() } else if kind == "diff" { CHANGES } else { kind.clone() }
             if p.desks[i].place(tab) is .None { p.desks[i].tabs.push(tab.clone()) }
             p.desks[i].asked = true
+            if tab == CHANGES { p.desks[i].changes.screen.single = false }
             p.activate(tab, mut out)
         }
         .OpenDefault => {
@@ -255,6 +268,13 @@ fn Panel.rail_act(mut p: Panel, act: shell.RailAct, mut out: kit.Out<PanelMsg>) 
         }
         .Close(tab) => p.close(tab, mut out)
         .CloseAll => { p.desks[i].asked = false }
+        .Tool(id) => {
+            if id == NEW_SHELL { return p.rail_act(.Open("shell"), mut out) }
+            // Of all that changed, or the one file with what is beside it.
+            let single = !p.desks[i].changes.screen.single
+            p.desks[i].changes.screen.single = single
+            p.desks[i].changes.screen.tree_over = single
+        }
         _ => ()
     }
 }
@@ -359,6 +379,7 @@ fn Panel.restore(mut p: Panel, shared: code.Shared) {
     for tab in tabs { if is_shell(tab) && p.desks[i].shell(tab) is .None { p.desks[i].add_shell(tab, .Live) } }
     p.desks[i].active = if active.is_empty() { tabs[0].clone() } else { active }
     p.desks[i].tabs = move tabs
+    p.desks[i].led = false
 }
 
 /// The chat of the tab in view, which the house draws; "" when it shows something else.
@@ -402,6 +423,36 @@ pub fn Panel.saves(p: Panel) -> Option<PanelMsg> {
     .Some(.Files(.Say(.Save(false))))
 }
 
+const NEW_SHELL: str = "new-shell"
+
+/// How much the open chat changed, as far as it is known.
+pub fn Panel.totals(p: Panel) -> (u64, u64) {
+    let .Some(i) = p.at else { return (0, 0) }
+    p.desks[i].changes.screen.totals()
+}
+
+/// The shell to go to: the one that is open, or the name of a new one.
+pub fn Panel.shell_tab(p: Panel) -> str {
+    let .Some(i) = p.at else { return "shell" }
+    let d = p.desks[i]
+    if is_shell(d.active) { return d.active.clone() }
+    for t in d.tabs { if is_shell(t) { return t.clone() } }
+    "shell"
+}
+
+/// What a phone says of the tab that is shown, and has for it.
+priv fn Desk.told(d: Desk) -> (str, Vec<kit.PanelTab>) {
+    let c = d.changes.screen
+    if d.active == CHANGES {
+        let n = c.files.len()
+        return (if c.single && c.at() is .Some(f) { f.path.clone() } else if n == 0 { "" } else if n == 1 { "1 file" } else { "$n files" }, [kit.PanelTab { id: "single", label: if c.single { "All changes" } else { "List of files" }, icon: .Some(if c.single { .GitDiff } else { .TreeStructure }) }])
+    }
+    let branch: str = if c.status() is .Some(s) { s.branch.clone() ?? "" } else { "" }
+    let folder = if d.work.project.is_empty() { "" } else { code.folder_name(d.work.project) }
+    let place = if folder.is_empty() || branch.is_empty() { "$folder$branch" } else { "$folder · $branch" }
+    (place, if is_shell(d.active) { [kit.PanelTab { id: NEW_SHELL, label: "New shell", icon: .Some(.Plus) }] } else { [] })
+}
+
 /// The tabs, for the frame to draw.
 pub fn Panel.rail(p: Panel) -> shell.Rail {
     let .Some(i) = p.at else { return shell.Rail {} }
@@ -414,19 +465,23 @@ pub fn Panel.rail(p: Panel) -> shell.Rail {
         kit.PanelTab { id: "shell", label: "Shell", icon: .Some(.Terminal) }
         kit.PanelTab { id: PREVIEW, label: "Preview", icon: .Some(.Globe) }
     ]
-    shell.Rail { tabs: [d.label(t) for t in d.tabs], active: if d.place(lit) is .Some(_) { lit } else { d.tabs[0].clone() }, key: d.work.thread.clone(), add, runs: [t.tab.clone() for t in d.shells if t.runs()], open: d.asked, large: p.large, back: p.back }
+    if d.led { add.insert(0, kit.PanelTab { id: TASKS, label: "Tasks", icon: .Some(.ListChecks) }) catch { NotFound => () } }
+    let (says, tools) = d.told()
+    shell.Rail { says, tools, tabs: [if t == TASKS { kit.PanelTab { count: if p.asking > 0 { .Some(p.asking) } else { .None }, ..d.label(t, p.counted) } } else { d.label(t, p.counted) } for t in d.tabs], active: if d.place(lit) is .Some(_) { lit } else { d.tabs[0].clone() }, key: d.work.thread.clone(), add, runs: [t.tab.clone() for t in d.shells if t.runs()], open: d.asked, large: p.large, back: p.back }
 }
 
 impl kit.Pane<code.Shared, PanelMsg> for Panel {
     fn draw(s: Panel, w: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<PanelMsg>>) {
         kit.col(mut v, cx, "desk", .{ h: .Fill }) { mut v =>
-            if s.at is .Some(i) { s.desks[i].show(cx, mut v) }
+            if s.at is .Some(i) && s.desks[i].active == TASKS { kit.show_with(mut v, cx, "tasks", s.tasks, w, PanelMsg.Tasks) }
+            else if s.at is .Some(i) { s.desks[i].show(cx, mut v) }
             else { kit.row(mut v, cx, "none", .{ px: .Some(.S1_5), py: .Some(.S1) }) { mut v => kit.text(mut v, cx, "words", "Open a thread to see its changes.", .{ type: .Small, ink: .MutedForeground }) } }
         }
     }
     fn over(s: Panel, w: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<PanelMsg>>) {
         if s.at is .Some(i) && s.desks[i].active == FILES { kit.show_over(mut v, cx, "files", s.desks[i].files, PanelMsg.Files) }
         if s.at is .Some(i) && s.desks[i].active == CHANGES { kit.show_over(mut v, cx, "changes", s.desks[i].changes, PanelMsg.Changes) }
+        if s.at is .Some(i) && s.desks[i].active == TASKS { kit.show_over_with(mut v, cx, "tasks", s.tasks, w, PanelMsg.Tasks) }
     }
     fn on(mut s: Panel, mut w: code.Shared, msg: PanelMsg, mut out: kit.Out<PanelMsg>) {
         match msg {
@@ -439,6 +494,14 @@ impl kit.Pane<code.Shared, PanelMsg> for Panel {
                 s.pressed = s.at is .Some(_)
             }
             .Show(f) => s.show_linked(f, mut out)
+            .Task(id) => s.show_task(id, mut w, mut out)
+            .LeadFile => {
+                let .Some(i) = s.at else { return }
+                if !s.desks[i].led { return }
+                s.rail_act(.Open(TASKS), mut out)
+                s.stand_tasks(w)
+                s.tasks.on_with(.Say(.OpenFile), mut w, mut out, PanelMsg.Tasks)
+            }
             .Paper(p) => s.show_paper(p, mut out)
             .AppBack(id) => s.app_back(id, mut out)
             .Comment(id) => if w.comments.find_index({ c => c.id == id }) is .Some(i) { s.show_comment(w.comments[i], mut out) }
@@ -479,10 +542,12 @@ impl kit.Pane<code.Shared, PanelMsg> for Panel {
                 if ev is .Say(.Repo(.Say(.Heard))) { s.tell_git(mut w, mut out) }
             }
             .Toasts(e) => w.toasts.on(e.clone(), mut out, PanelMsg.Toasts)
+            .Tasks(ev) => s.tasks.on_with(ev, mut w, mut out, PanelMsg.Tasks)
             .Shell(ev) => s.shell_ev(ev, mut out)
             .Run { command, cwd } => s.run(command, cwd, mut out)
             .Ran(a) => s.ran_in(a, mut w, mut out)
             .Cooled => { s.ran = "" }
+            .Counted => { s.counted = true; for d in mut s.desks { d.changes.screen.tell_counts(true) } }
             .Preview(ev) => if ev is .Say(.Back) && !s.large_app().is_empty() { s.app_back(s.large_app(), mut out) } else if s.at is .Some(i) { s.desks[i].preview.on(ev, mut out, PanelMsg.Preview) }
         }
     }
@@ -494,12 +559,14 @@ impl kit.Pane<code.Shared, PanelMsg> for Panel {
             s.desks[i].name_chats(w)
             s.desks[i].name_works(w)
             if w.open_thread() is .Some(t) { s.desks[i].changes.screen.hear_links(w, t) }
+            s.desks[i].changes.screen.tell_counts(s.counted)
             s.desks[i].files.screen.tree_w = w.tree_w
             s.desks[i].changes.screen.tree_w = w.tree_w
         }
         if ended || s.retried != w.retried { s.reread() }
         s.retried = w.retried
         s.hear_staged(w)
+        s.stand_tasks(w)
     }
     fn reads(s: Panel, w: code.Shared, mut r: kit.Reads<PanelMsg>) {
         r.query(hub.rightpanel_get(), PanelMsg.Saved)
@@ -515,7 +582,40 @@ impl kit.Pane<code.Shared, PanelMsg> for Panel {
             c.at(mut d.preview, PanelMsg.Preview)
             for t in mut d.shells { c.at(mut t.slot, PanelMsg.Shell) }
         }
+        c.with(mut s.tasks, mut w, PanelMsg.Tasks)
     }
+}
+
+/// Gives the open chat its tab of tasks when it is a lead, and tells the list whose they are and whether it is seen.
+fn Panel.stand_tasks(mut p: Panel, w: code.Shared) {
+    let here = false
+    if p.at is .Some(i) {
+        let thread = p.desks[i].work.thread.clone()
+        let lead = w.leads.get_cloned(thread)
+        p.desks[i].lead(lead is .Some(_))
+        if lead is .Some(l) {
+            p.tasks.screen.stand_beside(thread, l.all)
+            p.asking = w.tasks_asking(if l.all { "" } else { thread })
+            here = !p.hidden && p.desks[i].active == TASKS
+        }
+    }
+    if p.tasks.screen.open == here { return }
+    p.tasks.screen.turn(here)
+}
+
+/// What the note of one dismissed in the panel is called, for its Undo.
+pub fn Panel.tasks_undo(p: Panel) -> str { p.tasks.screen.undo_note() }
+
+/// The task whose page is in view here.
+pub fn Panel.task_open(p: Panel) -> str { p.tasks.screen.shows_task() }
+
+/// Turns the panel to this task.
+priv fn Panel.show_task(mut p: Panel, id: str, mut w: code.Shared, mut out: kit.Out<PanelMsg>) {
+    let .Some(i) = p.at else { return }
+    if !p.desks[i].led { return }
+    p.rail_act(.Open(TASKS), mut out)
+    p.stand_tasks(w)
+    p.tasks.screen.show(id)
 }
 
 /// The review of the open thread's pull request, for its diff.

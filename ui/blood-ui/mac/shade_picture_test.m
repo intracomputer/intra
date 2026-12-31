@@ -8,6 +8,13 @@ static const char SRC[] = "static float4 shade(float2 at, float2 size, float sca
 static uint8_t whole[PX], shown[PX];
 static _Atomic int woken;
 static void wake(void *ctx) { (void)ctx; atomic_fetch_add(&woken, 1); }
+// What was there each time the window heard of a shader: the boxes of slots 4 and 5, and what paints their pictures.
+static int heard[8];
+static void hears(void *ctx) {
+    UiMetal *m = ctx;
+    int n = atomic_fetch_add(&woken, 1);
+    if (n < 8) heard[n] = (m->materials.state[3] ? 1 : 0) | (m->materials.state[4] ? 2 : 0) | (m->materials.show[3] ? 4 : 0) | (m->materials.show[4] ? 8 : 0);
+}
 
 static bool draw(UiMetal *m, float value, int step) {
     QuadInst q[2];
@@ -74,6 +81,15 @@ int main(void) { @autoreleasepool {
     if (!draw(m, 0.25f, 5) || !draw(m, 0.375f, 5)) return 15;
     rest(m);
     if (atomic_load(&woken) < 2) return 16;
+    // Two that nobody waits for: the window hears of each box before any picture's part is made.
+    rest(m);
+    atomic_store(&woken, 0);
+    ui_metal_set_icon_ready_cb(m, hears, m);
+    for (uint32_t slot = 4; slot < 6; slot++) if (!ui_metal_shader(m, slot, (const uint8_t *)SRC, sizeof(SRC) - 1, false)) return 17;
+    for (int i = 0; i < 20000 && atomic_load(&woken) < 4; i++) usleep(1000);
+    if (heard[0] != 1 || heard[1] != 3 || heard[2] != 7 || heard[3] != 15) { fprintf(stderr, "heard %d %d %d %d\n", heard[0], heard[1], heard[2], heard[3]); return 18; }
+    // One that closes at once waits for what is on its way, and no more.
+    if (!ui_metal_shader(m, 6, (const uint8_t *)SRC, sizeof(SRC) - 1, false)) return 19;
     ui_metal_destroy(m);
     return 0;
 } }

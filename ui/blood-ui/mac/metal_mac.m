@@ -5381,11 +5381,24 @@ static id<MTLRenderPipelineState> material_pipeline(UiMetal *m, id<MTLFunction> 
     return pso;
 }
 
-bool ui_metal_register_material(
+// A window's own large boxes are pictures (shade_mac.h): what paints one and what shows it. None of a slot that was filled again since.
+static void material_pictures(UiMetal *m, uint32_t slot, id<MTLLibrary> lib, id<MTLFunction> vert, id<MTLRenderPipelineState> pso) {
+    id<MTLFunction> paint = m->headless || atomic_load(&m->shader_shutdown) ? nil : ui_function(lib, @"shade_paint_fs");
+    id<MTLFunction> show = paint ? ui_function(lib, @"shade_show_fs") : nil;
+    if (!show) return;
+    id<MTLRenderPipelineState> painting = material_pipeline(m, ui_function(lib, @"shade_all_vs"), paint, false, NULL, 0);
+    id<MTLRenderPipelineState> showing = painting ? material_pipeline(m, vert, show, true, NULL, 0) : nil;
+    pthread_mutex_lock(&m->pso_mu);
+    if (showing && m->materials.state[slot - 1u] == pso) { m->materials.paint[slot - 1u] = painting; m->materials.show[slot - 1u] = showing; }
+    pthread_mutex_unlock(&m->pso_mu);
+}
+
+// What paints pictures is made here too, or by the caller out of `later`.
+static bool register_material(
     UiMetal *m, uint32_t slot,
     const char *msl_src, size_t msl_len,
     const char *fn_name, size_t fn_len,
-    char *err_buf, size_t err_cap
+    char *err_buf, size_t err_cap, void (^__strong *later)(void)
 ) {
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     if (!m || !m->device || !m->pso_mu_init || slot == 0u || slot > UI_MAX_MATERIALS) {
@@ -5445,34 +5458,49 @@ bool ui_metal_register_material(
         m->materials.any = true;
         atomic_store(&m->offscreen_fresh, false);
         pthread_mutex_unlock(&m->pso_mu);
-        // A window's own large ones are pictures. The box is drawn from here on; these two may take a moment more.
-        id<MTLFunction> paint = m->headless ? nil : ui_function(lib, @"shade_paint_fs"), show = paint ? ui_function(lib, @"shade_show_fs") : nil;
-        if (!show || atomic_load(&m->shader_shutdown)) return true;
-        id<MTLRenderPipelineState> painting = material_pipeline(m, ui_function(lib, @"shade_all_vs"), paint, false, err_buf, err_cap);
-        id<MTLRenderPipelineState> showing = painting ? material_pipeline(m, vert, show, true, err_buf, err_cap) : nil;
-        pthread_mutex_lock(&m->pso_mu);
-        if (showing && m->materials.state[slot - 1u] == pso) { m->materials.paint[slot - 1u] = painting; m->materials.show[slot - 1u] = showing; }
-        pthread_mutex_unlock(&m->pso_mu);
+        if (later) *later = ^{ material_pictures(m, slot, lib, vert, pso); };
+        else material_pictures(m, slot, lib, vert, pso);
         return true;
     }
+}
+
+bool ui_metal_register_material(
+    UiMetal *m, uint32_t slot,
+    const char *msl_src, size_t msl_len,
+    const char *fn_name, size_t fn_len,
+    char *err_buf, size_t err_cap
+) {
+    return register_material(m, slot, msl_src, msl_len, fn_name, fn_len, err_buf, err_cap, NULL);
+}
+
+static void tell_ready(UiMetal *m) {
+    pthread_mutex_lock(&m->icon_mu);
+    void (*cb)(void *) = m->icon_ready_cb;
+    void *ctx = m->icon_ready_ctx;
+    pthread_mutex_unlock(&m->icon_mu);
+    if (cb) cb(ctx);
 }
 
 bool ui_metal_shader(UiMetal *m, uint32_t slot, const uint8_t *src, size_t len, bool now) {
     if (!m || !m->pso_mu_init || !src || len == 0 || len > (4u << 20) || slot == 0u || slot > UI_MAX_MATERIALS) return false;
     NSMutableData *all = [NSMutableData dataWithBytes:src length:len];
     [all appendBytes:SHADE_FS length:sizeof(SHADE_FS) - 1];
+    // The window hears of its box as soon as that can be drawn: what paints large pictures takes as long again, and waits until
+    // the boxes of all slots asked for are there.
     void (^compile)(void) = ^{
         char diag[512] = { 0 };
+        void (^pictures)(void) = nil;
         if (atomic_load(&m->shader_shutdown)) return;
-        if (!ui_metal_register_material(m, slot, all.bytes, all.length, "shade_fs", 8, diag, sizeof(diag))) {
+        if (!register_material(m, slot, all.bytes, all.length, "shade_fs", 8, diag, sizeof(diag), now ? NULL : &pictures)) {
             fprintf(stderr, "blood-ui: the shader of slot %u: %s\n", slot, diag);
             return;
         }
-        pthread_mutex_lock(&m->icon_mu);
-        void (*cb)(void *) = m->icon_ready_cb;
-        void *ctx = m->icon_ready_ctx;
-        pthread_mutex_unlock(&m->icon_mu);
-        if (cb) cb(ctx);
+        tell_ready(m);
+        if (!pictures) return;
+        // Under the lock, for a window that closes waits only for what its queue held then.
+        pthread_mutex_lock(&m->pso_mu);
+        if (m->shader_reload_q) dispatch_async(m->shader_reload_q, ^{ @autoreleasepool { pictures(); tell_ready(m); } });
+        pthread_mutex_unlock(&m->pso_mu);
     };
     pthread_mutex_lock(&m->pso_mu);
     // From here on a quad of a slot with no pipeline is looked for, and left out.

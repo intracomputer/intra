@@ -17,16 +17,8 @@ Reusable browser host adapter for `ui.App` (`namespace ui.web`; `caps: []`, depe
 
 - `#labels` and `#overlay-labels` are upstream's canvases for words. `host.js` still asks for them; nothing paints there.
 - Chromium drops the device at a canvas's first texture when it can't share memory between WebGPU and what shows the page. `render.js`
-  tries that once, and takes Canvas 2D then. On a machine without a GPU the flags in `ui/webchat/prove.mjs` put both on one Vulkan.
+  tries that once, and takes Canvas 2D then. Graphics taken away later (Android does so to a hidden page) are made again. On a machine without a GPU the flags in `ui/webchat/prove.mjs` put both on one Vulkan.
 - A letter is drawn by itself, without kerning, as `ui/webchat/measure.blood` measured it; Arabic and the like by the word. Several
   right-to-left words in one run stand in the order they are read, from the left.
-- A picture shows once `renderer`'s fourth answer, `picture(id, ImageBitmap)`, has it. Nothing calls it yet: `Stage.frame_apart` opens no
-  picture. It needs `kit.wanted` handed to the page, and the size of what came handed back (`Kept.hang`). File icons and
-  attached pictures are such pictures; an app's icon (`IconRun`) is the Mac's own.
-
-## Check & test
-
-```sh
-blood check pkg/ui/web/
-blood test pkg/ui/web/
-```
+- A picture shows once `renderer`'s fourth answer, `picture(id, ImageBitmap)`, has it. The page reads them and paints each at the size it stands in
+  (`ui/webchat/web/pictures.js`), as `Stage.hang_afar` asks. An app's icon (`IconRun`) is the Mac's own.

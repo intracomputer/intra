@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The pairing command speaks the hub's doors (hub/remote.go): these are their shapes as the hub
+// The pairing command speaks the hub's doors (hub/blood/trust/phone_routes.blood): these are their shapes as the hub
 // answers them, so a change on either side of the wire fails here or in the hub's own tests.
 
 // pairDoorServer answers every pairing door as the hub does, for the token "person".
@@ -28,16 +28,16 @@ func pairDoorServer(t *testing.T, body string) *httptest.Server {
 }
 
 func TestPairDevicesShape(t *testing.T) {
-	server := pairDoorServer(t, `{"remote":true,"url":"https://192.168.1.9:7443","fingerprint":"abc123","devices":[{"id":"device-1","name":"iPhone","createdMs":1766000000000}]}`)
+	server := pairDoorServer(t, `{"remote":true,"devices":[{"id":"device-1","name":"iPhone","createdMs":1766000000000}]}`)
 	var out bytes.Buffer
 	if err := pairDevices(&out, address{URL: server.URL, Token: "person"}); err != nil {
 		t.Fatalf("devices: %v", err)
 	}
-	if !strings.Contains(out.String(), "device-1") || !strings.Contains(out.String(), "iPhone") || strings.Contains(out.String(), "abc123") {
+	if !strings.Contains(out.String(), "device-1") || !strings.Contains(out.String(), "iPhone") {
 		t.Fatalf("devices printed %q", out.String())
 	}
 	// A hub that serves no remote door says so, rather than showing an empty list as a puzzle.
-	none := pairDoorServer(t, `{"remote":false,"url":"","fingerprint":"","devices":[]}`)
+	none := pairDoorServer(t, `{"remote":false,"devices":[]}`)
 	out.Reset()
 	if err := pairDevices(&out, address{URL: none.URL, Token: "person"}); err != nil {
 		t.Fatalf("devices: %v", err)

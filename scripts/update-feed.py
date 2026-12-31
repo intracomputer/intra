@@ -5,14 +5,18 @@ person's Mac learns of this version, and signs the download in it. Publishes not
 Who reads it is Sparkle, the updater in the browser (chrome/browser/mac/sparkle_glue.mm): it takes a version whose
 CFBundleVersion is higher than its own, checks the signature against SUPublicEDKey in the app that runs, and only then opens
 the download. So all is read from the app in the DMG, never typed, and there is no file when that app could not be told
-from the last one or could not update itself again.
+from the last one or could not update itself again, whose Chromium is behind, or that has no key for the list of dangerous sites.
 
 The key: Sparkle's `generate_keys` makes it once and keeps it in the keychain; it prints the public half, which is the
 browser's build flag sparkle_ed_key. --key-file is for a test's made-up key. The names on GitHub follow from the version:
 the release is v<version>, and holds this DMG and this appcast.xml."""
 
+import contextlib
+import fcntl
 import argparse
+import glob
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -21,10 +25,16 @@ import sys
 import tempfile
 import time
 import urllib.request
+from datetime import datetime
 from email.utils import formatdate
 from xml.sax.saxutils import escape, quoteattr
 
+# What Chrome gives out for the Mac, since when and to how many. What a version mends is public from then on.
+CHROME = "https://versionhistory.googleapis.com/v1/chrome/platforms/mac_arm64/channels/stable/versions/all/releases?order_by=starttime%20desc&page_size=100"
+BEHIND = 7  # days most people may have a newer one
 RELEASES = "https://github.com/intracomputer/intra/releases"
+# Where a public app counts itself (count/): one without it could not be counted, so scripts/build-app.sh is told to.
+COUNT = "https://count.intra.computer/v1/day"
 # Sparkle's own tools: the last version that came with an updater to run by itself, which update-feed-test.py needs. Keys,
 # signatures and the feed are as the browser's newer Sparkle has them (third_party/sparkle/README.chromium).
 SPARKLE = "https://github.com/sparkle-project/Sparkle/releases/download/2.7.1/Sparkle-2.7.1.tar.xz"
@@ -67,31 +77,67 @@ def sparkle():
     return at
 
 
+@contextlib.contextmanager
+def one_image():
+    """The Mac opens one disk image at a time. One it refuses stays held by a helper of its own, and with a few of those none opens."""
+    with open(f"{tempfile.gettempdir()}/intra-one-image", "w") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
 def app_in(dmg, work):
-    """Info.plist of the one app in the DMG, which is looked into without a window."""
+    """Info.plist of the one app in the DMG, its Chromium's version, whether it has Google's key, and where it counts itself. No window opens."""
     at = f"{work}/dmg"
     os.mkdir(at)
-    until = time.monotonic() + 60
-    while True:
-        run = subprocess.run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", at, dmg], capture_output=True, text=True)
-        if run.returncode == 0:
-            break
-        # The Mac opens one image at a time and says so.
-        if "temporarily unavailable" not in run.stderr or time.monotonic() > until:
-            stop(f"{dmg} does not open: {run.stderr.strip().splitlines()[-1:]}")
-        time.sleep(0.5)
-    try:
-        apps = [name for name in os.listdir(at) if name.endswith(".app")]
-        if len(apps) != 1:
-            stop(f"{dmg} holds {len(apps)} apps, not one")
-        with open(f"{at}/{apps[0]}/Contents/Info.plist", "rb") as file:
-            return plistlib.load(file)
-    finally:
-        subprocess.run(["hdiutil", "detach", "-quiet", "-force", at], check=True)
+    with one_image():
+        until = time.monotonic() + 60
+        while True:
+            run = subprocess.run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", at, dmg], capture_output=True, text=True)
+            if run.returncode == 0:
+                break
+            # The Mac opens one image at a time and says so.
+            if "temporarily unavailable" not in run.stderr or time.monotonic() > until:
+                stop(f"{dmg} does not open: {run.stderr.strip().splitlines()[-1:]}")
+            time.sleep(0.5)
+        try:
+            apps = [name for name in os.listdir(at) if name.endswith(".app")]
+            if len(apps) != 1:
+                stop(f"{dmg} holds {len(apps)} apps, not one")
+            with open(f"{at}/{apps[0]}/Contents/Info.plist", "rb") as file:
+                app = plistlib.load(file)
+            engines = glob.glob(f"{at}/{apps[0]}/Contents/Frameworks/*.framework/Versions/*.*.*.*")
+            if len(engines) != 1:
+                stop(f"the app holds {len(engines)} Chromiums, not one")
+            with open(f"{engines[0]}/Resources/Info.plist", "rb") as file:
+                warns = bool(plistlib.load(file).get("GOOGLE_API_KEY"))
+            try:
+                with open(f"{at}/{apps[0]}/Contents/Resources/intra/count") as file:
+                    counts = file.read().strip()
+            except FileNotFoundError:
+                counts = ""
+            return app, os.path.basename(engines[0]), warns, counts
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", "-force", at], check=True)
 
 
 def number(version):
     return [int(part) for part in version.split(".")]
+
+
+def behind(chromium, chrome):
+    """Why an app with this Chromium may not go out, by the list of Chrome's releases at this address; or None."""
+    try:
+        with urllib.request.urlopen(chrome, timeout=30) as answer:
+            most = [(number(one["version"]), (time.time() - datetime.fromisoformat(one["serving"]["startTime"]).timestamp()) / 86400)
+                    for one in json.load(answer)["releases"] if one.get("fraction", 0) >= 0.5]
+        if not most:
+            raise ValueError("the list has no version most people get")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return f"can't tell whether Chromium {chromium} is new enough: {error}"
+    for version, days in sorted(most, reverse=True):
+        if version > number(chromium) and days > BEHIND:
+            return f"the app's Chromium is {chromium}, and most of Chrome's people have {'.'.join(map(str, version))} for {days:.0f} days: what it mends is public. Merge it first"
+    return None
 
 
 def main():
@@ -100,16 +146,23 @@ def main():
     words.add_argument("folder")
     words.add_argument("--key-file")
     words.add_argument("--releases", default=RELEASES, help="where the downloads lie; a test gives its own")
+    words.add_argument("--chrome", default=CHROME, help="the list of Chrome's releases; a test gives its own")
     words = words.parse_args()
     out = f"{words.folder}/appcast.xml"
     tools = sparkle()
     with tempfile.TemporaryDirectory() as work:
-        app = app_in(words.dmg, work)
+        app, chromium, warns, counts = app_in(words.dmg, work)
+        if why := behind(chromium, words.chrome):
+            stop(why)
+        if not warns:
+            stop("the app has no Google key (build-app.sh said so): it could not warn of dangerous sites")
         build, version = app.get("CFBundleVersion", ""), app.get("CFBundleShortVersionString", "")
         needs, key = app.get("LSMinimumSystemVersion", ""), app.get("SUPublicEDKey", "")
         for what, value in (("CFBundleVersion", build), ("CFBundleShortVersionString", version), ("LSMinimumSystemVersion", needs)):
             if not re.fullmatch(r"\d+(\.\d+)*", value):
                 stop(f"the app's {what} is {value!r}, not a version")
+        if counts != COUNT:
+            stop(f"the app counts itself at {counts or 'no address'}: make it with INTRA_COUNT={COUNT}")
         if not key:
             stop("the app holds no SUPublicEDKey: whoever installs it could never update it")
         if os.path.exists(out):

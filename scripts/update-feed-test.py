@@ -8,6 +8,7 @@ import contextlib
 import functools
 import http.server
 import importlib.util
+import json
 import os
 import plistlib
 import shutil
@@ -15,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 loaded = importlib.util.spec_from_file_location("feed", f"{HERE}/update-feed.py")
@@ -37,7 +40,7 @@ def say(name, ok, more=""):
     print(f"{'PASS' if ok else 'FAIL'}: {name}{'' if ok else ': ' + more}")
 
 
-def app(at, name, version, key, needs="15.0"):
+def app(at, name, version, key, needs="15.0", chromium="159.0.10.9", google="made-up"):
     os.makedirs(f"{at}/Intra.app/Contents/MacOS")
     with open(f"{at}/Intra.app/Contents/MacOS/Intra", "w") as file:
         file.write("#!/bin/sh\n")
@@ -47,6 +50,14 @@ def app(at, name, version, key, needs="15.0"):
              "SUVerifyUpdateBeforeExtraction": True}  # as build/apple/tweak_info_plist.py of the browser writes it
     with open(f"{at}/Intra.app/Contents/Info.plist", "wb") as file:
         plistlib.dump(about | ({"SUPublicEDKey": key} if key else {}), file)
+    engine = f"{at}/Intra.app/Contents/Frameworks/Intra Framework.framework/Versions/{chromium}/Resources"
+    os.makedirs(engine)
+    with open(f"{engine}/Info.plist", "wb") as file:
+        plistlib.dump({"GOOGLE_API_KEY": google} if google else {}, file)
+    if name != "ours":  # one that was not made for the public
+        os.makedirs(f"{at}/Intra.app/Contents/Resources/intra")
+        with open(f"{at}/Intra.app/Contents/Resources/intra/count", "w") as file:
+            file.write(feed.COUNT)
     return f"{at}/Intra.app"
 
 
@@ -55,12 +66,15 @@ def dmg(work, name, *of):
     app(f"{work}/{name}/in", name, *of)
     folder = f"{work}/{name}/releases/download/v{of[0]}"
     os.makedirs(folder)
-    subprocess.run(["hdiutil", "create", "-quiet", "-srcfolder", f"{work}/{name}/in", "-volname", "Intra", "-format", "UDZO", f"{folder}/Intra-{of[0]}.dmg"], check=True)
+    with feed.one_image():
+        subprocess.run(["hdiutil", "create", "-quiet", "-srcfolder", f"{work}/{name}/in", "-volname", "Intra", "-format", "UDZO", f"{folder}/Intra-{of[0]}.dmg"], check=True)
     return f"{folder}/Intra-{of[0]}.dmg"
 
 
 def make(file, folder, key, releases="https://example.com"):
-    run = subprocess.run([sys.executable, f"{HERE}/update-feed.py", file, folder, "--key-file", key, "--releases", releases], capture_output=True, text=True)
+    # Beside the folder with the DMGs' work: what Chrome gave out, and how many days ago.
+    chrome = f"file://{os.path.dirname(key)}/chrome.json"
+    run = subprocess.run([sys.executable, f"{HERE}/update-feed.py", file, folder, "--key-file", key, "--releases", releases, "--chrome", chrome], capture_output=True, text=True)
     return run.returncode, run.stdout + run.stderr
 
 
@@ -79,6 +93,15 @@ def main():
         for name, value in (("key", secret), ("other", other)):
             with open(os.open(f"{work}/{name}", os.O_CREAT | os.O_WRONLY, 0o600), "w") as file:
                 file.write(value)
+
+        with open(f"{work}/chrome.json", "w") as file:
+            json.dump({"releases": [{"version": v, "fraction": part, "serving": {"startTime": (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()}} for v, part, days in
+                                    (("160.0.1.1", 0.005, 30), ("159.0.10.12", 1, 2), ("159.0.10.9", 0.99, 9), ("158.0.9.9", 1, 40))]}, file)
+        for name, chromium, word in (("a Chromium most people have for long is new enough", "159.0.10.9", None),
+                                     ("one that misses a public fix is not", "159.0.10.8", "159.0.10.9 for 9 days"), ("nor one a whole Chromium behind", "158.0.9.9", "159.0.10.9")):
+            why = feed.behind(chromium, f"file://{work}/chrome.json")
+            say(name, why is None if word is None else word in (why or ""), str(why))
+        say("with no list nobody can tell", "can't tell" in (feed.behind("159.0.10.9", f"file://{work}/none") or ""))
 
         def publish(name, version, needs="15.0", spoil=False):
             file = dmg(work, name, version, public, needs)
@@ -113,7 +136,10 @@ def main():
         good = f"{work}/good/releases/download/v1.1/Intra-1.1.dmg"
         tries = [("no file for a version that does not rise", lambda: make(good, f"{work}/good/feed", f"{work}/key"), "is not higher"),
                  ("no file signed by a key the app does not know", lambda: make(shutil.copy(good, f"{work}/Intra-1.1.dmg"), f"{work}/x", f"{work}/other"), "SUPublicEDKey"),
-                 ("no file for an app that could not update again", lambda: make(dmg(work, "keyless", "1.1", None), f"{work}/x", f"{work}/key"), "never update")]
+                 ("no file for an app that could not update again", lambda: make(dmg(work, "keyless", "1.1", None), f"{work}/x", f"{work}/key"), "never update"),
+                 ("no file for an app whose Chromium misses a public fix", lambda: make(dmg(work, "behind", "1.1", public, "15.0", "159.0.10.8"), f"{work}/x", f"{work}/key"), "what it mends is public"),
+                 ("no file for an app that can't warn of dangerous sites", lambda: make(dmg(work, "warnless", "1.1", public, "15.0", "159.0.10.9", None), f"{work}/x", f"{work}/key"), "no Google key"),
+                 ("no file for an app that is not counted", lambda: make(dmg(work, "ours", "1.1", public), f"{work}/x", f"{work}/key"), "INTRA_COUNT")]
         with concurrent.futures.ThreadPoolExecutor(len(tries)) as pool:
             for (name, _, word), (code, said) in zip(tries, pool.map(lambda one: one[1](), tries)):
                 say(name, code and word in said and not os.path.exists(f"{work}/x"), said)

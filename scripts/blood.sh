@@ -78,13 +78,14 @@ done
 from_is() { print -r -- "$2" > "$1/.from.$$"; mv -f "$1/.from.$$" "$1/.from"; }
 copy_of() { print -rn -- "$copies/${1:t}${2:+.$2}-$(print -rn -- "$1" | shasum | cut -c1-8)"; }
 
+sync() { python3 -I "$repo/scripts/lib/blood-sync.py" "$@"; }
 stage() {
   local dir=$1 program=$2
   if [[ $program == $repo/ui ]]; then
     mkdir -p "$dir"
     from_is "$dir" "$program"
-    rsync -a --delete --exclude=.blood --exclude='/.from*' --exclude=/workspace.blood --exclude='/.members*' --exclude=/.pictures --exclude=/kit/defaults.blood --exclude=/kit/icons.blood --exclude=/kit/file_icons.blood --exclude=/kit/Icons.ttf --exclude=/kit/Keys.ttf --exclude=/kit/Heads.ttf \
-      --exclude='/lexers/gen_*' --exclude=/hub/routes --exclude=/host/try "$program/" "$dir/"
+    sync "$program/" "$dir/" --delete --exclude=.blood --exclude='/.from*' --exclude=/workspace.blood --exclude='/.members*' --exclude=/.pictures --exclude=/kit/defaults.blood --exclude=/kit/icons.blood --exclude=/kit/file_icons.blood --exclude=/kit/Icons.ttf --exclude=/kit/Keys.ttf --exclude=/kit/Heads.ttf \
+      --exclude='/lexers/gen_*' --exclude=/hub/routes --exclude=/host/try
     rm -rf "$dir/host/try"  # the walks of the real app: no part of the library, which a change of one made again (3 minutes)
     # Its members are the folders that hold a package, so that no list is there to merge. Never gone and whole
     # at once: the tests and the stories, started together, share this copy.
@@ -102,7 +103,7 @@ stage() {
   mkdir -p "$dir/sdk" "$dir/git"
   from_is "$dir" "${plugin:-$repo}"
   if [[ -f $program/workspace.blood ]]; then
-    rsync -a --delete --exclude=/sdk --exclude=/git --exclude=/package.lock --exclude=/state/defaults.blood --exclude=/main/purple.blood --exclude=/line/mac --exclude=.blood --include='*/' --include='*.blood' --include='*.sql' --include='*.m' --include='*.c' --include='*.h' --exclude='*' "$program/" "$dir/"
+    sync "$program/" "$dir/" --delete --exclude=/sdk --exclude=/git --exclude=/package.lock --exclude=/state/defaults.blood --exclude=/main/purple.blood --exclude=/line/mac --exclude=.blood --include='*/' --include='*.blood' --include='*.sql' --include='*.m' --include='*.c' --include='*.h' --exclude='*'
     [[ $program != $repo/hub/blood ]] || python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/state/defaults.blood" hub
     # CryptoKit has no names Blood can call: a few lines of Swift give it some (hub/blood/line).
     if [[ $program == $repo/hub/blood && $OSTYPE == darwin* && ( ! -f $dir/line/mac/libintra_line.a || $program/line/mac.swift -nt $dir/line/mac/libintra_line.a || $repo/scripts/blood.sh -nt $dir/line/mac/libintra_line.a ) ]]; then
@@ -113,13 +114,13 @@ stage() {
     [[ $program != $repo/plugins/computer/blood ]] || python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/main/purple.blood" purple
   else
     mkdir -p "$dir/program"
-    rsync -a "$sdk/workspace.blood" "$dir/"
+    sync "$sdk/workspace.blood" "$dir/"
     if [[ -n $program ]]; then
-      rsync -a --delete --include='*/' --include='*.blood' --include='*.c' --exclude='*' "$program/" "$dir/program/"
+      sync "$program/" "$dir/program/" --delete --include='*/' --include='*.blood' --include='*.c' --exclude='*'
     fi
   fi
-  rsync -a --delete --exclude=/workspace.blood --exclude=/served.blood --include='*/' --include='*.blood' --include='*.c' --exclude='*' "$sdk/" "$dir/sdk/"
-  rsync -a --delete --include='*/' --include='*.blood' --exclude='*' "$repo/plugins/blood-git/" "$dir/git/"
+  sync "$sdk/" "$dir/sdk/" --delete --exclude=/workspace.blood --exclude=/served.blood --include='*/' --include='*.blood' --include='*.c' --exclude='*'
+  sync "$repo/plugins/blood-git/" "$dir/git/" --delete --include='*/' --include='*.blood' --exclude='*'
   python3 -I "$repo/scripts/lib/blood-served.py" "$repo" "${plugin:-}" "$dir/sdk/served.blood"
   python3 -I "$repo/scripts/lib/blood-lock.py" "$sdk/package.lock" "$dir" ${(M)cmd:#fetch}
 }
@@ -528,8 +529,8 @@ case $cmd in
   web)
     [[ $plugin == $repo/ui && -n ${3:-} ]] || { print -u2 "blood: web ui <out.wasm>"; exit 2; }
     out="${3:a}"
-    # For its size: it is downloaded.
-    build webchat "$out" --emit cdylib --target wasm32-unknown-unknown --opt z
+    # For speed: built for its size (`z`) a scroll took twice the processor, which a phone does not have, for 0.6 MB less to download once.
+    build webchat "$out" --emit cdylib --target wasm32-unknown-unknown --opt 3
     ;;
   live)
     name="" picture="" theme=dark once=()

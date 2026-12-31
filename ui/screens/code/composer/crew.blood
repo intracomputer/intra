@@ -1,4 +1,4 @@
-/// The agents the open chat started, over the box: which show, what a person does with them, and the task list's fold.
+/// The agents the open chat started and the tasks it leads, over the box: which show, what a person does with them, and the folds.
 namespace composer
 
 /// What is open over the box, for one chat.
@@ -9,6 +9,9 @@ struct Tray {
     open: Option<bool> = .None
     finished: bool = false
     scheduled: bool = false
+    /// The tasks it leads, open or folded by the person; until then, and again once another one asks, they open by themselves when one asks.
+    led: Option<bool> = .None
+    led_asked: Vec<str> = []
     /// Agents seen at work, and those that ended a moment ago, which keep their place until they are read.
     live: Set<str>
     resting: Map<str, u64>
@@ -18,7 +21,7 @@ fn Tray.new(chat: str) -> Tray { Tray { chat: chat.clone(), live: Set.new<str>()
 
 @derive(Eq)
 pub enum TrayDo {
-    Tasks, Open(bool), Finished, Scheduled
+    Tasks, Open(bool), Finished, Scheduled, Led(bool)
     /// Deletes what is scheduled.
     Unschedule(str)
     /// Ends the watch of the pull request at that address.
@@ -27,7 +30,11 @@ pub enum TrayDo {
     /// The other ways to decide for an agent.
     More(str)
     Decide(str, hub.ApprovalOptionDecision)
-    Pick(str, str)
+    /// Ticks a choice of what an agent asks; a single one answers by itself, after a moment.
+    Choose(str, u64)
+    Chose(str, u64, u64)
+    /// Takes what is ticked as the answer.
+    Submit(str)
 }
 
 /// An answer for an agent on its way: the agent as it was and as it shows meanwhile.
@@ -50,7 +57,28 @@ fn Tray.see(mut t: Tray, w: code.Shared) {
             let _ = t.resting.remove(a.id)
         } else if t.live.remove(a.id) { t.resting.insert(a.id.clone(), 0) }
     }
+    let asked = [id.clone() for id in w.live_tasks(chat) if asks_here(w, id)]
+    if asked.any({ id => !t.led_asked.contains(id) }) { t.led = .None }
+    t.led_asked = move asked
 }
+
+/// Whether this task waits for an answer that can be given over the box: not one whose page is open beside the chat.
+fn asks_here(w: code.Shared, id: str) -> bool { id != w.task_seen && w.task_states.get_view(id) is .Some(t) && t.asks }
+
+/// The tasks over the box are those of the open chat, and are read only while they show.
+fn Composer.stand_led(mut s: Composer, w: code.Shared) {
+    let chat = s.tray.chat.clone()
+    if w.leads.get_view(chat) is .Some(l) { s.led.screen.stand_beside(chat, l.all) }
+    s.led.screen.turn(s.led_open(w))
+}
+
+fn Composer.led_shows(s: Composer, w: code.Shared) -> bool { !s.fresh && !w.live_tasks(s.tray.chat).is_empty() }
+
+/// Whether they are a list. What the chat itself waits for comes first: until it is answered, they are a pill that says who needs the person.
+fn Composer.led_open(s: Composer, w: code.Shared) -> bool { s.led_shows(w) && (s.tray.led ?? (!s.tray.led_asked.is_empty() && !s.waits_itself(w))) }
+
+/// Whether this chat or an agent of its own waits for the person.
+fn Composer.waits_itself(s: Composer, w: code.Shared) -> bool { s.asks(w) || !w.secrets.is_empty() || w.agents().any({ a => asks_person(a.state) }) }
 
 /// A beat of the clock that runs while one rests; the first comes at once.
 fn Tray.beat(mut t: Tray) {
@@ -77,6 +105,7 @@ fn Composer.crew(mut s: Composer, mut w: code.Shared, d: TrayDo, mut out: kit.Ou
         .Open(on) => s.tray.open = .Some(on)
         .Finished => s.tray.finished = !s.tray.finished
         .Scheduled => s.tray.scheduled = !s.tray.scheduled
+        .Led(on) => s.tray.led = .Some(on)
         .Unschedule(id) => {
             w.drop_scheduled(id)
             out.ask(hub.delete_scheduled_task(.{ scheduled_task_id: id.clone() }), Msg.Unscheduled)
@@ -88,16 +117,40 @@ fn Composer.crew(mut s: Composer, mut w: code.Shared, d: TrayDo, mut out: kit.Ou
         }
         .Stop(id) => { if s.chat(w) is .Some(t) { out.ask_for(id, hub.threads_stop_subagent(.{ thread_id: t.to_owned(), subagent_id: id.clone() }), Msg.Ended) } }
         .More(id) => out.open(CHILD_DECIDE, id)
-        .Decide(id, how) => s.tell(mut w, id, .Some(sent_as(how)), .None, mut out)
-        .Pick(id, label) => {
-            let .Some(a) = agent_at(w, id) else { return }
-            let .Some(q) = a.ask else { return }
-            if q.questions.is_empty() { return }
-            let all = Map.new<str, Vec<str>>()
-            all.insert(q.questions[0].id.clone(), [label.clone()])
-            s.tell(mut w, id, .None, .Some(move all), mut out)
+        .Decide(id, how) => s.tell(mut w, id, .Some(shell.sent_as(how)), .None, mut out)
+        .Choose(id, i) => {
+            let .Some(q) = asked_by(w, id) else { return }
+            let a = s.answers(q.request_id)
+            let at = a.at(q.questions)
+            if a.tick(q.questions, i) { out.after(shell.ADVANCE_MS, .Tray(.Chose(id.clone(), at, i))) }
+            s.answers.insert(q.request_id.clone(), move a)
         }
+        .Chose(id, at, i) => {
+            let .Some(q) = asked_by(w, id) else { return }
+            let a = s.answers(q.request_id)
+            if a.at(q.questions) == at && a.ticked == [i] { s.reply_for(mut w, id, mut out) }
+        }
+        .Submit(id) => s.reply_for(mut w, id, mut out)
     }
+}
+
+/// The questions agent `id` waits with.
+fn asked_by(w: code.Shared, id: str) -> Option<hub.Request> {
+    let .Some(a) = agent_at(w, id) else { return .None }
+    let .Some(q) = a.ask else { return .None }
+    if q.questions.is_empty() { .None } else { .Some(q.clone()) }
+}
+
+/// Takes what is ticked for agent `id`, and answers it after its last question.
+fn Composer.reply_for(mut s: Composer, mut w: code.Shared, id: str, mut out: kit.Out<Msg>) {
+    let .Some(q) = asked_by(w, id) else { return }
+    let a = s.answers(q.request_id)
+    let said = a.words(q.questions)
+    if said.is_empty() { return }
+    let all = a.take(q.questions, move said)
+    if all.is_none() { s.answers.insert(q.request_id.clone(), move a); return }
+    let _ = s.answers.remove(q.request_id)
+    s.tell(mut w, id, .None, move all, mut out)
 }
 
 /// Answers what an agent asks, in its own chat. Its row says it goes on before the hub does.
@@ -130,6 +183,7 @@ fn Composer.lists_h(s: Composer, w: code.Shared) -> f32 {
     let steps = s.tasks_of(w).len()
     if steps > 0 { out += 38.0 + if s.tray.tasks { std.f32.min(200.0, 28.0 * steps.to_f32()) } else { 28.0 } }
     if s.tray.shows(w) && s.tray.unfolded(w) { out += 54.0 + std.f32.min(CREW_MAX_H, 32.0 * w.agents().len().to_f32()) }
+    if s.led_open(w) { out += 54.0 + std.f32.min(CREW_MAX_H, 32.0 * w.live_tasks(s.tray.chat).len().to_f32()) }
     if s.shows_scheduled(w) { out += 54.0 + std.f32.min(CREW_MAX_H, 32.0 * w.waits_for().to_f32()) }
     out
 }

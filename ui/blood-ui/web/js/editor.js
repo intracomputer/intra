@@ -34,9 +34,15 @@ function diffGraphemes(prev, next) {
   return [startByte, endByte, nextG.slice(start, right).join('')]
 }
 
+// No browser calls an `oncompositionstart` that is set on an element: it has to be listened for.
+const hearComposition = b => {
+  for (const kind of ['compositionstart', 'compositionend']) b.addEventListener?.(kind, e => b[`on${kind}`]?.(e))
+}
+
 export function bindEditor(b, id, commit, onCompositionSettled = null) {
   let composing = false, canceledComposition = false, reparenting = false, current = '', anchor = 0, caret = 0, rev = 0n
   let pendingSync = null
+  hearComposition(b)
   b.autocomplete = 'off'
   b.spellcheck = false
   b.isComposing = () => composing
@@ -187,14 +193,35 @@ export function bindEditor(b, id, commit, onCompositionSettled = null) {
 // Ours, not upstream's: the one real field that stands, unseen, where a part that paints its own text is, for as long as that has the focus.
 // It is what opens a phone's keyboard, and it has the keyboard's corrections, input methods, dictation and paste. What changes in it is
 // written into the part, letter by letter while an input method composes too, for the part shows it and this does not.
-// `write(op, anchor, caret, text)` writes; `key(e)` says whether a key is the part's, and then it is not the field's.
-export function bindWritten(area, write, key) {
-  let composing = false, current = '', from = 0, to = 0, isPrivate = false
+// A raw part, a shell, holds no words: each letter goes to it as it comes, and what the keyboard corrects is erased there and typed again.
+// `write(op, anchor, caret, text)` writes; `enter()` presses Return in a raw part; `key(e)` says whether a key is the part's, and then it is not the field's.
+// Stands in the empty field of a raw part: a phone's keyboard says nothing of an erase in a field with nothing in it.
+const HELD = '\u200b'
+
+export function bindWritten(area, write, key, enter) {
+  let raw = false
+  const typed = () => {
+    const had = graphemes(current), now = graphemes(area.value)
+    let same = 0
+    while (same < had.length && same < now.length && had[same] === now[same]) same++
+    for (let i = same; i < had.length; i++) write(EDIT_OP.backspace, 0, 0, '')
+    now.slice(same).join('').replaceAll(HELD, '').split('\n').forEach((line, i) => {
+      if (i) enter()
+      if (line) write(EDIT_OP.type, 0, 0, line)
+    })
+    current = area.value
+    if (!composing) hold()
+  }
+  const hold = () => { area.value = current = HELD; area.setSelectionRange(1, 1) }
+  let composing = false, writing = false, current = '', from = 0, to = 0, isPrivate = false
+  hearComposition(area)
   const changed = () => {
+    if (raw) { if (area.value !== current) typed(); else if (!composing && current !== HELD) hold(); return }
     if (area.value === current) return
     const [a, z, text] = diffGraphemes(current, area.value)
     current = area.value
-    write(EDIT_OP.type, a, z, text)
+    writing = true
+    try { write(EDIT_OP.type, a, z, text) } finally { writing = false }
     if (isPrivate) { area.value = ''; current = '' }
   }
   area.oncompositionstart = () => { composing = true }
@@ -214,7 +241,7 @@ export function bindWritten(area, write, key) {
     if (key(e)) e.preventDefault()
   }
   const selected = () => {
-    if (composing || isPrivate || document.activeElement !== area || area.value !== current) return
+    if (isPrivate || raw || document.activeElement !== area || area.value !== current) return
     const back = area.selectionDirection === 'backward'
     const a = bytesTo(current, back ? area.selectionEnd : area.selectionStart), z = bytesTo(current, back ? area.selectionStart : area.selectionEnd)
     if (a === from && z === to) return
@@ -223,15 +250,25 @@ export function bindWritten(area, write, key) {
   }
   document.addEventListener('selectionchange', selected)
   return {
-    // The part's words and selection now. While an input method composes the field is its own: to touch it ends that.
-    sync({ text, anchor, caret, hidden }) {
+    // The part's words and selection now. The field is the one that owns them: what the part only heard from it is never written back, for
+    // to touch a field makes its keyboard start over. It takes only what the part changed by itself: words that were sent, a caret put by a finger.
+    sync({ text, anchor, caret, hidden, raw: isRaw = false }) {
       isPrivate = hidden
-      if (composing) return
+      if (raw !== isRaw) {
+        raw = isRaw
+        area.setAttribute('autocapitalize', raw ? 'off' : 'sentences')
+        area.setAttribute('autocorrect', raw ? 'off' : 'on')
+        area.spellcheck = !raw
+        if (raw) { composing = false; hold() }
+      }
+      if (raw) return
+      const heard = text === current && (writing || (from === anchor && to === caret))
+      from = anchor; to = caret
+      if (heard) return
       current = text
       if (area.value !== text) area.value = text
-      if (from === anchor && to === caret && area.selectionStart === unitsTo(text, Math.min(anchor, caret)) && area.selectionEnd === unitsTo(text, Math.max(anchor, caret))) return
-      from = anchor; to = caret
-      area.setSelectionRange(unitsTo(text, Math.min(anchor, caret)), unitsTo(text, Math.max(anchor, caret)), anchor > caret ? 'backward' : 'forward')
+      const [start, end] = [unitsTo(text, Math.min(anchor, caret)), unitsTo(text, Math.max(anchor, caret))]
+      if (area.selectionStart !== start || area.selectionEnd !== end) area.setSelectionRange(start, end, anchor > caret ? 'backward' : 'forward')
     },
     get composing() { return composing },
     destroy() { document.removeEventListener('selectionchange', selected); area.remove() },

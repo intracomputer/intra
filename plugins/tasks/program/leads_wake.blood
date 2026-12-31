@@ -1,0 +1,233 @@
+/// When a lead is woken. The app watches in plain code, and a model reads only when a task of the lead's ended, stopped, or had its
+/// pull request merged or its checks fail. What comes together is one wake; what the person answers themselves is none.
+namespace program
+
+/// Something a lead is to be told of a task.
+@derive(std.Json, Eq)
+struct Change { task: str, what: str, pull: i64 = 0, at: i64 }
+
+/// Under `wake/<thread id>`: what the lead was not told yet.
+@derive(std.Json)
+struct Waiting { news: Vec<Change> = [] }
+
+/// After the last change, and after the first one at most.
+const QUIET_MS: i64 = 45_000
+const LONGEST_MS: i64 = 300_000
+/// The lead works: looked at again so much later. That asks the hub alone, never a model.
+const BUSY_MS: i64 = 10_000
+/// Something refused it, such as an agent signed out.
+const REFUSED_MS: i64 = 300_000
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn is_stopped(t: Task) -> bool { t.asks && t.note.starts_with(STOPPED) }
+
+fn pull_of(t: Task, number: i64) -> Option<Pull> { t.pulls.find({ p => p.number == number }) }
+
+fn is_red(p: Pull) -> bool { p.state == "open" && p.checks == "failing" }
+
+/// What of this change is news to its lead. A question is none: the person answers it in the list.
+fn news_in(was: Task, now: Task, at: i64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    // One done by hand, or by the lead itself, is known.
+    let by_others = now.threads.any({ id => id != now.lead })
+    if by_others && now.state == "done" && was.state != "done" { out.push(Change { task: now.id.clone(), what: "done", at }) }
+    if by_others && is_stopped(now) && !is_stopped(was) { out.push(Change { task: now.id.clone(), what: "stopped", at }) }
+    for p in now.pulls {
+        let old = pull_of(was, p.number)
+        if is_red(p) && !(old is .Some(o) && is_red(o)) { out.push(Change { task: now.id.clone(), what: "red", pull: p.number, at }) }
+        if p.state == "merged" && !(old is .Some(o) && o.state == "merged") { out.push(Change { task: now.id.clone(), what: "merged", pull: p.number, at }) }
+    }
+    out
+}
+
+/// Whether it is still so. A thread the lead sent on since is no news.
+fn Change.holds(n: Change, t: Task) -> bool {
+    match n.what {
+        "done" => t.state == "done",
+        "stopped" => is_stopped(t),
+        "red" => pull_of(t, n.pull) is .Some(p) && is_red(p),
+        _ => true,
+    }
+}
+
+/// The one lead that is told, so that a job costs one wake and the person hears of it once: of its end, or that it stopped, the lead they
+/// asked, while that is one still; of the rest the lead it is under.
+fn hearer(task: Task, news: Vec<Change>) -> str needs { intra.Hub } {
+    if task.asker.is_empty() || !news.any({ n => n.what == "done" || n.what == "stopped" }) { return task.lead.clone() }
+    let asker = lead_of(task.asker) catch { _ => .None }
+    if asker is .Some(_) { task.asker.clone() } else { task.lead.clone() }
+}
+
+/// A task became what it is now, by what a thread of it did or by hand. The one place the leads hear of it.
+fn task_moved(was: Option<Task>, now: Task) needs { intra.Hub, std.sys.Clock } {
+    let .Some(old) = was else { return }
+    if now.lead.is_empty() { return }
+    let news = news_in(old, now, wall_ms())
+    if news.is_empty() { return }
+    let told = hearer(now, news)
+    // It is written down first: what a crash leaves is told after it.
+    let key = "wake/$told"
+    let _ = try {
+        for _ in 0..20 {
+            let raw = kept_raw(key)?
+            let all = waiting_in(raw)
+            for n in news {
+                all.retain({ x => !(x.task == n.task && x.what == n.what && x.pull == n.pull) })
+                all.push(n.clone())
+            }
+            if swap(key, raw, std.json.encode(Waiting { news: all }))? { break }
+        }
+    }
+}
+
+fn waiting_in(raw: str) -> Vec<Change> { if raw == "null" { [] } else { (std.json.decode<Waiting>(raw) ?? Waiting {}).news.clone() } }
+
+/// When they are told: `quiet` after the last one.
+fn due(news: Vec<Change>, quiet: i64) -> i64 {
+    let (first, last) = (news[0].at, news[0].at)
+    for n in news {
+        first = std.num.min(first, n.at)
+        last = std.num.max(last, n.at)
+    }
+    std.num.min(last + quiet, first + LONGEST_MS)
+}
+
+/// Hears that a lead has something to be told, for as long as the program runs.
+fn hear_changes(bell: intra.News, door: intra.Door) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    while true {
+        let came = intra.News.new()
+        let _ = try intra.follow(door.clone(), "data.list", "{\"prefix\":\"wake/\",\"watch\":true}", .None, came, |heard| {
+            if heard is .Some(_) { bell.tell() }
+            true
+        })
+        intra.News.release(move came)
+        std.sys.Clock.sleep(std.time.millis(AGAIN_MS))
+    }
+}
+
+/// Wakes the leads, for as long as the program runs. It sleeps while nothing is to be told.
+fn wake_leads(bell: intra.News, quiet: i64) needs { Leading, std.sys.Stdio } {
+    let not_before: Map<str, i64> = Map.new()
+    while true {
+        let seen_so_far = bell.count()
+        let next: i64 = 86_400_000
+        let all: Vec<RawEntry> = entries("wake/") catch { _ => { next = BUSY_MS; [] } }
+        for one in all {
+            let news = waiting_in(one.value)
+            if news.is_empty() { continue }
+            let thread = one.key["wake/".len()..].clone()
+            let now = wall_ms()
+            let at = std.num.max(due(news, quiet), not_before.get_cloned(thread) ?? 0)
+            if at > now { next = std.num.min(next, at - now); continue }
+            let after = try { wake(thread, news)? } catch { why => {
+                std.sys.Stdio.eprintln("tasks: the lead $thread was not woken: ${why.message}")
+                REFUSED_MS
+            } }
+            if after == 0 { not_before.remove(thread) } else { not_before.insert(thread, now + after); next = std.num.min(next, after) }
+        }
+        let _ = bell.wait(seen_so_far, std.num.max(next, 100).to_u64() * 1_000_000)
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Woken { thread_id: str, text: str, fresh: bool, notice: str, idempotency_key: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SentRun { run_id: str }
+
+@derive(std.Json)
+struct RunStands { status: str = "" }
+
+/// Tells one lead. The answer is how long to wait before the next try; 0: nothing is left to tell.
+fn wake(thread: str, news: Vec<Change>) -> i64 needs { Leading } fails { intra.Refusal } {
+    let .Some(lead) = lead_of(thread)? else { return let_go(thread, news)? }
+    let threads = all_threads()?
+    let .Some(row) = threads.find({ t => t.id == thread }) else { return let_go(thread, news)? }
+    if row.archived { return let_go(thread, news)? }
+    if is_busy(row) { return BUSY_MS }
+    let told = told_to(thread)?
+    // A wake that failed, as at a usage limit, told nobody.
+    let all = if was_lost(thread, told)? { told.news.filter({ n => !news.any({ x => x.task == n.task && x.what == n.what && x.pull == n.pull }) }) } else { [] }
+    for n in news { all.push(n.clone()) }
+    let tasks = all_tasks()?
+    let rows = rows_of(thread, 500)?
+    let true_now: Vec<Change> = []
+    for n in all {
+        let .Some(task) = tasks.find({ t => t.id == n.task }) else { continue }
+        if n.holds(task) && !(n.what == "done" && (was_stopped(task, threads) || has_reported(task, rows)?)) { true_now.push(n.clone()) }
+    }
+    if true_now.is_empty() { return let_go(thread, news)? }
+    let file = file_of(lead)
+    let list = task_list(lead, tasks, threads, if lead.all { team_words(lead, leads()?, threads) } else { "" })
+    let text = wake_words(lead, file, list, changes(true_now, tasks)?, last_messages(rows))
+    let first = news[0].at
+    let last = news[news.len() - 1].at
+    let sent = ask<Woken, SentRun>("threads.send", Woken { thread_id: thread.clone(), text, fresh: true, notice: notice_of(true_now, tasks), idempotency_key: "wake-$thread-$first-$last" })?
+    put("told/$thread", std.json.encode(Told { session: "", file: mark(file), list: mark(list), run: sent.run_id.clone(), news: true_now }))?
+    let_go(thread, news)?
+}
+
+fn was_lost(thread: str, told: Told) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    if told.run.is_empty() || told.news.is_empty() { return false }
+    let stands = intra.Hub.call("threads.wait", "{\"threadId\":${std.json.encode(thread)},\"runId\":${std.json.encode(told.run)},\"timeoutMs\":0}") catch { _ => return false }
+    answered<RunStands>("threads.wait", stands)?.status == "failed"
+}
+
+/// These are told, or no news any more. What came meanwhile stays.
+fn let_go(thread: str, news: Vec<Change>) -> i64 needs { intra.Hub } fails { intra.Refusal } {
+    for _ in 0..20 {
+        let raw = kept_raw("wake/$thread")?
+        let left = waiting_in(raw).filter({ n => !news.contains(n) })
+        if swap("wake/$thread", raw, std.json.encode(Waiting { news: left.clone() }))? { return if left.is_empty() { 0 } else { 100 } }
+    }
+    BUSY_MS
+}
+
+fn entries(prefix: str) -> Vec<RawEntry> needs { intra.Hub } fails { intra.Refusal } { ask<Prefix, RawEntries>("data.list", Prefix { prefix: prefix.clone() })?.entries.clone() }
+
+fn all_tasks() -> Vec<Task> needs { intra.Hub } fails { intra.Refusal } {
+    let out: Vec<Task> = []
+    for one in entries("task/")? { if (try std.json.decode<Task>(one.value)).ok() is .Some(task) { out.push(task.clone()) } }
+    out
+}
+
+/// Whether its work ended because somebody stopped it, who knows that.
+fn was_stopped(task: Task, threads: Vec<Seen>) -> bool {
+    let last = task.threads[task.threads.len() - 1].clone()
+    threads.find({ t => t.id == last }) is .Some(t) && !t.ended_at.is_empty() && t.result_at.is_empty()
+}
+
+/// Whether its thread wrote to the lead itself as the last thing it did: the lead has its report then.
+fn has_reported(task: Task, lead_rows: Vec<ChatRow>) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    let thread = task.threads[task.threads.len() - 1].clone()
+    let sent = ""
+    for r in lead_rows { if r.sender is .Some(s) && s.thread_id == Option<str>.Some(thread.clone()) && r.created_at > sent { sent = r.created_at.clone() } }
+    if sent.is_empty() { return false }
+    !rows_of(thread, 100)?.any({ r => (r.kind == "user_message" || r.kind == "tool") && r.created_at > sent })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RowSender { thread_id: Option<str> }
+
+/// A row of a chat, as `threads.follow` has it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ChatRow {
+    kind: str = "",
+    run_id: Option<str>,
+    text: str = "",
+    created_at: str = "",
+    sender: Option<RowSender>,
+    from_app: Option<str>,
+}
+
+@derive(std.Json)
+struct ChatRows { rows: Vec<ChatRow> = [] }
+
+fn rows_of(thread: str, most: u64) -> Vec<ChatRow> needs { intra.Hub } fails { intra.Refusal } {
+    answered<ChatRows>("threads.follow", intra.Hub.call("threads.follow", "{\"threadId\":${std.json.encode(thread)},\"limit\":$most}")?)?.rows.clone()
+}

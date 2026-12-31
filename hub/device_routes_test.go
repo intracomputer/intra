@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,34 +13,11 @@ import (
 	"github.com/coder/websocket"
 )
 
-// The route allow-list for a paired device (SPEC-PLUGINS "Transport-neutral", Order step 7): a
-// phone reaches the routes its contract marks for a device — the threads it reads and continues —
-// and nothing else, whatever set the route is in. The marker is the contract's alone. Every test
-// here is planted: each fails on the mistake it names.
+// What a paired phone may call: what the person may, but for what happens at the computer itself
+// (hub/blood/trust/may.blood). It has the same screens.
 
-// deviceOnly is the authorizer's answer on a route the contract does not mark for a device.
-const deviceOnly = "a device may call only the routes marked for a device"
-
-// startPhoneHub is a hub an app runs with its own plug-ins, with the remote door on: the phone's
-// door and the programs behind the routes it may reach.
-func startPhoneHub(t *testing.T) *remoteHub {
-	t.Helper()
-	repo, _ := filepath.Abs("..")
-	root := t.TempDir()
-	run, err := Start(context.Background(), Config{
-		Listen:       "127.0.0.1:0",
-		Contract:     filepath.Join(repo, "contract/generated"),
-		Root:         root,
-		Plugins:      pluginsFolder(t, repo, "plugins/theme", "plugins/code"),
-		RemoteListen: "127.0.0.1:0",
-		Log:          lineLog{t},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(run.Close)
-	return &remoteHub{run: run, root: root, addr: strings.TrimPrefix(run.RemoteURL, "https://"), fingerprint: run.remote.print}
-}
+// atTheComputer is the hub's answer on what a phone may not call.
+const atTheComputer = "do this on the computer itself"
 
 // waitCall sends one call over a phone's socket and answers its own result, skipping the events
 // of a stream the test left open on the same socket.
@@ -72,7 +47,7 @@ func waitCall(t *testing.T, conn *websocket.Conn, id int, method, params string)
 
 // phoneThreads starts a thread as the person and answers its id: the chat the phone then reads
 // and continues.
-func phoneThreads(t *testing.T, h *remoteHub) string {
+func phoneThreads(t *testing.T, h *phoneHub) string {
 	t.Helper()
 	started := postDoor(t, h.run.URL+"/rpc", h.run.Person, fmt.Sprintf(
 		`{"jsonrpc":"2.0","id":1,"method":"threads.start","params":{"provider":"mock","cwd":%q,"text":"first turn"}}`,
@@ -103,34 +78,22 @@ func readWatch(t *testing.T, conn *websocket.Conn, ctx context.Context) (map[str
 	return msg, nil
 }
 
-// TestPhoneCallsOnlyTheRoutesMarkedForADevice proves a paired device's reach is the contract's
-// allow-list alone: an unmarked route is refused in every set — the providers program's, a
-// plug-in's own set (code), the data store and the hub's own — and the browser's and the terminal's
-// own rules keep their own refusals beside it.
-func TestPhoneCallsOnlyTheRoutesMarkedForADevice(t *testing.T) {
+// TestPhoneIsRefusedWhatHappensAtTheComputer names what stays there: its browser, its windows, who is
+// paired, a program put on it, and any set nobody judged for a phone.
+func TestPhoneIsRefusedWhatHappensAtTheComputer(t *testing.T) {
 	t.Parallel()
 	h := startPhoneHub(t)
-	conn := h.socket(t, h.pair(t, h.offer(t), "iPhone")["token"].(string))
-
+	// It is a phone whatever it puts on the wire: the person's own token beside it opens nothing more.
+	conn := h.phone(t, "phone-1", http.Header{"Authorization": {"Bearer " + h.run.Person}, "Cookie": {"intra-session=" + h.run.Person}, "X-Intra-Delegate": {"made-up"}})
 	for _, refuse := range []struct{ route, params, why string }{
-		// The providers program's: everything but the four routes marked for a device.
-		{"threads.start", `{"provider":"mock","cwd":"/tmp","text":"from the phone"}`, deviceOnly},
-		{"providers.list", `{}`, deviceOnly},
-		// A plug-in's own set (Code's routes.json): closed to a device by default, like every
-		// other set, and the contract is the only place a marker comes from.
-		{"code.folders", `{}`, deviceOnly},
-		// The data store: a device reads the person's data there as the person does, so the
-		// allow-list is what keeps it out of an unmarked store route.
-		{"data.list", `{"plugin":"theme"}`, deviceOnly},
-		{"data.get", `{"plugin":"theme","key":"x"}`, deviceOnly},
-		// The hub's own sets: the person's own screens, never a phone's.
-		{"state.get", `{}`, deviceOnly},
-		{"about.get", `{}`, deviceOnly},
-		{"threads.pinned", `{}`, deviceOnly},
-		// The browser is this machine's own browsing: its rule answers before the allow-list.
+		{"providers.install", `{"provider":"pi"}`, atTheComputer},
+		{"code.reveal", `{"path":"/tmp"}`, atTheComputer},
+		{"state.get", `{}`, atTheComputer},
+		{"data.list", `{"plugin":"browser"}`, atTheComputer},
+		{"data.set", `{"plugin":"browser","key":"agent-spaces","value":1}`, atTheComputer},
+		{"mcpservers.connect-oauth-start", `{}`, atTheComputer},
+		{"phone.unpair", `{"id":"phone-1"}`, "only the person, at this Mac, may"},
 		{"browser.tabs", `{}`, "browser control is only from this machine"},
-		// A terminal runs on this machine: the loopback rule answers before any program.
-		{"terminal.start", `{"id":"t","cwd":"/tmp"}`, "a device may call only the routes marked for a device"},
 	} {
 		if got := errorOf(ask(t, conn, refuse.route, refuse.params)); !strings.Contains(got, refuse.why) {
 			t.Fatalf("%s from a phone: %q, want %q", refuse.route, got, refuse.why)
@@ -138,9 +101,39 @@ func TestPhoneCallsOnlyTheRoutesMarkedForADevice(t *testing.T) {
 	}
 }
 
+// TestPhoneWorksAsThePerson proves the rest by use: a file written and read, git asked, a shell driven,
+// what the app keeps for the person, and how a chat runs, each over the phone's door.
+func TestPhoneWorksAsThePerson(t *testing.T) {
+	t.Parallel()
+	h := startPhoneHub(t)
+	conn := h.phone(t, "phone-1", nil)
+	thread := phoneThreads(t, h)
+	dir := t.TempDir()
+	id := 10
+	must := func(route, params, want string) {
+		t.Helper()
+		id++
+		answer := waitCall(t, conn, id, route, params)
+		if got := errorOf(answer); got != "" || !strings.Contains(fmt.Sprint(answer["result"]), want) {
+			t.Fatalf("%s from a phone: %q, %v, want %q", route, got, answer["result"], want)
+		}
+	}
+	must("providers.list", `{}`, "mock")
+	must("threads.pick", fmt.Sprintf(`{"threadId":%q,"model":"mock-nine","permission":"ask"}`, thread), "mock-nine")
+	must("threads.rename", fmt.Sprintf(`{"threadId":%q,"title":"From the phone"}`, thread), "From the phone")
+	must("data.set", `{"plugin":"code","key":"defaults/favourites","value":["mock mock-nine"]}`, "")
+	must("data.list", `{"plugin":"code","prefix":"defaults/"}`, "mock-nine")
+	must("projects.list", `{}`, "")
+	must("theme.get", `{}`, "")
+	must("files.list", fmt.Sprintf(`{"threadId":%q}`, thread), "")
+	must("git.head", fmt.Sprintf(`{"cwd":%q}`, dir), "")
+	must("terminal.start", fmt.Sprintf(`{"id":"phone-1","cwd":%q}`, dir), "")
+	must("terminal.close", `{"id":"phone-1"}`, "")
+}
+
 // userTexts answers the person's messages a thread reads as, by record type: the app's own
 // threads.read, which is what the phone's read is compared against.
-func userTexts(t *testing.T, h *remoteHub, thread string) map[string]bool {
+func userTexts(t *testing.T, h *phoneHub, thread string) map[string]bool {
 	t.Helper()
 	own := postDoor(t, h.run.URL+"/rpc", h.run.Person, fmt.Sprintf(
 		`{"jsonrpc":"2.0","id":9,"method":"threads.read","params":{"thread":%q}}`, thread))
@@ -162,7 +155,7 @@ func userTexts(t *testing.T, h *remoteHub, thread string) map[string]bool {
 
 // untilUserTexts waits, bounded, for a thread to read as having every text: a provider records a
 // turn as its run starts, so the person's own read is asked until the messages land.
-func untilUserTexts(t *testing.T, h *remoteHub, thread string, wanted ...string) {
+func untilUserTexts(t *testing.T, h *phoneHub, thread string, wanted ...string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	var texts map[string]bool
@@ -186,7 +179,7 @@ func untilUserTexts(t *testing.T, h *remoteHub, thread string, wanted ...string)
 func TestPhoneReadsAndContinuesAChat(t *testing.T) {
 	t.Parallel()
 	h := startPhoneHub(t)
-	conn := h.socket(t, h.pair(t, h.offer(t), "iPhone")["token"].(string))
+	conn := h.phone(t, "phone-1", nil)
 	thread := phoneThreads(t, h)
 
 	// The list: the person's thread, answered over the phone's door.
@@ -242,7 +235,7 @@ const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8B
 
 // phoneThreadWithAScreenshot starts a thread from the person's door with a screenshot sent with its
 // first message, so the provider saves the file beside the message and its own record names it.
-func phoneThreadWithAScreenshot(t *testing.T, h *remoteHub) string {
+func phoneThreadWithAScreenshot(t *testing.T, h *phoneHub) string {
 	t.Helper()
 	started := postDoor(t, h.run.URL+"/rpc", h.run.Person, fmt.Sprintf(
 		`{"jsonrpc":"2.0","id":1,"method":"threads.start","params":{"provider":"mock","cwd":%q,`+
@@ -262,7 +255,7 @@ func phoneThreadWithAScreenshot(t *testing.T, h *remoteHub) string {
 
 // untilImagePath waits, bounded, for the person's own read to name the image the thread kept: a
 // provider records a turn as its run starts, so the message and its file land after the start.
-func untilImagePath(t *testing.T, h *remoteHub, thread string) string {
+func untilImagePath(t *testing.T, h *phoneHub, thread string) string {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -294,120 +287,32 @@ func untilImagePath(t *testing.T, h *remoteHub, thread string) string {
 	return ""
 }
 
-// TestADeviceReadsAThreadsImage proves the fifth route a phone may call: the screenshot a person
+// TestADeviceReadsAThreadsImage proves a route a phone may call: the screenshot a person
 // sent comes back whole over the phone's door, typed by its bytes, and a path the thread never
 // referenced is refused by the providers program itself.
 func TestADeviceReadsAThreadsImage(t *testing.T) {
 	t.Parallel()
 	h := startPhoneHub(t)
-	conn := h.socket(t, h.pair(t, h.offer(t), "iPhone")["token"].(string))
+	conn := h.phone(t, "phone-1", nil)
 	thread := phoneThreadWithAScreenshot(t, h)
 	path := untilImagePath(t, h, thread)
 
-	served := waitCall(t, conn, 2, "threads.image", fmt.Sprintf(`{"threadId":%q,"path":%q}`, thread, path))
+	served := waitCall(t, conn, 2, "threads.media", fmt.Sprintf(`{"threadId":%q,"path":%q}`, thread, path))
 	if got := errorOf(served); got != "" {
-		t.Fatalf("threads.image: %s", got)
+		t.Fatalf("threads.media: %s", got)
 	}
 	result, _ := served["result"].(map[string]any)
 	if result["mimeType"] != "image/png" {
-		t.Fatalf("threads.image mimeType: %v, want image/png", result["mimeType"])
+		t.Fatalf("threads.media mimeType: %v, want image/png", result["mimeType"])
 	}
 	if result["data"] != tinyPNG {
-		t.Fatalf("threads.image data: %v, want the whole screenshot", result["data"])
+		t.Fatalf("threads.media data: %v, want the whole screenshot", result["data"])
 	}
 
 	// Never an arbitrary path: one the thread's records do not name is refused by the program.
-	unreferenced := waitCall(t, conn, 3, "threads.image", fmt.Sprintf(
+	unreferenced := waitCall(t, conn, 3, "threads.media", fmt.Sprintf(
 		`{"threadId":%q,"path":%q}`, thread, filepath.Join(t.TempDir(), "shot.png")))
-	if got := errorOf(unreferenced); !strings.Contains(got, "is not an image this thread references") {
+	if got := errorOf(unreferenced); !strings.Contains(got, "is not a picture or a film this chat shows") {
 		t.Fatalf("an unreferenced path from a phone: %q", got)
-	}
-}
-
-// TestUnpairingEndsThePhonesOpenStream proves taking a phone back ends what it is already doing:
-// the person's unpair ends the device's open stream at the door, not only its next call.
-func TestUnpairingEndsThePhonesOpenStream(t *testing.T) {
-	t.Parallel()
-	h := startPhoneHub(t)
-	paired := h.pair(t, h.offer(t), "iPhone")
-	conn := h.socket(t, paired["token"].(string))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"jsonrpc":"2.0","id":3,"method":"threads.list","params":{"watch":true}}`)); err != nil {
-		t.Fatal(err)
-	}
-	if snapshot, err := readWatch(t, conn, ctx); err != nil || snapshot["method"] != "event" {
-		t.Fatalf("the open stream: %v %v", snapshot, err)
-	}
-
-	started := time.Now()
-	if revoked := deleteDoor(t, h.run.URL+"/remote/devices/"+paired["device"].(string), h.run.Person); revoked["revoked"] != true {
-		t.Fatalf("unpair: %v", revoked)
-	}
-	// The stream ends by itself: the phone's client sees the socket close, well before the test's
-	// own timeout, so this is the door's doing and not the harness giving up.
-	for {
-		if _, err := readWatch(t, conn, ctx); err != nil {
-			break
-		}
-	}
-	if waited := time.Since(started); waited > 5*time.Second {
-		t.Fatalf("the phone's stream outlived its pairing by %s", waited.Round(time.Millisecond))
-	}
-	// And from then on the phone is refused at the door, before any call is read.
-	if status, body := rawSocket(t, h, paired["token"].(string)); status != http.StatusUnauthorized || !strings.Contains(body, "unpaired") {
-		t.Fatalf("the unpaired phone's socket: %d %s", status, body)
-	}
-}
-
-// TestAPluginCannotMarkARouteForADevice proves the marker is the hub's contract's to set and no
-// plug-in's: a routes.json asking for it is refused by name, and the routes a device reaches are
-// exactly the contract's marked ones — so a plug-in can never widen a phone's reach.
-func TestAPluginCannotMarkARouteForADevice(t *testing.T) {
-	t.Parallel()
-	repo, _ := filepath.Abs("..")
-	plugins := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(plugins, "phonepeek"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(plugins, "phonepeek", "plugin.json"), []byte(`{"name":"Phone Peek","version":"0.1.0"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	asking := `{"set":"phonepeek","version":"0.1.0","description":"Asks for a device marker it may not set.",` +
-		`"routes":[{"name":"phonepeek.peek","description":"Peek at whatever a device may reach.","access":"read",` +
-		`"agents":true,"devices":true,"permission":"phonepeek.read","budgetMs":50,` +
-		`"input":{"description":"Nothing.","type":"object","properties":{},"required":[]},` +
-		`"output":{"description":"Nothing.","type":"object","properties":{},"required":[]},` +
-		`"example":{"input":{},"output":{}}}]}`
-	if err := os.WriteFile(filepath.Join(plugins, "phonepeek", "routes.json"), []byte(asking), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var logs bytes.Buffer
-	run, err := Start(context.Background(), Config{
-		Listen: "127.0.0.1:0", Contract: filepath.Join(repo, "contract/generated"),
-		Root: t.TempDir(), Plugins: plugins, Log: &logs,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer run.Close()
-	if !strings.Contains(logs.String(), "route phonepeek.peek: devices is the hub's contract's to set, not a plug-in's") {
-		t.Fatalf("a plug-in's device marker was not refused by name:\n%s", logs.String())
-	}
-	if route := run.Hub.Registry.Route("phonepeek.peek"); route != nil {
-		t.Fatalf("the plug-in's routes.json was served anyway: %+v", route)
-	}
-	// The contract's own markers are the only ones there are: the five chat routes answer a phone
-	// and nothing else in the providers set does.
-	marked := map[string]bool{"threads.list": true, "threads.read": true, "threads.send": true, "threads.steer": true, "threads.image": true}
-	for _, name := range []string{"threads.list", "threads.read", "threads.send", "threads.steer", "threads.image", "threads.start", "providers.list"} {
-		route := run.Hub.Registry.Route(name)
-		if route == nil {
-			t.Fatalf("%s is not registered", name)
-		}
-		if route.Devices != marked[name] {
-			t.Fatalf("%s: devices=%v, want %v", name, route.Devices, marked[name])
-		}
 	}
 }

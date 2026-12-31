@@ -1,277 +1,138 @@
-/// Phone access: whether the network's door is open, the phones paired and the offer to pair one more.
-/// `remote.blood` serves the door's connections.
+/// The phones let in to this hub. Whoever is signed in to the person's account gets in by the line, once (relay/LINE.md); from then on the
+/// phone is known by its key, until the person removes it here.
 namespace trust
 
 pub shareable service Phones {
     fn list() -> Vec<Device>;
     /// What phone.get answers.
-    fn state(now_ms: i64) -> PhoneState;
-    /// Opens the door, or closes it with every connection. Says why when it can't listen.
-    fn turn(on: bool) fails { contracts.Refusal };
-    /// The one offer there is; a new one ends the one before. Only while a phone can get here, by the door or the line.
-    fn offer(now_ms: i64) -> Offer fails { contracts.Refusal };
-    fn pair(code: str, name: str, now_ms: i64) -> Paired fails { contracts.Refusal };
-    fn find(token: str) -> Option<Device>;
-    /// Lets the phone with this public key in, when `proof` is the link's for the handshake `hash`.
-    fn pair_key(key: str, name: str, proof: Vec<u8>, hash: Vec<u8>, now_ms: i64) -> Device fails { contracts.Refusal };
+    fn state() -> PhoneState;
+    /// The same, and call `number` hears of every change after it.
+    fn follow(number: u64) -> PhoneState;
+    /// Tells whoever follows how all stands now. The line's own changes are told by this too.
+    fn tell();
     fn find_key(key: str) -> Option<Device>;
-    fn is_offering(now_ms: i64) -> bool;
-    /// Whether it was paired. It is out of this hub at once, whether or not that can be saved.
+    /// Keeps the phone with this public key, which the accounts service said is the person's: it came by the sign-in `by`.
+    fn let_in(key: str, name: str, by: str, now_ms: i64) fails { contracts.Refusal };
+    /// A phone that is in came by this sign-in now.
+    fn came(id: str, by: str);
+    /// Whether it was paired. It is out of this hub at once, whether or not that can be saved, and so are the sign-in it came by and every
+    /// other key of that sign-in.
     fn unpair(id: str) -> bool fails { contracts.Refusal };
-
-    /// Where the listener and the connections tell what happens; -1 once nobody reads it.
-    fn told_at(to: i32);
-    fn is_ready() -> bool;
-    /// The number of times the door was opened or closed: a connection belongs to one opening.
-    fn opening() -> u64;
-    fn is_open() -> bool;
-    /// Whether the hub ends.
-    fn is_over() -> bool;
-    fn end();
 }
 
 @derive(std.Json)
 pub struct PhoneState {
-    pub enabled: bool,
-    pub address: str,
-    pub fingerprint: str,
     pub devices: Vec<ToldDevice>,
-    @std.Json(omit_empty: true)
-    pub offer: Option<ToldOffer> = .None,
     /// The line through the relay, once it was ever turned on.
     @std.Json(omit_empty: true)
     pub line: Option<ToldLine> = .None,
 }
 @derive(std.Json)
 pub struct ToldDevice { pub id: str, pub name: str, pub createdMs: i64 }
-@derive(std.Json)
-pub struct ToldOffer {
-    pub code: str,
-    pub address: str,
-    pub fingerprint: str,
-    pub expiresInMs: i64,
-    /// What a phone that comes through the relay is given, while the line is up.
-    @std.Json(omit_empty: true)
-    pub link: Option<str> = .None,
-}
-
-/// The open door, and where a phone finds it.
-priv struct OpenDoor { at: Listening, address: str }
-
-/// The certificate once it was read; its identity is for good, so it is made once.
-@derive(Copy)
-priv struct Shown { identity: u64 }
 
 priv struct PhoneBook {
-    devices: Vec<Device>,
-    offer: Option<Offer> = .None,
-    door: Option<OpenDoor> = .None,
-    shown: Option<Shown> = .None,
-    fingerprint: str = "",
-    to: i32 = -1,
-    opening: u64 = 0,
-    over: bool = false,
+    file: DeviceFile,
+    /// Those of them that were removed while that could not be saved. They are out, and in the list so that the person can try again.
+    removed: Vec<str> = [],
 }
 
-priv fn new_phones() -> std.sync.Shared<std.sync.Mutex<PhoneBook>> needs { contracts.Kept, contracts.Log, contracts.Here } {
-    std.sync.Shared.new_mutex(PhoneBook { devices: read_devices() })
+/// More than a person has.
+const MOST_PHONES: u64 = 50
+/// Of the sign-ins that are out, the newest: older ones are over at the accounts service too.
+const MOST_OUT: u64 = 500
+/// What a phone hears that was removed here. The page goes by these words (web/src/main.ts).
+const REMOVED: str = "this device was removed at the hub"
+
+priv fn new_phones() -> std.sync.Shared<std.sync.Mutex<PhoneBook>> needs { Line, contracts.Kept, contracts.Log, contracts.Here } {
+    std.sync.Shared.new_mutex(PhoneBook { file: read_devices() })
 }
 
-/// The hub's certificate, which every paired phone pinned: made the first time, and never replaced when it can't
-/// be read, for that would shut every phone out without a word.
-priv fn read_certificate() -> Certificate needs { Mac, contracts.Kept, contracts.Log, contracts.Here, std.sys.Clock } fails { contracts.Refusal } {
-    let folder = "${contracts.Here.setup().root}/remote"
-    let cert_path = "$folder/remote-cert.pem"
-    let key_path = "$folder/remote-key.pem"
+priv fn PhoneBook.state(book: PhoneBook) -> PhoneState needs { Line } {
+    PhoneState { devices: [ToldDevice { id: it.id.clone(), name: it.name.clone(), createdMs: it.createdMs } for it in book.file.devices], line: Line.told() }
+}
+
+/// The phones that are in.
+priv fn PhoneBook.paired(book: PhoneBook) -> Vec<Device> { book.file.devices.filter { it => !book.removed.contains(it.id) } }
+
+/// The id it is kept under, "" when it was in already.
+priv fn PhoneBook.let_in(mut book: PhoneBook, key: str, name: str, by: str, now_ms: i64) -> str needs { Mac, contracts.Kept, contracts.Here } fails { contracts.Refusal } {
+    if book.file.out.contains(by) { fail contracts.forbidden(REMOVED) }
+    let phones = book.paired()
+    if device_with(phones, key).is_some() { return "" }
+    if phones.len() >= MOST_PHONES { fail contracts.unavailable("this computer has too many phones: remove one there") }
     try {
-        let cert = contracts.Kept.read(cert_path)?
-        let key = contracts.Kept.read(key_path)?
-        if cert.is_none() && key.is_none() {
-            let made = make_certificate(std.sys.Clock.wall())?
-            contracts.Kept.replace(key_path, std.bytes.of_str(to_pem("EC PRIVATE KEY", write_key(made.key))))?
-            contracts.Kept.replace(cert_path, std.bytes.of_str(to_pem("CERTIFICATE", made.der)))?
-            contracts.Log.line("hub: remote: made the hub's certificate (${made.fingerprint})")
-            return made
-        }
-        let der = from_pem("CERTIFICATE", std.text.from_utf8(cert ?? [])?)?
-        let secret = read_key(from_pem("EC PRIVATE KEY", std.text.from_utf8(key ?? [])?)?)?
-        let fingerprint = fingerprint_of(public_key_of(der)?)
-        Certificate { der, key: secret, fingerprint }
-    } catch {
-        contracts.KeptError { path, cause } => fail contracts.unavailable("this Mac's certificate for phones can't be kept or read: $path: $cause"),
-        MacError { what } => fail contracts.unavailable("remote: no certificate: $what"),
-        _ => fail contracts.unavailable("this Mac's certificate for phones is unreadable: delete $cert_path and $key_path to make a new one, which unpairs every phone"),
-    }
-}
-
-/// "0.0.0.0:7443" as host and port.
-priv fn split_address(address: str) -> (str, u16) {
-    let at: u64 = 0
-    for i in 0..address.len() { if address.byte(i) == ':' { at = i } }
-    (address[0..at].clone(), (std.num.parse_u64(address[at + 1..address.len()]) ?? 0).to_u16())
-}
-
-/// Where a phone on the same network finds this Mac: the address it listens on, or its first private one when that
-/// is every address.
-priv fn seen_as(host: str, port: u16) -> str needs { std.sys.Net } {
-    if host != "0.0.0.0" && !host.is_empty() { return "$host:$port" }
-    for it in std.sys.Net.local_addrs() catch { _ => [] } {
-        let text = "$it"
-        if is_private(text) { return "$text:$port" }
-    }
-    "127.0.0.1:$port"
-}
-
-fn is_private(address: str) -> bool {
-    if address.starts_with("10.") || address.starts_with("192.168.") { return true }
-    if !address.starts_with("172.") { return false }
-    let parts = address.split(".")
-    let second = std.num.parse_u64(parts[1]) ?? 0
-    second >= 16 && second <= 31
-}
-
-priv fn PhoneBook.open(mut book: PhoneBook) needs { Mac, Tls, contracts.Kept, contracts.Log, contracts.Here, std.sys.Clock, std.sys.Net } fails { contracts.Refusal } {
-    if !(std.os.target() is .MacOs) { fail contracts.unavailable("phone access is not available on Linux") }
-    if book.door.is_some() { return }
-    if book.over || book.to < 0 { fail contracts.unavailable("Intra is starting or closing") }
-    if book.shown.is_none() {
-        let certificate = read_certificate()?
-        let identity = Mac.identity(certificate.der, certificate.key) catch { _ => fail contracts.unavailable("this Mac's certificate for phones is unreadable: its key is another's. Delete both files in remote/ to make a new one, which unpairs every phone") }
-        book.shown = .Some(Shown { identity })
-        book.fingerprint = certificate.fingerprint
-    }
-    let .Some(shown) = book.shown else { return }
-    let (host, port) = split_address(contracts.Here.setup().remote_listen)
-    let at = Tls.listen(host, port, shown.identity, book.to) catch {
-        // EADDRINUSE
-        ListenError { code } => fail contracts.unavailable(if code == 48 { "port $port is taken by another process" } else { "it can't listen on $host:$port (error $code)" }),
-        MacError { what } => fail contracts.unavailable(what),
-    }
-    let address = seen_as(host, at.port)
-    contracts.Log.line("hub: remote: listening on https://$address (the hub's certificate is ${book.fingerprint})")
-    book.door = .Some(OpenDoor { at, address })
-    book.opening += 1
-}
-
-/// Nobody gets in any more, no offer outlives the door, and its loop ends every connection.
-priv fn PhoneBook.shut(mut book: PhoneBook) needs { Tls, Network } {
-    let .Some(door) = book.door.clone() else { return }
-    book.door = .None
-    book.offer = .None
-    book.opening += 1
-    Tls.stop(door.at)
-    book.nudge()
-}
-
-/// Has the loop look at its connections again.
-priv fn PhoneBook.nudge(book: PhoneBook) needs { Network } {
-    if book.to >= 0 { let _ = Network.write(book.to, Told { number: 0, kind: ASKED, it: 0, more: 0 }, std.ffi.CSize.from_u64(TOLD_BYTES)) }
-}
-
-priv fn PhoneBook.state(book: PhoneBook, now_ms: i64) -> PhoneState needs { Line } {
-    let out = PhoneState { enabled: false, address: "", fingerprint: "", devices: [] }
-    for it in book.devices { out.devices.push(ToldDevice { id: it.id.clone(), name: it.name.clone(), createdMs: it.createdMs }) }
-    if book.door is .Some(door) {
-        out.enabled = true
-        out.address = "https://${door.address}"
-        out.fingerprint = book.fingerprint.clone()
-    }
-    if book.offer is .Some(it) && it.open(now_ms) {
-        out.offer = .Some(ToldOffer { code: it.code.clone(), address: out.address.clone(), fingerprint: out.fingerprint.clone(), expiresInMs: it.until_ms - now_ms, link: Line.link(it) })
-    }
-    out.line = Line.told()
-    out
-}
-
-priv fn PhoneBook.pair(mut book: PhoneBook, code: str, said: str, now_ms: i64) -> Paired needs { Mac, contracts.Kept, contracts.Here } fails { contracts.Refusal } {
-    let name = device_name(said)
-    if name.is_empty() { fail contracts.forbidden("a device needs a name") }
-    try_offer(mut book.offer, code, now_ms)?
-    let token = new_token() catch { MacError { what } => fail contracts.unavailable("pairing could not be saved: $what") }
-    let device = book.let_in(Device { name, digest: digest_of(token), createdMs: now_ms })?
-    Paired { device, token }
-}
-
-/// Keeps a phone that showed the offer's code or proof, under an id of its own.
-priv fn PhoneBook.let_in(mut book: PhoneBook, it: Device) -> Device needs { Mac, contracts.Kept, contracts.Here } fails { contracts.Refusal } {
-    try {
-        let device = Device { id: "device-${hex(Mac.random(8)?)}", ..it.clone() }
-        let next = book.devices.clone()
-        next.push(device.clone())
+        let id = "device-${hex(Mac.random(8)?)}"
+        phones.push(Device { id: id.clone(), name: name.clone(), key: key.clone(), createdMs: now_ms, by: by.clone() })
+        let next = DeviceFile { devices: phones, out: book.file.out.clone() }
         save_devices(next)?
-        book.devices = next
-        device
+        book.file = next
+        book.removed = []
+        id
     } catch {
-        MacError { what } => fail contracts.unavailable("pairing could not be saved: $what"),
-        contracts.KeptError { cause, .. } => fail contracts.unavailable("pairing could not be saved: $cause"),
+        MacError { what } => fail contracts.unavailable("this phone could not be saved: $what"),
+        contracts.KeptError { cause, .. } => fail contracts.unavailable("this phone could not be saved: $cause"),
     }
 }
 
-priv fn PhoneBook.pair_key(mut book: PhoneBook, key: str, said: str, proof: Vec<u8>, hash: Vec<u8>, now_ms: i64) -> Device needs { Mac, line.Suite, contracts.Kept, contracts.Here } fails { contracts.Refusal } {
-    let name = device_name(said)
-    if name.is_empty() { fail contracts.forbidden("a device needs a name") }
-    try_link(mut book.offer, proof, hash, now_ms)?
-    if device_with(book.devices, key) is .Some(it) { return it }
-    book.let_in(Device { name, key: .Some(key.clone()), createdMs: now_ms })?
+/// The phones that are out by it, none when it wasn't paired; and why that can't be saved, "" when it is.
+priv fn PhoneBook.unpair(mut book: PhoneBook, id: str) -> (Vec<str>, str) needs { contracts.Kept, contracts.Here } {
+    let at = book.file.devices.find_index { it => it.id == id } ?? return ([], "")
+    let by = book.file.devices[at].by.clone()
+    if !by.is_empty() && !book.file.out.contains(by) { book.file.out.push(by.clone()) }
+    while book.file.out.len() > MOST_OUT { let _ = book.file.out.try_remove(0) }
+    let out = [it.id.clone() for it in book.file.devices if it.id == id || !by.is_empty() && it.by == by]
+    for it in out { if !book.removed.contains(it) { book.removed.push(it.clone()) } }
+    let next = DeviceFile { devices: book.paired(), out: book.file.out.clone() }
+    save_devices(next) catch { error => return (out, error.cause.clone()) }
+    book.file = next
+    book.removed = []
+    (out, "")
 }
 
-/// Whether it was paired, and why that can't be saved; "" when it is.
-priv fn PhoneBook.unpair(mut book: PhoneBook, id: str) -> (bool, str) needs { contracts.Kept, contracts.Here } {
-    let rest: Vec<Device> = []
-    for it in book.devices { if it.id != id { rest.push(it.clone()) } }
-    if rest.len() == book.devices.len() { return (false, "") }
-    book.devices = rest
-    let why = ""
-    save_devices(book.devices) catch { error => why = error.cause.clone() }
-    (true, why)
+priv const TOPIC: str = "phone"
+
+priv fn tell_all(book: std.sync.Shared<std.sync.Mutex<PhoneBook>>) needs { Line, contracts.Follows } {
+    book.with_mutex { mut it => contracts.Follows.tell(TOPIC, "phone.changed", std.json.encode(it.state())) }
 }
 
-pub layer Phones.Live: Phones needs { Mac, line.Suite, Line, Tls, Network, Tokens, contracts.Kept, contracts.Log, contracts.Here, std.sys.Clock, std.sys.Net } {
+pub layer Phones.Live: Phones needs { Mac, Line, Tokens, contracts.Follows, contracts.Kept, contracts.Log, contracts.Here } {
     let book: std.sync.Shared<std.sync.Mutex<PhoneBook>> = new_phones()
-    fn list() -> Vec<Device> { book.with_mutex { mut it => it.devices.clone() } }
-    fn state(now_ms: i64) -> PhoneState { book.with_mutex { mut it => it.state(now_ms) } }
-    fn turn(on: bool) fails { contracts.Refusal } { book.with_mutex { mut it => { if on { it.open()? } else { it.shut() } } } }
-    fn offer(now_ms: i64) -> Offer fails { contracts.Refusal } {
-        let made = new_offer(now_ms) catch { error => fail contracts.unavailable("no pairing code could be made: ${error.what}") }
+    fn list() -> Vec<Device> { book.with_mutex { mut it => it.paired() } }
+    fn state() -> PhoneState { book.with_mutex { mut it => it.state() } }
+    // Read and told under one lock, so nobody hears an older state after a newer one.
+    fn follow(number: u64) -> PhoneState {
         book.with_mutex { mut it =>
-            if it.door.is_none() && !Line.is_up() { fail contracts.unavailable("this Mac answers no phone: turn phone access on in Settings") }
-            it.offer = .Some(made.clone())
+            contracts.Follows.add(number, TOPIC)
+            it.state()
         }
-        made
     }
-    fn pair(code: str, name: str, now_ms: i64) -> Paired fails { contracts.Refusal } {
-        let paired = book.with_mutex { mut it => it.pair(code, name, now_ms)? }
-        contracts.Log.line("hub: remote: paired ${paired.device.name} (${paired.device.id})")
-        paired
+    fn tell() { tell_all(book) }
+    fn find_key(key: str) -> Option<Device> { book.with_mutex { mut it => device_with(it.paired(), key) } }
+    fn let_in(key: str, name: str, by: str, now_ms: i64) fails { contracts.Refusal } {
+        let name = device_name(name)
+        if name.is_empty() { fail contracts.forbidden("a device needs a name") }
+        let id = book.with_mutex { mut it => it.let_in(key, name, by, now_ms)? }
+        if id.is_empty() { return }
+        contracts.Log.line("hub: line: let in $id")
+        tell_all(book)
     }
-    fn pair_key(key: str, name: str, proof: Vec<u8>, hash: Vec<u8>, now_ms: i64) -> Device fails { contracts.Refusal } {
-        let device = book.with_mutex { mut it => it.pair_key(key, name, proof, hash, now_ms)? }
-        contracts.Log.line("hub: line: paired ${device.name} (${device.id})")
-        device
+    fn came(id: str, by: str) {
+        book.with_mutex { mut it =>
+            let at = it.file.devices.find_index { one => one.id == id } ?? return
+            if it.file.devices[at].by == by { return }
+            it.file.devices[at].by = by.clone()
+            // One that can't be saved is known until the hub ends, and is written with the next change.
+            let _ = try save_devices(DeviceFile { devices: it.paired(), out: it.file.out.clone() })
+        }
     }
-    fn find_key(key: str) -> Option<Device> { book.with_mutex { mut it => device_with(it.devices, key) } }
-    fn is_offering(now_ms: i64) -> bool { book.with_mutex { mut it => if it.offer is .Some(offer) { offer.open(now_ms) } else { false } } }
-    fn find(token: str) -> Option<Device> { book.with_mutex { mut it => device_of(it.devices, token) } }
     fn unpair(id: str) -> bool fails { contracts.Refusal } {
-        let (was, why) = book.with_mutex { mut it => it.unpair(id) }
-        // Its calls are refused and its connections end now, saved or not.
-        Tokens.end_device(id)
-        book.with_mutex { mut it => it.nudge() }
+        let (out, why) = book.with_mutex { mut it => it.unpair(id) }
+        // Its calls are refused and its connection ends now, saved or not.
+        for it in out { Tokens.end_device(it) }
         Line.look_again()
-        if was { contracts.Log.line("hub: remote: unpaired ${plain(id, 80)}") }
-        if !why.is_empty() { fail contracts.unavailable("that phone is out until Intra is opened again, but its pairing is still saved: $why") }
-        was
-    }
-    fn told_at(to: i32) { book.with_mutex { mut it => it.to = to } }
-    fn is_ready() -> bool { book.with_mutex { mut it => it.to >= 0 } }
-    fn opening() -> u64 { book.with_mutex { mut it => it.opening } }
-    fn is_open() -> bool { book.with_mutex { mut it => it.door.is_some() } }
-    fn is_over() -> bool { book.with_mutex { mut it => it.over } }
-    fn end() {
-        book.with_mutex { mut it =>
-            it.over = true
-            it.shut()
-            it.nudge()
-        }
+        for it in out { contracts.Log.line("hub: remote: unpaired $it") }
+        if !out.is_empty() { tell_all(book) }
+        if !why.is_empty() { fail contracts.unavailable("that phone is out, but its pairing is still saved until you remove it again: $why") }
+        !out.is_empty()
     }
 }

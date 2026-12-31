@@ -7,14 +7,26 @@ fn thread_named(seen: contracts.ThreadProjection, id: Option<str>) -> Option<con
     seen.provider_threads.find({ t => t.id == wanted })
 }
 
+/// The latest reply that began in a fresh session: nothing before it is told to a provider again. 0: none did. T3's
+/// `contextBoundaryOrdinal`.
+fn cleared_at(runs: Vec<contracts.Run>) -> u64 {
+    let at: u64 = 0
+    for r in runs {
+        let began = !(r.status is .Queued | .RolledBack) && !(r.status is .Cancelled && r.started_at is .None)
+        if (r.fresh_context ?? false) && began { at = std.num.max(at, r.ordinal) }
+    }
+    at
+}
+
 /// The provider thread the conversation goes on in: the active one, when it is this instance's, or
 /// the last this instance had. None: it needs a new one.
 fn continued_thread(seen: contracts.ThreadProjection, instance_id: str) -> Option<contracts.ProviderThread> {
     let .Some(active) = thread_named(seen, seen.thread.active_provider_thread_id) else { return .None }
-    if active.provider_instance_id == instance_id { return .Some(active) }
+    let cleared = cleared_at(seen.runs)
+    if active.provider_instance_id == instance_id && (active.first_run_ordinal ?? 0) >= cleared { return .Some(active) }
     let last: Option<contracts.ProviderThread> = .None
     for t in seen.provider_threads {
-        if t.provider_instance_id != instance_id || t.owner_node_id is .Some(_) { continue }
+        if t.provider_instance_id != instance_id || t.owner_node_id is .Some(_) || (t.first_run_ordinal ?? 0) < cleared { continue }
         let is_later = match last {
             .Some(l) => (t.last_run_ordinal ?? 0) > (l.last_run_ordinal ?? 0) || (t.last_run_ordinal == l.last_run_ordinal && t.updated_at > l.updated_at),
             .None => true,
@@ -38,9 +50,10 @@ fn missed_context(seen: contracts.ThreadProjection, left: contracts.ProviderThre
     let is_new = target.native_thread_ref is .None
     let last_seen: u64 = 0
     if !is_new { for r in seen.runs { if was_told(r) && r.provider_thread_id is .Some(id) && id == target.id { last_seen = std.num.max(last_seen, r.ordinal) } } }
-    let covered = seen.runs.filter({ r => was_told(r) && r.ordinal > last_seen && r.id != run_id })
+    let cleared = cleared_at(seen.runs)
+    let covered = seen.runs.filter({ r => was_told(r) && r.ordinal > last_seen && r.ordinal >= cleared && r.id != run_id })
     let messages: Vec<contracts.HistoricalMessage> = []
-    if is_new { for item in contracts.Threads.inherited(seen.thread.id)? { if past_message(item, .None) is .Some(m) { messages.push(m) } } }
+    if is_new && cleared == 0 { for item in contracts.Threads.inherited(seen.thread.id)? { if past_message(item, .None) is .Some(m) { messages.push(m) } } }
     let from: u64 = 0
     let to: u64 = 0
     let sources: Vec<str> = []
@@ -109,10 +122,17 @@ fn handoff_line(run: contracts.Run, handoff: contracts.ContextHandoff, sources: 
     run_item(run, contracts.run_signal_turn_item_id(run.id, "context-handoff:${handoff.id}"), ordinal, .Completed, .Some(title.clone()), now, .Handoff(shown))
 }
 
+/// Lets go of the session the chat was in, before it goes on in a fresh one. One that holds other chats too stays open.
+fn plan_clear(command_id: str, seen: contracts.ThreadProjection, now: str, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let .Some(active) = thread_named(seen, seen.thread.active_provider_thread_id) else { return }
+    let is_shared = try { contracts.Adapters.capabilities(active.provider_instance_id)?.sessions.supports_multiple_provider_threads_per_session } catch { contracts.AdapterError { .. } => true }
+    if !is_shared { plan_leave(command_id, active, seen.thread.id, "Started a fresh session.", now, mut plan)? }
+}
+
 /// Lets go of the session of the thread the chat left. One that still works for it stays, to finish.
-fn plan_leave(command_id: str, left: contracts.ProviderThread, thread_id: str, now: str, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+fn plan_leave(command_id: str, left: contracts.ProviderThread, thread_id: str, why: str, now: str, mut plan: Plan) needs { contracts.Threads, contracts.Adapters, LiveRuns, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
     let .Some(session_id) = left.provider_session_id else { return }
     let seen = contracts.Threads.records(thread_id, [.ProviderSessions, .ProviderThreads], contracts.RecordFilter {})?
     let open = seen.provider_sessions.filter({ s => s.id == session_id && !(s.status is .Stopped | .Error) && !has_background_work(s, seen.provider_threads) })
-    detach_all(command_id, thread_id, open, "Provider changed.", false, now, mut plan)?
+    detach_all(command_id, thread_id, open, why, false, now, mut plan)?
 }

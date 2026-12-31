@@ -222,9 +222,10 @@ def files():
                 with open(one) as file:
                     routes.append(json.load(file))
         yield head["set"], head.get("types", {}), routes
-    with open(f"{repo}/plugins/code/routes.json") as file:
-        head = json.load(file)
-    yield head["set"], head.get("types", {}), head["routes"]
+    for plugin in ["code", "tasks"]:
+        with open(f"{repo}/plugins/{plugin}/routes.json") as file:
+            head = json.load(file)
+        yield head["set"], head.get("types", {}), head["routes"]
 
 
 # What two sets share by name and shape is one record; one that differs carries its set's name.

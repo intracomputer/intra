@@ -125,7 +125,10 @@ def on_screen_windows() -> list[dict]:
 # No sound device is ever opened; --mute-audio does as much, but then the browser itself takes every page for silent.
 CHROMIUM_QUIET_FLAGS = ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", "--password-store=basic",
                         "--disable-audio-output", "--disable-notifications", "--deny-permission-prompts", "--disable-breakpad",
-                        "--noerrdialogs", "--disable-default-apps", "--disable-component-update", "--disable-sync"]
+                        "--noerrdialogs", "--disable-default-apps", "--disable-component-update", "--disable-sync",
+                        # Nor does it reach what makes the Mac itself ask, whatever a page is allowed: a real microphone or camera,
+                        # Bluetooth and the screen (a run of 30 December 2026 did, with the line above taken out by hand).
+                        "--use-fake-device-for-media-stream", "--disable-audio-input", "--disable-blink-features=WebBluetooth,GetDisplayMedia"]
 # Owners of the windows the system shows on a process's behalf: keychain and password
 # prompts, Gatekeeper and "quit unexpectedly" sheets. Notification banners are not here: his
 # own apps raise them all day and they cannot be told apart; Chromium's are off by flag.

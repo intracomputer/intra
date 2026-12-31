@@ -27,7 +27,8 @@ http.createServer((request, response) => {
   request.on("data", (chunk) => (body += chunk));
   request.on("end", () => {
     const call = JSON.parse(body);
-    appendFileSync(at("asked.txt"), call.method + "\n");
+    // One who follows the list is told of each change, and asks again when this one, which tells none, ends: no question.
+    appendFileSync(at("asked.txt"), call.method + (call.params?.watch ? " watch" : "") + "\n");
     const result =
       call.method === "program.routes"
         ? { sets: [{ set: "providers", version, routes: ["threads.list", "threads.archive", "threads.delete", "threads.stop"] }] }

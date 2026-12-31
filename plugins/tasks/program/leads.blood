@@ -1,0 +1,194 @@
+/// The leads: which threads are one, and what is kept of them. How they are woken is in leads_wake.blood, what they are told in
+/// leads_words.blood.
+namespace program
+
+/// What a lead was last told, under `told/<thread id>`, so that a restart tells nothing twice.
+@derive(std.Json, Eq)
+struct Told {
+    /// The session of the thread that has it. Empty for one just begun, whose name the next message brings.
+    session: str = "",
+    /// Its lead.md and its list, by what they said.
+    file: str = "",
+    list: str = "",
+    /// The reply its last wake began, and what that told: told again when the reply failed.
+    run: str = "",
+    news: Vec<Change> = [],
+}
+
+@derive(std.Json)
+struct LeadInput { thread: Option<str>, on: Option<bool>, all: Option<bool>, figure: Option<str>, title: Option<str>, project: Option<str> }
+
+@derive(std.Json)
+struct BriefInput { thread: str, session: str = "" }
+
+@derive(std.Json)
+struct Brief { context: str }
+
+@derive(std.Json)
+struct FileInput { thread: str, text: Option<str>, was: Option<str> }
+
+@derive(std.Json)
+struct FileNow { text: str, saved: bool }
+
+/// The longest a lead.md is written.
+const MOST_WRITTEN: u64 = 200_000
+
+bundle Leading = { intra.Hub, std.sys.Clock, std.sys.Fs }
+
+/// `data`: the plug-in's own folder.
+fn lead_call(data: str, call: intra.Call) -> str needs { Leading } fails { intra.Refusal } {
+    match call.method {
+        "tasks.lead" => std.json.encode(OneLead { lead: set_lead(data, call)? }),
+        "tasks.team" => std.json.encode(make_team(data, intra.input<TeamInput>(call)?)?),
+        "tasks.brief" => std.json.encode(Brief { context: brief(intra.input<BriefInput>(call)?)? }),
+        "tasks.file" => std.json.encode(lead_file(data, call)?),
+        _ => fail intra.no_route(call.method),
+    }
+}
+
+fn set_lead(data: str, call: intra.Call) -> Option<Lead> needs { Leading } fails { intra.Refusal } {
+    let input = intra.input<LeadInput>(call)?
+    let own: str = if call.caller is .Some(caller) { caller.thread.clone() } else { "" }
+    if input.title.is_some() || input.project.is_some() { return .Some(lead_from_lead(data, call, input, own)?) }
+    let thread = (input.thread ?? own).trim()
+    if thread.is_empty() { fail intra.bad_input("thread: which one?") }
+    let was = lead_of(thread)?
+    let .Some(on) = input.on else { return was }
+    if call.caller is .Some(caller) && caller.kind == "agent" && thread != own { fail refused(-32003, "Only the person makes a thread that is there already a lead, or ends that. As a lead you can make a new one, with `on` and `title`.") }
+    if !on {
+        for kind in ["lead", "wake", "told"] { let _ = intra.Hub.call("data.delete", std.json.encode(Key { key: "$kind/$thread" }))? }
+        return .None
+    }
+    if input.figure is .Some(f) && !is_figure(f) { fail intra.bad_input(NO_FIGURE) }
+    let .Some(row) = all_threads()?.find({ t => t.id == thread }) else { fail intra.bad_input("thread: no thread is ${std.json.encode(thread)}") }
+    let all = input.all ?? (was is .Some(old) && old.all)
+    .Some(make_lead(data, row, was, all, input.figure ?? "", false)?)
+}
+
+/// A new chat that leads, made by a lead when the person asks it for one. It touches no thread that is there, and it runs as the one that
+/// makes it does: the hub starts it as that agent, so that nobody gets more than they may. It waits for its first message, as one of `make_team`.
+priv fn lead_from_lead(data: str, call: intra.Call, input: LeadInput, own: str) -> Lead needs { Leading } fails { intra.Refusal } {
+    let title = title_of(input.title)?
+    if input.thread.is_some() || input.on != Option<bool>.Some(true) { fail intra.bad_input("title: with `on`, and no thread: it is for a new lead") }
+    if input.all == Option<bool>.Some(true) { fail refused(-32003, "Only the person makes one that looks after every project.") }
+    if input.figure is .Some(f) && !is_figure(f) { fail intra.bad_input(NO_FIGURE) }
+    if lead_of(own)? is .None { fail refused(-32003, "Only a lead makes a new lead this way.") }
+    let .Some(maker) = all_threads()?.find({ t => t.id == own }) else { fail refused(-32603, "your own thread is gone") }
+    let folder = input.project ?? maker.project_path
+    let start = ThreadStart { provider: maker.provider.clone(), model: maker.model.clone(), cwd: if folder.is_empty() { .None } else { .Some(folder.clone()) }, title, text: "", reasoning: "", permission: maker.permission.clone(), worktree: .None }
+    lead_of_new(data, ask_as<ThreadStart, ThreadStarted>(call, "threads.start", start)?.thread, false, input.figure ?? "", false)?
+}
+
+/// Makes the chat just started a lead, or it goes again.
+fn lead_of_new(data: str, row: Seen, all: bool, figure: str, review: bool) -> Lead needs { Leading } fails { intra.Refusal } {
+    try { make_lead(data, row, .None, all, figure, review)? } catch { why => {
+        let _ = try ask<OneThread, Anything>("threads.delete", OneThread { thread_id: row.id.clone() })
+        fail why
+    } }
+}
+
+/// Keeps that thread as a lead, with the character it had, the one named, or one unlike the others.
+fn make_lead(data: str, row: Seen, was: Option<Lead>, all: bool, figure: str, review: bool) -> Lead needs { Leading } fails { intra.Refusal } {
+    let lead = Lead { thread: row.id.clone(), all, file: "", at: now_text(), figure: if !figure.is_empty() { figure.clone() } else if was is .Some(old) { old.figure.clone() } else { "" } }
+    if lead.figure.is_empty() { lead.figure = new_figure([l.figure.clone() for l in leads()? if l.thread != row.id], row.id) }
+    if was is .Some(old) { lead.at = old.at.clone() }
+    lead.file = keep_file(data, row.id, first_words(if all { "Every project." } else { folder_of(row) }, review))?
+    if was != Option<Lead>.Some(lead.clone()) { put("lead/${row.id}", std.json.encode(lead))? }
+    lead
+}
+
+const NO_FIGURE: str = "figure: a colour and what it wears, 0 to 5 each, as \"2.4\""
+
+/// How many colours a lead comes in, and how many things it can wear.
+const FIGURES: u64 = 6
+
+priv fn is_figure(f: str) -> bool { f.len() == 3 && f.byte(1) == '.' && f.byte(0) >= '0' && f.byte(0) <= '5' && f.byte(2) >= '0' && f.byte(2) <= '5' }
+
+/// The character of a new lead: the colour and the thing to wear that the fewest of the others have, so that no two look alike while
+/// that can be. Among as many it is the thread's own id that decides.
+fn new_figure(others: Vec<str>, thread: str) -> str {
+    let first = thread.hash() % FIGURES
+    "${rarest(others, 0, first)}.${rarest(others, 2, (first + 2) % FIGURES)}"
+}
+
+/// The number at place `at` that the fewest of these figures have, looked for from `from` on.
+priv fn rarest(figures: Vec<str>, at: u64, from: u64) -> u64 {
+    let (best, fewest) = (from, std.u64.MAX)
+    for i in 0..FIGURES {
+        let n = (from + i) % FIGURES
+        let has = figures.filter({ f => is_figure(f) && (f.byte(at) - '0').to_u64() == n }).len()
+        if has < fewest { fewest = has; best = n }
+    }
+    best
+}
+
+fn leads() -> Vec<Lead> needs { intra.Hub } fails { intra.Refusal } {
+    let out: Vec<Lead> = []
+    for e in entries("lead/")? { out.push(answered<Lead>("data.list", e.value)?) }
+    out
+}
+
+/// Reads a lead's file for the person, or writes it over the words they read. Its place comes from the thread's id alone,
+/// never from what is kept of the lead.
+fn lead_file(data: str, call: intra.Call) -> FileNow needs { Leading } fails { intra.Refusal } {
+    let is_person = if call.caller is .Some(caller) { caller.kind == "person" } else { false }
+    if !is_person { fail refused(-32003, "Only the person opens a lead's file this way; an agent has its path from tasks_lead.") }
+    let input = intra.input<FileInput>(call)?
+    if lead_of(input.thread)? is .None { fail intra.bad_input("thread: it leads nothing") }
+    let file = file_at(data, input.thread)?
+    // One that can't be read is no empty one: saving over it would lose what it holds.
+    let had = try { if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" } } catch { _ => fail refused(-32603, "$file could not be read") }
+    let .Some(text) = input.text else { return FileNow { text: had, saved: true } }
+    if input.was != Option<str>.Some(had.clone()) { return FileNow { text: had, saved: false } }
+    if text.len() > MOST_WRITTEN { fail intra.bad_input("text: it is too long") }
+    try { std.sys.Fs.write_atomic(file, std.bytes.of_str(text))? } catch { _ => fail refused(-32603, "$file could not be written") }
+    FileNow { text: text.clone(), saved: true }
+}
+
+fn file_at(data: str, thread: str) -> str fails { intra.Refusal } {
+    // The hub makes the ids of threads, but this one names a folder.
+    if data.is_empty() || thread.contains("/") || thread.starts_with(".") { fail refused(-32603, "the lead's file has no place") }
+    std.path.join(data, "leads/$thread/lead.md")
+}
+
+/// Where a lead's file is. It is written once; after that it is the person's.
+fn keep_file(data: str, thread: str, words: str) -> str needs { std.sys.Fs } fails { intra.Refusal } {
+    let file = file_at(data, thread)?
+    let folder = std.path.join(data, "leads/$thread")
+    try {
+        if !std.sys.Fs.exists(file)? {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(words))?
+        }
+    } catch { _ => fail refused(-32603, "$file could not be written") }
+    file
+}
+
+/// What the hub keeps under that key, as JSON; "null" for nothing.
+fn kept_raw(key: str) -> str needs { intra.Hub } fails { intra.Refusal } { ask<Key, RawValue>("data.get", Key { key: key.clone() })?.value.clone() }
+
+fn told_to(thread: str) -> Told needs { intra.Hub } fails { intra.Refusal } { answered<Option<Told>>("data.get", kept_raw("told/$thread")?)? ?? Told {} }
+
+fn put(key: str, value: str) needs { intra.Hub } fails { intra.Refusal } { let _ = intra.Hub.call("data.set", "{\"key\":${std.json.encode(key)},\"value\":$value}")? }
+
+/// Writes over that value alone. False: it is another by now.
+fn swap(key: str, was: str, value: str) -> bool needs { intra.Hub } fails { intra.Refusal } {
+    try { let _ = intra.Hub.call("data.set", "{\"key\":${std.json.encode(key)},\"value\":$value,\"was\":$was}")? } catch { why => { if why.code == -32005 { return false }; fail why } }
+    true
+}
+
+@derive(std.Json)
+struct RawValue { @std.Json(raw: true) value: str = "null" }
+
+@derive(std.Json)
+struct RawEntry { key: str, @std.Json(raw: true) value: str = "null" }
+
+@derive(std.Json)
+struct RawEntries { entries: Vec<RawEntry> = [] }
+
+fn all_threads() -> Vec<Seen> needs { intra.Hub } fails { intra.Refusal } { ask<NoInput, Listed>("threads.list", NoInput {})?.threads.clone() }
+
+fn folder_of(t: Seen) -> str { if t.project_path.is_empty() { "The folder of this chat." } else { t.project_path.clone() } }
+
+/// Whether its agent works, asks, or waits for its own helpers.
+fn is_busy(t: Seen) -> bool { t.status == "running" || t.status == "waiting" || t.waits }
