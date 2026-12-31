@@ -1,0 +1,125 @@
+/// Windows: the hub and the programs it starts speak over 127.0.0.1, which any user of the machine can reach. So before one
+/// byte of a request is read, each end holds the other to the kernel's word for who holds the connection (windows.c) and to
+/// a secret made for this one start of the program, which is never sent (hub/blood/trust/WINDOWS.md).
+///
+/// The hub says 32 bytes of its own; the program answers 32 of its own and an HMAC over both; the hub answers its HMAC
+/// over both, and its request.
+namespace intra
+
+/// How long either end may take to prove itself.
+pub const PROOF_NS: u64 = 2_000_000_000
+
+// Whose HMAC it is: 'H' and 'P'.
+priv const BY_HUB: i32 = 72
+priv const BY_PROGRAM: i32 = 80
+
+/// A socket of Blood's as Windows knows it. 0 for none.
+priv fn socket_of(fd: i32) -> u64 {
+    if std.os.target() is .Windows {
+        let io = std.os.from_raw(fd)
+        let handle = std.os.with_win32_socket(io.borrow(), { one => one }) ?? 0
+        let _ = std.os.into_raw(move io)
+        handle
+    } else { 0 }
+}
+
+/// Two ends of one connection of our own, for what Windows has no pair of sockets for. A stranger that connected first is
+/// found by its ports, and there is then no pair.
+priv fn loopback_pair() -> (std.os.Fd, std.os.Fd) needs { Spawn, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions { backlog: 1 })?
+    let made = try { dialed(listener)? }
+    std.sys.Net.close_quiet(move listener)
+    match move made {
+        .Ok((one, other)) => {
+            if std.os.target() is .Windows && Spawn.win_paired(socket_of(one.borrow().raw_fd()), socket_of(other.borrow().raw_fd())) == 1 { return (one, other) }
+            std.sys.Net.close_quiet(move one)
+            std.sys.Net.close_quiet(move other)
+            fail std.sys.IoError { kind: .Other { code: std.os.ECONNREFUSED }, path: "" }
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn dialed(listener: std.os.Fd) -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    let one = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    errdefer std.sys.Net.close_quiet(move one)
+    let other = std.sys.Net.accept(listener)?
+    (one, other)
+}
+
+// ---- The hub's end ----
+
+/// The hub's 32 bytes; empty when the system gave none.
+pub fn proof_hello() -> Vec<u8> needs { Spawn } {
+    let out: Vec<u8> = []
+    if std.os.target() is .Windows {
+        let bytes: Vec<u8> = Vec.filled(32, 0)
+        if Spawn.win_random(mut bytes) == 1 { out = bytes }
+    }
+    out
+}
+
+/// A moment, to hold the other end's start against: taken as a connection is made.
+pub fn proof_moment() -> u64 needs { Spawn } {
+    if std.os.target() is .Windows { Spawn.win_now() } else { 0 }
+}
+
+/// The hub's answer to a program's `reply`, which is its 32 bytes and its HMAC, on the connection `fd` made at `since`.
+/// Fails when the other end is not the child `pid` itself, or does not hold that start's secret.
+pub fn proof_answer(fd: i32, pid: i32, mine: [u8], reply: [u8], since: u64) -> Vec<u8> needs { Spawn } fails { Unproven } {
+    let out: Vec<u8> = []
+    if std.os.target() is .Windows {
+        if mine.len != 32 || reply.len != 64 || pid <= 0 { fail Unproven { why: "it said too little" } }
+        let socket = socket_of(fd)
+        let why = Spawn.win_stranger(socket, pid, since)
+        if why != 0 { fail Unproven { why: "it is not the program the hub started (check $why)" } }
+        let theirs = reply[0..32]
+        if Spawn.win_mac_holds(socket, pid, BY_PROGRAM, mine, theirs, reply[32..64]) != 1 { fail Unproven { why: "it does not hold this start's secret" } }
+        let mac: Vec<u8> = Vec.filled(32, 0)
+        if Spawn.win_mac(socket, pid, BY_HUB, mine, theirs, mut mac) != 1 { fail Unproven { why: "the system made no HMAC" } }
+        out = mac
+    } else { fail Unproven { why: "this system needs no proof" } }
+    out
+}
+
+pub struct Unproven { pub why: str }
+
+// ---- The program's end ----
+
+/// Reads exactly `n` bytes by `until`, and none past them.
+priv fn read_by(io: std.os.Fd, n: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let poller = std.sys.Poll.open() catch { _ => return .None }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let _ = try std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let events: Vec<std.sys.PollEvent> = []
+    while got.len() < n {
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(until - now)) catch { _ => return .None }
+        if ready == 0 { continue }
+        let read = std.sys.Net.recv_upto(io, mut got, n - got.len()) catch { _ => return .None }
+        if read == 0 { return .None }
+    }
+    .Some(got)
+}
+
+/// True once the hub at the other end of `io` has proven the secret this program was started with, and was given this
+/// program's proof. False in any other case, within `PROOF_NS`: the connection is then closed unread.
+priv fn prove_to_hub(io: std.os.Fd) -> bool needs { Own, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        let until = std.sys.Clock.now() + PROOF_NS
+        let socket = socket_of(io.borrow().raw_fd())
+        let .Some(theirs) = read_by(io, 32, until) else { return false }
+        let mine: Vec<u8> = Vec.filled(32, 0)
+        let mac: Vec<u8> = Vec.filled(32, 0)
+        if Own.win_random(mut mine) != 1 || Own.win_mac(socket, 0, BY_PROGRAM, theirs.view_of(), mine, mut mac) != 1 { return false }
+        let said: Vec<u8> = []
+        for byte in mine { said.push(byte) }
+        for byte in mac { said.push(byte) }
+        try { std.sys.Net.send(io, said.view_of())? } catch { _ => return false }
+        let .Some(answer) = read_by(io, 32, until) else { return false }
+        Own.win_mac_holds(socket, 0, BY_HUB, theirs.view_of(), mine, answer.view_of()) == 1
+    } else { false }
+}

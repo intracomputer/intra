@@ -18,7 +18,7 @@ repo, folder = sys.argv[1:]
 ORDER = ["providers", "browser", "browser-native", "hub", "theme"]
 WORDS = set("as break bind const continue defer derive else enum ensures errdefer extern fail fails false fn for from if impl in is layer let linear loop match move mut namespace needs package priv provide pub recur region requires return self service struct test trait true try type use view where while yield".split())
 OWN = {"Option", "Result", "Vec", "Map", "Set", "Box", "Eq", "Hash", "Show", "Copy", "Default", "Ordering", "Nothing", "Change", "Live", "Keyed"}
-SIGNED = {"delta", "ordinal", "code", "score"}
+SIGNED = {"delta", "ordinal", "code", "score", "place"}
 
 
 def pascal(name):

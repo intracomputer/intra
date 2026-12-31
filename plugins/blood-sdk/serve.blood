@@ -43,6 +43,7 @@ pub fn Stream.listener(out: Stream) -> Listener { Listener { io: out.io.borrow()
 
 /// False once the hub hung up. Sends nothing.
 pub fn Listener.there(at: Listener) -> bool needs { Own } {
+    if std.os.target() is .Windows { return Own.win_there(socket_of(at.io)) != 0 }
     let byte: [u8; 1] = [0; 1]
     // MSG_PEEK | MSG_DONTWAIT: 0 bytes is the end of the connection, -1 is one with nothing to say.
     Own.peek(at.io, mut byte, 1, if std.os.target() is .MacOs { 0x82 } else { 0x42 }) != 0
@@ -180,21 +181,38 @@ pub fn attend(move io: std.os.Fd) needs { Routes, std.sys.Fs, std.sys.Net } {
     let _ = try std.sys.Net.close(move io)
 }
 
-priv fn attend_next(line: std.sync.Channel<u64>, key: u64, waiting: std.sync.Channel<std.os.Fd>) needs { Routes, std.sys.Fs, std.sys.Net } {
-    if waiting.try_recv().ok() is .Some(io) { attend(move io) }
+priv fn attend_next(line: std.sync.Channel<u64>, key: u64, waiting: std.sync.Channel<std.os.Fd>) needs { Own, Routes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if waiting.try_recv().ok() is .Some(io) {
+        // Windows: proven here, in the connection's own task, so one that says nothing holds up no other.
+        if std.os.target() is .Windows { if !prove_to_hub(io) {
+            std.sys.Net.close_quiet(move io)
+            let _ = line.send(key)
+            return
+        } }
+        attend(move io)
+    }
     let _ = line.send(key)
 }
 
 /// Answers the hub on INTRA_SOCKET until it asks the program to stop or goes away; then ends the
 /// program. Returns only when the socket can't be served.
-pub fn serve() needs { Routes, Callers, Stopping, Ending, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Signals, std.sys.Stdio } {
+pub fn serve() needs { Own, Routes, Callers, Stopping, Ending, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Signals, std.sys.Stdio } {
     let socket = std.sys.Env.var("INTRA_SOCKET") ?? ""
-    let _ = (try std.sys.Fs.remove(socket)).ok()
-    let listener = try { std.sys.Unix.listen(socket, 128)? } catch {
-        _ => {
-            std.sys.Stdio.eprintln("intra: cannot serve $socket")
-            return
-        },
+    let listener = if std.os.target() is .Windows {
+        try { win_listen()? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("intra: cannot serve on 127.0.0.1: was this program started by a hub?")
+                return
+            },
+        }
+    } else {
+        let _ = (try std.sys.Fs.remove(socket)).ok()
+        try { std.sys.Unix.listen(socket, 128)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("intra: cannot serve $socket")
+                return
+            },
+        }
     }
     let end = std.sync.Shared.new_mutex(End { begun: false, alone: false })
     defer std.sync.Shared.release_mutex(move end)
@@ -210,8 +228,28 @@ pub fn serve() needs { Routes, Callers, Stopping, Ending, std.tasks.Tasks, std.s
     let _ = try std.sys.Net.close(move listener)
 }
 
+/// Windows: a port of the system's choosing on 127.0.0.1, bound so no other program takes it over, with a small backlog;
+/// the hub is told which through the pipe it gave.
+priv fn win_listen() -> std.os.Fd needs { Own, std.sys.Net } fails { std.sys.IoError } {
+    let refused = std.sys.IoError { kind: .Other { code: std.os.EACCES }, path: "" }
+    if std.os.target() is .Windows { if Own.win_is_started() != 1 { fail refused } }
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions { backlog: 8 })?
+    let port = std.sys.Net.local_port(listener) catch { _ => 0 }
+    let told = if std.os.target() is .Windows { port != 0 && Own.win_report(port.to_i32()) == 1 } else { false }
+    if !told {
+        std.sys.Net.close_quiet(move listener)
+        fail refused
+    }
+    listener
+}
+
+/// The next connection on a listener of `win_listen` or of `Unix`.
+priv fn accept_call(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { std.sys.Net.accept(listener)? } else { provide { std.sys.Unix.Live } { std.sys.Unix.accept(listener)? } }
+}
+
 /// Every connection gets a task of its own, so a call that waits holds up no other.
-priv fn take_calls(listener: std.os.Fd) needs { Routes, Callers, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+priv fn take_calls(listener: std.os.Fd) needs { Own, Routes, Callers, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.unbounded()
     defer close_all(move waiting)
     let ended: std.sync.Channel<u64> = std.sync.Channel.unbounded()
@@ -219,7 +257,7 @@ priv fn take_calls(listener: std.os.Fd) needs { Routes, Callers, std.tasks.Tasks
     scope {
         let crew = Crew.new()
         while !std.tasks.scope_cancelled() {
-            let io = try { provide { std.sys.Unix.Live } { std.sys.Unix.accept(listener)? } } catch {
+            let io = try { accept_call(listener)? } catch {
                 _ => {
                     // Out of descriptors, or a caller that left at once: the next one may do.
                     std.sys.Clock.sleep(std.time.millis(10))

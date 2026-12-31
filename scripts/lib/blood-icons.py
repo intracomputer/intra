@@ -306,6 +306,14 @@ pub fn Icon.named(name: str) -> Option<Icon> {{
     }}
 }}
 
+/// Whose sign-in opens an account of ours, by the word the hub says it in: its name and its mark, as the sign-in page has them.
+pub fn sign_in_with(id: str) -> Option<(str, Icon)> {{
+    match id {{
+{rows(f'        "{key}" => .Some(("{table[key]["signIn"]}", .{name}))' for key, name in zip(sorted(table), names) if "signIn" in table[key])}
+        _ => .None
+    }}
+}}
+
 /// A brand mark's second tone, and how much of the ink it takes.
 fn Icon.faint(i: Icon) -> Option<(str, f32)> {{
     match i {{

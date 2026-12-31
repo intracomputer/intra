@@ -78,29 +78,47 @@ priv fn shared(served: str, next: str) -> u8 needs { deliver.Placing, std.sys.St
 struct Handed { socket: bool = false, person: str = "" }
 
 priv fn handed_over() -> Handed needs { std.sys.Env } {
-    let socket = (std.sys.Env.var(LISTENER) ?? "") == "3"
+    // Windows: no hub hands over, so no socket is ever taken from whoever starts one.
+    let socket = !(std.os.target() is .Windows) && (std.sys.Env.var(LISTENER) ?? "") == "3"
     if socket { Handed { socket, person: std.sys.Env.var(PERSON) ?? "" } } else { Handed {} }
 }
 
 /// What it is started with, and the folder ready: the app's bundle is in it when nothing newer was delivered.
 priv fn prepared(args: Vec<str>, person: str) -> (Asked, contracts.Setup) needs { trust.Kernel, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, deliver.Links } fails { Wrong } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let asked = asked_in(args, home)?
+    let windows = std.os.target() is .Windows
+    let local = if windows { std.sys.Env.var("LOCALAPPDATA") ?? "" } else { "" }
+    let given: Vec<str> = []
+    // Windows: with no --root, the person's local app data. A later flag counts.
+    if windows && !local.is_empty() { for one in ["--root", std.path.join_in(std.path.host_flavor(), local, "Intra")] { given.push(one.clone()) } }
+    for one in args { given.push(one.clone()) }
+    let asked = asked_in(given, home)?
+    if windows && !is_private_on_windows(asked.root, local) { fail Wrong { cause: "Windows: the hub's root must be in %LOCALAPPDATA%, whose files other users can't read (hub/blood/trust/WINDOWS.md)" } }
     let own = own_root(home)
     let walk = (std.sys.Env.var("INTRA_WALK") ?? "") == "1"
-    provide { Browsers.Mac } { check_root(asked, own, walk, "/Applications")? }
+    if windows { check_windows_root(asked, local, walk)? } else { provide { Browsers.Mac } { check_root(asked, own, walk, "/Applications")? } }
     // By its own name whatever it was called: that name is how `trust` knows it is his.
     let named = own_named(asked.root, own)
     let root = if named.is_empty() { asked.root.clone() } else { named }
-    let deliveries = std.path.join(root, "plugins")
+    // Windows: no version is copied in or delivered yet, as that takes a link a person may not make. The bundle's own
+    // contract is served where it is.
+    let deliveries = if windows { "" } else { std.path.join(root, "plugins") }
+    // Windows: the root is made and closed to programs of low integrity before anything secret is put in it.
+    if std.os.target() is .Windows {
+        std.sys.Fs.make_dir_all(root) catch { _ => fail Wrong { cause: "Windows: the hub's root can't be made" } }
+        trust.seal_root(root) catch { refusal => fail Wrong { cause: refusal.message.clone() } }
+    }
     let new = is_new(root)
-    deliver.seed(deliveries, asked.seed) catch { deliver.Trouble { cause } => fail Wrong { cause } }
+    if !windows { deliver.seed(deliveries, asked.seed) catch { deliver.Trouble { cause } => fail Wrong { cause } } }
     let environment = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != LISTENER && name != PERSON]
+    // Windows names the person's folder otherwise, and the agents' CLIs are looked after by HOME.
+    if windows && (std.sys.Env.var("HOME") ?? "").is_empty() { environment.push("HOME=${std.sys.Env.var("USERPROFILE") ?? ""}") }
     let (path, login_no) = login(environment)
     let setup = contracts.Setup {
         root: root.clone(), is_new: new, url: "", port: 0, handed_person: person.clone(), deliveries, seed: asked.seed.clone(),
+        plugins: if windows { "${asked.seed}/plugins" } else { "" }, contract: if windows { "${asked.seed}/contract/generated" } else { "" },
         backups: backups_of(root, own),
-        walk, computer: std.sys.Env.hostname() ?? "", path, no_tracking: says_no(std.sys.Env.var(NO_TRACKING) ?? "") || says_no(login_no), environment: environment.clone(),
+        walk, computer: std.sys.Env.hostname() ?? "", path, no_tracking: if says_no(std.sys.Env.var(NO_TRACKING) ?? "") { .Some(true) } else { login_no }, environment: environment.clone(),
     }
     (asked, setup)
 }
@@ -149,10 +167,14 @@ priv fn serve(listener: std.os.Fd, watcher: std.sys.SignalWatcher, attach_ns: u6
             Life.end(.Asked)
         }
         failed = try { parts.opened()?; .None } catch { parts.NoStart { cause, .. } => .Some(cause.clone()) }
+        // Windows: the signal by which a hub ends itself there ends it at once, so a start that failed sends none and lives
+        // to say why.
+        if std.os.target() is .Windows && failed.is_some() { Life.close() }
         if failed.is_none() {
             let setup = contracts.Here.setup()
             say("hub: listening on ${setup.url} (ready in ${(std.sys.Clock.now() - began) / 1_000_000}ms)")
-            let watching = fork { if deliver.watch(std.path.parent(setup.plugins) ?? "") is .Some(hub) { Life.end(.HandOver { hub }) } }
+            // Windows has no deliveries, so there is no folder of versions to watch.
+            let watching = fork { if !setup.deliveries.is_empty() && deliver.watch(std.path.parent(setup.plugins) ?? "") is .Some(hub) { Life.end(.HandOver { hub }) } }
             let app = fork { follow(attach_ns) }
             while (std.sys.Signals.wait(watcher, .None) ?? .Some(.Term)) is .None {}
             deliver.Watching.end()
@@ -173,6 +195,8 @@ priv fn serve(listener: std.os.Fd, watcher: std.sys.SignalWatcher, attach_ns: u6
 
 /// The hub of the current version, when this is another one: the app starts its own, and a newer one was delivered.
 priv fn other_hub(deliveries: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    // With none, `current/hub` would be looked for in whatever folder the hub was started from.
+    if deliveries.is_empty() { return .None }
     let want = std.sys.Fs.resolve(std.path.join(deliveries, "${deliver.CURRENT}/hub")) catch { _ => return .None }
     let mine = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") catch { _ => return .None }
     if !deliver.is_file(want) || want == mine { .None } else { .Some(want) }
@@ -203,16 +227,23 @@ priv const SHELL_NS: u64 = 3_000_000_000
 const NO_TRACKING: str = "DO_NOT_TRACK"
 fn says_no(value: str) -> bool { !value.trim().is_empty() && value.trim() != "0" }
 
-/// The login shell's PATH, so programs find claude, codex and git however bare the PATH the app started this with is; and its DO_NOT_TRACK.
-priv fn login(environment: Vec<str>) -> (str, str) needs { std.sys.Env, std.sys.Process } {
+/// The login shell's PATH, so programs find claude, codex and git however bare the PATH the app started this with is; and whether its
+/// DO_NOT_TRACK says no: None when the shell didn't answer in time, as on a Mac that has just started.
+priv fn login(environment: Vec<str>) -> (str, Option<bool>) needs { std.sys.Env, std.sys.Process } {
+    // Windows has no login shell to ask: what the hub was started with is the person's.
+    if std.os.target() is .Windows { return (std.sys.Env.var("PATH") ?? "", .Some(says_no(std.sys.Env.var(NO_TRACKING) ?? ""))) }
     let shell = std.sys.Env.var("SHELL") ?? ""
     let ask = std.sys.Command { program: if !shell.is_empty() { shell } else if std.os.target() is .MacOs { "/bin/zsh" } else { "/bin/sh" }, args: ["-l", "-c", "printf '%s\\n%s' \"$$DO_NOT_TRACK\" \"$$PATH\""], cwd: "/", env: .Some(environment.clone()), stdout: .Capture, stderr: .Null, timeout_ns: SHELL_NS }
     let said = try std.sys.run_bytes(ask, 65_536)
     let text = if said is .Ok(it) && it.status is .Code { code: 0 } { (std.text.from_utf8(it.stdout) ?? "").trim_end() } else { "" }
-    let end = text.find("\n") ?? 0
-    let (no, path) = (text[0..end].clone(), text[end..text.len()].trim())
+    let (no, path) = answered(text)
     let all = with_agents(if path.is_empty() { std.sys.Env.var("PATH") ?? "" } else { path }, std.sys.Env.var("HOME") ?? "")
     (all, no)
+}
+
+/// What the login shell answered: whether it says no, and its PATH. The line's end is always said, so without one there was no answer.
+fn answered(text: str) -> (Option<bool>, str) {
+    try { let end = text.find("\n")?; (.Some(says_no(text[0..end])), text[end..text.len()].trim()) } catch { std.NotFound { .. } => (.None, "") }
 }
 
 /// The PATH, with the places the agents' own installers use behind the person's: a new Mac's shell doesn't know them.

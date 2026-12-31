@@ -52,6 +52,7 @@
 # TRY=whose.py: tabs a page in an agent's tab opens are that agent's, also after Browser's program was killed.
 # TRY=quiet.py: what plays in an agent's tab is silent until the person looks at it; the person's own tab of that site is not touched.
 # TRY=seen.py: what an agent sees of a page's requests and records of a tab, and what it must not. It needs ffmpeg.
+# TRY=fault.py: a fault in the interface leaves no white window: a new one stands there, and a third in a row asks. On every cut.
 # TRY=cookies.py: the welcome brings sealed cookies and passwords over from made-up browsers, with a keychain of its own.
 set -eu
 setopt null_glob

@@ -6,12 +6,12 @@ namespace tasks
 struct One { task: hub.Task }
 
 priv fn state_of(s: hub.TasksChangeInputState) -> hub.TaskState {
-    match s { .Suggested => .Suggested, .Done => .Done, .Dismissed => .Dismissed, _ => .Todo }
+    match s { .Suggested => .Suggested, .Working => .Working, .Done => .Done, .Dismissed => .Dismissed, _ => .Todo }
 }
 
-/// The state that brings a task back as it was: what its threads say is worked out again by the app.
+/// The state that brings a task back as it was.
 priv fn back_to(s: hub.TaskState) -> hub.TasksChangeInputState {
-    match s { .Suggested => .Suggested, .Done => .Done, _ => .Todo }
+    match s { .Suggested => .Suggested, .Working => .Working, .Done => .Done, _ => .Todo }
 }
 
 /// The project a new task goes to: the one filtered, else the last used.
@@ -36,15 +36,28 @@ fn Tasks.add(mut s: Tasks, mut w: code.Shared, mut out: kit.Out<Msg>) {
     if title.is_empty() { s.lay(); return }
     let n = w.task_op()
     let project = s.new_in(w)
-    let lead = if s.beside.is_empty() { s.lead.clone() } else { s.beside.clone() }
+    // A sub-issue goes where the task it is a part of is: the hub says the same when it is left out.
+    let over = if s.one.is_empty() || s.under_it != s.one { Option<hub.Task>.None } else { w.task_states.get_cloned(s.one) }
+    let project = if over is .Some(p) { p.project.clone() } else { project }
+    let lead = if over is .Some(p) { p.lead.clone() } else if s.beside.is_empty() { s.lead.clone() } else { s.beside.clone() }
+    let parent: Option<str> = if over is .Some(p) { .Some(p.id.clone()) } else { .None }
     let id = "new-$n"
-    s.at = id.clone()
+    if over is .None { s.at = id.clone() }
     // Newest of all, until the hub says when it was made.
-    let now = hub.Task { id: id.clone(), title: title.clone(), body: "", state: .Todo, asks: false, note: "", when: "", lead: lead.clone(), project: project.clone(), threads: [], pulls: [], by: .Person, at: "9", changed_at: "9", happened: [] }
-    out.ask_for(n, hub.tasks_add(.{ title, project: if project.is_empty() { .None } else { .Some(project) }, lead: if lead.is_empty() { .None } else { .Some(lead) } }), Msg.Did)
+    let now = hub.Task { id: id.clone(), title: title.clone(), body: "", state: .Todo, note: "", when: "", lead: lead.clone(), project: project.clone(), parent: parent.clone(), threads: [], pulls: [], by: .Person, at: "9", changed_at: "9", happened: [] }
+    out.ask_for(n, hub.tasks_add(.{ title, project: if project.is_empty() { .None } else { .Some(project) }, lead: if lead.is_empty() { .None } else { .Some(lead) }, parent }), Msg.Did)
     w.lay_task(n, move now)
 }
 
+/// The clock's first beat comes at once, the second after this: the second press of a double click on a row, or on words that changed
+/// just now, starts nothing.
+const READ_MS: u64 = 500
+const READ_BEATS: u8 = 2
+
+/// What a task's agent will be told, as the program compares it.
+fn words_of(t: hub.Task) -> str { "${t.title}\n${t.body}" }
+
+/// Only from the task's own page, where all of it is read: an agent may have written it.
 fn Tasks.start(mut s: Tasks, mut w: code.Shared, id: str, mut out: kit.Out<Msg>) {
     let .Some(t) = w.task_states.get_cloned(id) else { return }
     if t.state != .Todo && t.state != .Suggested || id.starts_with("new-") { return }
@@ -53,13 +66,13 @@ fn Tasks.start(mut s: Tasks, mut w: code.Shared, id: str, mut out: kit.Out<Msg>)
     now.note = ""
     let n = w.task_op()
     s.at = id.clone()
-    out.ask_for(n, hub.tasks_start(.{ task: id.clone() }), Msg.Did)
+    out.ask_for(n, hub.tasks_start(.{ task: id.clone(), shown: .Some(s.words.clone()) }), Msg.Did)
     w.lay_task(n, move now)
 }
 
-fn Tasks.change(mut s: Tasks, mut w: code.Shared, id: str, state: hub.TasksChangeInputState, move now: hub.Task, mut out: kit.Out<Msg>) {
+fn Tasks.change(mut s: Tasks, mut w: code.Shared, what: hub.TasksChangeInput, move now: hub.Task, mut out: kit.Out<Msg>) {
     let n = w.task_op()
-    out.ask_for(n, hub.tasks_change(.{ task: id.clone(), state: .Some(state) }), Msg.Did)
+    out.ask_for(n, hub.tasks_change(what), Msg.Did)
     w.lay_task(n, move now)
 }
 
@@ -70,27 +83,138 @@ fn Tasks.dismiss(mut s: Tasks, mut w: code.Shared, id: str, mut out: kit.Out<Msg
     let ids = s.drawn()
     if s.at == id && ids.find_index({ x => x == id }) is .Some(i) { s.at = if i + 1 < ids.len() { ids[i + 1].clone() } else if i > 0 { ids[i - 1].clone() } else { "" } }
     if s.one == id { s.one = "" }
-    s.undo = .Some((id.clone(), back_to(was.state)))
+    s.undo = .Some(.State(id.clone(), back_to(was.state)))
     let now = was.clone()
     now.state = .Dismissed
     w.note = .Some(kit.Toast { id: s.undo_note(), title: if was.state == .Suggested { "Dismissed" } else { "Put away" }, text: kit.short(was.title, 60), undo: true })
-    s.change(mut w, id, .Dismissed, move now, mut out)
+    s.change(mut w, .{ task: id.clone(), state: .Some(.Dismissed) }, move now, mut out)
+}
+
+fn Tasks.say_undo(mut s: Tasks, mut w: code.Shared, move u: Undone, title: str, text: str) {
+    s.undo = .Some(move u)
+    w.note = .Some(kit.Toast { id: s.undo_note(), title: title.clone(), text: kit.short(text, 60), undo: true })
+}
+
+/// The open task, when the hub has named it and the person did not put it away.
+priv fn Tasks.open_task(s: Tasks, w: code.Shared) -> Option<hub.Task> {
+    if s.one.starts_with("new-") { return .None }
+    let .Some(t) = w.task_states.get_cloned(s.one) else { return .None }
+    if t.state == .Dismissed { return .None }
+    .Some(t.clone())
+}
+
+fn Tasks.mark(mut s: Tasks, mut w: code.Shared, state: hub.TasksChangeInputState, mut out: kit.Out<Msg>) {
+    let .Some(t) = s.open_task(w) else { return }
+    if t.state == state_of(state) { return }
+    let now = t.clone()
+    now.state = state_of(state)
+    s.say_undo(mut w, .State(t.id.clone(), back_to(t.state)), match state { .Done => "Marked done", .Working => "Marked in progress", _ => "Moved to To do" }, t.title)
+    s.change(mut w, .{ task: t.id.clone(), state: .Some(state) }, move now, mut out)
+}
+
+fn Tasks.link(mut s: Tasks, mut w: code.Shared, thread: str, mut out: kit.Out<Msg>) {
+    let .Some(t) = s.open_task(w) else { return }
+    if t.threads.contains(thread) { return }
+    let now = t.clone()
+    now.threads.push(thread.clone())
+    s.say_undo(mut w, .Linked(t.id.clone(), thread.clone()), "Thread linked", t.title)
+    s.change(mut w, .{ task: t.id.clone(), thread: .Some(thread.clone()) }, move now, mut out)
+}
+
+fn Tasks.unlink(mut s: Tasks, mut w: code.Shared, thread: str, mut out: kit.Out<Msg>) {
+    let .Some(t) = s.open_task(w) else { return }
+    if !t.threads.contains(thread) { return }
+    let now = t.clone()
+    now.threads.retain({ x => x != thread })
+    s.say_undo(mut w, .Unlinked(t.id.clone(), thread.clone()), "Thread unlinked", t.title)
+    s.change(mut w, .{ task: t.id.clone(), unlink: .Some(thread.clone()) }, move now, mut out)
+}
+
+fn Tasks.take_back(mut s: Tasks, mut w: code.Shared, u: Undone, mut out: kit.Out<Msg>) {
+    let id = match u { .State(id, _) => id.clone(), .Lead(id, _) => id.clone(), .Added(id) => id.clone(), .Linked(id, _) => id.clone(), .Unlinked(id, _) => id.clone() }
+    let .Some(now) = w.task_read(id) else { return }
+    w.unlay_task(id)
+    match u {
+        .State(_, was) => { now.state = state_of(was); s.change(mut w, .{ task: id.clone(), state: .Some(was) }, move now, mut out) }
+        .Lead(_, was) => { now.lead = was.clone(); s.change(mut w, .{ task: id.clone(), lead: .Some(was.clone()) }, move now, mut out) }
+        .Added(_) => { now.state = .Dismissed; s.change(mut w, .{ task: id.clone(), state: .Some(.Dismissed) }, move now, mut out) }
+        .Linked(_, thread) => { now.threads.retain({ x => x != thread }); s.change(mut w, .{ task: id.clone(), unlink: .Some(thread.clone()) }, move now, mut out) }
+        .Unlinked(_, thread) => { now.threads.push(thread.clone()); s.change(mut w, .{ task: id.clone(), thread: .Some(thread.clone()) }, move now, mut out) }
+    }
+    s.at = id
+    out.show("task-${s.at}")
+}
+
+/// A row was let go: on a lead it is that one's from now on, and among those of its level it stands there.
+fn Tasks.let_go(mut s: Tasks, mut w: code.Shared, d: kit.Drop, mut out: kit.Out<Msg>) {
+    let .Some(t) = w.task_states.get_cloned(d.row) else { return }
+    if d.to.starts_with(shell.LEAD_TAKES) { if t.state != .Done { s.give(mut w, t, d.to[shell.LEAD_TAKES.len()..].clone(), mut out) }; return }
+    let .Some(i) = d.index else { return }
+    let .Some(mine) = s.shown.find({ x => x.id == t.id }) else { return }
+    let over = (mine.parent ?? "").clone()
+    let groups: Vec<u8> = [NEEDS, WORKING, TODO, SUGGESTED, DONE]
+    let .Some(group) = groups.find({ g => s.list_of(g) == d.to }) else { return }
+    let rows = s.rows_of(group)
+    let here = rows.find_index({ r => s.shown[r.0].id == t.id })
+    let deep: u64 = 0
+    if here is .Some(k) { deep = rows[k].1 }
+    if deep > 0 { if here is .None { return } } else if group != TODO || !s.orders(t.id) { return }
+    // The rows as they showed with it in the hand, without it.
+    let others: Vec<hub.Task> = []
+    let below = false
+    for r in rows {
+        if s.shown[r.0].id == t.id { below = true; continue }
+        if below && r.1 > deep { continue }
+        below = false
+        others.push(s.shown[r.0].clone())
+    }
+    let next = [x.clone() for x in others.slice(std.num.min(i, others.len()), others.len()) if (x.parent ?? "") == over]
+    let was = [x.clone() for x in others.slice(0, std.num.min(i, others.len())) if (x.parent ?? "") == over]
+    let now = t.clone()
+    now.place = .Some(between(if was.is_empty() { .None } else { .Some(standing(was[was.len() - 1])) }, if next.is_empty() { .None } else { .Some(standing(next[0])) }))
+    // One the hub has not named yet can't be named to it.
+    let before = if next.find({ x => !x.id.starts_with("new-") }) is .Some(x) { x.id.clone() } else { "" }
+    let accepts = deep == 0 && t.state == .Suggested
+    if accepts {
+        now.state = .Todo
+        now.note = ""
+        s.undo = .Some(.State(t.id.clone(), .Suggested))
+        w.note = .Some(kit.Toast { id: s.undo_note(), title: "Moved to To do", text: kit.short(t.title, 60), undo: true })
+    }
+    s.at = t.id.clone()
+    s.change(mut w, .{ task: t.id.clone(), state: if accepts { .Some(.Todo) } else { .None }, before: .Some(before) }, move now, mut out)
+}
+
+/// Where it shows until the hub says it, which has the rule.
+priv fn between(over: Option<i64>, under: Option<i64>) -> i64 {
+    if over is .Some(a) && under is .Some(b) { b + (a - b) / 2 } else if under is .Some(b) { b + 1 } else if over is .Some(a) { a - 1 } else { 1 }
+}
+
+priv fn Tasks.give(mut s: Tasks, mut w: code.Shared, t: hub.Task, lead: str, mut out: kit.Out<Msg>) {
+    if t.lead == lead || !w.leads.contains(lead) { return }
+    let name = if w.thread(lead) is .Some(x) { kit.short(x.title, 40) } else { "another lead" }
+    let now = t.clone()
+    now.lead = lead.clone()
+    s.undo = .Some(.Lead(t.id.clone(), t.lead.clone()))
+    w.note = .Some(kit.Toast { id: s.undo_note(), title: "Given to $name", text: kit.short(t.title, 60), undo: true })
+    s.change(mut w, .{ task: t.id.clone(), lead: .Some(lead.clone()) }, move now, mut out)
 }
 
 fn Tasks.heard(mut s: Tasks, mut w: code.Shared, n: str, a: kit.Answer) {
     let now: Option<hub.Task> = if (try a.read<One>()).ok() is .Some(got) { .Some(got.task.clone()) } else { .None }
     let .Some(was) = w.task_done(n, now) else { return }
     if now is .Some(t) {
+        if was.id.starts_with("new-") && was.parent is .Some(_) { s.say_undo(mut w, .Added(t.id.clone()), "Sub-issue added", t.title) }
         if s.at == was.id { s.at = t.id.clone() }
         if s.one == was.id { s.one = t.id.clone() }
-    } else { w.note = .Some(kit.Toast { id: NOTE, note: .Danger, title: "Couldn't change the task", text: "It is back as it was." }) }
+    } else { w.note = .Some(kit.Toast { id: NOTE, note: .Danger, title: "Couldn't change the task", text: "Look at it again, then try once more." }) }
 }
 
 /// The thread of the open task whose words show: the one that asks, else the last. Its rows are followed.
 fn Tasks.watch(mut s: Tasks, w: code.Shared) {
     let want = ""
     if s.open && w.task_states.get_view(s.one) is .Some(t) {
-        if t.asks { for id in t.threads { if w.thread(id) is .Some(x) && (x.status == .Waiting || x.pending_request is .Some(_)) { want = id.clone(); break } } }
+        for id in t.threads { if w.thread(id) is .Some(x) && (x.status == .Waiting || x.pending_request is .Some(_)) { want = id.clone(); break } }
         if want.is_empty() && !t.threads.is_empty() { want = t.threads[t.threads.len() - 1].clone() }
     }
     if want != s.from {
@@ -160,13 +284,8 @@ fn Tasks.question(s: Tasks) -> Option<hub.Request> {
 
 fn Tasks.answer(mut s: Tasks, mut w: code.Shared, decision: Option<hub.ThreadsAnswerInputDecision>, move answers: Option<Map<str, Vec<str>>>, mut out: kit.Out<Msg>) {
     let .Some(q) = s.question() else { return }
-    let .Some(t) = w.task_states.get_cloned(s.one) else { return }
-    let now = t.clone()
-    now.asks = false
-    now.note = ""
     let n = w.task_op()
     out.ask_for(n, hub.threads_answer(.{ thread_id: s.from.clone(), request_id: q.request_id.clone(), decision, answers: move answers }), Msg.Answered)
     s.answered = q.request_id.clone()
     w.task_begun_over(q.request_id)
-    w.lay_task(n, move now)
 }

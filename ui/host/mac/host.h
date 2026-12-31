@@ -13,10 +13,15 @@ uint64_t blood_ui_post_event(uint64_t surface, uint64_t kind, uint64_t mods, int
 uint64_t blood_ui_screenshot(uint64_t surface, const uint8_t* path, uint64_t path_len);
 #define UI_INBOX_EV_TICK 1u
 
+// Blood's own: whether the last call into this library ended in a fault, and what that said. The next call wipes both.
+int32_t blood_cdylib_last_trap(void);
+const char* blood_last_trap_msg(void);
+
 // exports.blood
 uint64_t shell_open(uint64_t surface, float w, float h, const uint8_t* fonts, size_t n, bool still, bool night, bool fresh, const uint8_t* root, size_t root_n);
 void shell_about(uint64_t shell, const uint8_t* engine, size_t engine_n, const uint8_t* browser, size_t browser_n);
 void shell_called(uint64_t shell, const uint8_t* name, size_t n, bool is_private);
+void shell_again(uint64_t shell, bool stays);
 void shell_dusk(uint64_t shell, bool night);
 void shell_bars(uint64_t shell, bool stay);
 void shell_unseen(uint64_t shell, bool unseen);

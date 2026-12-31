@@ -48,13 +48,17 @@ linear struct Shell {
 
 fn Shell.open(command: str, cwd: str, env: Vec<(str, str)>) -> Shell needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let options = pty.SpawnOptions { cwd: cwd.clone(), env: .Clear(env.clone()), size: pty.WinSize.new(24, 80) }
-    let made = pty.Pty.spawn(command, ["-l"], options)?
+    // Windows: cmd.exe has no login flag, and a ConPTY is read with a limit instead of being made non-blocking.
+    let args: Vec<str> = if std.os.target() is .Windows { [] } else { ["-l"] }
+    let made = pty.Pty.spawn(command, args, options)?
     let fd = made.wait_handle().as_raw_fd() ?? -1
-    try { std.os.fcntl_nonblocking(fd, true)? } catch {
-        std.os.Errno { code } => {
-            let _ = pty.Pty.kill_and_close(move made)
-            fail std.sys.io_of(code, command)
-        },
+    if !(std.os.target() is .Windows) {
+        try { std.os.fcntl_nonblocking(fd, true)? } catch {
+            std.os.Errno { code } => {
+                let _ = pty.Pty.kill_and_close(move made)
+                fail std.sys.io_of(code, command)
+            },
+        }
     }
     Shell {
         pty: move made, fd, said: Said { kept: std.bytes.Bytes.new(), end: 0 }, screen: Screen.new(),
@@ -66,7 +70,7 @@ fn Shell.open(command: str, cwd: str, env: Vec<(str, str)>) -> Shell needs { pty
 fn Shell.hear(mut shell: Shell, now: u64) needs { pty.PtySys, std.os.Libc } {
     let heard = std.bytes.Bytes.new()
     while heard.len() < TURN && !shell.over {
-        let more = try { shell.pty.read_some(mut heard)? } catch {
+        let more = try { read_now(mut shell.pty, mut heard)? } catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .WouldBlock) { shell.over = true }
                 break
@@ -78,6 +82,11 @@ fn Shell.hear(mut shell: Shell, now: u64) needs { pty.PtySys, std.os.Libc } {
     shell.said.add(heard.view_of())
     shell.screen.feed(heard.view_of(), now)
     shell.reply()
+}
+
+/// What the pty has said and can be had without waiting.
+priv fn read_now(mut line: pty.Pty, mut into: std.bytes.Bytes) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { line.read_within(mut into, std.time.millis(0))? } else { line.read_some(mut into)? }
 }
 
 fn Shell.reply(mut shell: Shell) needs { pty.PtySys, std.os.Libc } {
@@ -132,13 +141,14 @@ fn Shell.resize(mut shell: Shell, cols: u64, rows: u64) needs { pty.PtySys, std.
 /// person let go of runs on. One that does not leave in time is ended.
 fn Shell.close(move shell: Shell) needs { pty.PtySys, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
     let Shell { pty: line, .. } = move shell
-    if line.try_wait() is .None {
+    // Windows has no hangup to send first: closing the ConPTY below tells what runs in it that its window closed.
+    if !(std.os.target() is .Windows) && line.try_wait() is .None {
         let _ = try std.sys.ProcSys.send_signal(line.process_id().raw().to_i32(), HANGUP)
         let until = std.sys.Clock.now() + 800_000_000
         let last = std.bytes.Bytes.new()
         while line.try_wait() is .None && std.sys.Clock.now() < until {
             // Its last output has to go somewhere, or it cannot end.
-            let _ = try line.read_some(mut last)
+            let _ = try read_now(mut line, mut last)
             last.clear()
             std.sys.Clock.sleep(std.time.millis(2))
         }

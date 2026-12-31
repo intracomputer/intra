@@ -46,6 +46,11 @@ fn Door.broken(mut door: Door, number: u64, cause: str, sent: bool) needs { Need
 fn Door.broke_off(mut door: Door, number: u64, late: bool) needs { Needs } {
     let live = door.live(number) ?? return
     let program = door.lives[live].program
+    // Windows: one that has not proven itself in time is not asked again.
+    if late && door.at(program) is .Some(place) && door.conns[place].proving.is_some() {
+        door.unproven(number, door.conns[place].set.clone(), "it did not prove itself within 2 seconds")
+        return
+    }
     door.lives[live].program = 0
     if program != 0 { door.close(program) }
     let .Some(sending) = door.lives[live].sending.clone() else {
@@ -98,7 +103,7 @@ fn Door.end_the_late(mut door: Door) needs { Needs } {
 
 fn request_to(at: programs.Address, message: str, traceparent: str) -> std.bytes.Bytes {
     let trace = if traceparent.is_empty() { "" } else { "Traceparent: $traceparent\r\n" }
-    let (host, path) = match at { .Unix { .. } => ("intra", ""), .Local { port, path } => ("127.0.0.1:$port", path.clone()) }
+    let (host, path) = match at { .Unix { .. } => ("intra", ""), .Local { port, path } => ("127.0.0.1:$port", path.clone()), .Proven { port, .. } => ("127.0.0.1:$port", "") }
     let request = std.bytes.Bytes.with_capacity(message.len() + 256)
     request.push_str("POST $path/rpc HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\n${trace}Content-Length: ${message.len()}\r\n\r\n$message")
     request
@@ -121,6 +126,7 @@ fn Door.ask_program(mut door: Door, number: u64, at: programs.Address, move requ
 }
 
 fn Door.over_a_new_one(mut door: Door, number: u64, move request: std.bytes.Bytes, at: programs.Address, set: str) needs { Needs } {
+    let since = intra.proof_moment()
     let fd = try { dial(at)? } catch {
         _ => {
             door.broke_off(number, false)
@@ -131,7 +137,14 @@ fn Door.over_a_new_one(mut door: Door, number: u64, move request: std.bytes.Byte
         door.broken(number, "too many calls are open", false)
         return
     }
-    if door.at(token) is .Some(place) { door.send_request(number, place, move request, at, set) }
+    let .Some(place) = door.at(token) else { return }
+    if at is .Proven { pid, .. } {
+        let mine = intra.proof_hello()
+        let hello = std.bytes.Bytes.from_vec(mine.clone())
+        door.conns[place].proving = .Some(Proving { pid, mine, since, request: move request })
+        if door.live(number) is .Some(live) { door.expect(live, intra.PROOF_NS) }
+        door.send_request(number, place, move hello, at, set)
+    } else { door.send_request(number, place, move request, at, set) }
 }
 
 fn Door.send_request(mut door: Door, number: u64, place: u64, move request: std.bytes.Bytes, at: programs.Address, set: str) needs { Needs } {
@@ -167,7 +180,7 @@ fn Door.keep(mut door: Door, number: u64, place: u64) {
 fn dial(at: programs.Address) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
     let io = match at {
         .Unix { path } => provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? },
-        .Local { port, path: _ } => std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }, .None)?,
+        .Local { port, path: _ } | .Proven { port, pid: _ } => std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }, .None)?,
     }
     try { std.sys.Net.set_nonblocking(io, true)? } catch {
         error => {
@@ -183,6 +196,7 @@ fn Door.program_said(mut door: Door, token: u64, over: bool) needs { Needs } {
     let place = door.at(token) ?? return
     let number = door.conns[place].call
     let set = door.conns[place].set.clone()
+    if door.conns[place].proving.is_some() { return door.proof_said(number, token, set, over) }
     while door.conns[place].head is .None {
         match read_head(mut door.conns[place].rx) {
             .More => {
@@ -233,6 +247,44 @@ fn Door.program_said(mut door: Door, token: u64, over: bool) needs { Needs } {
         door.keep(number, place)
         if answer.trim().is_empty() { door.broken(number, "its program answered nothing", true) } else { door.pass_on(number, answer.trim_end(), false) }
     } else if over { door.broken(number, "its program ended before it was done", true) }
+}
+
+/// What a program that is proving itself has sent. Only once it has, the hub's proof goes, and the request after it.
+fn Door.proof_said(mut door: Door, number: u64, token: u64, set: str, over: bool) needs { Needs } {
+    let place = door.at(token) ?? return
+    if door.conns[place].rx.len() < 64 {
+        if over { door.broke_off(number, false) }
+        return
+    }
+    let fd = door.conns[place].fd
+    let reply = std.mem.replace(mut door.conns[place].rx, std.bytes.Bytes.new())
+    let .Some(proving) = std.mem.replace(mut door.conns[place].proving, .None) else { return }
+    let Proving { pid, mine, since, request } = move proving
+    let answer = try intra.proof_answer(fd, pid, mine, reply.view_of(), since)
+    match move answer {
+        .Ok(mac) => {
+            let out = std.bytes.Bytes.from_vec(mac.clone())
+            out.push_str(request.to_str() ?? "")
+            door.conns[place].tx = move out
+            if door.live(number) is .Some(live) {
+                if door.lives[live].sending is .Some(sending) { door.expect(live, patience(sending)) } else { door.lives[live].late_at = 0 }
+            }
+            door.flush(token)
+        },
+        .Err(refused) => door.unproven(number, set, refused.why.clone()),
+    }
+}
+
+const UNPROVEN: str = "its program did not prove itself"
+
+/// Windows: nothing is sent to what did not show it is the program, and whoever waits is told.
+fn Door.unproven(mut door: Door, number: u64, set: str, why: str) needs { Needs } {
+    let live = door.live(number) ?? return
+    contracts.Log.line("hub: what answers for $set is not spoken to: $why")
+    let program = door.lives[live].program
+    door.lives[live].program = 0
+    if program != 0 { door.close(program) }
+    if door.lives[live].asker != 0 { door.answer_hub(number, .Refused { refusal: contracts.unavailable("$set: $UNPROVEN") }) } else { door.broken(number, UNPROVEN, false) }
 }
 
 /// The whole lines at the front of `got`, blank ones left out; with `rest`, what is after them too.

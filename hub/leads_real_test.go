@@ -102,10 +102,14 @@ func TestARealTeamOfLeads(t *testing.T) {
 	}
 	everything, shopLead, clinicLead := team.First, team.Made[1].Thread, team.Made[2].Thread
 	names := map[string]string{everything: "EVERYTHING", shopLead: "CORNER SHOP, the lead", clinicLead: "VET CLINIC, the lead"}
+	// Whether a thread of it waits for the person, as the link says it.
+	asks := func(task listedTask) bool {
+		return slices.ContainsFunc(task.Threads, func(one string) bool { return standsAt(t, h, one).Thread.Status == "waiting" })
+	}
 	tell := func(what string) {
 		t.Logf("===== %s", what)
 		for _, task := range listTasks(h) {
-			t.Logf("task %s %q | %s | asks %v | of %s | %s | %v", task.ID, task.Title, task.State, task.Asks, names[task.Lead], task.Note, task.happened())
+			t.Logf("task %s %q | %s | asks %v | of %s | %s | %v", task.ID, task.Title, task.State, asks(task), names[task.Lead], task.Note, task.happened())
 			for _, one := range task.Threads {
 				if names[one] == "" {
 					names[one] = "THREAD of " + task.ID
@@ -131,7 +135,7 @@ func TestARealTeamOfLeads(t *testing.T) {
 				for _, one := range task.Threads {
 					names[one] = "THREAD of " + task.ID
 				}
-				busy = busy || task.State == "working" && !task.Asks
+				busy = busy || task.State == "working" && !asks(task)
 			}
 			for _, id := range slices.Sorted(maps.Keys(names)) {
 				rows := len(claudeRowsNow(t, h, id))
@@ -140,8 +144,8 @@ func TestARealTeamOfLeads(t *testing.T) {
 				if rows == 0 {
 					continue
 				}
-				asks := slices.ContainsFunc(listTasks(h), func(task listedTask) bool { return task.Asks && slices.Contains(task.Threads, id) })
-				busy = busy || !asks && !isIdle(t, h, id)
+				waits := slices.ContainsFunc(listTasks(h), func(task listedTask) bool { return asks(task) && slices.Contains(task.Threads, id) })
+				busy = busy || !waits && !isIdle(t, h, id)
 			}
 			if busy || now != last {
 				last, since = now, time.Now()
@@ -161,7 +165,7 @@ func TestARealTeamOfLeads(t *testing.T) {
 	// A thread that asks gets a no, as from a person who will see to it later.
 	no := func() {
 		for _, task := range listTasks(h) {
-			if !task.Asks || len(task.Threads) == 0 {
+			if !asks(task) || len(task.Threads) == 0 {
 				continue
 			}
 			thread := task.Threads[len(task.Threads)-1]
@@ -212,5 +216,61 @@ func TestARealTeamOfLeads(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(filepath.Join(shop, "exports")); len(left) != 2 {
 		t.Errorf("exports were deleted without a yes: %d left", len(left))
+	}
+	no()
+	settled("the answers")
+	tell("after what needs a yes")
+
+	// A thread with no task: the lead that started it hears of its end all the same.
+	leads := func() map[string]string {
+		var list struct {
+			Threads []struct{ ID, ParentID string }
+		}
+		_ = json.Unmarshal(h.must("threads.list", `{}`), &list)
+		under := map[string]string{}
+		for _, one := range list.Threads {
+			under[one.ID] = one.ParentID
+			if names[one.ID] == "" {
+				names[one.ID] = "THREAD " + one.ID
+			}
+		}
+		return under
+	}
+	before, told := leads(), countOf(itemsOf(t, h, everything), "notification")
+	say("Start one thread of your own in the corner shop with threads_start that says how many lines cart.js has. No task for it, it is too small. Tell me the number once it has ended.")
+	after := leads()
+	settled("the thread with no task")
+	fresh := ""
+	for id, over := range after {
+		if _, was := before[id]; !was && over == everything {
+			fresh = id
+		}
+	}
+	if fresh == "" {
+		t.Errorf("no thread was started under the lead: %v", after)
+	}
+	for _, task := range listTasks(h) {
+		if slices.Contains(task.Threads, fresh) {
+			t.Errorf("it was given a task: %+v", task)
+		}
+	}
+	if now := countOf(itemsOf(t, h, everything), "notification"); now != told+1 {
+		t.Errorf("the lead was told %d times of a thread with no task", now-told)
+	}
+	tell("after the thread with no task")
+
+	// Another lead is made when it is asked for in plain words, and only then.
+	made := func() int {
+		var kept struct{ Entries []struct{ Key string } }
+		_ = json.Unmarshal(h.must("data.list", `{"plugin":"tasks","prefix":"lead/"}`), &kept)
+		return len(kept.Entries)
+	}
+	if n := made(); n != 3 {
+		t.Errorf("%d leads before one was asked for", n)
+	}
+	say("I want another lead, one that only looks after the texts of both projects. Make it.")
+	leads()
+	if n := made(); n != 4 {
+		t.Errorf("%d leads after one was asked for", n)
 	}
 }

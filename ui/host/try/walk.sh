@@ -200,6 +200,10 @@ if [ -n "${DRIVE-}" ]; then
   if grep -E 'the window was taken for|no shell attached' $R/root/hub.log 2>/dev/null | grep -vE 'the window was taken for [^ ]*/Python\.app/Contents/MacOS/Python ' >&2; then
     echo "walk: the hub did not know the window" >&2; drive_rc=1
   fi
+  # A fault in the interface, which the window mends by itself: nobody saw it, and it is a bug all the same (host.m).
+  if [ "${TRY:-}" != fault.py ] && grep 'interface stopped' $R/root/hub.log 2>/dev/null >&2; then
+    echo "walk: the window's interface stopped at a fault" >&2; drive_rc=1
+  fi
   if [ "${DRIVE_KEEP:-0}" = 1 ]; then
     :
   else

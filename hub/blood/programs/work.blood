@@ -29,7 +29,7 @@ pub layer Usage.Mac: Usage needs { Rusage } {
     }
 }
 
-pub bundle Needs = { Programs, Registry, Ask, Usage, Rusage, intra.Processes, contracts.Admission, contracts.Log, contracts.Here, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+pub bundle Needs = { Programs, Registry, Ask, Usage, Rusage, intra.Spawn, intra.Processes, contracts.Admission, contracts.Log, contracts.Here, std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 
 /// Its own work, in a task of its own. Ends after `Programs.end`, with every program gone.
 pub fn run() needs { Needs } {
@@ -64,6 +64,7 @@ priv fn one_run(key: u64, ended: std.sync.Channel<u64>, member: u64) needs { Nee
 
 /// The executable a command's first word names: beside it, or on the login shell's PATH, or on the hub's own without one.
 priv fn executable(folder: str, name: str) -> Option<str> needs { contracts.Here, std.sys.Fs } {
+    if std.os.target() is .Windows { return windows_executable(folder, name) }
     let setup = contracts.Here.setup()
     if name.starts_with("/") { return .Some(name.clone()) }
     if name.contains("/") { return .Some(std.path.normalize(std.path.join(folder, name))) }
@@ -77,6 +78,20 @@ priv fn executable(folder: str, name: str) -> Option<str> needs { contracts.Here
     .None
 }
 
+/// Windows: the same, as an .exe and nothing else, so no batch file is taken for a program. PATH is parted by ";".
+priv fn windows_executable(folder: str, name: str) -> Option<str> needs { contracts.Here, std.sys.Fs } {
+    let exe = if name.ends_with(".exe") { name.clone() } else { "$name.exe" }
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, exe) { return if is_there(exe) { .Some(exe) } else { .None } }
+    if exe.contains("/") || exe.contains("\\") {
+        let path = std.path.join_in(flavor, folder, if exe.starts_with("./") { exe[2..exe.len()].clone() } else { exe.clone() })
+        return if is_there(path) { .Some(path) } else { .None }
+    }
+    intra.windows_on_path(exe, contracts.Here.setup().path)
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.kind is .File }
+
 /// The hub's environment and the program's own. The last of a name counts.
 priv fn environment(it: Starting, socket: str) -> Vec<str> needs { contracts.Here } {
     let setup = contracts.Here.setup()
@@ -87,7 +102,12 @@ priv fn environment(it: Starting, socket: str) -> Vec<str> needs { contracts.Her
     let seen: Set<str> = Set.new()
     let kept: Vec<str> = []
     all.reverse()
-    for one in all { if seen.insert(one.split("=")[0].clone()) { kept.push(one.clone()) } }
+    for one in all {
+        let name = one.split("=")[0]
+        // Windows takes a name in any case.
+        if std.os.target() is .Windows && kept.any({ had => std.text.eq_ignore_ascii_case(had.split("=")[0], name) }) { continue }
+        if seen.insert(name.clone()) { kept.push(one.clone()) }
+    }
     kept
 }
 
@@ -102,12 +122,17 @@ fn answers_for_itself(plugin: str, has_team: bool) -> bool { plugin == ANSWERS_F
 priv fn run_child(key: u64, it: Starting) -> str needs { Needs } {
     let socket = if it.at is .Unix { path } { path.clone() } else { "" }
     let name = it.spec.command[0].clone()
-    let program = executable(it.spec.folder, name) ?? return "$name: not found on the login PATH"
+    let found = executable(it.spec.folder, name) ?? return "$name: not found on the login PATH"
+    // Windows: resolved this once. What is held, checked and started is this one path.
+    let program = if std.os.target() is .Windows { std.sys.Fs.resolve(found) catch { _ => return "$name: its path can't be followed" } } else { found.clone() }
     // Of a program found elsewhere on this Mac only the folder that names it is checked.
     let own = program.starts_with("${it.spec.folder}/")
-    contracts.Admission.program(it.spec.folder, if own { program.clone() } else { "" }) catch { refusal => return refusal.message.clone() }
+    // Windows checks and holds whatever program is started, wherever it is.
+    let held = contracts.Admission.hold(program) catch { refusal => return refusal.message.clone() }
+    defer contracts.Admission.release(held)
+    contracts.Admission.program(it.spec.folder, if own || std.os.target() is .Windows { program.clone() } else { "" }) catch { refusal => return refusal.message.clone() }
     let _ = try std.sys.Fs.remove(socket)
-    let child = intra.Processes.start(intra.Start { program: program.clone(), args: it.spec.command.slice(1, it.spec.command.len()), cwd: it.spec.folder.clone(), env: environment(it, socket), errors: .Output, alone: answers_for_itself(it.spec.plugin, contracts.Admission.has_team()) }) catch {
+    let child = intra.Processes.start(intra.Start { program: program.clone(), args: it.spec.command.slice(1, it.spec.command.len()), cwd: it.spec.folder.clone(), env: environment(it, socket), errors: .Output, alone: answers_for_itself(it.spec.plugin, contracts.Admission.has_team()), proves: std.os.target() is .Windows }) catch {
         intra.SpawnError { code, .. } => return "$program: did not start (error $code)",
         std.sys.IoError { .. } => return "$program: did not start: no socket for its output",
     }
@@ -126,7 +151,8 @@ priv fn run_child(key: u64, it: Starting) -> str needs { Needs } {
         // What it started ends with it, before it is collected, so its group is still its own.
         sweep(child.pid)
         // One that left its group may still hold the output.
-        let _ = Rusage.shutdown(io, 2)
+        // Windows: `io` is no socket of the system's, and ending the whole tree has closed every end of its pipes.
+        if !(std.os.target() is .Windows) { let _ = Rusage.shutdown(io, 2) }
         std.tasks.Task.join_ok(move logging)
     }
     let _ = intra.Processes.reap(move child)
@@ -153,14 +179,27 @@ priv fn sweep(pid: i32) needs { intra.Processes, std.sys.Clock } {
 priv fn first_words(key: u64, it: Starting, child: intra.Child) -> str needs { Needs } {
     let limit = Programs.limits().start_ns
     let until = std.sys.Clock.now() + limit
+    let at = it.at.clone()
+    // Windows: the program chooses its port, and tells it.
+    if std.os.target() is .Windows {
+        let port: i32 = 0
+        while port == 0 && !intra.Processes.ended(child) && std.sys.Clock.now() < until {
+            port = intra.port_told(child.pid)
+            if port == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        if port <= 0 { return if intra.Processes.ended(child) { "exited before registering its routes" } else { "did not tell its port" } }
+        at = .Proven { port: port.to_u16(), pid: child.pid }
+        Programs.listening(key, at.clone())
+    }
     loop {
         if intra.Processes.ended(child) { return "exited before registering its routes" }
         let now = std.sys.Clock.now()
         if now >= until { return "did not answer program.routes within ${limit / 1_000_000_000} seconds" }
-        match Ask.ask(it.at, HELLO, until - now) {
+        match Ask.ask(at, HELLO, until - now) {
             .Answer { text } => return heard(key, it.spec.sets, text),
             .Late => {},
             .Unreachable => std.sys.Clock.sleep(std.time.millis(5)),
+            .Unproven => return "did not prove itself",
         }
     }
 }
@@ -182,6 +221,7 @@ priv fn check_attached(key: u64, it: Starting, within_ns: u64) -> str needs { Pr
         .Answer { text } => heard(key, it.spec.sets, text),
         .Late => "did not answer program.routes in time",
         .Unreachable => "it does not answer",
+        .Unproven => "did not prove itself",
     }
 }
 

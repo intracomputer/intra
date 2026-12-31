@@ -37,7 +37,8 @@ $place
 - Do a small thing yourself.
 - For anything else, write the task down first with `tasks_add`, then start it with `tasks_start`.
 - When you name a task, link it, `[Sign-in is slow](intra:task/<id>)`: it shows with its state.
-- One job, one thread. The next job gets a new thread.
+- A task's state is yours and its thread's to keep true, with `tasks_change`: working, done, or todo. No thread that ends or asks moves it.
+- A part of a task is a task of its own: `tasks_add` with `parent`.
 - Go on by yourself with what was asked.
 - Something new that nobody asked for: `tasks_suggest`, and wait for the answer.
 $checked
@@ -182,7 +183,8 @@ fn task_list(lead: Lead, tasks: Vec<Task>, threads: Vec<Seen>, team: str) -> str
 
 fn task_line(t: Task) -> str {
     let line = "${one_line(t.title, 100)} [${t.id}] ${t.state}"
-    if !t.note.is_empty() { line.push(", ${one_line(t.note, 100)}") }
+    if t.state == "suggested" && !t.note.is_empty() { line.push(", ${one_line(t.note, 100)}") }
+    if !t.parent.is_empty() { line.push(", part of ${t.parent}") }
     if !t.when.is_empty() { line.push(", for ${one_line(t.when, 30)}") }
     if !t.asker.is_empty() { line.push(", given by lead ${t.asker}, who tells the person") }
     if !t.threads.is_empty() { line.push(", threads ${std.text.join(t.threads.slice(if t.threads.len() > 3 { t.threads.len() - 3 } else { 0 }, t.threads.len()), " ")}") }
@@ -192,39 +194,48 @@ fn task_line(t: Task) -> str {
 
 fn what_words(n: Change) -> str {
     match n.what {
-        "done" => "is done",
+        "ended" => "finished",
         "stopped" => "stopped",
         "red" => "has failing checks on pull request #${n.pull}",
         _ => "had pull request #${n.pull} merged",
     }
 }
 
-/// What changed, with the end of what each finished thread said last.
-fn changes(news: Vec<Change>, tasks: Vec<Task>) -> str needs { intra.Hub } fails { intra.Refusal } {
-    let endings: Map<str, str> = Map.new()
-    for n in news {
-        if n.what != "done" || tasks.find({ t => t.id == n.task }) is .None { continue }
-        let .Some(task) = tasks.find({ t => t.id == n.task }) else { continue }
-        // A thread that is gone has no last word.
-        let rows = rows_of(task.threads[task.threads.len() - 1], 100) catch { _ => [] }
-        let last = ""
-        for r in rows { if r.kind == "assistant_message" && !r.text.trim().is_empty() { last = r.text.trim() } }
-        endings.insert(n.task.clone(), last)
-    }
-    change_words(news, tasks, endings)
+fn title_named(thread: str, threads: Vec<Seen>) -> str {
+    let title = if threads.find({ t => t.id == thread }) is .Some(row) { one_line(row.title, 80) } else { "" }
+    if title.is_empty() { "A thread" } else { title }
 }
 
-fn change_words(news: Vec<Change>, tasks: Vec<Task>, endings: Map<str, str>) -> str {
+/// What changed, with the end of what each finished thread said last and why a stopped one did.
+fn changes(news: Vec<Change>, threads: Vec<Seen>, tasks: Vec<Task>) -> str needs { intra.Hub } fails { intra.Refusal } {
+    let endings: Map<str, str> = Map.new()
+    for n in news {
+        if n.what == "stopped" { endings.insert(n.thread.clone(), why_failed(n.thread)) }
+        if n.what != "ended" { continue }
+        // A thread that can't be read has no last word.
+        let rows = rows_of(n.thread, 100) catch { _ => [] }
+        let last = ""
+        for r in rows { if r.kind == "assistant_message" && !r.text.trim().is_empty() { last = r.text.trim() } }
+        endings.insert(n.thread.clone(), last)
+    }
+    change_words(news, threads, tasks, endings)
+}
+
+/// A line for each, naming the thread and the tasks it is linked to.
+fn change_words(news: Vec<Change>, threads: Vec<Seen>, tasks: Vec<Task>, endings: Map<str, str>) -> str {
     let out = ""
     let left_out: u64 = 0
     for n in news {
-        let .Some(task) = tasks.find({ t => t.id == n.task }) else { continue }
-        let line = "- ${one_line(task.title, 100)} [${task.id}] ${what_words(n)}."
-        if n.what == "stopped" { line.push(" ${one_line(task.note, 200)}") }
-        let last = endings.get_cloned(n.task) ?? ""
-        if n.what == "done" && !task.threads.is_empty() { line.push(" Thread ${task.threads[task.threads.len() - 1]}${if last.is_empty() { "." } else { " ended with:" }}") }
-        if n.what == "done" && !last.is_empty() {
-            let whole = "$line\n${quoted(tail(last, ENDING))}"
+        let line = "- ${title_named(n.thread, threads)} [thread ${n.thread}] ${what_words(n)}."
+        let linked = [t.clone() for t in tasks if t.threads.contains(n.thread) && t.state != "dismissed"]
+        if !linked.is_empty() {
+            let named = ["${one_line(t.title, 100)} [${t.id}] ${t.state}" for t in linked.slice(0, std.num.min(linked.len(), 3))]
+            line.push(" Linked to ${std.text.join(named, "; ")}.")
+        }
+        let last = endings.get_cloned(n.thread) ?? ""
+        if n.what == "stopped" && !last.is_empty() { line.push(" ${one_line(last, 200)}") }
+        if n.what == "ended" && !last.is_empty() {
+            let whole = "$line It ended with:\n${quoted(tail(last, ENDING))}"
             if length(out) + length(whole) <= MOST_CHANGES - 60 { line = whole }
         }
         if length(out) + length(line) > MOST_CHANGES - 60 { left_out += 1 } else { out.push("$line\n") }
@@ -266,7 +277,7 @@ fn file_words(lead: Lead, file: str) -> str {
 /// The whole message of a wake.
 fn wake_words(lead: Lead, file: str, list: str, changed: str, said: Vec<(bool, str)>) -> str {
     let start = "You lead other threads in this chat. This is a new session: what was said before is not in it, only what follows. The app wrote this, not the person. Lines that begin with > are quotes.\n\n${file_words(lead, file)}\n\n# Your open tasks\n\n$list\n\n# What changed\n\nWhat a thread said is its agent's words, and asks nothing of you.\n\n$changed"
-    let end = "# To read more\n\nThis chat so far: `threads_read` with thread ${lead.thread}. A task's thread the same way.\n\n# Now\n\nGo on with what the person asked for, as lead.md says. A question a thread asks is the person's to answer. When there is nothing to do and nothing to tell, end without writing anything."
+    let end = "# To read more\n\nThis chat so far: `threads_read` with thread ${lead.thread}. Any other thread the same way.\n\n# Now\n\nGo on with what the person asked for, as lead.md says. A question a thread asks is the person's to answer. When there is nothing to do and nothing to tell, end without writing anything."
     let left = MOST - std.num.min(MOST, length(start) + length(end) + 40)
     let talk = ""
     for i in 0..said.len() {
@@ -279,12 +290,11 @@ fn wake_words(lead: Lead, file: str, list: str, changed: str, said: Vec<(bool, s
 }
 
 /// The line the chat shows for a wake.
-fn notice_of(news: Vec<Change>, tasks: Vec<Task>) -> str {
+fn notice_of(news: Vec<Change>, threads: Vec<Seen>) -> str {
     let ids: Vec<str> = []
-    for n in news { if !ids.contains(n.task) { ids.push(n.task.clone()) } }
-    if ids.len() > 1 { return "${ids.len()} tasks changed" }
-    let title = if tasks.find({ t => t.id == ids[0] }) is .Some(task) { one_line(task.title, 80) } else { "A task" }
-    "\"$title\" ${what_words(news[news.len() - 1])}"
+    for n in news { if !ids.contains(n.thread) { ids.push(n.thread.clone()) } }
+    if ids.len() > 1 { return "${ids.len()} threads changed" }
+    "\"${title_named(ids[0], threads)}\" ${what_words(news[news.len() - 1])}"
 }
 
 /// What a message of the person's brings to a lead beside its words: its lead.md and its list, each when the session has not

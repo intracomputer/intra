@@ -52,6 +52,7 @@ static RectFn gRect;
 static SeeFn gSee;
 static StateFn gState;
 static HitFn gHit;
+static double (*gStep)(void*, float*, size_t);
 static CaptureFn gCapture;
 static NSString* gDir;
 static unsigned long long gInOffset;
@@ -84,6 +85,7 @@ static BOOL ResolveSyms(void) {
     gState = (StateFn)dlsym(lib, "rs_state");
     gHit = (HitFn)dlsym(lib, "rs_hit");
     gSee = (SeeFn)dlsym(lib, "rs_see");
+    gStep = (double (*)(void*, float*, size_t))dlsym(lib, "shell_step");
     if (!(gFind && gRect && gState && gHit)) {
       missing = YES;
       fprintf(stderr, "drive: rs_find/rs_hit/rs_rect/rs_state not all exported by librune_window.dylib\n");
@@ -913,6 +915,11 @@ static void Words(id e, NSMutableArray* into, int deep) {
   }
   if ([e respondsToSelector:@selector(accessibilityChildren)]) for (id one in [e accessibilityChildren]) Words(one, into, deep + 1);
 }
+// The Mac's list of windows has no sheet: one on ours comes first.
+static NSArray<NSWindow*>* Floats(NSView* v) {
+  NSWindow* sheet = v.window.attachedSheet;
+  return sheet ? [@[ sheet ] arrayByAddingObjectsFromArray:NSApp.orderedWindows] : NSApp.orderedWindows;
+}
 static id Called(id e, NSString* words, int deep) {
   if (deep > 40) return nil;
   for (NSString* what in @[ @"accessibilityLabel", @"accessibilityTitle" ])
@@ -1055,7 +1062,8 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     return [NSString stringWithFormat:@"wid=%ld pid=%d capture=%d syms=%d", (long)v.window.windowNumber, getpid(), gCapture != NULL, gFind != NULL];
   }
   // With no window open the menu bar is still there, and so is the app.
-  BOOL bare = [cmd isEqualToString:@"menu"] || [cmd isEqualToString:@"windows"];
+  // And one whose interface gave up has only what is over it.
+  BOOL bare = [cmd isEqualToString:@"menu"] || [cmd isEqualToString:@"windows"] || [cmd isEqualToString:@"shot"] || [cmd hasPrefix:@"float-"];
   if ((!v || !host) && !bare) { *err = @"no Rune view"; return nil; }
   if (!gFind) { *err = @"host symbols not resolved"; return nil; }
   float x = 0, y = 0, r[4] = {0};
@@ -1071,6 +1079,11 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     char buf[4096];
     gState(host, buf, sizeof buf);
     return @(buf);
+  }
+  if ([cmd isEqualToString:@"fault"]) {  // a real fault in the interface: a step that has no room for its answer
+    if (!gStep) { *err = @"no shell_step"; return nil; }
+    gStep(host, r, 1);
+    return @"faulted";
   }
   if ([cmd isEqualToString:@"offscreen"]) return Offscreen(v.window);
   if ([cmd isEqualToString:@"frame"]) {  // the app window's frame in screen points (bottom-left origin): x y w h
@@ -1202,7 +1215,7 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
   }
   // float-says: the words of the frontmost other window, as VoiceOver gets them. "none" when no other window is up.
   if ([cmd isEqualToString:@"float-says"]) {
-    for (NSWindow* w in NSApp.orderedWindows)
+    for (NSWindow* w in Floats(v))
       if (w.isVisible && w != v.window && w.frame.size.width > 200) {
         NSMutableArray* words = [NSMutableArray array];
         Words(w.contentView, words, 0);
@@ -1212,7 +1225,7 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
   }
   // float-press WORDS: presses what is called that in the frontmost other window, as VoiceOver does.
   if ([cmd isEqualToString:@"float-press"]) {
-    for (NSWindow* w in NSApp.orderedWindows)
+    for (NSWindow* w in Floats(v))
       if (w.isVisible && w != v.window && w.frame.size.width > 200) {
         id e = Called(w.contentView, [a componentsJoinedByString:@" "], 0);
         return !e ? @"none" : [e accessibilityPerformPress] ? @"pressed" : @"refused";

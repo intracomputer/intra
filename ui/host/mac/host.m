@@ -77,6 +77,12 @@ static NSSelectionDirection gComing = NSDirectSelection;
   __weak NSView* _page;  // the page that has the window's keys, or had them last
   NSTimeInterval _tabbed;  // when Tab was pressed in our own parts, and nothing since
   NSSelectionDirection _tabs;  // which way it went
+  NSArray<NSString*>* _aimed;  // where the hub is, for an interface made again
+  NSString* _why;              // what the last fault said
+  BOOL _heals;                 // it is looked at, once this turn is over
+  CFRunLoopObserverRef _looks; // after each turn, whatever called into it
+  unsigned _falls;             // how often in a row it stopped
+  double _fell;                // and when it last did
 }
 
 - (BOOL)isFlipped { return YES; }
@@ -124,21 +130,13 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   IntraWatchKeys(self.window);
   _surface = blood_mac_embed((__bridge void*)self, OnEvent, (__bridge void*)self);
   if (!_surface) return nil;
-  const char* fonts = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"fonts"].UTF8String;
-  if (access(fonts, R_OK)) NSLog(@"The window's fonts are missing: %s", fonts);
-  NSString* root = Root();
-  const char* kept = root.fileSystemRepresentation ?: "";
-  _shell = shell_open(_surface, self.bounds.size.width, self.bounds.size.height, (const uint8_t*)fonts, strlen(fonts),
-                      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, Night(), Fresh(root), (const uint8_t*)kept, strlen(kept));
-  shell_bars(_shell, BarsStay());
-  shell_unseen(_shell, self.covered);
-  TellAbout(_shell);
+  [self open:Root()];
   _ours = (__bridge NSView*)blood_mac_nsview(_surface);
   _webs = [[IntraWebs alloc] initFor:self];
   _sites = [[IntraSites alloc] initFor:self];
   _apps = [[IntraApps alloc] initFor:self];
   [self registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
-  [self listen];
+  [self lookAfter];
   [self watchSeal];
   [self watchFull];
   [self watchPrompts];
@@ -147,6 +145,101 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:NULL];
   [self step];
   return self;
+}
+
+// The interface, which goes back to where `root` says the window was left.
+- (void)open:(NSString*)root {
+  const char* fonts = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"fonts"].UTF8String;
+  if (access(fonts, R_OK)) NSLog(@"The window's fonts are missing: %s", fonts);
+  const char* kept = root.fileSystemRepresentation ?: "";
+  _shell = shell_open(_surface, self.bounds.size.width, self.bounds.size.height, (const uint8_t*)fonts, strlen(fonts),
+                      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, Night(), Fresh(root), (const uint8_t*)kept, strlen(kept));
+  shell_bars(_shell, BarsStay());
+  shell_unseen(_shell, self.covered);
+  TellAbout(_shell);
+  [self listen];
+}
+
+// ---- A fault in the interface (a Blood trap) ends it and nothing else: Blood stops it at the library's edge, and from then on every
+// call answers nothing. Its window stood still for good then, white. So it is looked at after each turn of the main loop, which is after
+// whatever called into it, and in a step before anything is made of its answer: the last picture stays, and a new interface takes its
+// place at once. What a fault said can only be read before the next call.
+- (void)lookAfter {
+  __weak IntraView* weak = self;
+  _looks = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, true, 0, ^(CFRunLoopObserverRef o, CFRunLoopActivity a) {
+    IntraView* v = weak;
+    if (v && v->_shell && !v->_heals && [v stopped]) [v heal];
+  });
+  CFRunLoopAddObserver(CFRunLoopGetMain(), _looks, kCFRunLoopCommonModes);
+}
+
+// Whether nobody is there. So it is, too, for a call from inside another one: that is why it is asked again once this turn is over.
+- (BOOL)stopped {
+  if (blood_cdylib_last_trap()) _why = @(blood_last_trap_msg() ?: "");
+  return shell_bell(_shell) < 0;
+}
+
+- (void)heal {
+  if (_heals) return;
+  _heals = YES;
+  __weak IntraView* weak = self;
+  dispatch_async(dispatch_get_main_queue(), ^{ [weak healNow]; });
+}
+
+- (void)healNow {
+  _heals = NO;
+  if (!_shell) return;
+  if (![self stopped]) { [self step]; return; }
+  double now = CACurrentMediaTime();
+  _falls = _falls && now - _fell < 60 ? _falls + 1 : 1;
+  _fell = now;
+  [self tellFault];
+  _why = nil;
+  [self hear];
+  if (_bell) dispatch_source_cancel(_bell);
+  _bell = nil;
+  if (_falls > 2) { [self giveUp]; return; }
+  [self openAgain];
+}
+
+// Where it was left may be what stopped it: the second time in a row it opens without that.
+- (void)openAgain {
+  BOOL stays = _falls > 1;
+  [self open:stays ? nil : Root()];
+  if (!_shell) { [self giveUp]; return; }
+  _named = nil;
+  if (self.window.styleMask & NSWindowStyleMaskFullScreen) shell_full(_shell, YES);
+  if (self.offScreen) shell_under(_shell, YES);
+  shell_again(_shell, stays);
+  if (_aimed) [self aim:_aimed[0].UTF8String token:_aimed[1].UTF8String app:_aimed[2].UTF8String];
+  else [self step];
+}
+
+// For who mends it, in the one log there is. `trap` is what the tests of the app look for.
+- (void)tellFault {
+  NSString* said = [NSString stringWithFormat:@"The window's interface stopped (%u in a row) %@. %@", _falls, _falls > 2 ? @"and stays away until it is asked for" : @"and is made again", _why.length ? _why : @"trap: it left no word"];
+  NSLog(@"%@", said);
+  NSString* root = Root();
+  if (!root) return;
+  NSString* line = [NSString stringWithFormat:@"%@ %@\n", [NSISO8601DateFormatter.new stringFromDate:NSDate.date], said];
+  FILE* log = fopen([root stringByAppendingPathComponent:@"hub.log"].fileSystemRepresentation, "a");
+  if (!log) return;
+  fputs(line.UTF8String, log);
+  fclose(log);
+}
+
+- (void)giveUp {
+  _shell = 0;
+  NSAlert* alert = [NSAlert new];
+  alert.messageText = @"This window keeps stopping";
+  alert.informativeText = @"Intra tried to open it again and could not. Your chats and tabs are safe.";
+  [alert addButtonWithTitle:@"Try Again"];
+  [alert addButtonWithTitle:@"Quit Intra"];
+  __weak IntraView* weak = self;
+  [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse pressed) {
+    if (pressed == NSAlertSecondButtonReturn) [NSApp terminate:nil];
+    else [weak openAgain];
+  }];
 }
 
 - (void)listen {
@@ -175,6 +268,7 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
 - (BOOL)aim:(const char*)url token:(const char*)token app:(const char*)app {
   if (!_shell || !url || !token) return NO;
   if (!app) app = "";
+  _aimed = @[ @(url), @(token), @(app) ];
   BOOL ok = shell_aim(_shell, (const uint8_t*)url, strlen(url), (const uint8_t*)token, strlen(token), (const uint8_t*)app, strlen(app));
   [self step];
   return ok;
@@ -194,7 +288,9 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
 
 - (void)close {
   uint64_t shell = _shell;
-  if (shell) [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"];
+  if (_surface) [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"];
+  if (_looks) CFRunLoopObserverInvalidate(_looks), CFRelease(_looks);
+  _looks = NULL;
   [self unseal];
   _shell = 0;
   _surface = 0;
@@ -244,6 +340,7 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
 
 - (void)step {
   if (!_shell) return;
+  if ([self stopped]) { [self heal]; return; }
   [self hear];
   if (_ticks) blood_ui_post_event(_surface, UI_INBOX_EV_TICK, 0, 0, 0);
   _ticks = NO;
@@ -252,7 +349,8 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   float page[SHELL_PAGE] = {0};
   double wait = shell_step(_shell, page, SHELL_PAGE);
   // What a screen asked of the Mac and was told at once shows in this same frame.
-  while ([self serveFiles]) wait = shell_step(_shell, page, SHELL_PAGE);
+  while (![self stopped] && [self serveFiles]) wait = shell_step(_shell, page, SHELL_PAGE);
+  if ([self stopped]) { [self heal]; return; }
   float tone[4];
   memcpy(tone, _tone, sizeof tone);
   NSAppearance* was = _glass.appearance;
@@ -275,6 +373,7 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
     _glass.appearance = was;
     if (!self.offScreen && !self.covered) wait = 0.016;
   }
+  if ([self stopped]) { [self heal]; return; }
   [self placeEdge];
   [self settleKeys];
   [self fit:NSMakeSize(page[11], page[12])];

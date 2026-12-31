@@ -2,7 +2,7 @@
 
 `pkg/ui` of github.com/anomalyco/blood at tag v0.0.19 (commit 2d107f1), MIT (`LICENSE`), byte for byte, with our
 patches on top. Left out, because we build none of it: `android`, `app`, `desktop`, `examples`, `inbox`,
-`ios`, `terminal`, `win`, `build-shaders.sh` (it compares the shaders of three hosts), and the tests of
+`ios`, `terminal`, `build-shaders.sh` (it compares the shaders of three hosts), and the tests of
 those hosts. Left out too, because nothing of ours reaches it: `kit` (our one kit is `ui/kit`), of `inspect` all but
 `tape.blood` (its layout and contrast lints, its frame audit, its metrics), `session`, and `tokens/dtcg.blood` (colours out
 of a design tool's file), each with its tests. `web`, the browser host, is here as upstream has it but for the patches below: `ui/webchat` builds
@@ -82,6 +82,7 @@ PR: the new copy, then these commits again, minus what upstream took.
 | Where a piece is drawn on its way (`Scene.pose_of`) | a hand takes hold of what still moves |
 | A press that an `on_input` does not name goes to the nearest box around it that does (`Scene.press_taker`), as a wheel goes to the one below | the words of a diff are selected over rows that each have a hover |
 | The Linux host draws what the patches here draw (`linux/shaders.wgsl.inc`, `linux/wgpu_linux.c`, `linux/text_linux.c`), in WGSL a browser takes too, with emoji in colour (`linux/emoji_linux.h`). A headless window asks for a device at its first frame, and without one it measures words, a variable font at its weights too, says how high a face stands with no rounding, and knows a picture's size (`linux/picture_linux.c`); movies, shaders and HTML on the clipboard answer that they failed (`linux/AGENTS.md`) | the stories play on a Linux machine and make pictures there; the same screens in a browser |
+| The Windows host draws what the patches here draw (`win/shaders.hlsl`, `win/d3d12_win.c`, `win/text_win.c`), with the Mac's blends; emoji in colour; pictures, movies, app shaders and HTML on the clipboard answer that they failed (`win/AGENTS.md`). The package's Windows line builds with `UI_BLEND_SRGB` for Windows 10; its tests read this folder. The descriptor heaps as upstream's b1d10bbc | the same screens on Windows |
 | A letter draws the window once (`View.typed_as`, `Scene.types_into`, `Cmds.take_typed`, `View.unread`): what is written in leaves its message with an empty place for the letter, so no draw asks its handler, and none follows the message before the frame's own. An app that cannot fill it is asked by a draw, as before | a letter drew the window three times, and the draw that asks repeats no memo |
 | `ui.engine.HEARS_MOVES` can be read | the stories know a line whose light follows the pointer from one that looks the same under it, #2851 |
 | A part of the window that is one stop of the Tab key (`ui.engine.NAME_ONE_STOP`, `tab_focus`, `one_stop_step` in `step.blood`): Tab lands on what is selected in it, the arrows go from row to row | with 50 tabs open the sidebar took 50 presses to pass |

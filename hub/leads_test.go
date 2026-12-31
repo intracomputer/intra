@@ -150,8 +150,19 @@ func permissionOf(t *testing.T, h *engineHub, thread string) string {
 	return ""
 }
 
-// Three threads that end together are one turn of their lead's, in a session of its own that is told all three; then
-// nothing more comes, and a question under it is the person's.
+// startedBy has the lead's agent start a thread, which stands under it; no task anywhere.
+func startedBy(t *testing.T, agent boss, title, text string) string {
+	t.Helper()
+	var out struct{ Thread struct{ ID string } }
+	raw := toolAnswer(t, agent.tool("threads_start", fmt.Sprintf(`{"provider":"mock","cwd":null,"title":%q,"text":%q}`, title, text)))
+	if err := json.Unmarshal(raw, &out); err != nil || out.Thread.ID == "" {
+		t.Fatalf("threads_start: %s (%v)", raw, err)
+	}
+	return out.Thread.ID
+}
+
+// Threads that end together are one turn of their lead's, in a session of its own that is told all of them with their last
+// words; then nothing more comes, and a question under it is the person's. There is no task anywhere.
 func TestALeadIsWokenOnceForAllThatEnded(t *testing.T) {
 	t.Parallel()
 	h := startLeads(t, t.TempDir())
@@ -165,14 +176,12 @@ func TestALeadIsWokenOnceForAllThatEnded(t *testing.T) {
 		t.Fatalf("the lead was not told how it works: %s", said)
 	}
 
+	agent := bossOf(t, h, lead)
 	titles := []string{"Sign-in is slow", "Sign-out is slow", "The list jumps"}
 	for _, title := range titles {
-		h.must("tasks.start", fmt.Sprintf(`{"task":%q}`, newTask(t, h, title, lead, "")))
+		startedBy(t, agent, title, "/say Fixed: "+title)
 	}
-	until(t, "all three are done", func() bool {
-		return strings.Count(string(h.must("tasks.list", `{}`)), `"state":"done"`) == 3
-	})
-	if !watchFor(15*time.Second, func() bool { return len(wakesOf(t, h, lead)) > 0 }) {
+	if !watchFor(20*time.Second, func() bool { return len(wakesOf(t, h, lead)) > 0 }) {
 		t.Fatal("the lead was not woken")
 	}
 	until(t, "the lead is done", func() bool { return isIdle(t, h, lead) })
@@ -180,11 +189,11 @@ func TestALeadIsWokenOnceForAllThatEnded(t *testing.T) {
 	woken := wakesOf(t, h, lead)[0].Data
 	told := strings.TrimPrefix(woken.Text, heard)
 	for _, title := range titles {
-		if !strings.Contains(told, title+" [") || !strings.Contains(told, "is done.") {
-			t.Errorf("the wake does not tell of %q", title)
+		if !strings.Contains(told, "- "+title+" [thread ") || !strings.Contains(told, "Fixed: "+title) {
+			t.Errorf("the wake does not tell of %q: %s", title, told)
 		}
 	}
-	for _, want := range []string{"# How this lead works", "The person:\n> make it fast", "ended with:\n> "} {
+	for _, want := range []string{"# How this lead works", "The person:\n> make it fast", "finished. It ended with:\n> "} {
 		if !strings.Contains(told, want) {
 			t.Errorf("the wake lacks %q: %s", want, told)
 		}
@@ -198,27 +207,35 @@ func TestALeadIsWokenOnceForAllThatEnded(t *testing.T) {
 	if countOf(after, "notification") != 1 || countOf(after, "user_message") != countOf(before, "user_message") || countOf(after, "handoff") != 0 {
 		t.Errorf("the chat shows more than one quiet line: %+v", after)
 	}
-	if !strings.Contains(rowsOf(h, lead), "3 tasks changed") {
+	if !strings.Contains(rowsOf(h, lead), "3 threads changed") {
 		t.Error("the line does not say what it is")
+	}
+	if list := string(h.must("tasks.list", `{}`)); !strings.Contains(list, `"tasks":[]`) {
+		t.Errorf("a thread got a task by itself: %s", list)
 	}
 
 	// One that asks waits for the person alone.
-	asks := newTask(t, h, "Which colour", lead, mockChat(t, h, "/question"))
-	until(t, "the task asks", func() bool {
-		return strings.Contains(string(h.must("tasks.list", `{}`)), "Asks you")
-	})
-	count := len(after)
-	if watchFor(5*time.Second, func() bool { return len(itemsOf(t, h, lead)) != count }) {
+	asks := startedBy(t, agent, "Which colour", "/question")
+	asked(t, h, asks)
+	count := len(itemsOf(t, h, lead))
+	if watchFor(5*time.Second, func() bool { return len(wakesOf(t, h, lead)) != 1 }) {
 		t.Errorf("the lead was woken again: %+v", itemsOf(t, h, lead)[count:])
 	}
+}
 
-	// The person's next message goes on in the session there is, which has lead.md and not yet that task.
-	h.must("threads.send", fmt.Sprintf(`{"threadId":%q,"text":"and now"}`, lead))
-	until(t, "the lead answers again", func() bool { return strings.Contains(rowsOf(h, lead), heard+"and now") && isIdle(t, h, lead) })
-	last := itemsOf(t, h, lead)
-	answer := last[len(last)-1].Data
-	if answer.ProviderThreadID != woken.ProviderThreadID || strings.Contains(answer.Text, "# How this lead works") || !strings.Contains(answer.Text, asks) {
-		t.Errorf("the message went on as: %+v", answer)
+func TestALeadHearsOfAThreadThatStopped(t *testing.T) {
+	t.Parallel()
+	h := startLeads(t, t.TempDir())
+	lead := newLead(t, h)
+	startedBy(t, bossOf(t, h, lead), "Read the logs", "/error Out of credit.")
+	if !watchFor(20*time.Second, func() bool { return len(wakesOf(t, h, lead)) > 0 }) {
+		t.Fatal("the lead was not woken")
+	}
+	if told := wakesOf(t, h, lead)[0].Data.Text; !strings.Contains(told, "stopped. Out of credit.") {
+		t.Errorf("told: %s", told)
+	}
+	if watchFor(3*time.Second, func() bool { return len(wakesOf(t, h, lead)) != 1 }) {
+		t.Error("told twice")
 	}
 }
 
@@ -293,10 +310,14 @@ func TestALeadOfEachProviderIsWokenInAFreshSession(t *testing.T) {
 func TestALeadIsToldAfterARestart(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	h := startLeads(t, root)
+	// The first app does not get to tell it.
+	h := startEngineHubAt(t, root, map[string][]string{"tasks": {"INTRA_LEAD_QUIET_MS=600000"}}, "plugins/code")
 	lead := newLead(t, h)
-	h.must("tasks.start", fmt.Sprintf(`{"task":%q}`, newTask(t, h, "Sign-in is slow", lead, "")))
-	until(t, "it is done", func() bool { return strings.Contains(string(h.must("tasks.list", `{}`)), `"state":"done"`) })
+	done := startedBy(t, bossOf(t, h, lead), "Sign-in is slow", "/say Fixed it")
+	until(t, "it waits to be told", func() bool {
+		raw, rerr := contractCaller(t, h.run)(realHubTrade(t, h.run, "tasks"), "data.get", fmt.Sprintf(`{"key":"wake/%s"}`, lead))
+		return rerr == nil && strings.Contains(string(raw), done)
+	})
 	file := fmt.Sprintf("%s", h.must("tasks.lead", fmt.Sprintf(`{"thread":%q}`, lead)))
 	h.run.Close()
 

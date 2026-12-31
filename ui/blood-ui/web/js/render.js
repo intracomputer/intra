@@ -5,6 +5,7 @@ import {
   CTRL_OVERLAY, QUAD_OVERLAY, QUAD_FROST, QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, QUAD_OVERLAY_BAND_MASK, NO_CLIP,
 } from './abi.js'
 import { FACES, Glyphs, decodeHalf, lightAt, leftAt, place, readClipSlot, runClip, sanitizeRadii, validCount } from './text.js'
+import { isShade, shades } from './shade.js'
 
 export const load = async path => {
   const r = await fetch(path)
@@ -165,7 +166,7 @@ const orderedRuns = frame => ordered(frame.runs?.length ?? 0, i => (frame.runs[i
 // 2D's turn.
 export async function renderer(back, again, overlay = null) {
   let paint = null, end = () => {}, ended = false
-  const pictures = new Map()
+  const pictures = new Map(), shaded = shades(() => { if (!ended) again() })
   const gpu = async () => {
     const adapter = await navigator.gpu.requestAdapter()
     if (!adapter) throw Error('No WebGPU adapter')
@@ -180,7 +181,7 @@ export async function renderer(back, again, overlay = null) {
     let made = null
     try {
       const code = await (await load(new URL('ui.wgsl', import.meta.url))).text()
-      made = await painter(device, code, navigator.gpu.getPreferredCanvasFormat(), back, overlay)
+      made = await painter(device, code, navigator.gpu.getPreferredCanvasFormat(), back, overlay, shaded)
     } catch (err) {
       end()
       throw err
@@ -210,7 +211,7 @@ export async function renderer(back, again, overlay = null) {
     const ctx = fresh(back), over = overlay ? fresh(overlay) : null
     // What was on a canvas that was taken away is gone when it comes back.
     for (const one of [ctx, over]) one?.canvas?.addEventListener('contextrestored', () => { if (!ended) again() })
-    paint = (frame, w, h, scale) => { paint2d(ctx, over, frame, w, h, scale, pictures); return false }
+    paint = (frame, w, h, scale) => { paint2d(ctx, over, frame, w, h, scale, pictures, shaded); return false }
     return 'Canvas 2D'
   }
   const kind = await make(true)
@@ -229,7 +230,7 @@ const MAX_FROSTED = 8
 const LETTERS_FORMAT = 'r8unorm', COLOURS_FORMAT = 'rgba8unorm'
 
 // The pipelines, buffers and textures of `wgpu_linux.c`. Answers what paints a frame into both canvases.
-async function painter(device, code, format, back, overlay) {
+async function painter(device, code, format, back, overlay, shaded) {
   const module = device.createShaderModule({ code })
   const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT
   const frameLayout = device.createBindGroupLayout({ entries: [
@@ -415,6 +416,35 @@ async function painter(device, code, format, back, overlay) {
     return from
   }
 
+  // What the app's shaders draw stands in one texture, and each of its boxes is a picture of it, after the frame's own. Answers which picture
+  // is which quad's, by its place in the order drawn.
+  let shadeTexture = null, shadeGroup = null
+  const layShades = (quads, count, after, scale) => {
+    const made = shaded(quads, count, scale)
+    if (!made) return null
+    const { canvas } = made
+    if (made.fresh || !shadeTexture) {
+      if (shadeTexture?.width !== canvas.width) {
+        shadeTexture?.destroy()
+        shadeTexture = texture(canvas.width, canvas.height, 'rgba8unorm-srgb', GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT)
+        shadeGroup = readBy(shadeTexture.createView())
+      }
+      device.queue.copyExternalImageToTexture({ source: canvas }, { texture: shadeTexture, premultipliedAlpha: false }, [canvas.width, Math.min(made.tall, canvas.height)])
+    }
+    const bytes = new Uint8Array(made.where.size * STRIDE.image), all = new DataView(bytes.buffer), cells = new Map()
+    for (const [i, uv] of made.where) {
+      const p = cells.size * STRIDE.image, from = i * STRIDE.quad
+      bytes.set(new Uint8Array(quads.buffer, quads.byteOffset + from, 32), p)
+      uv.forEach((at, k) => all.setFloat32(p + 32 + 4 * k, at, true))
+      for (let k = 0; k < 8; k += 2) all.setUint16(p + 48 + k, quads.getUint16(from + QUAD.shadow + 6, true), true)
+      all.setUint32(p + IMAGE.flags, quads.getUint32(from + QUAD.flags, true), true)
+      cells.set(i, after + cells.size)
+    }
+    stores.images.fit(after + cells.size, after)
+    device.queue.writeBuffer(stores.images.buffer, after * STRIDE.image, bytes)
+    return cells
+  }
+
   const paint = (frame, w, h, scale) => {
     const clipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
     const numbers = new ArrayBuffer(STRIDE.uniforms)
@@ -441,13 +471,22 @@ async function painter(device, code, format, back, overlay) {
     const drawn = {}
     for (const kind of ['quads', 'tris', 'strokes', 'images']) drawn[kind] = arrange(stores[kind], frame[kind] ?? new Uint8Array(0), order[kind])
     order.glyphs = shape(frame, clipCount, scale)
+    const cells = drawn.quads && layShades(drawn.quads, order.quads.items.length, order.images.items.length, scale)
 
     const layer = (pass, from) => {
       const draw = (pipe, first, count) => { pass.setPipeline(pipe); pass.draw(6, count, 0, first) }
       pass.setBindGroup(0, bound())
       for (let at = from; at < from + OVER; at++) {
-        stretches(span(order.quads, at), i => drawn.quads.getUint32(i * STRIDE.quad + QUAD.kind, true) === QUAD_KIND.vibrancy, (hole, first, count) => {
+        stretches(span(order.quads, at), i => {
+          const kind = drawn.quads.getUint32(i * STRIDE.quad + QUAD.kind, true)
+          return isShade(kind) ? 'shade' : kind === QUAD_KIND.vibrancy
+        }, (hole, first, count) => {
           if (!hole) { draw(quads, first, count); return }
+          if (hole === 'shade') {
+            if (cells) pass.setBindGroup(1, shadeGroup)
+            for (let i = first; i < first + count; i++) if (cells?.has(i)) draw(images, cells.get(i), 1)
+            return
+          }
           for (let i = first; i < first + count; i++) { draw(vibrancy, i, 1); draw(vibrancyAlpha, i, 1) }
         })
         const [tri, triCount] = span(order.tris, at)
@@ -515,26 +554,30 @@ function frosts(data, p) {
     && data.getFloat32(p + QUAD.rect + 8, true) >= 1 && data.getFloat32(p + QUAD.rect + 12, true) >= 1
 }
 
-// For a browser without WebGPU: the boxes with their edges and shadows, and the words, on both canvases. No blur, no soft
-// edge, no stroke or triangle.
-export function paint2d(base, over, frame, width, height, scale, pictures = new Map()) {
+// For a browser without WebGPU: the boxes with their edges and shadows, the pictures, the strokes and the words, on both canvases. No blur,
+// no soft edge, no triangle.
+export function paint2d(base, over, frame, width, height, scale, pictures = new Map(), shaded = () => null) {
   const clipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
   const quads = orderedQuads(frame, clipCount), runs = orderedRuns(frame)
   const data = viewOf(frame.quads, validCount(frame.quads, frame.count, STRIDE.quad), STRIDE.quad)
+  const cells = data && shaded(data, data.byteLength / STRIDE.quad, scale)
   const shots = viewOf(frame.images, validCount(frame.images, frame.imageCount, STRIDE.image), STRIDE.image)
   const images = ordered(validCount(frame.images, frame.imageCount, STRIDE.image), i => {
     const flags = shots.getUint32(i * STRIDE.image + IMAGE.flags, true)
     return instClipOk(flags, clipCount) ? placeOf(flags) : -1
   })
+  const pens = viewOf(frame.strokes, validCount(frame.strokes, frame.strokeCount, STRIDE.stroke), STRIDE.stroke)
+  const strokes = ordered(validCount(frame.strokes, frame.strokeCount, STRIDE.stroke), i => placeOf(pens.getUint32(i * STRIDE.stroke + STROKE.meta + 8, true)))
   for (const ctx of over ? [base, over] : [base]) {
     ctx.setTransform(scale, 0, 0, scale, 0, 0)
     ctx.clearRect(0, 0, width, height)
   }
   for (let at = 0; at < PLACES; at++) {
     const ctx = at >= OVER && over ? over : base
-    const [quad, quadCount] = span(quads, at), [run, runCount] = span(runs, at), [shot, shotCount] = span(images, at)
-    for (let i = quad; i < quad + quadCount; i++) paintQuad(ctx, frame, data, quads.items[i] * STRIDE.quad, clipCount, scale)
+    const [quad, quadCount] = span(quads, at), [run, runCount] = span(runs, at), [shot, shotCount] = span(images, at), [pen, penCount] = span(strokes, at)
+    for (let i = quad; i < quad + quadCount; i++) paintQuad(ctx, frame, data, quads.items[i] * STRIDE.quad, clipCount, scale, cells?.where.get(quads.items[i]), cells?.canvas)
     for (let i = shot; i < shot + shotCount; i++) paintImage(ctx, frame, shots, images.items[i] * STRIDE.image, clipCount, pictures)
+    for (let i = pen; i < pen + penCount; i++) paintStroke(ctx, frame, pens, strokes.items[i] * STRIDE.stroke, clipCount)
     for (let i = run; i < run + runCount; i++) paintRun(ctx, frame.runs[runs.items[i]], scale)
   }
 }
@@ -558,17 +601,57 @@ function paintImage(ctx, frame, data, p, clipCount, pictures) {
   }
 }
 
-function paintQuad(ctx, frame, data, p, clipCount, scale) {
-  const half = at => decodeHalf(data.getUint16(p + at, true)), f32 = at => data.getFloat32(p + at, true)
-  // Canvas expects straight sRGB; the GPU records contain premultiplied linear color.
-  const color = at => {
-    const rawA = half(at + 6)
-    if (!(rawA > 0) || !Number.isFinite(rawA)) return 'transparent'
-    return `rgba(${linToSrgbByte(half(at) / rawA)},${linToSrgbByte(half(at + 2) / rawA)},${linToSrgbByte(half(at + 4) / rawA)},${Math.min(1, rawA)})`
+// Canvas expects straight sRGB; the GPU records contain premultiplied linear colour.
+function inkAt(data, p) {
+  const half = k => decodeHalf(data.getUint16(p + k, true)), a = half(6)
+  if (!(a > 0) || !Number.isFinite(a)) return 'transparent'
+  return `rgba(${linToSrgbByte(half(0) / a)},${linToSrgbByte(half(2) / a)},${linToSrgbByte(half(4) / a)},${Math.min(1, a)})`
+}
+
+// As `stroke_fs` has it: an arc or a curve, of which only what is between two parts of its length shows, and that in dashes.
+function paintStroke(ctx, frame, data, p, clipCount) {
+  const f32 = at => data.getFloat32(p + at, true), u32 = at => data.getUint32(p + at, true), half = at => decodeHalf(data.getUint16(p + at, true))
+  const [ax, ay, bx, by, cx, cy, wide, length] = [0, 4, 8, 12, 16, 20, 24, 28].map(f32)
+  if (![ax, ay, bx, by, cx, cy, wide, length].every(Number.isFinite) || !(wide > 0)) return
+  const slot = u32(STROKE.meta), flags = u32(STROKE.meta + 8), from = Math.max(half(32), 0), to = Math.min(half(34), 1), period = half(38)
+  if (!(to > from)) return
+  ctx.save()
+  try {
+    reset2dPaintState(ctx)
+    if (slot !== NO_CLIP) {
+      const c = readClipSlot(frame.clips, clipCount, slot)
+      clip(ctx, c.rect, c.radii)
+    }
+    ctx.strokeStyle = inkAt(data, p + 40)
+    ctx.lineWidth = wide * 2
+    ctx.lineCap = flags & 1 ? 'round' : 'butt'
+    ctx.beginPath()
+    if (u32(STROKE.meta + 12) === 2) {
+      const sweep = by - bx
+      if (cx > 0) ctx.arc(ax, ay, cx, bx + sweep * from, bx + sweep * to, sweep < 0)
+    } else {
+      ctx.moveTo(ax, ay)
+      ctx.quadraticCurveTo(bx, by, cx, cy)
+      if (from > 0 || to < 1) ctx.setLineDash([0, length * from, length * (to - from), length * 2])
+    }
+    if (flags & 16 && period > 0.01) {
+      const on = period * (u32(STROKE.meta + 4) / 255)
+      ctx.setLineDash([on, period - on])
+    }
+    ctx.stroke()
+  } finally {
+    ctx.restore()
   }
+}
+
+// `cell`: where in `drawn` what a shader makes of it stands, from 0 to 1.
+function paintQuad(ctx, frame, data, p, clipCount, scale, cell, drawn) {
+  const half = at => decodeHalf(data.getUint16(p + at, true)), f32 = at => data.getFloat32(p + at, true)
+  const color = at => inkAt(data, p + at)
   const [x, y, w, h] = [0, 4, 8, 12].map(k => f32(QUAD.rect + k))
   if (![x, y, w, h].every(Number.isFinite) || !(w > 0 && h > 0)) return
   const kind = data.getUint32(p + QUAD.kind, true), flags = data.getUint32(p + QUAD.flags, true)
+  if (isShade(kind) && !cell) return
   const radii = [0, 2, 4, 6].map(k => finiteNonNeg(half(QUAD.radii + k)))
   const border = finiteNonNeg(half(QUAD.border))
   // The box grown by `by` and moved down by `dy`. A corner that is square stays square.
@@ -583,6 +666,12 @@ function paintQuad(ctx, frame, data, p, clipCount, scale) {
       clip(ctx, c.rect, c.radii)
     } else {
       clip(ctx, [0, 4, 8, 12].map(k => f32(QUAD.clip + k)))
+    }
+    if (cell) {
+      ctx.globalAlpha = Math.min(1, finiteNonNeg(half(QUAD.shadow + 6)))
+      const [u0, v0, u1, v1] = cell
+      ctx.drawImage(drawn, u0 * drawn.width, v0 * drawn.height, (u1 - u0) * drawn.width, (v1 - v0) * drawn.height, x, y, w, h)
+      return
     }
     if (kind === QUAD_KIND.layer) {
       // One CSS box-shadow layer: blur, dy, spread, inside. Under a solid box it runs a pixel in, so no seam shows.

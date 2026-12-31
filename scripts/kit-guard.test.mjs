@@ -18,7 +18,15 @@ ok(real.status === 0, "the screens pass", real.stderr.trim());
 
 const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "kit-guard-"));
 try {
-  for (const at of ["ui/screens/code", "ui/screens/welcome", "ui/shell", "ui/viewer", "ui/host"])
+  for (const at of [
+    "ui/screens/code",
+    "ui/screens/welcome",
+    "ui/shell",
+    "ui/viewer",
+    "ui/host",
+    "plugins/a",
+    "hub",
+  ])
     NodeFS.mkdirSync(NodePath.join(tmp, at), { recursive: true });
   NodeFS.writeFileSync(NodePath.join(tmp, "ui/viewer/plain.blood"), "namespace viewer\n");
   const plant = (source, at = "ui/screens/code/a.blood") => {
@@ -40,6 +48,7 @@ try {
       'kit.icon(mut v, cx, "$key-caret", .Caret, .{ size: 12.0, ink: .MutedForeground })',
     "a round button in a row":
       'kit.icon_button(mut v, cx, "x", .X, "Dismiss", .{ ink: .Some(.MutedForeground), size: .Xs, round: true }, .Shut)',
+    "a first letter cut by bytes": 'let first = "${words[0..1].upper()}${words[1..]}"',
     "two ways that are one":
       ".{ type: .Small, ink: if on { .MutedForeground } else { .MutedForeground } }",
   };
@@ -56,6 +65,16 @@ try {
     "/// Its hover_bg: is the kit's.",
   ];
   for (const line of fine) ok(plant(line) === 0, `passes: ${line}`);
+  for (const at of ["plugins/a/a.blood", "hub/a.blood"]) {
+    ok(
+      plant("        step.push(command[i..i + 1])", at) === 1,
+      `one byte of any text is refused in ${at}`,
+    );
+    ok(
+      plant("    if text.byte(i) < '0' { break }\n    digits.push(text[i..i + 1])", at) === 0,
+      `a byte that was looked at passes in ${at}`,
+    );
+  }
   ok(
     plant("ui.Moves { }", "ui/screens/welcome/a.blood") === 0,
     "the welcome's scene has its own times",

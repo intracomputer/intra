@@ -1,0 +1,120 @@
+/// Which of a lead's threads are asked to settle, on a stand-in hub of made-up threads and tasks.
+namespace program
+
+struct Seeded { threads: Vec<str>, data: Map<str, str>, asked: Vec<str> }
+
+shareable service Shelf {
+    fn thread(json: str);
+    fn keep(key: str, value: str);
+    fn answer(method: str, params: str) -> str;
+    fn asked() -> Vec<str>;
+}
+
+layer Shelf.Memory: Shelf {
+    let held: std.sync.Shared<std.sync.Mutex<Seeded>> = std.sync.Shared.new_mutex(Seeded { threads: [], data: Map.new(), asked: [] })
+    fn thread(json: str) { held.with_mutex { mut s => s.threads.push(json.clone()) } }
+    fn keep(key: str, value: str) { held.with_mutex { mut s => s.data.insert(key.clone(), value.clone()) } }
+    fn asked() -> Vec<str> { held.with_mutex { mut s => s.asked.clone() } }
+    fn answer(method: str, params: str) -> str {
+        held.with_mutex { mut s => match method {
+            "threads.list" => "{\"threads\":[${std.text.join(s.threads, ",")}]}",
+            "data.list" => {
+                let prefix = (std.json.decode<Prefix>(params) ?? Prefix { prefix: "?" }).prefix.clone()
+                let all: Vec<str> = []
+                for key in [k.clone() for k in s.data.keys() if k.starts_with(prefix)] { all.push("{\"key\":${std.json.encode(key)},\"value\":${s.data.get_cloned(key) ?? "null"}}") }
+                "{\"entries\":[${std.text.join(all, ",")}]}"
+            },
+            "threads.close" => { s.asked.push(params.clone()); "{}" },
+            _ => "null",
+        } }
+    }
+}
+
+layer ShelfHub: intra.Hub needs { Shelf } {
+    fn call(method: str, params: str) -> str fails { intra.Refusal } { Shelf.answer(method, params) }
+    fn call_within(method: str, params: str, limit_ms: u64) -> str fails { intra.Refusal } { Shelf.answer(method, params) }
+    fn call_as(call: intra.Call, method: str, params: str) -> str fails { intra.Refusal } { Shelf.answer(method, params) }
+}
+
+const EARLY: str = "2026-12-31T09:00:00.000Z"
+const LATE: str = "2026-12-31T10:00:00.000Z"
+
+/// A thread the lead started that ended early; `more` replaces or adds to what it says.
+fn worker(more: str) -> str {
+    let base = "\"id\":\"w\",\"status\":\"idle\",\"endedAt\":\"$EARLY\",\"parentId\":\"lead\",\"childKind\":\"started\""
+    if more.is_empty() { "{$base}" } else { "{$base,$more}" }
+}
+
+fn leading(thread: str) needs { Shelf } { Shelf.keep("lead/$thread", std.json.encode(Lead { thread: thread.clone(), file: "f", at: EARLY })) }
+
+fn chat(id: str, ended: str) -> str { "{\"id\":\"$id\",\"status\":\"idle\",\"endedAt\":\"$ended\"}" }
+
+fn job(id: str, state: str) -> Task { Task { id: id.clone(), title: "Job", state: state.clone(), lead: "lead", threads: ["w"], by: "app", at: EARLY, changed_at: EARLY } }
+
+fn keep_job(task: Task) needs { Shelf } { Shelf.keep("task/${task.id}", std.json.encode(task)) }
+
+/// What is asked after a look at this world: the lead, its thread `w` as `row` says it, these tasks, what the lead is not
+/// told yet, more leads and more chats.
+fn asked(row: str, lead_ended: str, jobs: Vec<Task>, untold: Vec<str>, more_leads: Vec<str>, chats: Vec<str>) -> Vec<str> fails { intra.Refusal } {
+    provide { Shelf.Memory } {
+        leading("lead")
+        for one in more_leads { leading(one) }
+        Shelf.thread(chat("lead", lead_ended))
+        Shelf.thread(row)
+        for one in chats { Shelf.thread(one) }
+        for task in jobs { keep_job(task) }
+        if !untold.is_empty() { Shelf.keep("wake/lead", std.json.encode(Waiting { news: [Change { thread: id.clone(), what: "ended", at: 0 } for id in untold] })) }
+        provide { ShelfHub } { settle_done()? }
+        Shelf.asked()
+    }
+}
+
+test "a finished thread of a lead is settled once the lead has ended a reply since, with a done task or none" {
+    let settled: Vec<str> = ["{\"threadId\":\"w\",\"closed\":true,\"byItself\":true}"]
+    assert asked(worker(""), LATE, [job("A-1", "done")], [], [], [])? == settled
+    assert asked(worker(""), LATE, [], [], [], [])? == settled
+    assert asked(worker(""), LATE, [job("A-1", "dismissed")], [], [], [])? == settled
+}
+
+test "one the lead has not told of yet stays" {
+    assert asked(worker(""), "2026-12-31T08:00:00.000Z", [job("A-1", "done")], [], [], [])?.is_empty()
+    assert asked(worker(""), LATE, [job("A-1", "done")], ["w"], [], [])?.is_empty()
+}
+
+test "one that works, asks, waits or failed stays" {
+    let done: Vec<Task> = [job("A-1", "done")]
+    for status in ["running", "waiting", "failed"] { assert asked(worker("").replace("\"status\":\"idle\"", "\"status\":\"$status\""), LATE, done, [], [], [])?.is_empty() }
+    for more in ["\"pendingRequest\":\"input\"", "\"waits\":true"] { assert asked(worker(more), LATE, done, [], [], [])?.is_empty() }
+}
+
+test "one with an open pull request, or with another task that is not done, stays" {
+    assert asked(worker(""), LATE, [Task { pulls: [Pull { number: 1, url: "u", state: "open" }], ..job("A-1", "done") }], [], [], [])?.is_empty()
+    assert asked(worker(""), LATE, [job("A-1", "done"), job("A-2", "working")], [], [], [])?.is_empty()
+}
+
+test "one with an open pull request and no task stays" {
+    provide { Shelf.Memory } {
+        leading("lead")
+        Shelf.thread(chat("lead", LATE))
+        Shelf.thread(worker(""))
+        Shelf.keep("watch/w", std.json.encode(Watch { pulls: [Pull { number: 1, url: "u", state: "open" }] }))
+        provide { ShelfHub } { settle_done()? }
+        assert Shelf.asked().is_empty()
+        Shelf.keep("watch/w", std.json.encode(Watch { pulls: [Pull { number: 1, url: "u", state: "merged" }] }))
+        provide { ShelfHub } { settle_done()? }
+        assert Shelf.asked().len() == 1
+    }
+}
+
+test "one the person started, a lead, one closed already and one put away are left" {
+    assert asked(worker("").replace("\"childKind\":\"started\"", "\"childKind\":\"\""), LATE, [], [], [], [])?.is_empty()
+    assert asked(worker("").replace("\"parentId\":\"lead\"", "\"parentId\":\"other\""), LATE, [], [], [], [])?.is_empty()
+    assert asked(worker(""), LATE, [], [], ["w"], [])?.is_empty()
+    for more in ["\"closed\":true", "\"archived\":true"] { assert asked(worker(more), LATE, [], [], [], [])?.is_empty() }
+}
+
+test "a job passed to another lead waits for the one that was asked to tell" {
+    let passed: Vec<Task> = [Task { asker: "first", ..job("A-1", "done") }]
+    assert asked(worker(""), LATE, passed, [], ["first"], [])?.is_empty()
+    assert asked(worker(""), LATE, passed, [], ["first"], [chat("first", LATE)])?.len() == 1
+}

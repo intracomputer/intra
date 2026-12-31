@@ -115,9 +115,9 @@ def main():
                     of.seek(100)
                     of.write(bytes([byte[0] ^ 1]))
 
-        def update(name):
-            """What an installed 1.0 is after Sparkle has read the feed of this name, and what Sparkle said."""
-            mine = app(f"{work}/{name}/installed", name, "1.0", public)
+        def update(name, was="1.0"):
+            """What an installed one is after Sparkle has read the feed of this name, and what Sparkle said."""
+            mine = app(f"{work}/{name}/installed", name, was, public)
             run = subprocess.run([f"{tools}/sparkle.app/Contents/MacOS/sparkle", mine, "--check-immediately", "--verbose", "--feed-url", f"{here}/{name}/feed/appcast.xml"],
                                  capture_output=True, text=True, timeout=120)
             with open(f"{mine}/Contents/Info.plist", "rb") as of:
@@ -126,11 +126,12 @@ def main():
         cases = [("an installed 1.0 becomes 1.1", ("good", "1.1"), "1.1", ""),
                  ("a download changed on the way is refused", ("spoiled", "1.2", "15.0", True), "1.0", "improperly signed"),
                  ("an older version is not taken", ("older", "0.9"), "1.0", ""),
-                 ("a version for a later macOS is not taken", ("newer-mac", "1.3", "99.0"), "1.0", "")]
+                 ("a version for a later macOS is not taken", ("newer-mac", "1.3", "99.0"), "1.0", ""),
+                 ("nor any by an app of ./dev deploy (deploy.sh)", ("deployed", "1798999999"), "91798701220", "")]
         with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
             # All feeds first: the Mac opens one disk image at a time, and Sparkle does not wait for its turn.
             list(pool.map(lambda case: publish(*case[1]), cases))
-            for (name, _, wanted, word), (is_, said) in zip(cases, pool.map(lambda case: update(case[1][0]), cases)):
+            for (name, _, wanted, word), (is_, said) in zip(cases, pool.map(lambda case: update(case[1][0], case[2] if case[1][0] == "deployed" else "1.0"), cases)):
                 say(name, is_ == wanted and word in said, f"{is_} {said}")
 
         good = f"{work}/good/releases/download/v1.1/Intra-1.1.dmg"
@@ -147,7 +148,7 @@ def main():
         server.shutdown()
         shutil.rmtree(work)
         # What Sparkle kept under the made-up apps' own names.
-        for name in ("good", "spoiled", "older", "newer-mac"):
+        for name in ("good", "spoiled", "older", "newer-mac", "deployed"):
             subprocess.run(["defaults", "delete", f"{ID}.{name}"], capture_output=True)
             shutil.rmtree(os.path.expanduser(f"~/Library/Caches/{ID}.{name}"), ignore_errors=True)
             with contextlib.suppress(FileNotFoundError):

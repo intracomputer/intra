@@ -171,6 +171,26 @@ STROKE = [{"d": "M237.66 226.33l-208 -208a8 8 0 1 0 -11.33 11.33l208 208a8 8 0 0
 out["robotOff"] = {"box": 16, **{look: out["robot"][look] + STROKE for look in ("regular", "filled")}}
 
 
+# Fluent has one sign for a pull request and none for how it ended. Ours stand on its own drawing: its dots, its 16 line and its places,
+# in the shapes Git's signs have everywhere (T3 Code's are Lucide's).
+def dot(x, y, solid):
+    ring = f"M{x - 40} {y}a40 40 0 1 0 80 0a40 40 0 1 0 -80 0z"
+    return ring if solid else ring + f"M{x - 24} {y}a24 24 0 1 1 48 0a24 24 0 1 1 -48 0z"
+
+
+LEFT = "M48 95V161H64V95z"
+ENDED = {
+    # The way it came along stands under the dot it left, and bends into the one it joined.
+    "gitMerged": ([(56, 56), (200, 200)], "M48 95V236a8 8 0 0 0 16 0V153.69A112 112 0 0 0 160.5 208V192A96 96 0 0 1 64 96V95z"),
+    "gitPullClosed": ([(56, 56), (56, 200), (200, 200)], LEFT + "M208 161V132a8 8 0 0 0 -16 0V161z"
+                      + "M164.34 33.66L224.34 93.66a8 8 0 0 0 11.32 -11.32L175.66 22.34a8 8 0 0 0 -11.32 11.32z"
+                      + "M224.34 22.34L164.34 82.34a8 8 0 0 0 11.32 11.32L235.66 33.66a8 8 0 0 0 -11.32 -11.32z"),
+    "gitPullDraft": ([(56, 56), (56, 200), (200, 200)], LEFT + "M186 54a14 14 0 1 0 28 0a14 14 0 1 0 -28 0zM186 110a14 14 0 1 0 28 0a14 14 0 1 0 -28 0z"),
+}
+for name, (dots, lines) in ENDED.items():
+    out[name] = {"box": 16, **{look: [{"d": "".join(dot(x, y, look == "filled") for x, y in dots) + lines}] for look in ("regular", "filled")}}
+
+
 def fit(d, box):
     """`d` from its viewBox `box` [x, y, w, h] into the 256 box, centred, aspect kept."""
     bx, by, bw, bh = box
@@ -195,13 +215,13 @@ def fit(d, box):
 
 
 # Brand marks (brands.json: each source's own path and viewBox, never redrawn): one fill, both
-# styles; `evenodd` keeps their holes.
+# styles; `evenodd` keeps their holes. `signIn` is the name of one a person signs in with (accounts/look.mjs has it too).
 for name, b in json.load(open(os.path.join(here, "brands.json"))).items():
     p = {"d": fit(b["d"], b["viewBox"]), **({"evenodd": True} if b.get("evenodd") else {})}
     ps = [p]
     if "shade" in b:
         ps.append({"d": fit(b["shade"]["d"], b["viewBox"]), "alpha": b["shade"]["alpha"]})
-    out[name] = {"box": 16, "brand": True, "regular": ps, "filled": ps}
+    out[name] = {"box": 16, "brand": True, "regular": ps, "filled": ps, **({"signIn": b["signIn"]} if "signIn" in b else {})}
 
 path = os.path.join(here, "fluent.json")
 with open(path, "w") as f:

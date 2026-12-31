@@ -36,6 +36,15 @@ pub shareable extern service Spawn {
     /// linux.c: the whole of a start there, as its structs and flags are not the Mac's.
     priv fn linux_spawn(mut pid: Pid, path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64], cwd: std.ffi.CStr, log: std.ffi.CStr, @ptr fds: [i32], child_too: i32) -> i32 = "intra_spawn";
     priv fn linux_signal_group(leader: i32, number: i32) -> i32 = "intra_signal_group";
+    /// windows.c: a start there, and what the hub holds a program it started to.
+    priv fn win_spawn(mut pid: Pid, path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64], cwd: std.ffi.CStr, log: std.ffi.CStr, io: u64, errors: u64, how: i32) -> i32 = "intra_win_spawn";
+    priv fn win_port(pid: i32) -> i32 = "intra_win_port";
+    priv fn win_paired(one: u64, other: u64) -> i32 = "intra_win_paired";
+    priv fn win_now() -> u64 = "intra_win_now";
+    priv fn win_random(@ptr mut out: [u8]) -> i32 = "intra_win_random";
+    priv fn win_stranger(socket: u64, pid: i32, since: u64) -> i32 = "intra_win_stranger";
+    priv fn win_mac(socket: u64, pid: i32, who: i32, @ptr hub: [u8], @ptr program: [u8], @ptr mut out: [u8]) -> i32 = "intra_win_mac";
+    priv fn win_mac_holds(socket: u64, pid: i32, who: i32, @ptr hub: [u8], @ptr program: [u8], @ptr mac: [u8]) -> i32 = "intra_win_mac_holds";
 }
 
 /// What to run. `env` is the whole environment, as `NAME=value`.
@@ -47,6 +56,8 @@ pub struct Start {
     pub errors: Errors = .Nowhere,
     /// It answers for itself: what it asks macOS for is asked and kept in its own name, not in that of whoever started it.
     pub alone: bool = false,
+    /// Windows: one of Intra's own programs, which the hub speaks to over a connection both ends prove (proof.blood).
+    pub proves: bool = false,
 }
 
 /// Where its stderr goes. `Read`: to a socket of its own, `Child.errors`, which somebody must read.
@@ -71,6 +82,7 @@ priv const CHILD_ENDED: u32 = 0x80000
 
 priv fn Child.start(start: Start) -> Child needs { Spawn, std.sys.Net } fails { SpawnError, std.sys.IoError } {
     if has_nul(start) { fail SpawnError { program: start.program.clone(), code: 22 } }
+    if std.os.target() is .Windows { return win_start(start)? }
     let (ours, theirs) = provide { std.sys.Unix.Live } { std.sys.Unix.pair()? }
     if start.errors is .Read {
         let (errors, their_errors) = try { provide { std.sys.Unix.Live } { std.sys.Unix.pair()? } } catch {
@@ -94,6 +106,81 @@ priv fn Child.start(start: Start) -> Child needs { Spawn, std.sys.Net } fails { 
     try std.sys.Net.close(move ours)
     fail SpawnError { program: start.program.clone(), code: made.code }
 }
+
+/// Windows: the child's words come and go through a connection of our own, which threads in windows.c carry to and from
+/// its pipes.
+priv fn win_start(start: Start) -> Child needs { Spawn, std.sys.Net } fails { SpawnError, std.sys.IoError } {
+    let (ours, theirs) = loopback_pair()?
+    let io = socket_of(theirs.borrow().raw_fd())
+    if start.errors is .Read {
+        let (errors, their_errors) = try { loopback_pair()? } catch {
+            error => {
+                try std.sys.Net.close(move ours)
+                try std.sys.Net.close(move theirs)
+                fail error
+            },
+        }
+        let made = win_start_on(start, io, socket_of(their_errors.borrow().raw_fd()), 0)
+        try std.sys.Net.close(move theirs)
+        try std.sys.Net.close(move their_errors)
+        if made.code == 0 { return Child { pid: made.pid, io: ours, errors: .Some(errors) } }
+        try std.sys.Net.close(move ours)
+        try std.sys.Net.close(move errors)
+        fail SpawnError { program: start.program.clone(), code: made.code }
+    }
+    let made = win_start_on(start, io, if start.errors is .Output { io } else { 0 }, 0)
+    try std.sys.Net.close(move theirs)
+    if made.code == 0 { return Child { pid: made.pid, io: ours, errors: .None } }
+    try std.sys.Net.close(move ours)
+    fail SpawnError { program: start.program.clone(), code: made.code }
+}
+
+// What windows.c is told of a start.
+priv const WIN_PROVES: i32 = 1
+priv const WIN_STANDS_ALONE: i32 = 2
+
+priv fn win_start_on(start: Start, io: u64, errors: u64, how: i32) -> Made needs { Spawn } {
+    let pid = Pid { value: 0 }
+    let code: i32 = 0
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(start.program) ?? c""
+            let argv: Vec<u64> = [name.as_ptr()]
+            for x in start.args { argv.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+            argv.push(0)
+            let env: Vec<u64> = []
+            for x in start.env { env.push((std.ffi.CStr.from_str(x) ?? c"").as_ptr()) }
+            env.push(0)
+            let file = if start.errors is .File { path } { path.clone() } else { "" }
+            code = Spawn.win_spawn(mut pid, name, argv.view_of(), env.view_of(), std.ffi.CStr.from_str(start.cwd) ?? c"", std.ffi.CStr.from_str(file) ?? c"", io, errors, if start.proves { how + WIN_PROVES } else { how })
+        }
+    }
+    Made { pid: pid.value, code }
+}
+
+/// Windows: the port a program started with `proves` says it listens on; 0 while it has not, -1 when it never will.
+pub fn port_told(pid: i32) -> i32 needs { Spawn } {
+    if std.os.target() is .Windows { Spawn.win_port(pid) } else { -1 }
+}
+
+/// Windows: the program `name` leads to on `path`, as an .exe or as a shim beside a CLI (`.cmd`, which `Processes.start`
+/// unwraps and never runs), in the order PATHEXT has them. A name with a folder in it is taken as it is.
+pub fn windows_on_path(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if name.contains("/") || name.contains("\\") { return if is_a_file(name) { .Some(name.clone()) } else { .None } }
+    let kinds: Vec<str> = if name.contains(".") { [""] } else { [".exe", ".cmd"] }
+    for folder in path.split(";") {
+        // Full folders alone: a relative or rooted one is whoever's choosing, and a share is not asked.
+        if !is_local_path(folder) { continue }
+        for kind in kinds {
+            let at = std.path.join_in(flavor, folder, "$name$kind")
+            if is_a_file(at) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn is_a_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.kind is .File }
 
 /// C ends a text at its NUL: cut there, a path or an argument would mean something else.
 priv fn has_nul(start: Start) -> bool {
@@ -175,6 +262,8 @@ priv fn mac_spawn_on(start: Start, io: i32, errors: i32) -> Made needs { Spawn }
 /// `socket` as its descriptor 3. It is nobody's child to wait for: this program ends. Answers its pid.
 pub fn succeed(program: str, args: Vec<str>, env: Vec<str>, socket: std.os.Fd) -> i32 needs { Spawn } fails { SpawnError } {
     if has_nul(Start { program: program.clone(), args: args.clone(), cwd: "/", env: env.clone() }) { fail SpawnError { program: program.clone(), code: 22 } }
+    // Windows: no hub hands over (WINDOWS.md), and ENOSYS says so.
+    if std.os.target() is .Windows { fail SpawnError { program: program.clone(), code: 38 } }
     if std.os.target() is .MacOs { mac_succeed(program, args, env, socket)? } else {
         let made = linux_start(Start { program: program.clone(), args: args.clone(), cwd: "", env: env.clone() }, [FD_NULL, FD_KEEP, FD_KEEP, socket.borrow().raw_fd()], false)
         if made.code != 0 { fail SpawnError { program: program.clone(), code: made.code } }
@@ -218,11 +307,17 @@ priv fn mac_succeed(program: str, args: Vec<str>, env: Vec<str>, socket: std.os.
 /// Answers its pid. It is not waited for: a caller that stays has said `reap_unasked`.
 pub fn stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
     if has_nul(start) { fail SpawnError { program: start.program.clone(), code: 22 } }
-    if std.os.target() is .MacOs { mac_stand_alone(start)? } else {
+    if std.os.target() is .Windows { win_stand_alone(start)? } else if std.os.target() is .MacOs { mac_stand_alone(start)? } else {
         let made = linux_start(start, [FD_NULL, FD_LOG, FD_LOG, FD_NONE], true)
         if made.code != 0 { fail SpawnError { program: start.program.clone(), code: made.code } }
         made.pid
     }
+}
+
+priv fn win_stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
+    let made = win_start_on(start, 0, 0, WIN_STANDS_ALONE)
+    if made.code != 0 { fail SpawnError { program: start.program.clone(), code: made.code } }
+    made.pid
 }
 
 priv fn mac_stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError } {
@@ -260,6 +355,8 @@ priv fn mac_stand_alone(start: Start) -> i32 needs { Spawn } fails { SpawnError 
 /// From here on macOS takes away each child that ends, so none is left as a zombie that still seems to run. For a
 /// program that waits for none of them.
 pub fn reap_unasked() needs { Spawn } {
+    // Windows leaves nothing behind that waits to be collected.
+    if std.os.target() is .Windows { return }
     // SIGCHLD, ignored.
     let _ = Spawn.on_signal(if std.os.target() is .MacOs { 20 } else { 17 }, 1)
 }

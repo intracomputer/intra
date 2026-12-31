@@ -39,6 +39,15 @@ const RULES = [
     says: "told at the time of the last frame, so what it times ends too soon: Live.tell (ui/host/live.blood)",
   },
 ];
+/** Text cut one byte at a time stops the whole program on an é: every chat with it, or the window. */
+const ONE_BYTE = {
+  first: /\[0?\.\.1\]/,
+  next: /\[([\w.]+)\.\.\1 \+ 1\]/,
+  // Its byte was looked at just before, or it is one of the digits.
+  known: /byte\(|_bytes\(|\bHEX\b|\bDIGITS\b|\bdigits\b/,
+  says: "text cut by one byte, which stops the program on an é: cut at the marks you look for, or look at its byte first (a first letter: kit.first_up, kit.first_down)",
+};
+const PROGRAMS = ["ui", "plugins", "hub"];
 // The welcome's scene moves as a whole, by its own times.
 const APART = ["ui/screens/welcome/"];
 
@@ -63,6 +72,17 @@ export function main(argv = process.argv.slice(2)) {
         if (/^\s*\/\//.test(line)) return;
         for (const r of rules) if (r.is.test(line)) found.push(`${name}:${i + 1}: ${r.says}`);
       });
+  }
+  for (const file of PROGRAMS.flatMap((s) => walk(NodePath.join(root, s)))) {
+    const name = NodePath.relative(root, file);
+    if (!name.endsWith(".blood") || name.endsWith("_tests.blood")) continue;
+    const lines = NodeFS.readFileSync(file, "utf8").split("\n");
+    lines.forEach((line, i) => {
+      if (/^\s*\/\//.test(line)) return;
+      const known = ONE_BYTE.known.test(lines.slice(Math.max(0, i - 3), i + 1).join("\n"));
+      if (ONE_BYTE.first.test(line) || (ONE_BYTE.next.test(line) && !known))
+        found.push(`${name}:${i + 1}: ${ONE_BYTE.says}`);
+    });
   }
   if (!files) found.push(`no screens under ${root}`);
   if (found.length) {
