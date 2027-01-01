@@ -142,6 +142,9 @@ void     ui_metal_release_image(UiMetal *m, uint32_t image);
 // `fit`: over all of w x h; whole in it; whole in it and a still at most a point a pixel; or `part` alone
 // (x, y, w, h in shares of the picture), over all of it.
 enum { UI_PICTURE_OVER, UI_PICTURE_WHOLE, UI_PICTURE_OWN, UI_PICTURE_PART };
+// Added to a `fit`: the first ask where it stands waits for it, so the frame that asked for it has it. A platform that
+// reads a picture as it opens it takes this off.
+#define UI_PICTURE_NOW 0x100u
 uint32_t ui_metal_open_picture(UiMetal *m, const uint8_t *src, uint64_t len, float w, float h, uint32_t fit, const float part[4]);
 uint64_t ui_metal_picture_size(UiMetal *m, uint32_t image);
 bool     ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *object, uint32_t flags);
