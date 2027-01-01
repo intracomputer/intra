@@ -3,7 +3,7 @@
 lead of 12,000, and in a lead of 5,000 with 200 threads and 60 tasks under it.
 Off screen, with made-up chats and a stand-in agent: no window, no account, no token.
 
-  scripts/bench/frames.py [--as-is] [--sample FOLDER] [ROW ...]     switch scroll type move sidebar home stream start; all of them when none is named
+  scripts/bench/frames.py [--as-is] [--chats 50,12000,wide] [--sample FOLDER] [ROW ...]     switch scroll type move sidebar home stream start; all of them when none is named
 
 It starts `./dev qa up --ships` with the window's names kept (INTRA_NAMES=1), makes the two chats once (they stay until `./dev qa down`), and
 adds one line of JSON for each number to ~/Development/intra/ops/perf/frames.jsonl, with how busy the Mac's processor was beside it. A number is the processor
@@ -116,10 +116,13 @@ def begin(text, title):
     return hub("threads.start", "--provider", "claude-code", "--cwd", ARENA, "--text", text, "--title", title)["thread"]["id"]
 
 
-def chats():
+def short():
     have = {t["title"]: i for i, t in threads().items()}
-    if "Short chat" not in have:
-        have["Short chat"] = begin("replay:short", "Short chat")
+    return have.get("Short chat") or begin("replay:short", "Short chat")
+
+
+def long():
+    have = {t["title"]: i for i, t in threads().items()}
     for n in range(20):
         if f"Thread {n}" not in have:
             have[f"Thread {n}"] = begin("replay:short" if n < 3 else "hello", f"Thread {n}")
@@ -128,7 +131,7 @@ def chats():
         for n in range(20):
             hub("threads.lead", "--threadId", have[f"Thread {n}"], "--leadId", have["Long lead"])
     rests(list(have.values()), 120)
-    return have["Short chat"], have["Long lead"]
+    return have["Long lead"]
 
 
 def wide():
@@ -142,9 +145,8 @@ def wide():
         return top
     rests(under, 120)
     hub("lead", "--thread", top, "--on", of="tasks")
-    for n, one in enumerate(under):
-        if n % 2:
-            hub("threads.lead", "--threadId", one, "--leadId", top)
+    for one in under:
+        hub("threads.lead", "--threadId", one, "--leadId", top)
     for n in range(60):
         made = hub("add", "--title", f"Task {n}", "--lead", top, "--thread", under[n * 3], of="tasks")["task"]["id"]
         for more in (1, 2):
@@ -230,16 +232,16 @@ def home(chat, name):
     app.ask("rest 120 300 3000")
 
 
-def opened(chats):
+def opened(first):
     """The app starts again on a store with several long leads, three of them at work: how long until it draws, until it types, and what its first
     seconds cost."""
     have = {t["title"]: i for i, t in threads().items()}
     for name, parts in (("Lead two", 13), ("Lead three", 25), ("Lead four", 40)):
         lead(have, name, parts)
-    at_work = [chats[1], have["Lead two"], have["Lead three"]]
+    at_work = [first, have["Lead two"], have["Lead three"]]
     for one in at_work:
         hub("threads.send", "--threadId", one, "--text", "replay:stream")
-    bench.show(chats[1])
+    bench.show(first)
     time.sleep(2)
     before = bench.qa_app.read(os.path.join(app.run, "pid"))
     app.restart()
@@ -286,6 +288,11 @@ def main():
         SAMPLES = os.path.abspath(words[at + 1])
         os.makedirs(SAMPLES, exist_ok=True)
         del words[at:at + 2]
+    named = ["50", str(LONG), "wide"]
+    if "--chats" in words:
+        at = words.index("--chats")
+        named = words[at + 1].split(",")
+        del words[at:at + 2]
     if "--as-is" in words:
         words.remove("--as-is")
     else:
@@ -293,12 +300,13 @@ def main():
     made()
     with open(app.at("chat"), "w") as file:
         file.write(f"export BENCH_SESSIONS={SESSIONS} BENCH_LOG={WORK}/agent.log\nexec /usr/bin/python3 -I {HERE}/agent.py \"$@\"\n")
-    short, long = chats()
+    makes = {"50": short, str(LONG): long, "wide": wide}
+    made_ones = {name: make() for name, make in makes.items() if name in named}
     rows = {"scroll": scroll, "type": typed, "move": move, "sidebar": sidebar, "home": home, "stream": stream}
-    for chat, name in ((short, "50"), (long, str(LONG)), (wide(), "wide")):
+    for name, chat in made_ones.items():
         for row in words or ("switch", *rows):
             if row == "switch":
-                show(long if chat == short else short)
+                show(next(one for one in made_ones.values() if one != chat))
                 x, y = bench.middle(f"thread-{chat}").split()
                 app.ask(f"move {x} {y}")
                 time.sleep(0.5)
@@ -307,7 +315,7 @@ def main():
                 show(chat)
                 rows[row](chat, name)
     if "start" in words or not words:
-        opened((short, long))
+        opened(made_ones.get(str(LONG)) or long())
 
 
 if __name__ == "__main__":
