@@ -21,7 +21,7 @@ const GENERATORS: Readonly<Record<string, (set: RouteSet, source: string) => str
   "catalogue.md": generateCatalogueMarkdown,
 };
 
-export const CONTRACT_DIR = NodePath.join(
+const CONTRACT_DIR = NodePath.join(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
   "..",
   "..",
@@ -30,7 +30,7 @@ export const ROUTES_DIR = NodePath.join(CONTRACT_DIR, "routes");
 const MANIFEST_FILE = NodePath.join(CONTRACT_DIR, "manifest.json");
 const GENERATED_DIR = NodePath.join(CONTRACT_DIR, "generated");
 
-export const routeSetDirs = (): string[] =>
+const routeSetDirs = (): string[] =>
   NodeFS.readdirSync(ROUTES_DIR, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)

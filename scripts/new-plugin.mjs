@@ -62,6 +62,5 @@ copy(template, out);
 
 console.log(written.sort().join("\n"));
 console.log(`\nnew: ${name} is at ${relative(repo, out) || out}. Next:
-  ./dev test ${id} -k <words>   its program's tests named so
   ./dev check                  what the diff touches
   plugins/README.md            what each file is for, and how to grow it`);
