@@ -19,7 +19,7 @@ Limit = collections.namedtuple("Limit", "still own hard")
 
 
 def of(kind, *limit):
-    """The limits of a kind; only the proof (scripts/limit-test.sh) names others."""
+    """The limits of a kind."""
     return Limit(*(map(float, os.environ[f"INTRA_LIMIT_{kind}"].split()) if f"INTRA_LIMIT_{kind}" in os.environ else limit))
 
 
