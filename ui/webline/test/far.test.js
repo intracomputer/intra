@@ -445,6 +445,8 @@ test("what happens at a computer itself isn't done from another, and nothing els
 
 test("a terminal is told to ask an agent, and nothing starts there", async () => {
   const before = (await threadsThere()).length;
+  // The person's token with no press in the window: what any program of theirs can make.
+  await mac.control({ op: "press", on: false });
   const answer = await fetch(`${mac.ready.url}/rpc`, {
     method: "POST",
     headers: { authorization: `Bearer ${mac.ready.person}` },
@@ -457,9 +459,34 @@ test("a terminal is told to ask an agent, and nothing starts there", async () =>
     }),
   });
   assert.match((await answer.json()).error.message, /terminal can't call another computer/);
+  await mac.control({ op: "press", on: true });
   assert.equal((await threadsThere()).length, before);
   // This computer, named, is this one still.
   assert.ok((await mac.person("computers.list")).computers.some((it) => it.here));
+});
+
+test("the person's window lists, starts and stops a chat there, with no agent between", async () => {
+  const there = async (method, params = {}) => {
+    const answer = await fetch(`${mac.ready.url}/rpc`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${mac.ready.person}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params, host: far.id }),
+    });
+    const { result, error } = await answer.json();
+    if (error) throw new Error(`${method}: ${error.message}`);
+    return result;
+  };
+  assert.ok((await there("providers.list")).providers.some((it) => it.id === "mock"));
+  await there("projects.list");
+  const { thread } = await there("threads.start", {
+    provider: "mock",
+    cwd: windows.root,
+    text: "hi",
+  });
+  assert.ok((await there("threads.list")).threads.some((it) => it.id === thread.id));
+  await there("threads.send", { threadId: thread.id, text: "and more" });
+  await there("threads.stop", { threadId: thread.id });
+  assert.ok((await threadsThere()).some((it) => it.id === thread.id));
 });
 
 const words = new TextDecoder();
