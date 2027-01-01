@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""What a frame of the app costs, in milliseconds of its main thread: median, p95 and worst, in a chat of 50 items and in a lead of 12,000.
+"""What a frame of the app costs, in milliseconds of its main thread: median, p95 and worst, in a chat of 50 items, in a
+lead of 12,000, and in a lead of 5,000 with 200 threads and 60 tasks under it.
 Off screen, with made-up chats and a stand-in agent: no window, no account, no token.
 
   scripts/bench/frames.py [--as-is] [--sample FOLDER] [ROW ...]     switch scroll type move sidebar home stream start; all of them when none is named
@@ -128,6 +129,29 @@ def chats():
             hub("threads.lead", "--threadId", have[f"Thread {n}"], "--leadId", have["Long lead"])
     rests(list(have.values()), 120)
     return have["Short chat"], have["Long lead"]
+
+
+def wide():
+    """A lead of 5,000 items over 200 threads and 60 tasks, most of them at work, each task with threads of its own: what is asked anywhere
+    under it is looked for at every frame of its box."""
+    have = {t["title"]: i for i, t in threads().items()}
+    lead(have, "Wide lead", 25)
+    top = have["Wide lead"]
+    under = [have.get(f"Under {n}") or begin("hello", f"Under {n}") for n in range(200)]
+    if "Under 199" in have:
+        return top
+    rests(under, 120)
+    hub("lead", "--thread", top, "--on", of="tasks")
+    for n, one in enumerate(under):
+        if n % 2:
+            hub("threads.lead", "--threadId", one, "--leadId", top)
+    for n in range(60):
+        made = hub("add", "--title", f"Task {n}", "--lead", top, "--thread", under[n * 3], of="tasks")["task"]["id"]
+        for more in (1, 2):
+            hub("change", "--task", made, "--thread", under[n * 3 + more], of="tasks")
+        if n % 4:
+            hub("change", "--task", made, "--state", "working", of="tasks")
+    return top
 
 
 def beats(row, chat, kind, x=0, y=0, by=0, frames=FRAMES):
@@ -271,7 +295,7 @@ def main():
         file.write(f"export BENCH_SESSIONS={SESSIONS} BENCH_LOG={WORK}/agent.log\nexec /usr/bin/python3 -I {HERE}/agent.py \"$@\"\n")
     short, long = chats()
     rows = {"scroll": scroll, "type": typed, "move": move, "sidebar": sidebar, "home": home, "stream": stream}
-    for chat, name in ((short, "50"), (long, str(LONG))):
+    for chat, name in ((short, "50"), (long, str(LONG)), (wide(), "wide")):
         for row in words or ("switch", *rows):
             if row == "switch":
                 show(long if chat == short else short)
