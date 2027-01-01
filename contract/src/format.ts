@@ -64,6 +64,13 @@ export interface Route {
   readonly budgetMs: number;
   readonly hubOnly?: boolean;
   readonly atHand?: boolean;
+  /** An agent may call it on another computer of the account, by the field `computer`. */
+  readonly computers?: boolean;
+  /**
+   * What the hub refuses a chat that came from another computer and has less than full access: "all" of it, or all
+   * but what names the chat's own `threadId`.
+   */
+  readonly fenced?: "all" | "own";
   readonly list?: boolean;
   readonly poll?: Poll;
   readonly input: Schema;

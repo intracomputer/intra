@@ -37,6 +37,19 @@ const toJsonSchema = (schema: Schema, set: RouteSet): Record<string, unknown> =>
 const access = (route: Route): string =>
   `${route.access}${route.agents ? ", agents may call" : ""}${route.devices ? ", a paired device may call" : ""}, needs ${route.permission}, budget ${route.budgetMs} ms`;
 
+/** The field `computer`, written once for every route an agent may call on another computer. */
+const withComputer = (input: Record<string, unknown>): Record<string, unknown> => ({
+  ...input,
+  properties: {
+    computer: {
+      description:
+        "A computer of the account to do it on, by its name or id from computers.list; left out: this one.",
+      type: "string",
+    },
+    ...(input.properties as Record<string, unknown> | undefined),
+  },
+});
+
 export const generateCatalogue = (set: RouteSet): unknown => ({
   set: set.set,
   version: set.version,
@@ -51,12 +64,17 @@ export const generateCatalogue = (set: RouteSet): unknown => ({
     ...(route.devices === true ? { devices: true } : {}),
     ...(route.hubOnly === true ? { hubOnly: true } : {}),
     ...(route.atHand === true ? { atHand: true } : {}),
+    ...(route.computers === true ? { computers: true } : {}),
+    ...(route.fenced ? { fenced: route.fenced } : {}),
     permission: route.permission,
     budgetMs: route.budgetMs,
     list: route.list === true,
     streams: streams(route),
     ...(route.poll ? { poll: route.poll } : {}),
-    input: toJsonSchema(route.input, set),
+    input:
+      route.computers === true
+        ? withComputer(toJsonSchema(route.input, set))
+        : toJsonSchema(route.input, set),
     output: toJsonSchema(route.output, set),
     events: Object.fromEntries(
       Object.entries(route.events ?? {}).map(([name, spec]) => [

@@ -7,7 +7,7 @@
 #   scripts/blood.sh build <plug-in> [<out>]        <plug-in>/<id>-program (or <out>), release, ad-hoc signed
 #   scripts/blood.sh build <plug-in> <out> <package>   another program of the workspace, by its package's name
 #   scripts/blood.sh check <plug-in> [<package>]    types, ownership and lints, of all or of one package
-#   scripts/blood.sh test <plug-in> [<package>] [-k <words>]   the tests, of all, of one package or by name
+#   scripts/blood.sh test <plug-in> [<package>] -k <words>   the tests named so, of all packages or of one
 #   scripts/blood.sh check|test ui [<package>]      the same for the UI
 #                                                   tests go a few files at a time, each time a process of its own
 #   scripts/blood.sh web ui <out.wasm>              the page's wasm (ui/webchat); scripts/web-screen.sh makes the whole folder
@@ -17,14 +17,14 @@
 #   scripts/blood.sh live ui <name> [--light] [--picture <file> [--once]]   ./dev ui: a screen, a story or a sheet, drawn again at every save
 #   scripts/blood.sh stage ui                       copies the UI to where it is built and writes what is made from other files; `live` asks for it
 #   scripts/blood.sh pictures ui <folder> <list>    arene's demos drawn with the kit, those of the list (scripts/arene/pairs.sh)
-#   scripts/blood.sh stories ui [<words>...]        plays the stories on the Blood screens and holds each last frame beside the
-#                                                   kept one (ui/stories/README.md); with words, the files or stories named so.
-#                                                   Fails on one that passed before (ui/judge/PASSED) and does not now, looks different or is
-#                                                   played no more (seen when all are played)
-#                                                   On Linux what only a Mac can pass is on a list (ui/judge/MAC_ONLY), and told apart
-#                                                   --picture <folder>: a PNG of each, the kept frame on the left and the one now on the right
-#                                                   --keep: what they look like now is what they are held to from here on
+#   scripts/blood.sh stories ui <words>...          plays the files or stories named so on the Blood screens
+#                                                   (ui/stories/README.md). Fails on one that does not pass its own checks and the
+#                                                   rules. On Linux what only a Mac can pass is on a list (ui/judge/MAC_ONLY), and told apart
+#                                                   --picture <folder>: a PNG of each, as it is drawn now
 #   scripts/blood.sh lock ui                        pins the packages the UI names again
+#
+# Tests run by name: a whole package, a whole screen or every story is refused here, as the rule that said so in words did
+# not hold (INT-112). ./dev check alone proves them whole, and says so with INTRA_TESTS_WHOLE=1.
 #
 # Only fetch touches the network. The version is pinned in plugins/blood-sdk/VERSION and run from
 # its own toolchain folder, whatever Blood's default is. Blood refuses links inside a workspace,
@@ -74,55 +74,18 @@ for from in "$copies"/*/.from(N); do
   at="$(<"$from")" 2>/dev/null || continue
   [[ -z $at || -d $at ]] || rm -rf "${from:h}" "$(db_of "${from:h}")"
 done
-# Whole at once: read half written, it named no folder, and another command deleted the copy.
-from_is() { print -r -- "$2" > "$1/.from.$$"; mv -f "$1/.from.$$" "$1/.from"; }
 copy_of() { print -rn -- "$copies/${1:t}${2:+.$2}-$(print -rn -- "$1" | shasum | cut -c1-8)"; }
 
-sync() { python3 -I "$repo/scripts/lib/blood-sync.py" "$@"; }
+# The copy is made by one script for the Mac and Windows (lib/blood-stage.py); what only a Mac can make follows.
 stage() {
   local dir=$1 program=$2
-  if [[ $program == $repo/ui ]]; then
-    mkdir -p "$dir"
-    from_is "$dir" "$program"
-    sync "$program/" "$dir/" --delete --exclude=.blood --exclude='/.from*' --exclude=/workspace.blood --exclude='/.members*' --exclude=/.pictures --exclude=/kit/defaults.blood --exclude=/kit/icons.blood --exclude=/kit/file_icons.blood --exclude=/kit/Icons.ttf --exclude=/kit/Keys.ttf --exclude=/kit/Heads.ttf \
-      --exclude='/lexers/gen_*' --exclude=/hub/routes --exclude=/host/try
-    rm -rf "$dir/host/try"  # the walks of the real app: no part of the library, which a change of one made again (3 minutes)
-    # Its members are the folders that hold a package, so that no list is there to merge. Never gone and whole
-    # at once: the tests and the stories, started together, share this copy.
-    ( cd "$program" && printf 'Workspace {\n    members: [\n' && printf '        "%s",\n' **/package.blood(.on:h) && printf '    ]\n}\n' ) > "$dir/.members.$$"
-    mv -f "$dir/.members.$$" "$dir/workspace.blood"
-    local pid made=()
-    python3 -I "$repo/scripts/lib/blood-ffi.py" "$dir" & made+=($!)
-    python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/kit/defaults.blood" & made+=($!)
-    python3 -I "$repo/scripts/lib/blood-icons.py" "$repo" "$dir/kit" & made+=($!)
-    python3 -I "$repo/scripts/lib/blood-lexers.py" "$repo/ui/lexers/highlights.wasm" "$dir/lexers" & made+=($!)
-    python3 -I "$repo/scripts/lib/blood-hub.py" "$repo" "$dir/hub/routes" & made+=($!)
-    for pid in $made; do wait $pid || exit 1; done
-    return
+  # CryptoKit has no names Blood can call: a few lines of Swift give it some (hub/blood/line).
+  python3 -I "$repo/scripts/lib/blood-stage.py" "$repo" "${plugin:-}" "$program" "$dir" ${(M)cmd:#fetch}
+  if [[ $program == $repo/hub/blood && $OSTYPE == darwin* && ( ! -f $dir/line/mac/libintra_line.a || $program/line/mac.swift -nt $dir/line/mac/libintra_line.a || $repo/scripts/blood.sh -nt $dir/line/mac/libintra_line.a ) ]]; then
+    mkdir -p "$dir/line/mac"
+    xcrun swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library -emit-library -static -module-name intra_line -o "$dir/line/mac/lib.$$" "$program/line/mac.swift"
+    mv -f "$dir/line/mac/lib.$$" "$dir/line/mac/libintra_line.a"
   fi
-  mkdir -p "$dir/sdk" "$dir/git"
-  from_is "$dir" "${plugin:-$repo}"
-  if [[ -f $program/workspace.blood ]]; then
-    sync "$program/" "$dir/" --delete --exclude=/sdk --exclude=/git --exclude=/package.lock --exclude=/state/defaults.blood --exclude=/main/purple.blood --exclude=/line/mac --exclude=.blood --include='*/' --include='*.blood' --include='*.sql' --include='*.m' --include='*.c' --include='*.h' --exclude='*'
-    [[ $program != $repo/hub/blood ]] || python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/state/defaults.blood" hub
-    # CryptoKit has no names Blood can call: a few lines of Swift give it some (hub/blood/line).
-    if [[ $program == $repo/hub/blood && $OSTYPE == darwin* && ( ! -f $dir/line/mac/libintra_line.a || $program/line/mac.swift -nt $dir/line/mac/libintra_line.a || $repo/scripts/blood.sh -nt $dir/line/mac/libintra_line.a ) ]]; then
-      mkdir -p "$dir/line/mac"
-      xcrun swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library -emit-library -static -module-name intra_line -o "$dir/line/mac/lib.$$" "$program/line/mac.swift"
-      mv -f "$dir/line/mac/lib.$$" "$dir/line/mac/libintra_line.a"
-    fi
-    [[ $program != $repo/plugins/computer/blood ]] || python3 -I "$repo/scripts/lib/blood-theme.py" "$repo" "$dir/main/purple.blood" purple
-  else
-    mkdir -p "$dir/program"
-    sync "$sdk/workspace.blood" "$dir/"
-    if [[ -n $program ]]; then
-      sync "$program/" "$dir/program/" --delete --include='*/' --include='*.blood' --include='*.c' --exclude='*'
-    fi
-  fi
-  sync "$sdk/" "$dir/sdk/" --delete --exclude=/workspace.blood --exclude=/served.blood --include='*/' --include='*.blood' --include='*.c' --exclude='*'
-  sync "$repo/plugins/blood-git/" "$dir/git/" --delete --include='*/' --include='*.blood' --exclude='*'
-  python3 -I "$repo/scripts/lib/blood-served.py" "$repo" "${plugin:-}" "$dir/sdk/served.blood"
-  python3 -I "$repo/scripts/lib/blood-lock.py" "$sdk/package.lock" "$dir" ${(M)cmd:#fetch}
 }
 
 # Every command holds a shared lock on its copy's store, and so does all it starts: the lock goes with
@@ -318,6 +281,24 @@ if [[ $cmd == fetch ]]; then
   exit
 fi
 [[ $cmd == (build|check|test|lock|live|stage|pictures|stories|web) && $# -ge 2 ]] || { print -u2 "usage: scripts/blood.sh fetch | build <plug-in> [<out> [<package>]] | check <plug-in> [<package>] | test <plug-in> [<package>] [-k <words>] | live ui <name>"; exit 2; }
+# Before a copy is made, so that a refusal takes no time.
+if [[ $cmd == (test|stories) && ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
+  named_by=() whole=""
+  for (( n = 3; n <= $#; n++ )); do
+    case "$cmd ${@[n]}" in
+      "test -k") n=$((n + 1)); [[ -z ${@[n]:-} ]] || named_by+=("${@[n]}") ;;
+      "stories --picture") n=$((n + 1)) ;;
+      "stories "(browser|code|viewer|kit|welcome|)) whole="${@[n]}" ;;
+      "stories "*) named_by+=("${@[n]}") ;;
+    esac
+  done
+  if (( ! $#named_by )) || [[ -n $whole ]]; then
+    of="$2"; [[ ${3:-} == (|-*) ]] || of+=" $3"
+    if [[ $cmd == test ]]; then print -u2 "blood: tests run by name, never a whole package: scripts/blood.sh test $of -k \"<words of the test's name>\""
+    else print -u2 "blood: stories run by name, never a whole screen or every one: scripts/blood.sh stories ui <file or words of a title>..."; fi
+    exit 2
+  fi
+fi
 plugin="${2:A}"
 id="${plugin:t}"
 program="$plugin/program" entry=program.main package=program
@@ -384,10 +365,6 @@ make() {
     log="$(within "$1 $of" "$@" 2>&1)" || rc=$?
     [[ $1 == test && $log == *"superseded K2 test"* ]] && (( rc && tries++ < 4 )) || break
   done
-  # Tests by name are a program of their own, which begins from nothing. The whole package goes on from its last run.
-  if [[ $1 == test && -n ${(M)@:#-k} && $log != *"no matching tests"* ]] && (( $(cat ${(M)@:#*_tests.blood} | grep -c '^test ') > 128 )); then
-    print -u3 "blood: without -k the whole of $of is likely cheaper: in ui/app five tests by name took 190 s of processor, the whole package 77"
-  fi
   if (( rc )); then
     print -ru2 -- "$log"
     [[ $1 != test || $log != *"superseded K2 test"* ]] || print -u2 "blood: this says nothing of your change: Blood refused the tests of $of five times, as other commands were changing this checkout's store. Run them again."
@@ -583,23 +560,12 @@ case $cmd in
       words[at_picture,at_picture+1]=()
       mkdir -p "$pictures"
     elif (( at_picture == $#words )); then print -u2 "blood: --picture needs a folder"; exit 2; fi
-    keep=${(M)words:#--keep} words=(${words:#--keep}) frames="${INTRA_KEPT:-/Volumes/IntraWork/runs/keep/frames}" passed="$repo/ui/judge/PASSED"
-    # The frames PASSED names are the Mac's, letters measured by it and all. A Linux machine holds its stories to their own checks, and
-    # to the frames it kept itself the first time: played before a change and after it, they say what the change made look different.
     # What only a Mac can pass is on a list, each with its reason.
     alone=""
-    if [[ $OSTYPE == darwin* ]]; then
-      [[ -f $passed ]] || { print -u2 "blood: ui/judge/PASSED is missing: it names every story that passed. Take it back from git"; exit 1; }
-    else
-      frames="${INTRA_KEPT:-${BLOOD_PKG_CACHE:h}/frames}" passed="$frames/PASSED" alone="$repo/ui/judge/MAC_ONLY"
+    if [[ $OSTYPE != darwin* ]]; then
+      alone="$repo/ui/judge/MAC_ONLY"
       [[ -f $alone ]] || { print -u2 "blood: ui/judge/MAC_ONLY is missing: it names every story that only a Mac can pass"; exit 1; }
-      if [[ ! -f $passed ]]; then
-        print -u2 "blood: no frames are kept on this machine yet: the stories are held to their own checks, and what passes is kept"
-        mkdir -p "$frames"
-        : > "$passed"
-      fi
     fi
-    mkdir -p "$frames"
     # Which story presses the keys of which kind of part is dealt before the run, from the last green one of this checkout, or of
     # another at first. A run by words presses all that its stories show.
     dealt="$at/dealt" deals="${INTRA_BLOOD_BUILT:h}/dealt" deal=""
@@ -612,18 +578,17 @@ case $cmd in
     # what is left. (As six parts, three had all the dark, and the others were done at half time.) One that breaks off fails the run.
     parts=12 rc=0
     print -l {0..$((parts - 1))..2} {1..$((parts - 1))..2} |
-      xargs -P 6 -n 1 zsh -c 'n=$@[-1]; "$2" "${@:3:4}" $n/$1 "${@:7:$# - 7}" > "$2.$n" || exit 1' part $parts "$at/judge.$$" \
-        "$at/fonts" "$frames" "$passed" "$repo/plugins" "$pictures" "$keep" "$deal" "${words[@]}" || { rc=1; print -u2 "blood: a part of the stories broke off"; }
+      xargs -P 6 -n 1 zsh -c 'n=$@[-1]; "$2" "${@:3:2}" $n/$1 "${@:5:$# - 5}" > "$2.$n" || exit 1' part $parts "$at/judge.$$" \
+        "$at/fonts" "$repo/plugins" "$pictures" "$deal" "${words[@]}" || { rc=1; print -u2 "blood: a part of the stories broke off"; }
     # A story that changed may no longer show a kind it was dealt: one that does is played once more and presses it.
     if [[ -n $deal ]] && (( ! rc )); then
       lost=("${(@f)$(python3 -I "$repo/scripts/lib/stories-keys.py" left "$deal" "$deal.rest" "$at/judge.$$".<->)}") lost=(${lost:#})
-      (( ! $#lost )) || "$at/judge.$$" "$at/fonts" "$frames" "$passed" "$repo/plugins" 0/2 "" "" "$deal.rest" "${lost[@]}" > "$at/judge.$$.again" ||
+      (( ! $#lost )) || "$at/judge.$$" "$at/fonts" "$repo/plugins" 0/2 "" "$deal.rest" "${lost[@]}" > "$at/judge.$$.again" ||
         { rc=1; print -u2 "blood: a part of the stories broke off"; }
       [[ ! -f $at/judge.$$.again ]] || grep -v $'^=\t[^\t]*\tpass\t' "$at/judge.$$.again" > "$at/judge.$$.$parts" || true
     fi
     whole=$(( ! rc && ! $#words ))
-    awk -v whole=$whole -v keep="$keep" -v alone="$alone" -v passed="$passed" -v later="$at/judge.$$.passed" -f "$repo/scripts/lib/stories-count.awk" "$at/judge.$$".<-> || rc=1
-    LC_ALL=C sort -o "$passed" "$at/judge.$$.passed"
+    awk -v whole=$whole -v alone="$alone" -f "$repo/scripts/lib/stories-count.awk" "$at/judge.$$".<-> || rc=1
     if (( ! rc && whole )); then
       python3 -I "$repo/scripts/lib/stories-keys.py" deal "$at/judge.$$".<-> > "$at/judge.$$.next"
       cp "$at/judge.$$.next" "$deals.$$" && mv -f "$deals.$$" "$deals"

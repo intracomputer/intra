@@ -244,4 +244,4 @@ for name, types, routes in sorted(files(), key=place):
     path = f"{folder}/{name.replace('-', '_')}.blood"
     with open(f"{path}.{os.getpid()}", "w") as file:
         file.write("\n\n".join([head + "\nnamespace hub"] + ["\n".join(b) for b in made.blocks]) + "\n")
-    os.rename(f"{path}.{os.getpid()}", path)
+    os.replace(f"{path}.{os.getpid()}", path)

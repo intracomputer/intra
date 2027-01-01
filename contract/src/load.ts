@@ -201,6 +201,10 @@ const checkRoute = (route: Route, at: string, set: RouteSet, problems: string[])
     problems.push(`${at}: a hub-only route is not an agent's tool`);
   if (route.atHand !== undefined && (route.atHand !== true || route.agents !== true))
     problems.push(`${at}: atHand must be true on an agent's tool, or left out`);
+  if (route.computers !== undefined && (route.computers !== true || route.agents !== true))
+    problems.push(`${at}: computers must be true on an agent's tool, or left out`);
+  if (route.fenced !== undefined && (!["all", "own"].includes(route.fenced) || !route.agents))
+    problems.push(`${at}: fenced must be "all" or "own" on an agent's tool, or left out`);
   for (const side of ["input", "output"] as const) {
     const schema = route[side];
     if (!isRecord(schema) || !isOneLine(schema.description))

@@ -1,0 +1,900 @@
+/// One line to another computer of the account, this hub as the client: the mirror of `line_road.blood` (relay/LINE.md). It
+/// joins that computer's session with this hub's credential, shows its key, asks to be let in the first time, asks which
+/// protocol the other hub speaks, and then carries calls. A call's answer goes back to the door as a program's would. Nothing
+/// is ever sent twice.
+namespace trust
+
+/// What asking the accounts service and the relay about another computer needs.
+pub bundle AskNeeds = { Line, Lines, Secrets, Mac, line.Suite, Tls, TlsStart, SocketTls, Network, intra.Processes, intra.Spawn, contracts.Here, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+pub bundle FarNeeds = { AskNeeds }
+
+/// What the two hubs say to each other (state/notes.blood, about.get).
+priv const SPOKEN: i64 = 1
+priv const IDLE_NS: u64 = 600_000_000_000
+/// From the dial to the first call that may go.
+priv const UP_NS: u64 = 20_000_000_000
+/// The relay says who is connected to it, which a computer whose network went still is for a while. So the computer itself
+/// is asked: after so long without a word of it while something waits on it, and it is gone when that too goes unanswered.
+priv const PROBE_NS: u64 = 5_000_000_000
+priv const GONE_NS: u64 = 10_000_000_000
+/// How long an answer may take to come: longer than the longest an agent waits.
+priv const ANSWER_NS: u64 = 110_000_000_000
+
+// ---- What a caller is told ----
+
+/// A whole answer, as a program gives one.
+priv fn http_json(text: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text" }
+
+priv fn error_line(id: str, why: str) -> str {
+    let refusal = contracts.unavailable(why)
+    "{\"error\":{\"code\":${refusal.code},\"message\":${contracts.quoted(why)}},\"id\":${if id.is_empty() { "null" } else { id }},\"jsonrpc\":\"2.0\"}"
+}
+
+/// Says why a call that never left can't, and lets go of it.
+priv fn say_no(call: Wanted, why: str) needs { std.sys.Net } {
+    let wire = Wire.none()
+    wire.tx.push_str(http_json(error_line(call.ask.id, why)))
+    // A few hundred bytes into an empty socket.
+    let _ = wire.write(call.io)
+    std.sys.Net.close_quiet(move std.os.from_raw(call.io))
+}
+
+// ---- The accounts service ----
+
+@derive(std.Json)
+priv struct Listing { computers: Vec<Computer> = [] }
+@derive(std.Json)
+priv struct Joined { token: str, exp: i64, grant: str }
+
+/// Where this hub is signed in, and its credential there.
+pub struct Signed { pub at: str, pub credential: str, pub relay: str, pub device: str }
+
+priv fn signed() -> Signed needs { AskNeeds } fails { contracts.Refusal } {
+    let file = Line.file()
+    let why = "This version reaches no other computer."
+    if !file.on || file.device.is_empty() { fail contracts.unavailable(why) }
+    let kept = Secrets.read("credential")?
+    let .Some(bytes) = kept else { fail contracts.unavailable(why) }
+    if bytes.is_empty() { fail contracts.unavailable(why) }
+    Signed { at: file.accounts.clone(), credential: std.text.from_utf8_slice(bytes) ?? "", relay: file.relay.clone(), device: file.device.clone() }
+}
+
+priv fn trouble_words(trouble: Trouble) -> str {
+    match trouble {
+        .Later { why } | .Stopped { why } => why.clone()
+        _ => "the accounts service can't be asked now"
+    }
+}
+
+/// The computers of the account that host a session, this one among them.
+priv fn account_computers(by: Signed) -> Vec<Computer> needs { AskNeeds } fails { contracts.Refusal } {
+    let listing: Listing = try {
+        let reply = ask_accounts(by.at, "/v1/computers", by.credential, "")?
+        said_by(reply)?
+    } catch { trouble => fail contracts.unavailable(trouble_words(trouble)) }
+    listing.computers.filter { it => is_id(it.session) }
+}
+
+priv fn join_session(by: Signed, session: str, own: line.Pair) -> Joined needs { AskNeeds } fails { contracts.Refusal } {
+    let reply = ask_accounts(by.at, "/v1/sessions/$session/join", by.credential, "{\"public_key\":\"${line.base64url(own.public)}\"}") catch { trouble => fail contracts.unavailable(trouble_words(trouble)) }
+    if reply.status == 404 { fail contracts.unavailable("it is not there any more") }
+    let it: Joined = said_by(reply) catch { trouble => fail contracts.unavailable(trouble_words(trouble)) }
+    // It goes into a header.
+    if !is_token(it.token) { fail contracts.unavailable("the accounts service answered something else") }
+    let now = now_ms() / 1000
+    Joined { exp: std.num.clamp(it.exp, now, now + LONGEST_LEASE_S), ..it }
+}
+
+// ---- One line ----
+
+priv enum Stage {
+    /// The connection to the relay is not open, or the relay has not said who is there.
+    Dialing,
+    /// The first handshake message is out.
+    Shaking,
+    /// This key was unknown there, and was asked to be let in.
+    Asking,
+    /// The other hub is asked which protocol it speaks.
+    Checking,
+    Up,
+}
+
+priv struct FarCallOn {
+    /// Its number on the line; 0 until it goes.
+    call: u32 = 0,
+    ask: contracts.FarCall,
+    io: i32,
+    /// The answer on its way to the door.
+    out: Wire,
+    interest: std.sys.Interest,
+    /// Of its message, what is not sealed yet.
+    up: std.bytes.Bytes,
+    up_at: u64 = 0,
+    /// A message of the far door's that is not whole yet.
+    part: std.bytes.Bytes,
+    /// Something of it was handed to the relay.
+    sent: bool = false,
+    /// The door got the head of an answer of events.
+    events: bool = false,
+    /// The door got its answer, or all it will get.
+    answered: bool = false,
+    /// Bytes the far side may send again once the door took what it has.
+    owed: u64 = 0,
+    /// When an answer that has not begun is late.
+    late_at: u64,
+}
+
+priv struct FarRoad {
+    /// Opened to see whether the computer is there: without a call it ends at that.
+    looks: bool,
+    which: u64,
+    to: Computer,
+    own: line.Pair,
+    by: Signed,
+    grant: Vec<u8>,
+    poller: std.sys.Poller,
+    io: i32,
+    wire: Wire,
+    interest: std.sys.Interest,
+    stage: Stage = .Dialing,
+    asking: Option<line.Asking> = .None,
+    ways: Option<line.Agreed> = .None,
+    calls: Vec<FarCallOn> = [],
+    /// Frames of its own that wait to go: credit, closes.
+    frames: std.bytes.Bytes,
+    /// The protocol check's answer as it comes.
+    checked: std.bytes.Bytes,
+    last: u32 = 1,
+    pace: Pace,
+    ping_at: u64,
+    heard_at: u64,
+    /// The last word of the computer itself, and since when one is waited for; 0 when none is.
+    far_at: u64,
+    unheard_at: u64 = 0,
+    /// `computers.list` wants to know whether it is there.
+    asked: bool = false,
+    up_by: u64,
+    idle_at: u64,
+    /// When the relay's token is renewed, seconds of the wall clock.
+    renew_at: i64,
+    over: bool = false,
+    /// What calls that never left are told.
+    why: str = "",
+}
+
+priv fn FarRoad.name(road: FarRoad) -> str { road.to.name.clone() }
+
+/// Carries calls until there were none for a while, or the line breaks. Every call it took gets an answer.
+fn far_line(which: u64, woken: i32) needs { FarNeeds } {
+    let opened = Lines.opened(which)
+    let .Some((by, to, looks)) = move opened else { return }
+    let woken_fd = std.os.from_raw(woken)
+    let why = try {
+        let own = Line.own()?
+        let join = join_session(by, to.session, own)?
+        let grant = std.enc.base64_decode_vec(std.bytes.of_str(join.grant), .UrlNoPad) ?? []
+        let .Some((host, port)) = relay_at(by.relay) else { fail contracts.unavailable("the relay has no address") }
+        let (inner, outer) = intra.socket_pair() catch { _ => fail contracts.unavailable("no socket") }
+        let (to_road, to_pump) = (std.os.into_raw(move inner), std.os.into_raw(move outer))
+        let said = ""
+        scope {
+            let pump = fork { pump_tls(host, port, to_pump, which) }
+            let carried = fork { carry_far(by, to, own, grant, join, which, to_road, woken, looks) }
+            said = std.tasks.Task.join_ok(move carried)
+            let pumped = std.tasks.Task.join_ok(move pump)
+            if said.is_empty() { said = pumped }
+        }
+        said
+    } catch {
+        contracts.Refusal { message, .. } => message.clone(),
+    }
+    // What was never taken up. A line that ended for want of calls, as one came: that call dials anew.
+    for call in Lines.close(which) {
+        let kept = Wanted { ask: call.ask.clone(), io: call.io }
+        if why.is_empty() { Lines.tell(.Want { call: kept }) } else { say_no(kept, "${to.name}: $why") }
+    }
+    std.sys.Net.close_quiet(move woken_fd)
+    Lines.tell(.Ended)
+}
+
+/// Why it ended.
+priv fn carry_far(by: Signed, to: Computer, own: line.Pair, grant: Vec<u8>, join: Joined, which: u64, inside: i32, woken: i32, looks: bool) -> str needs { FarNeeds } {
+    let io = std.os.from_raw(inside)
+    let why = carried_far(by, to, own, grant, join, which, io, woken, looks) ?? "it could not be waited for"
+    std.sys.Net.close_quiet(move io)
+    why
+}
+
+priv fn carried_far(by: Signed, to: Computer, own: line.Pair, grant: Vec<u8>, join: Joined, which: u64, io: std.os.Fd, woken: i32, looks: bool) -> str needs { FarNeeds } fails { std.sys.IoError, MacError } {
+    let now = std.sys.Clock.now()
+    std.sys.Net.set_nonblocking(io, true)?
+    let wire = Wire.ask(by.relay[6..by.relay.len()], "/v1/session/${to.session}", "Sec-WebSocket-Protocol: intra.relay.v1, intra.token.${join.token}\r\n", MOST_FRAME)?
+    let road = FarRoad {
+        looks, which, to: Computer { session: to.session.clone(), name: to.name.clone(), key: to.key.clone() }, own: own.clone(), by: Signed { at: by.at.clone(), credential: by.credential.clone(), relay: by.relay.clone(), device: by.device.clone() },
+        grant: grant.clone(), poller: std.sys.Poll.open()?, io: io.borrow().raw_fd(), wire, interest: std.sys.Interest.empty(), frames: std.bytes.Bytes.new(), checked: std.bytes.Bytes.new(),
+        // 90 a second and 3.5 MiB: the relay closes at 100 and 4 MiB.
+        pace: Pace.new(90, 360, 3_670_016, 14_680_064, now), ping_at: now + PING_NS, heard_at: now, far_at: now, up_by: now + UP_NS, idle_at: now + IDLE_NS, renew_at: join.exp - RENEW_EARLY_S,
+    }
+    let waker = std.os.from_raw(woken)
+    let watched_waker = try std.sys.Poll.register_fd(mut road.poller, waker.borrow(), std.sys.Token { raw: WOKEN }, std.sys.Interest.of(.Readable))
+    let _ = std.os.into_raw(move waker)
+    watched_waker?
+    let events: Vec<std.sys.PollEvent> = []
+    road.take_new()
+    while !road.over {
+        road.send_up()
+        road.watch_all()
+        if road.over { break }
+        let _ = std.sys.Poll.wait(mut road.poller, mut events, .Some(road.wait_ns())) ?? 0
+        for event in events {
+            match event.token.raw {
+                RELAY => road.from_relay(),
+                WOKEN => {
+                    while read_piece(woken) is .Some(some) && !some.is_empty() {}
+                    if Lines.is_hung_up(road.which) { road.end("the line was turned off") }
+                    road.take_new()
+                    if Lines.is_asked(road.which) { road.asked = true }
+                },
+                number => road.door_said(number),
+            }
+            if road.over { break }
+        }
+        road.end_late()
+    }
+    road.answer_all()
+    let _ = try std.sys.Poll.close(mut road.poller)
+    road.why.clone()
+}
+
+priv fn FarRoad.end(mut road: FarRoad, why: str) {
+    if road.over { return }
+    road.over = true
+    road.why = why.clone()
+}
+
+/// Each call that is still open hears how it stands: one that left may have happened.
+priv fn FarRoad.answer_all(mut road: FarRoad) needs { FarNeeds } {
+    let why = if road.why.is_empty() { "the line ended" } else { road.why.clone() }
+    for i in 0..road.calls.len() {
+        if road.calls[i].answered {
+            let _ = road.calls[i].out.write(road.calls[i].io)
+        } else {
+            road.fail_call(i, why)
+        }
+        std.sys.Net.close_quiet(move std.os.from_raw(road.calls[i].io))
+    }
+    road.calls = []
+}
+
+priv fn FarRoad.fail_call(mut road: FarRoad, place: u64, why: str) needs { FarNeeds } {
+    let name = road.name()
+    let said = if !road.calls[place].sent {
+        if why.starts_with("Update ") { why.clone() } else { "$name: $why" }
+    } else {
+        let again = idempotency_key(road.calls[place].ask.params)
+        "$name: $why. Whether it happened there is not known.${if again.is_empty() || road.calls[place].ask.by.is_empty() { "" } else { " Ask again with idempotencyKey $again: it will not happen twice." }}"
+    }
+    let line_ = error_line(road.calls[place].ask.id, said)
+    road.calls[place].out.tx.push_str(if road.calls[place].events { "$line_\n" } else { http_json(line_) })
+    road.calls[place].answered = true
+    let _ = road.calls[place].out.write(road.calls[place].io)
+}
+
+priv fn idempotency_key(params: str) -> str {
+    let all = contracts.members(contracts.compact(params) ?? "") ?? []
+    std.json.decode<str>(contracts.member(all, "idempotencyKey") ?? "\"\"") ?? ""
+}
+
+/// The message as the other hub's door reads it.
+priv fn call_message(ask: contracts.FarCall) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${if ask.id.is_empty() { "1" } else { ask.id }},\"method\":${contracts.quoted(ask.method)},\"params\":${ask.params}")
+    if !ask.by.is_empty() { out.push_str(",\"by\":${ask.by}") }
+    out.push_byte('}')
+    out
+}
+
+priv fn FarRoad.take_new(mut road: FarRoad) needs { FarNeeds } {
+    for one in Lines.take(road.which) {
+        // One was the protocol check's, and one asks whether it is there.
+        if road.calls.len() + 2 >= line.MOST_CALLS { say_no(one, "${road.name()}: too many calls are open to it"); continue }
+        let fd = std.os.from_raw(one.io)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = std.os.into_raw(move fd)
+        let up = call_message(one.ask)
+        if up.len() > line.MOST_ASKED { say_no(one, "${road.name()}: the call is larger than a line carries"); continue }
+        road.calls.push(FarCallOn { ask: one.ask.clone(), io: one.io, out: Wire.none(), interest: std.sys.Interest.empty(), up, part: std.bytes.Bytes.new(), late_at: std.sys.Clock.now() + ANSWER_NS })
+    }
+}
+
+priv fn FarRoad.wait_ns(mut road: FarRoad) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let first = std.num.min(road.ping_at, road.heard_at + SILENT_NS)
+    if !(road.stage is .Up) { first = std.num.min(first, road.up_by) }
+    if road.calls.is_empty() { first = std.num.min(first, road.idle_at) }
+    for it in road.calls { if !it.answered { first = std.num.min(first, it.late_at) } }
+    if road.waits_on_it() {
+        if road.unheard_at != 0 { first = std.num.min(first, road.unheard_at + GONE_NS) }
+        else if road.stage is .Up { first = std.num.min(first, road.far_at + PROBE_NS) }
+    }
+    let wait = if first > now { first - now } else { 0 }
+    // Something could go, but the relay would not take more yet.
+    if road.has_to_send() && !road.has_pace() { std.num.min(wait, PACE_NS) } else { wait }
+}
+
+priv fn FarRoad.end_late(mut road: FarRoad) needs { FarNeeds } {
+    let now = std.sys.Clock.now()
+    if road.over { return }
+    if now >= road.heard_at + SILENT_NS { return road.end("the relay went silent") }
+    if !(road.stage is .Up) && now >= road.up_by { return road.end("it did not answer in time") }
+    road.ask_if_quiet(now)
+    if road.over { return }
+    if road.calls.is_empty() && now >= road.idle_at { return road.end("") }
+    if now >= road.ping_at {
+        road.ping_at = now + PING_NS
+        if road.wire.open { road.tell_relay("ping") }
+    }
+    if now_ms() / 1000 >= road.renew_at {
+        road.renew_at += 20
+        let fresh = try join_session(road.by, road.to.session, road.own)
+        if fresh is .Ok(it) {
+            road.renew_at = it.exp - RENEW_EARLY_S
+            road.tell_relay("{\"t\":\"token\",\"token\":${std.json.encode(it.token)}}")
+        }
+    }
+    let i = road.calls.len()
+    while i > 0 {
+        i -= 1
+        if road.calls[i].answered || road.calls[i].late_at > now { continue }
+        road.fail_call(i, "it did not answer in time")
+        road.stop_there(i)
+    }
+}
+
+/// Whether something here waits for a word of the computer. Not while a call is still on its way there: what is asked
+/// would stand behind it.
+priv fn FarRoad.waits_on_it(road: FarRoad) -> bool {
+    match road.stage {
+        .Dialing => false,
+        .Up => {
+            let uploading = road.wire.waiting() > 0 || road.calls.find_index(|it: FarCallOn| -> bool { !it.answered && it.up_at < it.up.len() }).is_some()
+            !uploading && (road.asked || road.calls.find_index(|it: FarCallOn| -> bool { !it.answered }).is_some())
+        },
+        _ => true,
+    }
+}
+
+/// Asks the computer when it has been quiet, and ends the line when it stays so. A call of its own asks, which every hub
+/// answers, beside the slow ones.
+priv fn FarRoad.ask_if_quiet(mut road: FarRoad, now: u64) needs { FarNeeds } {
+    if !road.waits_on_it() {
+        road.unheard_at = 0
+    } else if road.unheard_at != 0 {
+        if now < road.unheard_at + GONE_NS { return }
+        Lines.found(road.which, false)
+        road.end("it stopped answering")
+    } else if !(road.stage is .Up) {
+        road.unheard_at = now
+    } else if road.asked || now >= road.far_at + PROBE_NS {
+        road.unheard_at = now
+        road.last += 1
+        put_about(mut road.frames, road.last)
+    }
+}
+
+priv fn put_about(mut out: std.bytes.Bytes, call: u32) {
+    line.put_frame(mut out, line.LAST, call, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"about.get\",\"params\":{}}"))
+}
+
+/// Something came from the computer itself.
+priv fn FarRoad.heard_it(mut road: FarRoad) needs { FarNeeds } {
+    road.far_at = std.sys.Clock.now()
+    road.unheard_at = 0
+    if road.asked && road.stage is .Up {
+        road.asked = false
+        Lines.found(road.which, true)
+    }
+}
+
+priv fn FarRoad.tell_relay(mut road: FarRoad, text: str) needs { FarNeeds } {
+    road.wire.say(http.WS_OPCODE_TEXT, std.bytes.of_str(text)) catch { MacError { what } => road.end(what) }
+}
+
+// ---- From the relay ----
+
+@derive(std.Json)
+priv struct Hosting { here: bool = false }
+@derive(std.Json)
+priv struct FarNotice { t: str = "", here: bool = false, host: Option<Hosting> = .None }
+
+priv fn FarRoad.from_relay(mut road: FarRoad) needs { FarNeeds } {
+    // A few pieces, then the others' turn.
+    for _ in 0..8 {
+        if road.over { return }
+        let .Some(piece) = read_piece(road.io) else { return road.end("") }
+        if piece.is_empty() { return }
+        road.heard_at = std.sys.Clock.now()
+        let all = road.wire.heard(piece) catch {
+            NoWire { .. } => return road.end(if road.wire.open { "the relay sent what is no WebSocket" } else { "the relay refused the connection" }),
+            MacError { what } => return road.end(what),
+        }
+        // A message that is not whole yet: a large one of the computer's is on its way.
+        if all.is_empty() { road.heard_it() }
+        for one in all {
+            match one {
+                .Opened => {},
+                .Text { text } => road.noticed(text),
+                .Bytes { bytes } => {
+                    road.heard_it()
+                    road.body(bytes)
+                },
+                .Closed { code } => road.end(if code == 4010 { "the line reached the relay's limit for today" } else { "the relay closed the connection ($code)" }),
+            }
+            if road.over { return }
+        }
+    }
+}
+
+priv fn FarRoad.noticed(mut road: FarRoad, text: str) needs { FarNeeds } {
+    if text == "pong" { return }
+    let it: FarNotice = std.json.decode(text) catch { _ => return }
+    if it.t == "welcome" {
+        // Nothing is kept for a computer that is off. That it is there, only its own answer says.
+        if !(it.host is .Some(host) && host.here) {
+            Lines.found(road.which, false)
+            return road.end("it is off")
+        }
+        road.take_new()
+        road.shake()
+    } else if it.t == "host" {
+        // It left, or it is there anew: either way it has no line.
+        if !it.here { Lines.found(road.which, false) }
+        road.end(if it.here { "it connected anew" } else { "it went off" })
+    }
+}
+
+priv fn FarRoad.shake(mut road: FarRoad) needs { FarNeeds } {
+    if !(road.stage is .Dialing) { return }
+    let theirs = std.enc.base64_decode_vec(std.bytes.of_str(road.to.key), .UrlNoPad) ?? []
+    let asked = try line.ask(line.prologue(road.to.session, road.by.device), road.own, theirs, [])
+    match move asked {
+        .Ok((asking, first)) => {
+            road.asking = .Some(asking)
+            road.stage = .Shaking
+            road.give(first)
+        },
+        .Err(_) => road.end("its key is not one"),
+    }
+}
+
+/// The relay's frame from a client: a number of its own, then the body.
+priv fn FarRoad.give(mut road: FarRoad, body: [u8]) needs { FarNeeds } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(0)
+    frame.push_bytes(body)
+    let n = frame.len()
+    road.wire.say(http.WS_OPCODE_BINARY, frame.view_of()) catch { MacError { what } => return road.end(what) }
+    road.pace.left -= std.num.min(road.pace.left, 1000)
+    road.pace.left_bytes -= std.num.min(road.pace.left_bytes, n)
+}
+
+priv fn FarRoad.seal(mut road: FarRoad, plain: std.bytes.Bytes) needs { FarNeeds } {
+    let .Some(ways) = std.mem.replace(mut road.ways, .None) else { return }
+    let sealed = try ways.out.seal(plain.view_of())
+    road.ways = .Some(ways)
+    match move sealed {
+        .Ok(body) => road.give(body),
+        .Err(_) => road.end("the line is used up"),
+    }
+}
+
+priv fn FarRoad.body(mut road: FarRoad, body: Vec<u8>) needs { FarNeeds } {
+    if road.stage is .Shaking {
+        let .Some(asking) = std.mem.replace(mut road.asking, .None) else { return }
+        let answered = try asking.answered(body)
+        match move answered {
+            .Ok((ways, payload)) => {
+                road.ways = .Some(ways)
+                Lines.found(road.which, true)
+                road.asked = false
+                road.take_new()
+                // Only looked at: it answered, and a look asks for nothing more.
+                if road.looks && road.calls.is_empty() { return road.end("") }
+                if payload.len() == 1 && payload[0] == 0 {
+                    road.check()
+                } else {
+                    road.stage = .Asking
+                    let ask = std.bytes.Bytes.new()
+                    ask.push_bytes(road.grant)
+                    ask.push_str(this_name())
+                    let plain = std.bytes.Bytes.new()
+                    line.put_frame(mut plain, line.ASK, 0, ask.view_of())
+                    road.seal(plain)
+                }
+            },
+            // What isn't the answer changes nothing.
+            .Err(_) => road.asking = .Some(asking),
+        }
+        return
+    }
+    let .Some(ways) = std.mem.replace(mut road.ways, .None) else { return }
+    let opened = try ways.in_.open(body)
+    road.ways = .Some(ways)
+    let .Ok(plain) = move opened else { return road.end("what came from it did not open") }
+    let all = line.read_frames(plain) catch { line.Refused { .. } => return road.end("what came from it makes no sense") }
+    for frame in all {
+        road.frame(frame)
+        if road.over { return }
+    }
+}
+
+/// The protocol first: a hub that would not read `by` must never get a call.
+priv fn FarRoad.check(mut road: FarRoad) needs { FarNeeds } {
+    road.stage = .Checking
+    let plain = std.bytes.Bytes.new()
+    put_about(mut plain, 1)
+    road.seal(plain)
+}
+
+@derive(std.Json)
+priv struct AboutIt { protocol: i64 = 0 }
+@derive(std.Json)
+priv struct AboutAnswer { result: Option<AboutIt> = .None }
+
+priv fn FarRoad.checked_it(mut road: FarRoad) needs { FarNeeds } {
+    let text = road.checked.to_str() ?? ""
+    let answer: AboutAnswer = std.json.decode(text) catch { _ => return road.end("it answered something else") }
+    let protocol = if answer.result is .Some(it) { it.protocol } else { return road.end("it did not let this computer ask what it is") }
+    let why = unspoken(protocol, road.name())
+    if !why.is_empty() { return road.end(why) }
+    road.stage = .Up
+}
+
+/// Why a hub that speaks this is not called; "" when it is.
+fn unspoken(protocol: i64, name: str) -> str {
+    if protocol < SPOKEN { "Update Intra on $name" } else if protocol > SPOKEN { "Update Intra on this computer" } else { "" }
+}
+
+priv fn FarRoad.place(road: FarRoad, call: u32) -> Option<u64> { road.calls.find_index(|it: FarCallOn| -> bool { it.call == call }) }
+
+priv fn FarRoad.frame(mut road: FarRoad, frame: line.Frame) needs { FarNeeds } {
+    match frame.kind {
+        line.PAIRED => if road.stage is .Asking { road.check() },
+        line.END => road.end(std.text.from_utf8_slice(frame.bytes) ?? "it ended the line"),
+        // 0 is the line itself and no call: a call that has not gone yet has that number here.
+        line.PART | line.LAST | line.CLOSE if frame.call == 0 => road.end("what came from it makes no sense"),
+        line.PART | line.LAST => {
+            // The line's credit is given back as messages arrive.
+            road.credit(0, frame.bytes.len())
+            if frame.call == 1 {
+                road.checked.push_bytes(frame.bytes)
+                if road.checked.len() > line.CALL_CREDIT { return road.end("it answered something else") }
+                if frame.kind == line.LAST && road.stage is .Checking { road.checked_it() }
+                return
+            }
+            // Of a call that is over: they cross on the way.
+            let .Some(at) = road.place(frame.call) else { return }
+            road.calls[at].part.push_bytes(frame.bytes)
+            road.calls[at].owed += frame.bytes.len()
+            if road.calls[at].owed > line.CALL_CREDIT { return road.end("it sent more than it was let") }
+            if road.calls[at].part.len() > line.MOST_ASKED { return road.end("an answer of it is larger than a line carries") }
+            if frame.kind == line.LAST { road.message(at) }
+        },
+        line.CLOSE => {
+            if frame.call == 1 { return }
+            let .Some(at) = road.place(frame.call) else { return }
+            if !road.calls[at].answered {
+                if road.calls[at].events { road.calls[at].answered = true }
+                else { road.fail_call(at, "it closed the call without an answer") }
+            }
+            // The door's end is closed once it has all of it.
+            road.calls[at].call = 0
+            road.calls[at].sent = false
+            road.calls[at].unsent()
+        },
+        _ => road.end("what came from it makes no sense"),
+    }
+}
+
+priv fn FarRoad.message(mut road: FarRoad, place: u64) {
+    let whole = std.mem.replace(mut road.calls[place].part, std.bytes.Bytes.new())
+    if road.calls[place].answered { return }
+    let text = whole.to_str() ?? ""
+    let is_event = !is_last(text)
+    if !road.calls[place].events && is_event {
+        road.calls[place].events = true
+        road.calls[place].out.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n")
+    }
+    if road.calls[place].events {
+        road.calls[place].out.tx.push_str(text)
+        road.calls[place].out.tx.push_str("\n")
+    } else {
+        road.calls[place].out.tx.push_str(http_json(text))
+    }
+    if !is_event { road.calls[place].answered = true }
+}
+
+priv fn FarRoad.credit(mut road: FarRoad, call: u32, n: u64) {
+    if n == 0 { return }
+    let more = std.bytes.Bytes.new()
+    more.push_u32_be(n.to_u32())
+    line.put_frame(mut road.frames, line.CREDIT, call, more.view_of())
+}
+
+/// What has not gone of a call that is over never goes: its caller may have been told that it was not sent.
+priv fn FarCallOn.unsent(mut it: FarCallOn) {
+    it.up.clear()
+    it.up_at = 0
+}
+
+/// The far side is told to stop a call that is over here.
+priv fn FarRoad.stop_there(mut road: FarRoad, place: u64) {
+    road.calls[place].unsent()
+    if road.calls[place].call == 0 { return }
+    line.put_frame(mut road.frames, line.CLOSE, road.calls[place].call, [])
+    road.calls[place].call = 0
+}
+
+// ---- The door's end ----
+
+/// It takes what it is given, or it is gone: its caller left, and the call stops there.
+priv fn FarRoad.door_said(mut road: FarRoad, token: u64) needs { FarNeeds } {
+    let place = road.calls.find_index(|it: FarCallOn| -> bool { it.io.to_u64() + 2 == token }) ?? return
+    let io = road.calls[place].io
+    if read_piece(io) is .None || !road.calls[place].out.write(io) {
+        road.stop_there(place)
+        road.let_go(place)
+    }
+}
+
+priv fn FarRoad.let_go(mut road: FarRoad, place: u64) needs { FarNeeds } {
+    let gone = road.calls.try_remove(place) ?? return
+    if !gone.interest.is_empty() { let _ = try std.sys.Poll.deregister(mut road.poller, gone.io) }
+    std.sys.Net.close_quiet(move std.os.from_raw(gone.io))
+    if road.calls.is_empty() { road.idle_at = std.sys.Clock.now() + IDLE_NS }
+}
+
+// ---- To the relay ----
+
+priv fn FarRoad.has_to_send(road: FarRoad) -> bool {
+    if !road.frames.is_empty() { return true }
+    road.stage is .Up && road.calls.find_index(|it: FarCallOn| -> bool { it.up_at < it.up.len() }).is_some()
+}
+
+priv fn FarRoad.has_pace(road: FarRoad) -> bool { road.pace.left >= 1000 && road.pace.left_bytes >= line.MOST_PLAIN }
+
+/// Seals what can go now: frames of its own, then the calls' messages, the oldest first.
+priv fn FarRoad.send_up(mut road: FarRoad) needs { FarNeeds } {
+    while road.wire.open && !road.over && road.has_to_send() {
+        road.pace.fill(std.sys.Clock.now())
+        if !road.has_pace() || road.wire.waiting() > AHEAD { break }
+        let plain = std.mem.replace(mut road.frames, std.bytes.Bytes.new())
+        if road.stage is .Up {
+            for i in 0..road.calls.len() {
+                if plain.len() + 2 * line.FRAME_HEAD >= line.MOST_PLAIN { break }
+                let left = road.calls[i].up.len() - road.calls[i].up_at
+                if left == 0 { continue }
+                if road.calls[i].call == 0 {
+                    road.last += 1
+                    road.calls[i].call = road.last
+                }
+                let piece = std.num.min(left, line.MOST_PLAIN - plain.len() - line.FRAME_HEAD)
+                let from = road.calls[i].up_at
+                line.put_frame(mut plain, if piece == left { line.LAST } else { line.PART }, road.calls[i].call, road.calls[i].up.view_range(from, from + piece))
+                road.calls[i].up_at += piece
+                road.calls[i].sent = true
+                if piece == left {
+                    road.calls[i].up = std.bytes.Bytes.new()
+                    road.calls[i].up_at = 0
+                }
+            }
+        }
+        road.seal(plain)
+        if road.wire.waiting() > 0 && !road.wire.write(road.io) { return road.end("the connection to the relay broke") }
+    }
+    if road.wire.waiting() > 0 && !road.wire.write(road.io) { road.end("the connection to the relay broke") }
+}
+
+/// Writes to each door what it takes now, gives the credit back for what it took, and lets go of what is done.
+priv fn FarRoad.watch_all(mut road: FarRoad) needs { FarNeeds } {
+    let i = road.calls.len()
+    while i > 0 {
+        i -= 1
+        let io = road.calls[i].io
+        if road.calls[i].out.waiting() > 0 && !road.calls[i].out.write(io) {
+            road.stop_there(i)
+            road.let_go(i)
+            continue
+        }
+        if road.calls[i].out.waiting() == 0 && road.calls[i].owed > 0 && road.calls[i].call != 0 {
+            road.credit(road.calls[i].call, road.calls[i].owed)
+            road.calls[i].owed = 0
+        }
+        // Over: the far side closed it, or it was given up, and the door has all.
+        if road.calls[i].answered && road.calls[i].call == 0 && road.calls[i].out.waiting() == 0 {
+            road.let_go(i)
+            continue
+        }
+        let wanted = std.sys.Interest.of(.Readable)
+        if road.calls[i].out.waiting() > 0 { wanted = wanted.with(.Writable) }
+        let was = road.calls[i].interest
+        road.calls[i].interest = watched(mut road.poller, io, io.to_u64() + 2, was, wanted)
+    }
+    road.send_up()
+    let wanted = std.sys.Interest.of(.Readable)
+    if road.wire.waiting() > 0 { wanted = wanted.with(.Writable) }
+    let was = road.interest
+    road.interest = watched(mut road.poller, road.io, RELAY, was, wanted)
+}
+
+// ---- The keeper ----
+
+/// Which of them a caller means, or why none.
+priv fn meant(all: Vec<Computer>, own: str, here_name: str, wanted: str) -> Computer fails { contracts.Refusal } {
+    for it in all { if it.key == wanted && it.key != own { return Computer { session: it.session.clone(), name: it.name.clone(), key: it.key.clone() } } }
+    let named = all.filter { it => it.name == wanted && it.key != own }
+    let here: u64 = if here_name == wanted { 1 } else { 0 }
+    if named.len() > 0 && named.len() + here > 1 { fail contracts.unavailable("${named.len() + here} computers are called ${plain(wanted, 80)}: give the id from computers.list") }
+    if named.len() == 0 { fail contracts.unavailable("no computer of this account is called ${plain(wanted, 80)}; computers.list names them") }
+    Computer { session: named[0].session.clone(), name: named[0].name.clone(), key: named[0].key.clone() }
+}
+
+/// A task's numbers: the line, and where it wakes.
+priv struct Dialled { which: u64, woken: i32 }
+
+priv fn opened_line(by: Signed, to: Computer, looks: bool) -> Option<Dialled> needs { FarNeeds } {
+    let pair = try intra.socket_pair()
+    let .Ok((woken, waker)) = move pair else { return .None }
+    let _ = try std.sys.Net.set_nonblocking(woken, true)
+    let _ = try std.sys.Net.set_nonblocking(waker, true)
+    let which = Lines.open(by, to, std.os.into_raw(move waker), looks)
+    .Some(Dialled { which, woken: std.os.into_raw(move woken) })
+}
+
+/// Asks the accounts service which computer a call means. In a task of its own: a slow answer holds no other call.
+priv fn look_up(number: u64) needs { FarNeeds } {
+    let held = Lines.held(number)
+    let .Some(call) = move held else { return }
+    let found = try {
+        // First, as a new key drops the credential.
+        let own = Line.own()?
+        let by = signed()?
+        meant(account_computers(by)?, line.base64url(own.public), this_name(), call.ask.computer)?
+    }
+    match move found {
+        .Ok(to) => Lines.tell(.Found { call, to }),
+        .Err(refusal) => say_no(call, refusal.message),
+    }
+}
+
+/// Dials a line to that computer, and puts the call on it. The keeper alone opens lines, so no computer gets two.
+priv fn dial_for(call: Wanted, to: Computer) -> Option<Dialled> needs { FarNeeds } {
+    // Read again: the person may have turned the line off while the accounts service was asked.
+    let now = try signed()
+    let by = match move now {
+        .Ok(it) => it,
+        .Err(refusal) => {
+            say_no(call, refusal.message)
+            return .None
+        },
+    }
+    // It may be named by a name, and have a line under its id.
+    let by_id = Wanted { ask: contracts.FarCall { computer: to.key.clone(), ..call.ask.clone() }, io: call.io }
+    if Lines.put(by_id) { return .None }
+    let .Some(line_) = opened_line(by, to, false) else {
+        say_no(call, "no socket")
+        return .None
+    }
+    let _ = Lines.put(by_id)
+    .Some(line_)
+}
+
+priv fn look_at(to: Computer) -> Option<Dialled> needs { FarNeeds } {
+    if Lines.ask_again(to.key) { return .None }
+    let by = try signed()
+    let .Ok(signed_) = move by else { return .None }
+    opened_line(signed_, to, true)
+}
+
+/// Keeps the lines to other computers, each in a task of its own, until the hub ends.
+fn far_work() needs { FarNeeds } {
+    scope {
+        let lines = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            // A task that is over is let go of with the next news.
+            let i = lines.len()
+            while i > 0 {
+                i -= 1
+                if !lines[i].is_finished() { continue }
+                if lines.try_remove(i) is .Some(done) { std.tasks.Task.join_ok(move done) }
+            }
+            match Lines.news() {
+                .Over => break,
+                .Ended => {},
+                .Want { call } => {
+                    // A line to it may have come up since the call was told.
+                    if Lines.put(call) { continue }
+                    let number = Lines.hold(move call)
+                    lines.push_linear(fork { look_up(number) })
+                },
+                .Found { call, to } => {
+                    let dialled = dial_for(call, to)
+                    let .Some(one) = move dialled else { continue }
+                    let (which, woken) = (one.which, one.woken)
+                    lines.push_linear(fork { far_line(which, woken) })
+                },
+                .Look { to } => {
+                    let dialled = look_at(to)
+                    let .Some(one) = move dialled else { continue }
+                    let (which, woken) = (one.which, one.woken)
+                    lines.push_linear(fork { far_line(which, woken) })
+                },
+            }
+        }
+        std.Vec.drain_with(move lines) { move one => std.tasks.Task.join_ok(move one) }
+    }
+}
+
+// ---- computers.list ----
+
+@derive(std.Json)
+priv struct ToldComputer { id: str, name: str, on: bool, here: bool }
+@derive(std.Json)
+priv struct ToldComputers { computers: Vec<ToldComputer> }
+
+/// Every computer of the account and whether it is on. May wait.
+fn computers_told() -> str needs { AskNeeds } fails { contracts.Refusal } {
+    let own = Line.own()?
+    let by = signed()?
+    let mine = line.base64url(own.public)
+    let others = account_computers(by)?.filter { it => it.key != mine }
+    // Each is asked of the relay, by its line: nothing of it is stored.
+    let mark = Lines.mark()
+    for it in others { Lines.tell(.Look { to: it.clone() }) }
+    let poller = try std.sys.Poll.open()
+    let .Ok(waits) = move poller else { fail contracts.unavailable("the computers can't be waited for") }
+    let events: Vec<std.sys.PollEvent> = []
+    let late = std.sys.Clock.now() + UP_NS / 2
+    while std.sys.Clock.now() < late && others.find_index({ it => Lines.heard(it.key, mark).is_none() }).is_some() {
+        let _ = try std.sys.Poll.wait(mut waits, mut events, .Some(PACE_NS))
+    }
+    let _ = try std.sys.Poll.close(mut waits)
+    let told: Vec<ToldComputer> = [ToldComputer { id: mine.clone(), name: this_name(), on: true, here: true }]
+    for it in others { told.push(ToldComputer { id: it.key.clone(), name: it.name.clone(), on: Lines.heard(it.key, mark) ?? false, here: false }) }
+    std.json.encode(ToldComputers { computers: told })
+}
+
+/// Whether that id or name is this computer.
+fn is_this_computer(computer: str) -> bool needs { AskNeeds } {
+    if Line.file().device.is_empty() { return computer == this_name() }
+    let own = Line.own() catch { _ => return computer == this_name() }
+    let mine = line.base64url(own.public)
+    if computer == mine { return true }
+    if computer != this_name() { return false }
+    // Unless another computer is called so too: then the name means neither, and whoever asked gives the id.
+    let others: Result<bool, contracts.Refusal> = try { account_computers(signed()?)?.find_index({ it => it.name == computer && it.key != mine }).is_some() }
+    if others is .Ok(any) { !any } else { true }
+}
+
+pub layer Far.Kept: contracts.Far needs { AskNeeds } {
+    fn is_here(computer: str) -> bool { is_this_computer(computer) }
+    fn call(call: contracts.FarCall, move io: std.os.Fd) {
+        let ask = keyed(call)
+        let wanted = Wanted { ask, io: std.os.into_raw(move io) }
+        if !Lines.put(wanted) { Lines.tell(.Want { call: wanted }) }
+    }
+}
+
+/// A write that takes a key has one before it leaves, so that it can be asked again when its answer is lost.
+priv fn keyed(call: contracts.FarCall) -> contracts.FarCall needs { Mac } {
+    if !call.keyed || !idempotency_key(call.params).is_empty() { return call.clone() }
+    let all = contracts.members(contracts.compact(call.params) ?? "{}") ?? []
+    let parts = ["${contracts.quoted(it.name)}:${it.value}" for it in all if it.name != "idempotencyKey"]
+    // Without random numbers it goes without a key, and is still never sent twice.
+    let drawn = try Mac.random(16)
+    let .Ok(bytes) = move drawn else { return call.clone() }
+    let key = hex(bytes)
+    parts.push("\"idempotencyKey\":\"$key\"")
+    contracts.FarCall { params: "{${std.text.join(parts, ",")}}", ..call.clone() }
+}

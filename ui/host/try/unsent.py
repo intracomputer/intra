@@ -15,7 +15,7 @@ def side_box(): return next((e["text"] or "" for e in els() if e["key"] == "lane
 def beside():
     """The side chat of the lamp's chat, in the panel."""
     go("Hang the lamp")
-    if side_box() is None: press("details-toggle"); time.sleep(0.6); press("lanes-lane-" + open(f"{run}/side").read()); time.sleep(1)
+    if side_box() is None: press("lanes-lane-" + open(f"{run}/side").read()); time.sleep(1)
 def is_open(title): return any(e["name"] == title and e["part"] != "sidebar" for e in els())
 def go(title): press(title); time.sleep(0.8)
 def write(text): press("composer-input"); ask(f"type {text}")

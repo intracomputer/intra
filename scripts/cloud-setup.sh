@@ -7,7 +7,7 @@ set -eu
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 version="$(cat "$repo/plugins/blood-sdk/VERSION")"
 
-want="zsh rsync perl python3 clang-19 unzip mesa-vulkan-drivers fonts-noto-color-emoji pkg-config libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libsqlite3-dev sqlite3 libssl-dev"
+want="zsh rsync patchelf perl python3 clang-19 unzip mesa-vulkan-drivers fonts-noto-color-emoji pkg-config libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libsqlite3-dev sqlite3 libssl-dev"
 missing=""
 for one in $want; do
   dpkg-query -W -f '${Status}' "$one" 2>/dev/null | grep -q 'install ok installed' || missing="$missing $one"

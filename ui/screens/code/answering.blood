@@ -1,0 +1,198 @@
+/// The answers to what a chat asks, before they are sent, for every place that shows a question: the message box of a chat and
+/// of a side chat, and a task's card. Ticks are by request; the person's own words and files are drafts by chat, request and
+/// question, so a chat's own message is never touched and both are there after a restart. As T3 Code's
+/// `usePendingThreadRequests.ts`.
+namespace code
+
+/// How long after the last letter typed a question that came meanwhile still waits.
+pub const TYPING_IDLE_MS: u64 = 1500
+
+/// Where the words and files that answer question `at` are kept.
+pub fn answer_draft(thread: str, q: hub.Request, at: u64) -> str {
+    let kind = if at < q.questions.len() && q.questions[at].secret == .Some(true) { SECRET } else { ANSWER }
+    "$kind$thread:${q.request_id}:$at"
+}
+
+/// Whether `key` is the draft of an answer.
+pub fn answers_a_question(key: str) -> bool { key.starts_with(ANSWER) || key.starts_with(SECRET) }
+
+pub fn Shared.stands(s: Shared, request: str) -> shell.Answers { s.stands.get_cloned(request) ?? shell.Answers {} }
+
+/// The draft of the question that stands.
+pub fn Shared.answer_key(s: Shared, thread: str, q: hub.Request) -> str { answer_draft(thread, q, s.stands(q.request_id).at(q.questions)) }
+
+/// The words of its own that answer question `at`.
+pub fn Shared.answer_words(s: Shared, thread: str, q: hub.Request, at: u64) -> str {
+    if s.drafts.get(answer_draft(thread, q, at)) is .Some(d) { d.text.clone() } else { "" }
+}
+
+fn Shared.answer_files(s: Shared, key: str) -> Vec<Attachment> { if s.drafts.get(key) is .Some(d) { d.attachments.clone() } else { [] } }
+
+/// Words were typed for the question that stands: they are the answer now, so no choice stays ticked.
+pub fn Shared.typed_answer(mut s: Shared, q: hub.Request) {
+    let a = s.stands(q.request_id)
+    if a.ticked(a.at(q.questions)).is_empty() { return }
+    a.untick(q.questions)
+    s.stands.insert(q.request_id.clone(), move a)
+}
+
+/// Ticks choice `i` of the question that stands. What was typed or attached to answer it is the person's: it goes under the
+/// message of `home`, and they are told. True when the choice answers by itself.
+pub fn Shared.tick_choice(mut s: Shared, thread: str, q: hub.Request, i: u64, home: str) -> bool {
+    let a = s.stands(q.request_id)
+    let at = a.at(q.questions)
+    let alone = a.tick(q.questions, i)
+    s.stands.insert(q.request_id.clone(), move a)
+    let key = answer_draft(thread, q, at)
+    let typed = if s.drafts.get(key) is .Some(d) { d.to_owned() } else { return alone }
+    if typed.text.trim().is_empty() && typed.attachments.is_empty() { return alone }
+    // A secret's words go nowhere that is saved.
+    if !key.starts_with(SECRET) {
+        s.drafts.add_under(home, typed)
+        s.note = .Some(kit.Toast { id: "answer-set-aside", note: .Info, title: "Your typed text was set aside", text: "It's back in the message box once the question is answered." })
+    }
+    s.drafts.clear(key)
+    alone
+}
+
+/// Whether the question that stands has something to send.
+pub fn Shared.answer_ready(s: Shared, thread: str, q: hub.Request) -> bool {
+    let a = s.stands(q.request_id)
+    let at = a.at(q.questions)
+    let files = s.answer_files(answer_draft(thread, q, at))
+    if blocked(files) { return false }
+    !files.is_empty() || !a.said(q.questions, at, s.answer_words(thread, q, at)).is_empty()
+}
+
+/// To the question before the one that stands.
+pub fn Shared.previous_question(mut s: Shared, q: hub.Request) {
+    let a = s.stands(q.request_id)
+    a.back()
+    s.stands.insert(q.request_id.clone(), move a)
+}
+
+/// All that answers a request, taken to be sent, with what puts it back when the hub does not take it.
+pub struct Taken {
+    pub answers: Map<str, Vec<str>>
+    pub files: Map<str, Vec<hub.Attachment>>
+    pub drafts: Vec<(str, Draft)>
+    pub stood: shell.Answers
+}
+
+/// Goes on from the question that stands. After the last one, all there is to send.
+pub fn Shared.next_question(mut s: Shared, thread: str, q: hub.Request) -> Option<Taken> {
+    let a = s.stands(q.request_id)
+    if a.at(q.questions) + 1 < q.questions.len() {
+        a.at = a.at(q.questions) + 1
+        s.stands.insert(q.request_id.clone(), move a)
+        return .None
+    }
+    let taken = Taken { answers: Map.new<str, Vec<str>>(), files: Map.new<str, Vec<hub.Attachment>>(), drafts: [], stood: a.clone() }
+    for i in 0..q.questions.len() {
+        let key = answer_draft(thread, q, i)
+        let files = s.answer_files(key)
+        let said = a.said(q.questions, i, s.answer_words(thread, q, i))
+        if !said.is_empty() { taken.answers.insert(q.questions[i].id.clone(), said) }
+        if wired(files) is .Some(out) { taken.files.insert(q.questions[i].id.clone(), out) }
+        if s.drafts.get(key) is .Some(d) { taken.drafts.push((key.clone(), d.to_owned())) }
+        s.drafts.clear(key)
+    }
+    let _ = s.stands.remove(q.request_id)
+    .Some(move taken)
+}
+
+/// Passes over the question that stands; the answers to the others are kept.
+pub fn Shared.skip_question(mut s: Shared, thread: str, q: hub.Request) -> Option<Taken> {
+    let a = s.stands(q.request_id)
+    let at = a.at(q.questions)
+    a.untick(q.questions)
+    s.stands.insert(q.request_id.clone(), move a)
+    s.drafts.clear(answer_draft(thread, q, at))
+    s.next_question(thread, q)
+}
+
+/// The hub did not take an answer: it is as it was.
+pub fn Shared.answer_back(mut s: Shared, request: str, stood: shell.Answers, drafts: [(str, Draft)]) {
+    for (key, d) in drafts { s.drafts.set(key, d.clone()) }
+    s.stands.insert(request.clone(), stood.clone())
+}
+
+/// A request of `thread` that is gone without these answers having been sent: stopped, timed out or dismissed. What was typed and
+/// attached for it goes under the chat's own message, as T3 Code's `returnUnsentAnswersToThreadDraft`. `asks`: what waits now.
+pub fn Shared.return_unsent(mut s: Shared, thread: str, asks: [hub.Row]) {
+    let head = "$ANSWER$thread:"
+    for key in s.drafts.under(head) {
+        if asks.any({ r => if r.request is .Some(q) { key.starts_with("$head${q.request_id}:") } else { false } }) { continue }
+        let .Some(d) = s.drafts.get(key) else { continue }
+        let was = d.to_owned()
+        s.drafts.clear(key)
+        s.drafts.add_under(thread, was)
+    }
+}
+
+/// Files as the hub takes them.
+pub fn wired(files: [Attachment]) -> Option<Vec<hub.Attachment>> {
+    if files.is_empty() { return .None }
+    .Some([hub.Attachment { name: a.name.clone(), type: a.type.clone(), data: a.data.clone() } for a in files])
+}
+
+/// A file too big or unreadable holds the message back until it is taken away.
+pub fn blocked(files: [Attachment]) -> bool { files.any({ a => a.state == .Failed || a.state == .Over }) }
+
+/// What keeps a question that comes while the person types from taking the box under their hands, as T3 Code's
+/// `composerTypingGuard.ts`. Each box has its own.
+pub struct Guard {
+    priv chat: str = ""
+    priv seen: Vec<str> = []
+    priv held: Vec<str> = []
+    /// Typed in the last `TYPING_IDLE_MS`, with the field still the person's.
+    pub typing: bool = false
+    priv beat: u64 = 0
+}
+
+pub fn Guard.new() -> Guard { Guard {} }
+
+/// Takes what `chat` asks now.
+pub fn Guard.see(mut g: Guard, chat: str, asks: [str]) {
+    if g.chat != chat { g.chat = chat.clone(); g.seen = []; g.held = []; g.typing = false }
+    g.held.retain(|id: str| -> bool { asks.any({ a => a == id }) })
+    for id in asks {
+        if g.seen.contains(id) { continue }
+        if g.typing { g.held.push(id.clone()) }
+        g.seen.push(id.clone())
+    }
+}
+
+pub fn Guard.holds(g: Guard, request: str) -> bool { g.held.contains(request) }
+
+/// A letter was typed. The beat to call `quiet` with once `TYPING_IDLE_MS` are over.
+pub fn Guard.typed(mut g: Guard) -> u64 {
+    g.typing = true
+    g.beat += 1
+    g.beat
+}
+
+/// Nothing was typed since `beat`.
+pub fn Guard.quiet(mut g: Guard, beat: u64) { if beat == g.beat { g.release() } }
+
+/// Sent, or the field was left.
+pub fn Guard.release(mut g: Guard) {
+    g.typing = false
+    g.held = []
+}
+
+/// What the box says while a question stands, in T3 Code's words.
+pub fn question_placeholder(q: hub.Request, at: u64) -> str {
+    if choices_only(q, at) { "Choose an option above" } else if at < q.questions.len() && q.questions[at].options.is_empty() { "Type your answer" } else { "Type your own answer, or leave this blank to use the selected option" }
+}
+
+/// Whether question `at` takes no words of the person's own.
+pub fn choices_only(q: hub.Request, at: u64) -> bool { at < q.questions.len() && q.questions[at].choices_only == .Some(true) }
+
+/// What the open chat asks now, once its rows are here.
+pub fn Shared.open_asks(s: Shared) -> Option<Vec<hub.Row>> {
+    let .Some(f) = s.follow else { return .None }
+    let .Some(live) = f.live.value else { return .None }
+    if s.open_id() != .Some(live.thread.id.clone()) { return .None }
+    .Some(live.thread.asks.clone())
+}

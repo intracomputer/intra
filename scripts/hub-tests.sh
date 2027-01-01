@@ -2,7 +2,7 @@
 # The hub's and the `intra` command's black-box tests (hub/*_test.go, hub/command), on the programs built from this
 # checkout. They are written in Go and hold none of the hub: they start its programs and speak to them.
 #
-#   scripts/hub-tests.sh [<pattern>]         all, or those the pattern names (go test -run)
+#   scripts/hub-tests.sh <pattern>           those the pattern names (go test -run)
 #   scripts/hub-tests.sh speed [<folder>...]   how fast this hub is, beside others (`test-hub` and `intra` in a folder), in
 #                                            about a minute. On a busy Mac it says nothing: it refuses over a load of 20
 #
@@ -11,6 +11,7 @@
 set -eu
 setopt extended_glob no_bg_nice
 repo="${0:A:h:h}"
+(( $# )) || { print -u2 "hub-tests: tests run by name: scripts/hub-tests.sh '^TestName$' (a pattern of go test -run)"; exit 2; }
 others=()
 if [[ ${1-} == speed ]]; then
   load=${$(sysctl -n vm.loadavg)[2]}

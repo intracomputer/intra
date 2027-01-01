@@ -97,6 +97,8 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
     else if (what == SHELL_FILES_FOLDERS) [self pickFolders];
     else if (what == SHELL_FILES_LINK) [self openLink];
     else if (what == SHELL_FILES_SHOW) [self pickPage];
+    else if (what == SHELL_FILES_CARRY) [self lift];
+    else if (what == SHELL_FILES_TRASH || what == SHELL_FILES_BACK || what == SHELL_FILES_FOLDER) [self move:what];
     else if (what == SHELL_FILES_SAVE || what == SHELL_FILES_COPY_PICTURE || what == SHELL_FILES_COPY_FILE) [self hand:what];
     else gave = [self paste:NSPasteboard.generalPasteboard] || gave;
   }
@@ -218,6 +220,48 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
   });
 }
 
+// Puts a file in the Trash and says where it is there, takes it out again to where it was, or shows a folder in the Finder.
+- (void)move:(unsigned)what {
+  NSDictionary* of = [NSJSONSerialization JSONObjectWithData:[Said(self.shell) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+  NSURL *file = Local(of[@"src"] ?: @""), *to = nil;
+  NSFileManager* files = NSFileManager.defaultManager;
+  BOOL did = NO;
+  if (what == SHELL_FILES_TRASH) did = file && [files trashItemAtURL:file resultingItemURL:&to error:nil];
+  // Never over a file that took its place meanwhile.
+  else if (what == SHELL_FILES_BACK) did = file && [files moveItemAtURL:file toURL:(to = [NSURL fileURLWithPath:of[@"to"] ?: @""]) error:nil];
+  // A window on no display has nobody at it, and nothing comes up.
+  else did = [of[@"src"] hasPrefix:@"/"] && (!self.onDisplay || [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:of[@"src"]]);
+  [self give:what json:did ? @{@"at" : to.path ?: @""} : nil];
+}
+
+// ---- A file dragged out of the window
+
+// The file itself, so that the Finder copies it with the marks macOS keeps on it, as Chromium's `DragDownloadItem` does.
+- (void)lift {
+  NSDictionary* of = [NSJSONSerialization JSONObjectWithData:[Said(self.shell) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+  if (self.lifting) return [self give:SHELL_FILES_CARRY json:@{}];  // asked again before the Mac had it
+  NSURL* file = Local(of[@"src"] ?: @"");
+  NSEvent* e = self.held;
+  // Let go in the meantime there is nothing to drag, which is no fault.
+  [self give:SHELL_FILES_CARRY json:file || !e ? @{} : nil];
+  if (!file || !e) return;
+  NSImage* icon = [[NSWorkspace.sharedWorkspace iconForFile:file.path] copy];
+  icon.size = NSMakeSize(32, 32);
+  NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  NSDraggingItem* item = [[NSDraggingItem alloc] initWithPasteboardWriter:file];
+  [item setDraggingFrame:NSMakeRect(p.x - 16, p.y - 16, 32, 32) contents:icon];
+  // The Mac has the pointer from here on, and ours never hears that it was let go: far off, so that it presses nothing.
+  [self.ours mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(-10000, -10000) modifierFlags:0 timestamp:e.timestamp
+                                    windowNumber:e.windowNumber context:nil eventNumber:e.eventNumber clickCount:1 pressure:0]];
+  self.held = nil;
+  self.lifting = YES;
+  [self beginDraggingSessionWithItems:@[ item ] event:e source:self].animatesToStartingPositionsOnCancelOrFail = YES;
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession*)s sourceOperationMaskForDraggingContext:(NSDraggingContext)c { return NSDragOperationCopy; }
+- (BOOL)ignoreModifierKeysForDraggingSession:(NSDraggingSession*)s { return YES; }
+- (void)draggingSession:(NSDraggingSession*)s endedAtPoint:(NSPoint)p operation:(NSDragOperation)o { self.lifting = NO; }
+
 // Whether it answered at once: files are read first.
 - (BOOL)paste:(NSPasteboard*)board {
   NSArray* urls = Urls(board);
@@ -244,18 +288,32 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
   [self step];
 }
 
+// Where they are, for the rows that open under them (ui/kit/spring.blood) and the sidebar that comes at the edge.
+- (void)held:(BOOL)over at:(NSPoint)p {
+  if (!self.shell) return;
+  shell_carried(self.shell, p.x, p.y, over, NULL, 0);
+  [self step];
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)d { return [self draggingUpdated:d]; }
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)d {
   NSPoint p = [self convertPoint:d.draggingLocation fromView:nil];
-  BOOL ours = self.shell && !self.offScreen && [self at:p] == SHELL_AT_OURS && shell_carries(self.shell);
+  BOOL here = self.shell && !self.offScreen && [self at:p] == SHELL_AT_OURS;
+  BOOL ours = here && shell_carries(self.shell);
+  [self held:here at:p];
   [self carry:ours at:p];
   return ours ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (void)draggingExited:(id<NSDraggingInfo>)d { [self carry:NO at:NSZeroPoint]; }
+- (void)draggingExited:(id<NSDraggingInfo>)d {
+  [self held:NO at:NSZeroPoint];
+  [self carry:NO at:NSZeroPoint];
+}
+- (void)draggingEnded:(id<NSDraggingInfo>)d { [self held:NO at:NSZeroPoint]; }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)d {
   NSArray* urls = Urls(d.draggingPasteboard);
   NSPoint p = [self convertPoint:d.draggingLocation fromView:nil];
   BOOL ours = self.carrying && urls.count;
+  [self held:NO at:p];
   [self carry:NO at:p];
   if (!ours) return NO;
   __weak IntraView* weak = self;

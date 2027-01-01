@@ -19,7 +19,7 @@ var handWrittenRoute = regexp.MustCompile(`\broute\("((?:[a-z][a-z0-9]*\.)+[a-z0
 var windowRoutes = map[string]bool{
 	"apps.drop": true, "apps.heard": true, "apps.page": true, "apps.tell": true,
 	"clipboard.read": true, "clipboard.write": true, "dictation.events": true, "file.show": true, "files.carried": true, "files.pick": true,
-	"link.open": true, "media.copy-file": true, "media.copy-picture": true, "media.save": true,
+	"link.open": true, "media.back": true, "media.carry": true, "media.copy-file": true, "media.copy-picture": true, "media.folder": true, "media.save": true, "media.trash": true, "window.does": true,
 }
 
 // screens calls each with every .blood file under ui/<dirs>.

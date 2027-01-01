@@ -13,6 +13,8 @@ with this process, after IDLE seconds without a command, or on `down`. Its folde
   new              there when it was started as on a Mac that never had Intra
   ships            there when its window's library is the one an update takes, not the quick one
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -166,7 +168,7 @@ def build(cmd, what):
     done = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if done.returncode:
         tail = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
-        first = next((i for i, l in enumerate(tail) if re.match(r"error|.*: error|.*\.go:\d+", l)), max(0, len(tail) - 30))
+        first = next((i for i, l in enumerate(tail) if re.match(r"error|\[check\] |.*: error|.*\.go:\d+", l)), max(0, len(tail) - 30))
         raise Refused(f"{what} does not build; the app still runs what it had:\n" + "\n".join(tail[first:first + 40]))
     return done.stdout
 
@@ -184,6 +186,18 @@ class App:
 
     def at(self, name):
         return os.path.join(self.dir, name)
+
+    @contextlib.contextmanager
+    def starting(self):
+        """This checkout's app is started and brought up to date by one command at a time. The lock
+        stands beside its folder, which `down` removes, and goes with the process."""
+        os.makedirs(self.all, exist_ok=True)
+        with open(self.dir + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def ended(self):
+        return read(self.at("ended")).strip()
 
     def panel(self, words):
         """The open or save panel that the app or a page asked for."""
@@ -266,7 +280,7 @@ class App:
         for name in os.listdir(self.all) if os.path.isdir(self.all) else []:
             # A Mac that lost power, or a killed owner, leaves its folder.
             old = os.path.join(self.all, name)
-            if old != self.dir and not self.owner(old) and time.time() - os.stat(old).st_mtime > 60:
+            if old != self.dir and os.path.isdir(old) and not self.owner(old) and time.time() - os.stat(old).st_mtime > 60:
                 shutil.rmtree(old, ignore_errors=True)
         os.makedirs(self.dir)
         self.set_chat("claude_chat")
@@ -515,7 +529,7 @@ GROK_FAKE_SIGNED_OUT="{out}" exec /usr/bin/python3 "{others}/real/copilot" "$@"
         HOME=home, PATH=f"{others}:{os.environ['PATH']}", XDG_CONFIG_HOME=f"{home}/.config", XDG_DATA_HOME=f"{home}/.local/share", INTRA_HUB_PORT="0", DEV_HUB_PORT="0", TMPDIR=app.dir,
         ENGINE_DIR=REPO, APP=os.path.realpath(read(app.at("app"))), NO_SIGN="1",
         DRIVE=flow, DRIVE_URLS="", DRIVE_KEEP="1", WALK_EXIT_GRACE="0",
-        DRIVE_FLAGS="--disable-gpu --intra-test-auto-confirm",
+        DRIVE_FLAGS="--disable-gpu --intra-test-auto-confirm --intra-test-widevine-prompt",
         DRIVE_ENV=f"INTRA_AGENTS_MOCK= INTRA_CLAUDE_MANIFEST_URL= INTRA_CLAUDE_BINARY={claude} INTRA_OPENCODE_BINARY={REPO}/plugins/agents/test/opencode.py INTRA_ANTIGRAVITY_BINARY={REPO}/plugins/agents/test/antigravity.py INTRA_KIRO_BINARY=/nonexistent/kiro-cli INTRA_CURSOR_BINARY=/nonexistent/cursor-agent INTRA_FX_BINARY=/nonexistent/fx INTRA_MUSE_BINARY=/nonexistent/muse INTRA_PI_BINARY=/nonexistent/pi INTRA_OTHER_AGENTS={others} INTRA_CODEX_BINARY={REPO}/plugins/agents/test/codex.py CODEX_RECORDING={REPO}/plugins/agents/test/recordings/codex_chat.ndjson CLAUDE_CODE_TMPDIR={app.at("claude-tmp")} INTRA_SUGGEST_URL={pages}/suggest?q=",
     )
     if os.path.exists(app.at("new")):
@@ -524,7 +538,12 @@ GROK_FAKE_SIGNED_OUT="{out}" exec /usr/bin/python3 "{others}/real/copilot" "$@"
         env.update(DRIVE_NEW="1", DRIVE_ENV=f"{env['DRIVE_ENV']} {nowhere} INTRA_OTHER_AGENTS={home}/none CLAUDE_ACCOUNTS=1")
     why = ""
     while not why:
-        env["DRIVE_LIB"] = subprocess.run([os.path.join(REPO, "scripts/drive-lib.sh")], capture_output=True, text=True).stdout.strip()
+        made = subprocess.run([os.path.join(REPO, "scripts/drive-lib.sh")], capture_output=True, text=True)
+        env["DRIVE_LIB"] = made.stdout.strip()
+        # Without it the app would run with nobody to drive it.
+        if made.returncode or not env["DRIVE_LIB"]:
+            why = "its driver does not compile: " + " / ".join([l for l in made.stderr.splitlines() if "error:" in l][:3])
+            break
         child = subprocess.Popen([sys.executable, os.path.join(REPO, "scripts/dev-launch.py"), "wait", "0", "-", "--", os.path.join(REPO, "ui/host/try/walk.sh"), app.run],
                                  env={**env, "DRIVE_REUSE": "1" if os.path.isdir(app.run) else "0"}, stdin=subprocess.DEVNULL)
         while True:

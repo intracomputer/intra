@@ -34,6 +34,19 @@ const RULES = [
     says: "both ways say the same: drop the `if`",
   },
   {
+    is: /\b(?:mark_of\(\w+\.providers\(\), \w+\.provider\)|thread_tile\(|kit\.(?:pill|item|item_with|menu_item|card_row|text)\(.*\bChatDots\b.*\.title\b)/,
+    says: "a thread drawn by hand: hand models.thread_face(w, id) to kit.thread_chip, thread_item or thread_marks (ui/kit/thread_face.blood)",
+    // What makes the row in the sidebar and the face, and what is about an agent or a project alone.
+    but: [
+      "ui/screens/code/models/face.blood",
+      "ui/screens/code/house/side.blood",
+      "ui/screens/code/house/head.blood",
+      "ui/screens/code/projects.blood",
+      "ui/screens/code/chat/line.blood",
+      "ui/screens/tasks/list.blood",
+    ],
+  },
+  {
     at: HOST,
     is: /\bui\.dispatch\(mut l\.scene(?!, mut l\.stage, ev\)$)/,
     says: "told at the time of the last frame, so what it times ends too soon: Live.tell (ui/host/live.blood)",
@@ -70,7 +83,8 @@ export function main(argv = process.argv.slice(2)) {
       .split("\n")
       .forEach((line, i) => {
         if (/^\s*\/\//.test(line)) return;
-        for (const r of rules) if (r.is.test(line)) found.push(`${name}:${i + 1}: ${r.says}`);
+        for (const r of rules)
+          if (r.is.test(line) && !r.but?.includes(name)) found.push(`${name}:${i + 1}: ${r.says}`);
       });
   }
   for (const file of PROGRAMS.flatMap((s) => walk(NodePath.join(root, s)))) {

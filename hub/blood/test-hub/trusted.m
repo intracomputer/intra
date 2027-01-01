@@ -27,3 +27,6 @@ void *intra_test_dial(const char *host, const char *port, const unsigned char *d
     nw_release(parameters);
     return connection;
 }
+
+// The Mac's line is no socket of ours, so nothing goes by this.
+int intra_test_trust(void *tls, const unsigned char *der, unsigned n) { return 0; }

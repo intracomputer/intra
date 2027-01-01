@@ -209,6 +209,21 @@ fn verified(connection: Connection) -> str needs { Wire } fails { Trouble } {
 /// Reads the password from its input, so that no list of processes shows it, and then is the server.
 const START: str = "IFS= read -r OPENCODE_PASSWORD; export OPENCODE_PASSWORD; export OPENCODE_FLAGS=\"$${OPENCODE_FLAGS:+$$OPENCODE_FLAGS,}$APPS\"; unset OPENCODE_SERVER_PASSWORD; exec \"$0\" serve --stdio --hostname=127.0.0.1 --port=0"
 
+/// This program's own environment as the server is given it. The password is in it on Windows alone, which has no shell
+/// of ours to read it: the shell of `START` puts it there too.
+fn server_environment(password: Option<str>) -> Vec<str> needs { Place } {
+    let env: Vec<str> = []
+    let own = Place.environment()
+    let flags = ""
+    for pair in own { if pair.0 == "OPENCODE_FLAGS" { flags = pair.1.clone() } }
+    for pair in own { if pair.0 != "OPENCODE_SERVER_PASSWORD" && pair.0 != "OPENCODE_PASSWORD" && pair.0 != "OPENCODE_FLAGS" { env.push("${pair.0}=${pair.1}") } }
+    if password is .Some(word) {
+        env.push("OPENCODE_PASSWORD=$word")
+        env.push("OPENCODE_FLAGS=${if flags.is_empty() { APPS.clone() } else { "$flags,$APPS" }}")
+    } else if !flags.is_empty() { env.push("OPENCODE_FLAGS=$flags") }
+    env
+}
+
 fn new_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let bytes = std.sys.Random.bytes(32)?
     std.enc.base64_str(bytes, .UrlNoPad)
@@ -216,49 +231,55 @@ fn new_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
 
 /// One server's life, on a task of its own: it starts it, says where it answers, reads what it
 /// prints until it ends, and buries it. The server ends with its input, so with this program too.
-fn keep_server() needs { Server, Place, std.sys.Process, std.sys.Random, std.sys.Clock } {
+fn keep_server() needs { Server, Place, intra.Processes, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let why = try { tend()? } catch {
         std.sys.IoError { .. } => "Could not start OpenCode.",
         std.os.Errno { .. } => "Could not start OpenCode.",
+        intra.SpawnError { .. } => "Could not start OpenCode.",
     }
     Server.went_down(why)
 }
 
 /// Why it never came up; empty for one that did.
-fn tend() -> str needs { Server, Place, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+fn tend() -> str needs { Server, Place, intra.Processes, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, intra.SpawnError } {
     let .Some(binary) = Place.binary() else { return MISSING }
     let password = new_password()?
-    let command = std.sys.command("/bin/sh")
-    command.args = ["-c", START, binary]
-    command.cwd = Place.scratch()
-    let options = std.sys.SpawnOptions.piped()
-    options.stderr = .MergeStdout
-    options.own_group = true
-    let child = std.sys.spawn_io(command, options)?
-    let why = try { listen(mut child, password)? } catch { std.sys.IoError { .. } => "OpenCode's server broke off." }
-    child.close_stdin()
+    let windows = std.os.target() is .Windows
+    // Started as every agent is, so that the shim npm puts beside a CLI on Windows is unwrapped.
+    let child = intra.Processes.start(intra.Start {
+        program: if windows { binary.clone() } else { "/bin/sh" }, args: if windows { ["serve", "--stdio", "--hostname=127.0.0.1", "--port=0"] } else { ["-c", START, binary] },
+        cwd: Place.scratch(), env: server_environment(if windows { .Some(password.clone()) } else { .None }), errors: .Output,
+    })?
+    let why = try { listen(child.io, child.pid, password)? } catch { std.sys.IoError { .. } => "OpenCode's server broke off." }
+    let _ = try std.sys.Net.shutdown_write(child.io)
     // Its output is over: it is ending, or has let go of it and must be ended.
-    let gone = try { child.wait_within(GRACE_NS)? is .Some(_) } catch { _ => false }
-    if gone { let _ = try std.sys.IoChild.wait(move child) } else { std.sys.IoChild.abort(move child) }
+    let until = std.sys.Clock.now() + GRACE_NS
+    while !intra.Processes.ended(child) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(25)) }
+    if intra.Processes.ended(child) { let _ = intra.Processes.finish(move child) } else { let _ = intra.Processes.reap(move child) }
     why
 }
 
-fn listen(mut child: std.sys.IoChild, password: str) -> str needs { Server, std.sys.Clock } fails { std.sys.IoError } {
-    child.write_all("$password\n")?
+fn listen(io: std.os.Fd, pid: i32, password: str) -> str needs { Server, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { std.sys.Net.send(io, std.bytes.of_str("$password\n").view_of())? }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let _ = try std.sys.Poll.register_fd(mut poller, io.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let events: Vec<std.sys.PollEvent> = []
     let until = std.sys.Clock.now() + START_NS
     let said = std.bytes.Bytes.new()
     let up = false
     loop {
-        let read = if up { child.read_stdout_some(mut said)? } else {
-            try { child.read_stdout_within(mut said, left(until, std.sys.Clock.now()))? } catch {
-                error => if error.kind == .TimedOut { return "Timed out waiting for OpenCode's server to start." } else { fail error },
-            }
+        if !up {
+            let now = std.sys.Clock.now()
+            if now >= until { return "Timed out waiting for OpenCode's server to start." }
+            if (std.sys.Poll.wait(mut poller, mut events, .Some(until - now)) ?? 0) == 0 { continue }
         }
+        let read = std.sys.Net.recv(io, mut said)?
         if read == 0 { break }
         if up { said.clear(); continue }
         if url_in(said.view_of()) is .Some(url) {
             up = true
-            Server.came_up(url, password, child.pid().to_i32())
+            Server.came_up(url, password, pid)
         }
     }
     if up { return "" }

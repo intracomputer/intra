@@ -19,6 +19,8 @@ struct Resting {
     archived: bool = false,
     closed: bool = false,
     parent_id: str = "",
+    /// The lead it was put under, when that is another than the one that started it.
+    lead_id: Option<str> = .None,
     child_kind: str = "",
 }
 
@@ -27,45 +29,61 @@ struct Restings { threads: Vec<Resting> = [] }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-struct ByItself { thread_id: str, closed: bool, by_itself: bool }
+struct ByItself {
+    thread_id: str,
+    closed: bool,
+    by_itself: bool,
+    @std.Json(omit_empty: true) finished_at: str = "",
+}
 
-fn settle_threads() needs { intra.Hub, std.sys.Clock, std.sys.Stdio } {
+fn settle_threads(book: Book) needs { intra.Hub, std.sys.Clock, std.sys.Stdio } {
     let wait = SETTLE_FIRST_MS
     while true {
         std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
         wait = SETTLE_EVERY_MS
+        try { close_landed(book)? } catch { why => std.sys.Stdio.eprintln("tasks: what reached main was not read: ${why.message}") }
         try { settle_done()? } catch { why => std.sys.Stdio.eprintln("tasks: no thread was settled: ${why.message}") }
     }
 }
 
-/// Asks to settle each thread whose work is over. The thread says so itself; a task it is linked to can only hold it.
+/// Asks to settle each thread whose work is over: one whose task is done, whoever started it, and one a lead started that
+/// the person was told of. A task that is not done holds it either way.
 fn settle_done() needs { intra.Hub } fails { intra.Refusal } {
     let leading = leads()?
-    if leading.is_empty() { return }
     let tasks = all_tasks()?
+    if tasks.is_empty() && leading.is_empty() { return }
     let threads = ask<NoInput, Restings>("threads.list", NoInput {})?.threads.clone()
     // What a lead is not told yet.
     let untold: Vec<str> = []
     for entry in entries("wake/")? { for one in waiting_in(entry.value) { if of_a_thread(one, tasks) is .Some(n) { untold.push(n.thread.clone()) } } }
     let watches = ask<Prefix, Watches>("data.list", Prefix { prefix: "watch/" })?.entries.clone()
     for one in threads {
-        if one.closed || one.archived || one.child_kind != "started" || !leading.any({ l => l.thread == one.parent_id }) || leading.any({ l => l.thread == one.id }) { continue }
-        // It works, asks, waits for its helpers or a command, or failed.
-        if one.status != "idle" || one.waits || !one.pending_request.is_empty() || one.ended_at.is_empty() { continue }
+        if one.closed || one.archived || leading.any({ l => l.thread == one.id }) { continue }
+        // It works, asks, or waits for its helpers or a command.
+        if (one.status != "idle" && one.status != "failed") || one.waits || !one.pending_request.is_empty() { continue }
         let own = tasks.filter({ t => t.threads.contains(one.id) })
-        if untold.contains(one.id) || own.any({ t => t.state != "done" && t.state != "dismissed" }) { continue }
-        // Its pull requests are followed with a task or without.
-        let watch = if watches.find({ w => w.key == "watch/${one.id}" }) is .Some(w) { w.value.clone() } else { Watch {} }
-        if known(own, watch).any({ p => p.state == "open" }) { continue }
-        if !was_told(one, own, leading, threads) { continue }
-        let _ = ask<ByItself, Anything>("threads.close", ByItself { thread_id: one.id.clone(), closed: true, by_itself: true })?
+        if own.any({ t => t.state != "done" && t.state != "dismissed" }) { continue }
+        // Since when it was finished: the last of its tasks to be done.
+        let finished = ""
+        for task in own { if task.state == "done" && finished_at_of(task) > finished { finished = finished_at_of(task) } }
+        if finished.is_empty() {
+            if one.status != "idle" || one.ended_at.is_empty() || one.child_kind != "started" || !leading.any({ l => l.thread == one.parent_id }) || untold.contains(one.id) { continue }
+            // Its pull requests are followed with a task or without.
+            let watch = if watches.find({ w => w.key == "watch/${one.id}" }) is .Some(w) { w.value.clone() } else { Watch {} }
+            if known(own, watch).any({ p => p.state == "open" }) || !was_told(one, threads) { continue }
+        }
+        let _ = ask<ByItself, Anything>("threads.close", ByItself { thread_id: one.id.clone(), closed: true, by_itself: true, finished_at: finished })?
     }
 }
 
-/// Whether the lead who tells the person has ended a reply since this thread ended: the one that was asked, for a job
-/// passed on to another lead, else the lead that started it.
-fn was_told(thread: Resting, own: Vec<Task>, leading: Vec<Lead>, threads: Vec<Resting>) -> bool {
-    let asker = own.find({ t => leading.any({ l => l.thread == t.asker }) })
-    let teller = if asker is .Some(task) { task.asker.clone() } else { thread.parent_id.clone() }
+fn finished_at_of(task: Task) -> str {
+    let at = ""
+    for one in task.happened { if one.kind == "done" { at = one.at.clone() } }
+    if at.is_empty() { task.changed_at.clone() } else { at }
+}
+
+/// Whether the lead who tells the person, the one it is under, has ended a reply since this thread ended.
+fn was_told(thread: Resting, threads: Vec<Resting>) -> bool {
+    let teller = thread.lead_id ?? thread.parent_id.clone()
     threads.any({ t => t.id == teller && t.status != "failed" && t.ended_at > thread.ended_at })
 }

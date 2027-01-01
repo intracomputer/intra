@@ -36,4 +36,4 @@ const SERVED: str = {json.dumps(served())}
 """
 with open(f"{out}.{os.getpid()}", "w") as file:
     file.write(text)
-os.rename(f"{out}.{os.getpid()}", out)
+os.replace(f"{out}.{os.getpid()}", out)

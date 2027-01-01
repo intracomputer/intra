@@ -3,7 +3,11 @@
 namespace routes
 
 @derive(std.Json)
-struct AskPersonInput { question: Option<str>, options: Vec<str> = [], tab: Option<str> }
+struct Answer { label: str, picture: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AskPersonInput { question: Option<str>, context: Option<str>, picture: str = "", options: Vec<Answer> = [], recommended: str = "", nothing_to_see: bool = false, tab: Option<str> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -15,31 +19,45 @@ const GO_ON: str = "The person sees it now. Go on with everything that does not 
 /// What handing a tab back says.
 const HANDED_BACK: str = "Done"
 
-const UNSEEN: str = "Not asked: the question speaks of pictures in the chat, and the card has none. What you write before a tool call can reach the person without its pictures. Put each picture's absolute path in question, and the card shows it."
+const SHOW_IT: str = "Not asked: nothing to look at. Put a picture of the thing in `picture`, or one on each of `options`, by its whole path. Only when there is nothing to see (a sign-in, a yes to a payment) set `nothingToSee`."
+/// Says which answer the agent would take.
+const RECOMMENDED: str = "Recommended"
 
-/// Whether a question sends the person to pictures in the chat and names none itself. An agent that only meant to post
-/// them says so too, and Claude gives what it writes before a tool call as a summary, with no pictures.
-fn points_at_unseen(question: str) -> bool {
-    let words = std.text.lower(question)
-    if !["picture", "image", "screenshot", "mockup", "mock-up"].any({ one => words.contains(one) }) { return false }
-    if !["in the chat", "in this chat", "above", "below"].any({ one => words.contains(one) }) { return false }
-    for mark in ["\n", "\t", "(", ")", "<", ">", "`", "\"", "*"] { words = words.replace(mark, " ") }
-    for word in words.split(" ") {
-        if word.starts_with("/") && [".png", ".jpg", ".jpeg", ".gif", ".webp"].any({ end => word.contains(end) }) { return false }
-    }
-    true
+/// The picture at `path`, when it is one the card can draw.
+fn picture_at(path: str) -> str needs { std.sys.Fs } fails { intra.Refusal } {
+    let path = path.trim().clone()
+    if !path.is_empty() && !contracts.is_shown_file(path) { fail invalid("Not asked: $path is not a picture that can be shown. Name a PNG, JPEG, GIF or WebP by its whole path.") }
+    path
 }
 
-fn ask_person(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Orchestrator, std.sys.Random } fails { intra.Refusal } {
+fn ask_person(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Orchestrator, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
     if who.limit is .None || who.thread.is_empty() { fail invalid("Only the agent of a chat can ask with it.") }
     let input = read<AskPersonInput>(call)?
-    let question = need(input.question, "question")?.trim().clone()
-    if question.is_empty() || question.len() > LONGEST_ASK { fail invalid("question takes 1 to $LONGEST_ASK bytes") }
-    if points_at_unseen(question) { fail invalid(UNSEEN) }
+    let asks = need(input.question, "question")?.trim().clone()
+    let why = need(input.context, "context")?.trim().clone()
+    if asks.is_empty() || why.is_empty() { fail invalid("question and context can't be empty") }
     let tab = or_else(input.tab, "").trim().clone()
-    let labels: Vec<str> = []
-    if !tab.is_empty() { labels.push(HANDED_BACK.clone()) } else { for one in input.options { if !one.trim().is_empty() { labels.push(one.trim().clone()) } } }
-    if labels.len() > MOST_CHOICES { fail invalid("options takes $MOST_CHOICES at most") }
+    let picture = picture_at(input.picture)?
+    let choices: Vec<contracts.UserInputQuestionOption> = []
+    let shown: u64 = 0
+    if !tab.is_empty() { choices.push(contracts.UserInputQuestionOption { label: HANDED_BACK.clone(), description: HANDED_BACK.clone(), value: .None, preview: .None }) }
+    else {
+        for one in input.options {
+            let label = one.label.trim().clone()
+            if label.is_empty() { continue }
+            let of = picture_at(one.picture)?
+            if !of.is_empty() { shown += 1 }
+            let best = label == input.recommended.trim()
+            let choice = contracts.UserInputQuestionOption { label: label.clone(), description: if best { RECOMMENDED.clone() } else { label.clone() }, value: .None, preview: if of.is_empty() { .None } else { .Some("![$label](<$of>)") } }
+            // The one the agent would take stands first.
+            if best { try { choices.insert(0, choice)? } catch { std.NotFound => () } } else { choices.push(choice) }
+        }
+        if choices.len() > MOST_CHOICES { fail invalid("options takes $MOST_CHOICES at most") }
+        if !input.recommended.trim().is_empty() && !choices.any({ c => c.label == input.recommended.trim() }) { fail invalid("recommended is the label of one of the options") }
+        if !input.nothing_to_see && picture.is_empty() && (choices.is_empty() || shown < choices.len()) { fail invalid(SHOW_IT) }
+    }
+    let question = if picture.is_empty() { "$asks\n\n$why" } else { "$asks\n\n$why\n\n![](<$picture>)" }
+    if question.len() > LONGEST_ASK { fail invalid("question and context take $LONGEST_ASK bytes together") }
     // The same thing asked again is the same card.
     let kept = try { contracts.Threads.records(who.thread, [.TurnItems, .RuntimeRequests], contracts.RecordFilter { runtime_request_statuses: .Some([.Pending]), turn_item_types: .Some(["user_input_request"]) })? } catch { error => fail no_store(error) }
     for held in kept.runtime_requests {
@@ -53,7 +71,7 @@ fn ask_person(call: intra.Call, who: Who) -> str needs { contracts.Threads, cont
     run(.RuntimeRequestAsk(contracts.RuntimeRequestAskCommand {
         command_id: command_id(key, "ask"), thread_id: who.thread.clone(), request_id: request_id.clone(), tab: if tab.is_empty() { .None } else { .Some(tab) },
         question: contracts.UserInputQuestion {
-            id: "answer", header: "Question", question, options: [contracts.UserInputQuestionOption { label: label.clone(), description: label.clone(), value: .None, preview: .None } for label in labels],
+            id: "answer", header: "Question", question, options: choices,
             multi_select: .None, min_selections: .None, allow_custom_answer: .None, initial_answer: .None, required: .None,
             // Whoever set this agent to work can't say yes for the person.
             secret: .Some(true),

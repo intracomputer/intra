@@ -16,7 +16,7 @@ pub shareable service Router {
     fn left(number: u64);
 }
 
-bundle RouterNeeds = { contracts.Fence, programs.Registry, programs.Programs, programs.Ask, contracts.Trust, contracts.TrustRoutes, contracts.State, contracts.Files, contracts.Forward, contracts.App, contracts.Kept, std.sys.Fs }
+bundle RouterNeeds = { contracts.Fence, programs.Registry, programs.Programs, programs.Ask, contracts.Trust, contracts.TrustRoutes, contracts.State, contracts.Files, contracts.Forward, contracts.App, contracts.Far, contracts.Kept, std.sys.Fs, intra.Spawn }
 
 pub layer Router.Live: Router needs { RouterNeeds } {
     // The names are the hub's own.
@@ -32,11 +32,12 @@ pub layer Router.Live: Router needs { RouterNeeds } {
             .Refused { refusal } => .Now { taken: .Refused { refusal } },
             .Pass { admitted, takes_press } => {
                 if (takes_press || asks_private(judged, job.params, admitted)) && !job.pressed { return .Later { job: job.clone() } }
+                if !job.host.is_empty() || asks_fence(route, admitted) { return .Later { job: Job { admitted: .Some(admitted), ..job.clone() } } }
                 // Handing a call to a worker and its answer back costs more than such an answer does.
                 if quick.contains(route.name) { return .Now { taken: answered_by_state(job, route, admitted) } }
                 if is_early(route, job.number) { return .Now { taken: .Held { job: job.clone() } } }
                 if route.set == SWITCHED && route.name != SWITCH { if without_it(route.name) is .Some(taken) { return .Now { taken } } }
-                if route.name == SWITCH || kept.contains(route.name) || trusted.contains(route.name) || is_door_route(route.name) || needs_folder(route, admitted) {
+                if route.name == SWITCH || kept.contains(route.name) || trusted.contains(route.name) || is_door_route(route.name) || route.name == START_EDITOR || needs_folder(route, admitted) {
                     .Later { job: Job { admitted: .Some(admitted), ..job.clone() } }
                 } else { .Now { taken: to_program(route, job.id, job.params, job.traceparent, admitted, "") } }
             },
@@ -55,9 +56,14 @@ pub layer Router.Live: Router needs { RouterNeeds } {
             }
             return .Again { job: Job { pressed: true, ..job.clone() } }
         }
+        if !job.host.is_empty() { return elsewhere(job, route, admitted) }
+        if asks_fence(route, admitted) { fenced(route, job.params, admitted.caller.thread) catch { refusal => return .Refused { refusal: refusal.clone() } } }
         if route.name == SWITCH { return switched(job.params) }
+        if route.name == START_EDITOR { return start_editor(job.params) }
         if needs_folder(route, admitted) { return to_program(route, job.id, job.params, job.traceparent, admitted, chat_folder(admitted.caller.thread)) }
         if kept.contains(route.name) { return answered_by_state(job, route, admitted) }
+        // A program's route is here only because its chat had to be asked about first.
+        if !trusted.contains(route.name) && !is_door_route(route.name) { return to_program(route, job.id, job.params, job.traceparent, admitted, "") }
         let call = contracts.Call { number: job.number, route: route.name.clone(), params: job.params.clone(), by: admitted.clone(), traceparent: job.traceparent.clone() }
         let answer = try {
             if trusted.contains(route.name) { contracts.TrustRoutes.call(call)? } else { attaching(call)? }
@@ -97,6 +103,63 @@ priv fn answered_by_state(job: Job, route: contracts.Route, admitted: contracts.
         .Result { json } => .Result { json },
         .Follow { first } => .Follow { first },
     }
+}
+
+/// A call for another computer, judged here as any call, and judged again there.
+priv fn elsewhere(job: Job, route: contracts.Route, admitted: contracts.Admitted) -> Taken needs { contracts.Far, contracts.Forward } {
+    // Named, this computer is this one: the call goes on as without a name.
+    if contracts.Far.is_here(job.host) { return .Again { job: Job { host: "", admitted: .None, ..job.clone() } } }
+    let kind = admitted.caller.kind.clone()
+    if kind == "plugin" || !admitted.made_by.is_empty() { return .Refused { refusal: contracts.forbidden("${route.name}: a plug-in may not call another computer") } }
+    // No screen calls another computer yet: the person's token does that for nobody.
+    if kind == "person" { return .Refused { refusal: contracts.forbidden("${route.name}: a terminal can't call another computer. Ask an agent in a chat to do it there") } }
+    if kind != "agent" { return .Refused { refusal: contracts.forbidden("${route.name}: this computer passes no call on to another") } }
+    if !route.computers { return .Refused { refusal: contracts.forbidden("${route.name}: it can't be done on another computer. It happens on the computer itself") } }
+    let by = agent_by(admitted.caller.thread) catch { refusal => return .Refused { refusal: refusal.clone() } }
+    .Far { call: contracts.FarCall { computer: job.host.clone(), method: route.name.clone(), id: job.id.clone(), params: job.params.clone(), by, keyed: route.input.contains("\"idempotencyKey\"") } }
+}
+
+priv const LIMIT_MS: u64 = 5_000
+
+@derive(std.Json)
+priv struct Limit { permission: str = "ask", plan: bool = true, held: bool = false }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LimitOf { thread_id: str }
+
+/// A chat's agent at a route the contract marks `fenced`: its chat is asked about before the call is made.
+priv fn asks_fence(route: contracts.Route, by: contracts.Admitted) -> bool { !route.fenced.is_empty() && by.caller.kind == "agent" && !by.caller.thread.is_empty() }
+
+/// The one refusal of every marked route, for a chat that is held for coming from another computer.
+priv fn fenced(route: contracts.Route, params: str, thread: str) needs { contracts.Forward } fails { contracts.Refusal } {
+    if !chat_says(thread)?.held || (route.fenced == "own" && names_only(params, thread)) { return }
+    fail contracts.forbidden("${route.name}: a chat that came from another computer needs Full access for this. Ask the person to give this chat Full access")
+}
+
+/// Whether the input names this chat as its `threadId`, and no other beside it.
+priv fn names_only(params: str, thread: str) -> bool {
+    let named = (contracts.members(contracts.compact(params) ?? "") ?? []).filter { it => it.name == "threadId" }
+    !named.is_empty() && named.all({ it => it.value == contracts.quoted(thread) })
+}
+
+/// The chat's limit, as its agents program tells it. One that can't be read refuses the call.
+priv fn chat_says(thread: str) -> Limit needs { contracts.Forward } fails { contracts.Refusal } {
+    let nobody = contracts.Admitted { caller: contracts.Caller { kind: "" } }
+    let unread = contracts.unavailable("What this chat may do can't be read right now, so the call was not made. Try again")
+    let said = contracts.Forward.call_within("threads.limit", std.json.encode(LimitOf { thread_id: thread.clone() }), nobody, LIMIT_MS) catch { _ => fail unread }
+    std.json.decode<Limit>(said) catch { _ => fail unread }
+}
+
+/// What the calling chat may do goes with its call, as the far computer has no such chat to look up. One with no chat
+/// gets the least there is. A held chat calls no computer, as its limit could not follow it there.
+priv fn agent_by(thread: str) -> str needs { contracts.Forward } fails { contracts.Refusal } {
+    let limit = Limit {}
+    if !thread.is_empty() {
+        let read = chat_says(thread)?
+        if read.held { fail contracts.forbidden("A chat that came from another computer needs Full access to call one. Ask the person to give this chat Full access") }
+        limit = Limit { permission: read.permission.clone(), plan: read.plan }
+    }
+    "{\"kind\":\"agent\",\"thread\":${contracts.quoted(thread)},\"permission\":${contracts.quoted(limit.permission)},\"plan\":${limit.plan}}"
 }
 
 /// What `trust` is asked about: of the browser's routes, also whether its own package would answer now, and of its
@@ -157,6 +220,7 @@ fn envelope(id: str, method: str, params: str, traceparent: str, caller: contrac
         out.push_str(",\"caller\":{\"kind\":${contracts.quoted(caller.kind)}")
         if !caller.id.is_empty() { out.push_str(",\"id\":${contracts.quoted(caller.id)}") }
         if !caller.thread.is_empty() { out.push_str(",\"thread\":${contracts.quoted(caller.thread)}") }
+        if !caller.host.is_empty() { out.push_str(",\"host\":${contracts.quoted(caller.host)},\"permission\":${contracts.quoted(caller.permission)},\"plan\":${caller.plan ?? true}") }
         if !folder.is_empty() { out.push_str(",\"folder\":${contracts.quoted(folder)}") }
         out.push_byte('}')
         if !handle.is_empty() { out.push_str(",\"delegate\":${contracts.quoted(handle)}") }
@@ -183,6 +247,30 @@ priv fn chat_folder(thread: str) -> str needs { contracts.Forward } {
         if (std.json.decode<str>(contracts.member(it, "id") ?? "\"\"") ?? "") == thread { folder = std.json.decode<str>(contracts.member(it, "cwd") ?? "\"\"") ?? "" }
     }
     folder
+}
+
+priv const START_EDITOR: str = "editor.start"
+
+@derive(std.Json)
+priv struct StartEditorInput { editor: str = "", path: str = "" }
+
+/// An editor is started by the hub, in no job of its own, so it outlives the program that asked. Its program is the one
+/// this hub finds under the editor's name: nothing of the caller's is run.
+priv fn start_editor(params: str) -> Taken needs { intra.Spawn, std.sys.Fs } {
+    let it = try { std.json.decode<StartEditorInput>(params)? } catch { error => return .Refused { refusal: contracts.bad_input(error.format()) } }
+    let there = intra.is_local_path(it.path) && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(it.path))) is .Ok(stat) && stat.kind is .Dir
+    if !there { return .Refused { refusal: contracts.bad_input("path: no folder at ${it.path}") } }
+    let all = intra.all_editors()
+    let .Some(at) = all.find_index({ one => one.id == it.editor }) else { return .Refused { refusal: contracts.bad_input("editor: no editor named ${it.editor}") } }
+    let env = intra.windows_environment()
+    let folders = intra.editor_folders(env)
+    let .Some(program) = intra.command_of(all[at], folders) else { return .Refused { refusal: contracts.unavailable("${all[at].label} is not installed") } }
+    let args: Vec<str> = []
+    for arg in all[at].args { args.push(arg.clone()) }
+    if all[at].new_window { args.push("--new-window") }
+    args.push(it.path.clone())
+    let _ = intra.stand_alone(intra.Start { program, args, cwd: "", env }) catch { _ => return .Refused { refusal: contracts.unavailable("${all[at].label} did not start") } }
+    .Result { json: "{\"opened\":true}" }
 }
 
 /// What the door answers itself.

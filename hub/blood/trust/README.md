@@ -95,6 +95,22 @@ What each side says is in `relay/LINE.md`, with what a hostile relay, service, p
 | Another hub that took the session is not fought, and gets nothing from a client                                                                                            | road                                                                       |
 | The credential goes to the service it is from, to no redirect, no log and no file others read                                                                              | `line_tests.blood`, road                                                   |
 
+### Other computers
+
+A computer joins another's line with its own credential (`far_road.blood`), and is there a device like a phone. `far` is
+`ui/webline/test/far.test.js`: two real hubs, the relay and the accounts service, and an agent's own way in (`scripts/line-road.sh`).
+
+| What must hold                                                                                           | Test                        |
+| -------------------------------------------------------------------------------------------------------- | --------------------------- |
+| A computer's credential joins for the key it signed in with alone, a session of its account, not its own | accounts `accounts.test.js` |
+| A call that says `by` is an agent's: a route marked `computers`, and only what a device and an agent may | far                         |
+| A `by` that can't be read refuses the call; only a line's call has one                                   | far                         |
+| An agent's chat there gets no more permission than its chat here                                         | far                         |
+| No second hop; a plug-in names no computer; a route not marked `computers` goes to none                  | far                         |
+| A hub that speaks another protocol is not called                                                         | `far_tests.blood`           |
+| A computer of another account is not there; one that was removed is out at once; one that is off says so | far                         |
+| A write is never sent again by the hub, and asked again with its key it happens once                     | far                         |
+
 ### MCP servers
 
 | What must hold                                                                                                                       | Go                                         | Test                                                                                 |
@@ -141,7 +157,7 @@ What each side says is in `relay/LINE.md`, with what a hostile relay, service, p
   hoc, and doesn't flag it ad hoc. So only on that answer (ENOENT) is its file read: opened once, it must be the running
   code by its hash, flagged ad hoc and with no team in it (`peer_tests.blood`). Any other answer lets nothing in.
 - **Crypto is the system's**: on the Mac, Security for random numbers, keys, signatures and certificates, Network for TLS, CryptoKit for the
-  line; on Linux, OpenSSL for the line and its TLS. Never
+  line. Never
   `std.crypto`, `pkg/tls`. SHA-256 of a file or a token is a plain hash.
 - **No random number means no token.** A failed draw fails the call.
 - **One write**: `contracts.Kept.replace`. **One comparison of secrets**: `Mac.same`.

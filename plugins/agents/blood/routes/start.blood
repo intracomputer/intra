@@ -27,7 +27,8 @@ struct Started { thread: Thread, run_id: Option<str> }
 /// Where a new thread works: its project, and the worktree when it isn't the project's own folder.
 struct Ground { project_id: str, worktree: Option<str>, branch: Option<str> }
 
-fn ground_of(cwd: Option<str>, thread_id: str) -> Ground needs { Writing } fails { intra.Refusal } {
+/// `project`: the project's folder, when `cwd` is a worktree of a repository inside it.
+fn ground_of(cwd: Option<str>, project: Option<str>, thread_id: str) -> Ground needs { Writing } fails { intra.Refusal } {
     let .Some(folder) = cwd else {
         let own = std.path.join(contracts.Folders.scratch(), thread_id)
         make_folder(own)?
@@ -35,9 +36,52 @@ fn ground_of(cwd: Option<str>, thread_id: str) -> Ground needs { Writing } fails
     }
     if !is_folder(folder) { fail invalid("$folder is not a folder") }
     if gitcli.Git.linked_worktree(folder) is .Some(linked) {
-        return Ground { project_id: project_at(linked.project_root)?.id.clone(), worktree: .Some(linked.path.clone()), branch: linked.branch.clone() }
+        let id = match project {
+            .Some(folder) => project_at(folder)?.id.clone(),
+            .None => if made_for(linked)? is .Some(id) { id.clone() } else { project_at(linked.project_root)?.id.clone() },
+        }
+        return Ground { project_id: id, worktree: .Some(linked.path.clone()), branch: linked.branch.clone() }
     }
     Ground { project_id: project_at(folder)?.id.clone(), worktree: .None, branch: .None }
+}
+
+/// The project a chat already works in this worktree for, when the worktree is of a repository inside that project's
+/// folder: a chat that reuses it is that project's too, and no new one of the repository's.
+fn made_for(linked: gitcli.LinkedWorktree) -> Option<str> needs { Writing } fails { intra.Refusal } {
+    for shell in every_shell()? {
+        if shell.worktree_path != Option<str>.Some(linked.path.clone()) { continue }
+        let found = try { contracts.Projects.project(shell.project_id, false)? } catch { error => fail no_store(error) }
+        if found is .Some(project) && gitcli.inner_repo(project.workspace_root, linked) is .Some(_) { return .Some(shell.project_id.clone()) }
+    }
+    .None
+}
+
+/// What a call's key names. The person's and a plug-in's key is that id. An agent names its own, as it likes, so the id is
+/// made of the key, of who asks (the computer and its chat) and of where it stands: a new chat's of this store's own id, a
+/// message's of its chat's. The same chat that says a key again finds its first; nobody else does, on this computer or another.
+fn own_id(kind: str, stands: str, given: Option<str>, who: Who) -> str needs { std.sys.Random } fails { intra.Refusal } {
+    if !who.is_agent() { return key_of(given)? }
+    let said = or_else(given, "")
+    let key = if said.is_empty() { key_of(.None)? } else { said }
+    // Another computer's agent with no chat is still that computer's.
+    let from = if who.far is .Some(_) { who.far.clone() } else { who.starter() }
+    let asker = if from is .Some(chat) { "${chat.environment_id}\n${chat.thread_id}" } else { "\n" }
+    let digest = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("$stands\n$asker\n$key")), .UrlNoPad)
+    "$kind-${digest[0..32]}"
+}
+
+/// Made with its first use, and kept: no other computer has it.
+fn store_id() -> str needs { contracts.Folders, std.sys.Fs, std.sys.Random } fails { intra.Refusal } {
+    let folder = contracts.Folders.data()
+    let path = std.path.join(folder, "store-id")
+    let kept = std.sys.Fs.read_text(path) catch { _ => "" }
+    if !kept.is_empty() { return kept }
+    let made = key_of(.None)?
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, std.bytes.of_str(made))?
+    } catch { _ => fail broke("This computer's id for chats can't be written.") }
+    made
 }
 
 fn start(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
@@ -45,13 +89,21 @@ fn start(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refu
     let provider = provider_at(need(input.provider, "provider")?)?
     let modes = modes_asked(input.permission, input.ask, who)? ?? who.own()
     signed_in(provider)?
-    let key = key_of(input.idempotency_key)?
+    let key = own_id("chat", if who.is_agent() { store_id()? } else { "" }, input.idempotency_key, who)?
     // A start made again after its thread exists has nothing left to check.
     let made = try { contracts.Threads.thread(key)? } catch { error => fail no_store(error) }
     if made.is_none() { unmoved(input.cwd, input.expect_branch)? }
     let cwd = input.cwd.clone()
-    if input.worktree is .Some(wanted) { cwd = .Some(make_worktree("threads.start", wanted, input.cwd, key)?) }
-    let ground = ground_of(cwd, key)?
+    let project: Option<str> = .None
+    // Before anything is made.
+    who.may_start_in(input.cwd, if input.worktree is .Some(wanted) { .Some(or_else(wanted.repo, "")) } else { .None })?
+    if input.worktree is .Some(wanted) {
+        cwd = .Some(make_worktree("threads.start", wanted, input.cwd, key)?)
+        if !or_else(wanted.repo, "").is_empty() { project = input.cwd.clone() }
+    }
+    // A held one stays in the project it named, worktree or not: the repository's own folder may be none.
+    if who.is_held() && input.cwd is .Some(named) && has_project(named)? { project = input.cwd.clone() }
+    let ground = ground_of(cwd, project, key)?
     let said = or_else(input.text, "")
     let (created_by, creation_source) = who.author()
     run(.ThreadCreate(contracts.ThreadCreateCommand {
@@ -69,12 +121,14 @@ fn start(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refu
         worktree_path: ground.worktree.clone(),
         tool_overrides: .None,
         group: .None,
-        link_origin: .None, delegated_from: .None, workflow_run: .None, imported_native_thread: .None, initial_message: .None,
+        link_origin: .None, delegated_from: who.starter(), workflow_run: .None, imported_native_thread: .None, initial_message: .None,
     }), who)?
     let files: Vec<Sent> = if input.attachments is .Some(given) { given.clone() } else { [] }
     let run_id: Option<str> = .None
     if !said.trim().is_empty() || !files.is_empty() {
-        dispatch(Message { thread_id: key.clone(), key: key.clone(), text: said, context: input.context.clone(), files, title: input.title.clone() }, .StartImmediately, who)?
+        // A new chat leads nothing yet: only what it tags is added.
+        let context = if tasks_named(said).is_empty() { input.context.clone() } else { lead_context(call, shell_of(key)?, said, input.context) }
+        dispatch(Message { thread_id: key.clone(), key: key.clone(), text: said, context, files, title: input.title.clone() }, .StartImmediately, who)?
         run_id = .Some(key.clone())
     }
     std.json.encode(Started { thread: thread_at(key)?, run_id })

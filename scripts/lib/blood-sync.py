@@ -90,4 +90,5 @@ def main(source, to, *words):
             os.chmod(os.path.join(to, path), stat.S_IMODE(s.st_mode))
 
 
-main(sys.argv[1].rstrip("/"), sys.argv[2].rstrip("/"), *sys.argv[3:])
+if __name__ == "__main__":
+    main(sys.argv[1].rstrip("/"), sys.argv[2].rstrip("/"), *sys.argv[3:])

@@ -201,21 +201,21 @@ func TestAnAgentAsksThePersonAndGoesOn(t *testing.T) {
 	chat, skips := mockChat(t, h, "hello"), mockChat(t, h, "hello")
 	followUntilIdle(t, h, chat)
 	followUntilIdle(t, h, skips)
-	const signIn = `{"question":"Sign in to Harbour with your passkey","tab":"7"}`
+	const signIn = `{"question":"Sign in to Harbour with your passkey","context":"The release waits on it.","tab":"7"}`
 	var ask struct{ RequestID, Next string }
 	b := bossOf(t, h, chat)
 	if raw := b.tool("ask_person", signIn); json.Unmarshal(toolAnswer(t, raw), &ask) != nil || ask.RequestID == "" || !strings.Contains(ask.Next, "Go on") {
 		t.Fatalf("ask_person: %s", raw)
 	}
-	const unseen = `{"question":"Which one? The pictures are in the chat now, just above.","options":["A","B"]}`
+	const unseen = `{"question":"Which one?","context":"It is how the window looks.","options":[{"label":"A"},{"label":"B"}]}`
 	if raw := b.tool("ask_person", unseen); !strings.Contains(raw, "Not asked") {
-		t.Errorf("a question about pictures it doesn't show was asked: %s", raw)
+		t.Errorf("a question with nothing to look at was asked: %s", raw)
 	}
 	contains(t, "the same ask again", toolAnswer(t, b.tool("ask_person", signIn)), ask.RequestID)
 	if raw := b.tool("threads_answer", fmt.Sprintf(`{"threadId":%q,"requestId":%q,"answers":{"answer":["Done"]}}`, chat, ask.RequestID)); !strings.Contains(raw, "Only the person") {
 		t.Errorf("an agent answered for the person: %s", raw)
 	}
-	bossOf(t, h, skips).tool("ask_person", `{"question":"Delete the old build?","options":["Yes","No"]}`)
+	bossOf(t, h, skips).tool("ask_person", `{"question":"Delete the old build?","context":"It can't be brought back.","options":[{"label":"Yes"},{"label":"No"}],"nothingToSee":true}`)
 	h.run.Close()
 
 	h = start()

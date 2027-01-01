@@ -146,6 +146,7 @@ static NSPasteboard* gBoard;
 static Drop* gFile;
 static NSView<NSDraggingDestination>* gOver;
 static NSDragOperation gTakes;
+static id gSource;  // the view of ours the file was dragged out of
 static void InProcessKey(NSWindow* w) {
   if (gKeyWin == w) return;
   NSWindow* was = gKeyWin;
@@ -216,7 +217,25 @@ static int DTransactionAlpha(CFTypeRef t, uint32_t wid, float alpha) {
 // person's real pointer and draws its picture on their display, in a window none of the calls above
 // hears of. Here it is refused before it starts, noted for `pagedrag`, and the page is told it ended.
 static NSString* gPageDrag;
-static id DBeginDrag(NSView* v, SEL sel, NSArray* items, NSEvent* e, id source) {
+static CGImageRef gHeldFile;  // the picture of the file in the hand, as the screens gave it: the Mac draws it over every window, so no picture has it
+static void HoldPicture(NSImage* of) {
+  CGImageRef was = gHeldFile;
+  NSRect at = NSMakeRect(0, 0, 64, 64);
+  gHeldFile = of ? CGImageRetain([of CGImageForProposedRect:&at context:nil hints:nil]) : NULL;
+  // A film's own thread may be drawing the last one.
+  if (was) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ CGImageRelease(was); });
+}
+// A file dragged out of our own screens stays in the drive's hand: `carry X Y` holds it over a point, `let-go` drops it there.
+static id DBeginDrag(NSView* v, SEL sel, NSArray<NSDraggingItem*>* items, NSEvent* e, id source) {
+  if (source == v && [v isKindOfClass:NSClassFromString(@"IntraView")]) {
+    gFile = [Drop new], gFile.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+    [gFile.draggingPasteboard clearContents];
+    [gFile.draggingPasteboard writeObjects:@[ items[0].item ]];
+    id picture = items[0].imageComponents.firstObject.contents;
+    HoldPicture([picture isKindOfClass:NSImage.class] ? picture : nil);
+    gSource = source;
+    return nil;
+  }
   gPageDrag = [NSString stringWithFormat:@"%@ items=%lu", NSStringFromClass(v.class), (unsigned long)items.count];
   NSPoint at = [v.window convertPointToScreen:e.locationInWindow];
   // Both calls AppKit makes, in its order: Chromium counts on hearing the first before the second.
@@ -403,6 +422,8 @@ static CGImageRef WithPointer(CGImageRef img, double minX, double minY, double s
   CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, CGImageGetColorSpace(img), (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
   if (!ctx) return img;
   CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+  CGImageRef held = gHeldFile;
+  if (held) CGContextDrawImage(ctx, CGRectMake((gCursorAt.x - minX - 16) * sx, h - (gCursorAt.y - minY + 16) * sx, 32 * sx, 32 * sx), held);
   NSSize s = c.image.size;
   CGContextDrawImage(ctx, CGRectMake((gCursorAt.x - minX - c.hotSpot.x) * sx, h - (gCursorAt.y - minY - c.hotSpot.y + s.height) * sx, s.width * sx, s.height * sx), mark);
   CGImageRef out = CGBitmapContextCreateImage(ctx);
@@ -1525,11 +1546,14 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     [gBoard setData:[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] forType:NSPasteboardTypePNG];
     return @"";
   }
-  // carry X Y PATH: a file from the Finder is held over that point, and stays in the hand. let-go drops it there. The view
+  // in-hand: the file that was dragged out of our screens, "" when none is.
+  if ([cmd isEqualToString:@"in-hand"]) return gFile ? [NSURL URLFromPasteboard:gFile.draggingPasteboard].path ?: @"" : @"";
+  // carry X Y PATH: a file from the Finder is held over that point, and stays in the hand; with no PATH the one that was
+  // dragged out of our screens. let-go drops it there. The view
   // under the point is told, the first upward that takes any drag, as macOS does.
   if ([cmd isEqualToString:@"carry"]) {
-    if (a.count < 3) { *err = @"carry X Y PATH, or a link's address"; return nil; }
-    NSString* path = [[a subarrayWithRange:NSMakeRange(2, a.count - 2)] componentsJoinedByString:@" "];
+    if (a.count < (gFile ? 2 : 3)) { *err = @"carry X Y PATH, or a link's address"; return nil; }
+    NSString* path = a.count > 2 ? [[a subarrayWithRange:NSMakeRange(2, a.count - 2)] componentsJoinedByString:@" "] : [NSURL URLFromPasteboard:gFile.draggingPasteboard].path;
     BOOL link = [path hasPrefix:@"http"];
     if (!link && ![NSFileManager.defaultManager fileExistsAtPath:path]) { *err = [@"no file " stringByAppendingString:path]; return nil; }
     NSPoint p = WinPt(v, a[0].doubleValue, a[1].doubleValue);
@@ -1545,6 +1569,8 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     [gFile.draggingPasteboard clearContents];
     [gFile.draggingPasteboard writeObjects:@[ link ? [NSURL URLWithString:path] : [NSURL fileURLWithPath:path] ]];
     gFile.draggingLocation = p, gFile.draggingDestinationWindow = v.window;
+    gCursorAt = NSMakePoint(p.x, v.window.frame.size.height - p.y);
+    if (!gHeldFile) HoldPicture([NSWorkspace.sharedWorkspace iconForFile:path]);
     gOver = (id)to;
     gTakes = there ? [gOver draggingUpdated:gFile] : [gOver draggingEntered:gFile];
     return [NSString stringWithFormat:@"%@ %@", gTakes ? @"taken" : @"refused", NSStringFromClass(to.class)];
@@ -1555,8 +1581,11 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     gOver = nil;
     BOOL took = gTakes && [to performDragOperation:gFile];
     if (!gTakes) [to draggingExited:gFile];
+    [gSource draggingSession:(id _Nonnull)nil endedAtPoint:NSZeroPoint operation:took ? NSDragOperationCopy : NSDragOperationNone];
+    gSource = nil;
     [gFile.draggingPasteboard releaseGlobally];
     gFile = nil;
+    HoldPicture(nil);
     return took ? @"dropped" : @"refused";
   }
   // key <mods|-> <char> [keycode]
@@ -2304,6 +2333,18 @@ static BOOL Listen(void) {
   return YES;
 }
 
+// A file put in the Trash goes to a folder of the walk's own: the person's Trash is theirs.
+static BOOL DTrash(NSFileManager* self, SEL _cmd, NSURL* file, NSURL** to, NSError** why) {
+  NSURL* trash = [NSURL fileURLWithPath:[(NSProcessInfo.processInfo.environment[@"HOME"] ?: NSTemporaryDirectory()) stringByAppendingPathComponent:@".Trash"]];
+  if ([trash.path isEqualToString:[NSHomeDirectoryForUser(NSUserName()) stringByAppendingPathComponent:@".Trash"]]) return NO;
+  [self createDirectoryAtURL:trash withIntermediateDirectories:YES attributes:nil error:nil];
+  NSURL* at = [trash URLByAppendingPathComponent:file.lastPathComponent];
+  [self removeItemAtURL:at error:nil];
+  if (![self moveItemAtURL:file toURL:at error:why]) return NO;
+  if (to) *to = at;
+  return YES;
+}
+
 static id DGeneralPasteboard(id self, SEL _cmd) { return gBoard; }
 
 // Cocoa ignores HOME, so a page's download would land in the person's own Downloads. Only this folder
@@ -2375,6 +2416,7 @@ __attribute__((constructor)) static void DriveInit(void) {
   method_setImplementation(class_getClassMethod(NSEvent.class, @selector(pressedMouseButtons)), (IMP)DPressedMouseButtons);
   gCurrentEvent = method_setImplementation(class_getInstanceMethod(NSApplication.class, @selector(currentEvent)), (IMP)DCurrentEvent);
   method_setImplementation(class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard)), (IMP)DGeneralPasteboard);
+  method_setImplementation(class_getInstanceMethod(NSFileManager.class, @selector(trashItemAtURL:resultingItemURL:error:)), (IMP)DTrash);
   gCapture = (CaptureFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
   fprintf(stderr, "drive: loaded in pid %d, dir %s, capture %d\n", getpid(), dir, gCapture != NULL);
   // Commands run on the main queue (the thread AppKit and the host run on); lookups resolve once

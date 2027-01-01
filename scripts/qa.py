@@ -360,10 +360,16 @@ def main(argv):
     if verb == "down":
         print(app.down())
         return 0
-    if verb == "up":
-        app.up("--new" in args, "--ships" in args)
-    else:
-        app.need()
+    # It reads and starts nothing (INT-70).
+    if verb == "log" and not app.running():
+        print("no app is up: ./dev qa up starts one" + (f" (the last one ended: {why})" if (why := app.ended()) else ""))
+        return 0
+    # Two at once in one checkout made its folder twice (INT-53): the second waits, then finds the app up.
+    with app.starting():
+        if verb == "up":
+            app.up("--new" in args, "--ships" in args)
+        else:
+            app.need()
     rc = 0
     try:
         if verb in ACTS:

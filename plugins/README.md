@@ -9,7 +9,7 @@ permission check. Nothing outside the folder is edited to add a plug-in.
 
 ```
 ./dev new notes            # plugins/notes: its own data and one tool, answered by a Blood program
-./dev test plugins/notes   # its program's tests
+./dev test plugins/notes -k "<words>"   # its program's tests named so
 ./dev serve                # a real hub with it (./dev serve -- <cmd> runs one command against it)
 ```
 
@@ -76,6 +76,8 @@ The plug-in's routes, in the hub's route-set format ([`contract/README.md`](../c
   "#/types/<Name>"`, `nullable`). `access` is `read`, `write` or `delete`.
 - `"agents": true` makes it an MCP tool named `<id>_<verb>` (`notes_add`) with the input as its schema.
 - `"local": true` answers it only on this machine: a caller from anywhere else is refused.
+- `"fenced"` is for an agent's route that writes: a chat that came from another computer, below full access, is refused it.
+  `"all"` of it, or `"own"`: all but what names that chat's own `threadId`.
 
 The hub reads `routes.json` when the plug-in loads and refuses the plug-in, naming the file and the
 route, when it is wrong. Once loaded, the same route is:
@@ -158,7 +160,7 @@ The scaffold's `program/main.blood` answers all of this through `plugins/blood-s
 A new program is Blood (`program/package.blood`; the version is `plugins/blood-sdk/VERSION`, and a
 missing one prints the command that installs it). `./dev setup` fetches the pinned packages; no build
 touches the network. `./dev new`'s plug-in is built, checked and tested by `./dev test`, `./dev check`,
-`./dev qa up` and delivery like any other; its `program/*_tests.blood` run with `./dev test`.
+`./dev qa up` and delivery like any other; its `program/*_tests.blood` run with `./dev test <id> -k <words>`.
 `scripts/blood.sh` is the one door to Blood. A program that runs git does it through `plugins/blood-git`
 (`Dep { name: "git" }`), never by a command of its own. Load the `blood` skill before writing it.
 
@@ -172,12 +174,12 @@ A plug-in with the `native` permission may ship a stdio MCP server
 - Agents see it as `plugin-<id>`. That prefix is the plug-ins' alone: a person's own server can't
   take it.
 - If it fails to start, the turn shows a failed `start` tool row for it.
-- macOS and Linux only. Windows is unsupported for now: untested, and no Windows build ships.
+- macOS only.
 
 ## Tests
 
-- `./dev test plugins/<id>` runs the tests of its Blood program (`program/*_tests.blood`).
-- A screen's stories run with `./dev test <screen>` (`browser`, `code`, `viewer`, `kit`) or with the path of one
+- `./dev test plugins/<id> -k "<words>"` runs the tests of its Blood program (`program/*_tests.blood`) named so.
+- A screen's stories run with the path of one
   story file ([`ui/stories/README.md`](../ui/stories/README.md)).
 - `./dev check` checks what the diff touches.
 - `./dev serve -- <cmd>` runs `<cmd>` against a real hub (`INTRA_HUB_URL`, `INTRA_HUB_TOKEN`, `INTRA_ROOT`,

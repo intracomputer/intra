@@ -1,0 +1,104 @@
+/// A lead that has worked by hand for some minutes in one turn is told, in that turn, to hand the job over. A word
+/// and never a refusal, once a turn. The words are Tasks', which knows who leads.
+namespace core
+
+/// How much work by hand in one turn brings the word.
+const BY_HAND_MS: i64 = 180_000
+
+/// The kind of its line in the chat.
+const NUDGE: str = "lead_nudge"
+
+/// Takes a step of the run's own turn. A step takes the time since the one before it, and that time counts when the
+/// step is work by hand: what answering, reading, threads and the person's answer take does not. True once, when it
+/// all reaches the limit.
+fn count_by_hand(mut live: LiveRun, item: contracts.TurnItem) -> bool {
+    // Thinking and the list of steps go with whatever follows them.
+    if live.nudged || live.ended || item.base.thread_id != live.run.thread_id || item.base.parent_item_id is .Some(_) || item.kind is .Reasoning(_) | .TodoList(_) { return false }
+    let at = item.base.updated_at.clone()
+    let since = (live.stepped_at ?? (live.run.started_at ?? at.clone())).clone()
+    if std.text.cmp(at, since) != .Greater {
+        if live.stepped_at is .None { live.stepped_at = .Some(since.clone()) }
+        return false
+    }
+    live.stepped_at = .Some(at.clone())
+    if !is_hand_work(item.kind) { return false }
+    live.hand_ms += ms_between(since, at)
+    live.nudged = live.hand_ms >= BY_HAND_MS
+    live.nudged
+}
+
+/// Whether it is an edit, a build or a search.
+fn is_hand_work(kind: contracts.TurnItemKind) -> bool {
+    match kind {
+        .CommandExecution(c) => !is_leads_own(c.input) && !only_reads_or_leads(c.input),
+        .FileChange(f) => !is_leads_own(f.file_name),
+        .FileSearch(_) | .WebSearch(_) => true,
+        // Claude's own searches.
+        .DynamicTool(used) => used.tool_name is .Some(name) && (name == "Grep" || name == "Glob"),
+        _ => false,
+    }
+}
+
+/// A lead's own file and the list of asks are its work.
+fn is_leads_own(path: str) -> bool { path.contains("lead.md") || path.contains("ASKS.md") }
+
+/// A command that only reads, merges what is done, or talks to Intra. One with a part it doesn't know is work.
+fn only_reads_or_leads(command: str) -> bool {
+    // Codex hands the whole command to a shell in quotes.
+    let text = command.replace(" -lc ", "\n")
+    text = text.replace("'", "").replace("\"", "")
+    // A heredoc writes a file or runs a script.
+    if text.contains("<<") { return false }
+    for part in text.replace("&&", "\n").replace("||", "\n").replace(";", "\n").replace("|", "\n").split("\n") {
+        let words: Vec<str> = [w.clone() for w in part.split(" ") if !w.is_empty()]
+        if words.is_empty() { continue }
+        let path = words[0].split("/")
+        let second = if words.len() > 1 { words[1].clone() } else { "" }
+        let reads = match path[path.len() - 1] {
+            "cat" | "head" | "tail" | "ls" | "wc" | "cd" | "echo" | "export" | "intra" | "gh" | "as-bot.sh" => true,
+            "zsh" | "bash" => words.len() == 1,
+            "sed" => second == "-n",
+            "git" => {
+                let verb = if second == "-C" && words.len() > 3 { words[3].clone() } else { second.clone() }
+                verb == "status" || verb == "log" || verb == "diff" || verb == "show" || verb == "fetch" || verb == "merge" || verb == "add" || verb == "commit" || verb == "push"
+            },
+            _ => false,
+        }
+        if !reads { return false }
+    }
+    true
+}
+
+/// Says the word to the lead whose turn this is.
+fn nudge_lead(thread_id: str, run_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, contracts.AgentTools, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let failure: Option<str> = try {
+        steer_nudge(thread_id, run_id)?
+        Option<str>.None
+    } catch {
+        contracts.CommandError.Refused { reason } => .Some(reason.clone()),
+        contracts.CommandError.Failed { cause } => .Some(cause.clone()),
+        contracts.CommandError.AboveLimit => .Some("above the limit"),
+        contracts.StoreError.ThreadNotFound { thread_id } => .Some("no thread $thread_id"),
+        contracts.StoreError.Failed { operation, cause } => .Some("$operation: $cause"),
+        contracts.AdapterError { driver, fault, cause } => .Some("$driver: ${cause ?? ""}"),
+        std.os.Errno { .. } => .Some("no id could be made"),
+    }
+    if failure is .Some(words) { std.sys.Stdio.eprintln("agents: the lead of $thread_id was not told to hand its work over: $words") }
+}
+
+fn steer_nudge(thread_id: str, run_id: str) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, contracts.AgentTools, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.CommandError, contracts.StoreError, contracts.AdapterError, std.os.Errno } {
+    let .Some(run) = contracts.Threads.run(thread_id, run_id)? else { return }
+    // One that can't take a message in the middle of a turn is left alone: a word after it would start another turn.
+    if !contracts.Adapters.capabilities(run.provider_instance_id)?.turns.supports_active_steering { return }
+    let .Some(nudge) = contracts.AgentTools.lead_nudge(thread_id) else { return }
+    let id = contracts.new_id("message", ["lead-nudge", run_id.clone()])?
+    let notice = contracts.Notification { source: contracts.NotificationSource { kind: NUDGE, work: .None, task_ids: .None, child_thread_id: .None, pull_request: .None, other_pull_requests: .None }, source_run_id: .None, outcome: .Updated, summary: nudge.line.clone(), detail: .None }
+    let _ = dispatch(.MessageDispatch(contracts.MessageDispatchCommand {
+        notification: .Some(notice), guest_message_id: .None, created_by: .Agent, creation_source: .Server, scheduled_task_id: .None, sender_thread_id: .None, linked_sender: .None,
+        from_app: .None, secret: .None, idle_compaction: .None, fresh_context: .None, output_schema: .None, command_id: "command:$id", thread_id: thread_id.clone(), message_id: id.clone(),
+        text: nudge.words.clone(), context: .None, attachments: [], title_seed: .None, model_selection: .None, modes: .None, by_person: false, source_plan_ref: .None,
+        restart_continuation_of_run_id: .None, usage_limit_continuation_of_run_id: .None, manual_continuation_of_run_id: .None, steer_follow_up_of_run_id: .None,
+        steer_follow_up_after_run_ordinal: .None, usage_limit_recovery_request_id: .None, delivery_intent: .None, explicit_queue: .None, delegated_completion: .None,
+        dispatch_mode: .SteerActive { target_run_id: run_id.clone() },
+    }), .None)?
+}

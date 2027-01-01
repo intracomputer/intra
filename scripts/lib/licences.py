@@ -7,9 +7,13 @@ take, by its name or by the words of its text:
   - the packages both package.lock files pin, by where they come from
   - every file under ui/assets, and every other file of a program or the window that is no text
   - every source file of theirs whose head says a copyright or a licence of its own
-  - what the bundle holds beside our own programs, and the libraries those ask the Mac for (linked.py)
-  - whose code is in mermaid's bundle (ui/assets/mermaid/licences.py)
+  - what the bundle holds beside our own programs, and the libraries those ask the system for (linked.py)
+  - whose code is in mermaid's bundle (ui/assets/mermaid/licences.py) and, on Linux, in wgpu-native
+    (packaging/linux-deb/wgpu-licences.py)
 The browser is not here: it writes its own page, chrome://credits.
+
+<app's bundle> is the Mac app's, or on Linux the folder packaging/linux-browser/pack.sh makes, where what the Mac's
+bundle holds is in intra-bundle/.
 """
 
 import glob
@@ -63,7 +67,7 @@ def words(path):
 
 
 def lines_of(entry, name):
-    return [p.strip() for line in re.findall(rf"^  {name}: (.+)$", entry, re.M) for p in line.split(",")]
+    return [p.strip() for line in re.findall(rf"^  {name}: (.+)$", entry, re.M) for p in line.split(",") if p.strip()]
 
 
 # NOTICE: {name: {url, licences, texts, own, none}}, the entries of one project together.
@@ -105,9 +109,18 @@ holder = (re.search(r"^Copyright .+$", notice, re.M) or [""])[0]
 if not holder:
     wrong.append("NOTICE has no line of who holds the copyright of Intra")
 
+folder = os.path.isdir(f"{bundle}/intra-bundle")
+held = [os.path.relpath(f"{at}/{file}", bundle) for at, _, files in os.walk(bundle) for file in sorted(files)]
+holds = lambda own: any(f"<app>/{h}" == own or f"<app>/{h}".startswith(own + "/") for h in held)
+
 shown = []  # (name, where, licences, text)
 for name, one in projects.items():
     if one["none"]:
+        continue
+    # What only one system's app holds is on that app's page alone.
+    of_app = [p for p in one["own"] if p.startswith("<app>/")]
+    only_app = of_app if len(of_app) == len(one["own"]) else []
+    if only_app and not any(holds(p) for p in only_app):
         continue
     known(name, one["licences"])
     if not one["texts"]:
@@ -117,11 +130,18 @@ for name, one in projects.items():
         text = words(path)
         if not text:
             wrong.append(f"{name}: no licence text at {path}")
-        elif path.endswith("/licences.json"):
+        elif path.endswith("licences.json"):
             packages = json.loads(text)
-            whole = "".join(json.loads(words(f"{os.path.dirname(path)}/mermaid-bundle-{half}.json")) for half in "ab")
-            if hashlib.sha256(whole.encode()).hexdigest() != packages["of"]:
-                wrong.append(f"{name}: {path} was written for another copy of it; run {os.path.dirname(path)}/licences.py")
+            # `of`: what the list was written for, by the sum of mermaid's bundle in the tree, or by the build ID of the
+            # library in the app, which stripping it leaves.
+            if only_app:
+                notes = subprocess.run(["readelf", "-n", f"{bundle}/{only_app[0].removeprefix('<app>/')}"], capture_output=True, text=True).stdout
+                of = (re.search(r"Build ID: (\w+)", notes) or [None, ""])[1]
+            else:
+                whole = "".join(json.loads(words(f"{os.path.dirname(path)}/mermaid-bundle-{half}.json")) for half in "ab")
+                of = hashlib.sha256(whole.encode()).hexdigest()
+            if of != packages["of"]:
+                wrong.append(f"{name}: {path} was written for another copy of it; run {path.removesuffix('.json')}.py")
             for p in packages["packages"]:
                 known(f"{p['name']} (in {name})", [p["licence"]] if p["licence"] else [])
                 says(f"{p['name']} (in {name})", p["text"])
@@ -171,13 +191,13 @@ for path in subprocess.run(["git", "-C", repo, "ls-files"], capture_output=True,
 
 # What is in the bundle, and what our programs ask for.
 programs = []
-for at, _, files in os.walk(bundle):
-    for file in sorted(files):
-        path = os.path.relpath(f"{at}/{file}", bundle)
-        if re.fullmatch(OWN_PROGRAMS, path):
-            programs.append(f"{at}/{file}")
-        elif not re.fullmatch(OWN_DATA, path) and not in_notice(f"<app>/{path}"):
-            wrong.append(f"{path} (in the app's bundle): no entry of NOTICE says whose it is")
+for path in held:
+    inner = path.removeprefix("intra-bundle/") if folder else path
+    ours = not folder or inner != path
+    if ours and re.fullmatch(OWN_PROGRAMS, inner) or folder and path == "librune_window.so":
+        programs.append(f"{bundle}/{path}")
+    elif not (ours and re.fullmatch(OWN_DATA, inner)) and not in_notice(f"<app>/{path}"):
+        wrong.append(f"{path} (in the app's bundle): no entry of NOTICE says whose it is")
 if programs:
     linked = subprocess.run([sys.executable, "-I", f"{os.path.dirname(os.path.abspath(__file__))}/linked.py", *programs], stderr=subprocess.PIPE, text=True)
     if linked.returncode:

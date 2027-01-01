@@ -45,28 +45,28 @@ a working screen or a launch feature calls.
 Each compiles alone, and a file has one owner. A slice depends on `contracts`, `native` and the shared
 packages (`intra` and `git`, which are `plugins/blood-sdk` and `plugins/blood-git`; `acp`, for the agents that speak it), never on another slice.
 
-| Package       | What it is                                                                                       | Lane |
-| ------------- | ------------------------------------------------------------------------------------------------ | ---- |
-| `native`      | SQLite. `patterns_tests.blood` has the idioms below. Child processes are the SDK's (`intra`)     | base |
-| `contracts`   | Wire and domain types, ids, times, and every service with its errors (`*_service.blood`)         | base |
-| `main`        | Wires each slice by its `Live`, `run`, `stop`. A slice adds only what its `stop` needs, by name  | base |
-| `store`       | The database, projections, event log, outbox, receipts, projects, kept files, purge              | a    |
-| `core`        | Commands, runs, turns, queue and steers, provider sessions, ingesting, checkpoints, recovery     | b    |
-| `claude`      | Claude's driver, and what the app asks of its CLI: accounts, sign-in, models, limits, `/` list   | c    |
-| `codex`       | Codex's driver, its app-server client, and the same questions                                    | d    |
-| `opencode`    | OpenCode's driver, its server client, and the same questions                                     | e    |
-| `acp`         | The Agent Client Protocol, for any agent that speaks it: its processes, chats, turns and rows    | g    |
-| `antigravity` | Antigravity on `acp`: what tells `agy` from another agent, its sign-in, models, skills, limits   | g    |
-| `kiro`        | Kiro on `acp`: its start, its own words put in the protocol's, its models and who is signed in   | g    |
-| `cursor`      | Cursor on `acp`: its start, its own words put in the protocol's, its models and who is signed in | g    |
-| `fx`          | fx on `acp`: its start, its own words put in the protocol's, its backends, models and sign-ins   | g    |
-| `others`      | Every other agent on `acp` that is on this Mac: how each starts, its models and who is signed in | g    |
-| `muse`        | Muse Code's driver, its host process (`muse serve`) and its lines of JSON                        | g    |
-| `pi`          | Pi's driver, its RPC process, and the same questions                                             |      |
-| `providers`   | The registry in front of the drivers (`Adapters`), the list the app shows, titles                | e    |
-| `installs`    | Puts an agent on this Mac from its maker, on the person's press: thirteen of them (`offers()`)   |      |
-| `tools`       | An agent's own tools: its MCP server, children and their answers, PR watch, schedule, secrets    | f    |
-| `routes`      | Our routes, in the app's words                                                                   | f    |
+| Package       | What it is                                                                                         | Lane |
+| ------------- | -------------------------------------------------------------------------------------------------- | ---- |
+| `native`      | SQLite. `patterns_tests.blood` has the idioms below. Child processes are the SDK's (`intra`)       | base |
+| `contracts`   | Wire and domain types, ids, times, and every service with its errors (`*_service.blood`)           | base |
+| `main`        | Wires each slice by its `Live`, `run`, `stop`. A slice adds only what its `stop` needs, by name    | base |
+| `store`       | The database, projections, event log, outbox, receipts, projects, kept files, purge                | a    |
+| `core`        | Commands, runs, turns, queue and steers, provider sessions, ingesting, checkpoints, recovery       | b    |
+| `claude`      | Claude's driver, and what the app asks of its CLI: accounts, sign-in, models, limits, `/` list     | c    |
+| `codex`       | Codex's driver, its app-server client, and the same questions                                      | d    |
+| `opencode`    | OpenCode's driver, its server client, and the same questions                                       | e    |
+| `acp`         | The Agent Client Protocol, for any agent that speaks it: its processes, chats, turns and rows      | g    |
+| `antigravity` | Antigravity on `acp`: what tells `agy` from another agent, its sign-in, models, skills, limits     | g    |
+| `kiro`        | Kiro on `acp`: its start, its own words put in the protocol's, its models and who is signed in     | g    |
+| `cursor`      | Cursor on `acp`: its start, its own words put in the protocol's, its models and who is signed in   | g    |
+| `fx`          | fx on `acp`: its start, its own words put in the protocol's, its backends, models and sign-ins     | g    |
+| `others`      | Every other agent on `acp` that is on this Mac: how each starts, its models and who is signed in   | g    |
+| `muse`        | Muse Code's driver, its host process (`muse serve`) and its lines of JSON                          | g    |
+| `pi`          | Pi's driver, its RPC process, and the same questions                                               |      |
+| `providers`   | The registry in front of the drivers (`Adapters`), the list the app shows, titles                  | e    |
+| `installs`    | Puts an agent on this machine from its maker, on the person's press: thirteen of them (`offers()`) |      |
+| `tools`       | An agent's own tools: its MCP server, children and their answers, PR watch, schedule, secrets      | f    |
+| `routes`      | Our routes, in the app's words                                                                     | f    |
 
 A slice's `live.blood` exports `Live` (the bundle of layers it answers with), `run()` (its own work, which ends after
 `stop`) and `stop()`, which returns once that work is over and what must be kept is kept: the program ends right after. The rest is its own. A stub answers `contracts.NOT_YET` until its lane fills it.
@@ -95,7 +95,7 @@ package everybody compiles. Add a field with a default and nobody breaks.
 ## Commands
 
     scripts/blood.sh check plugins/agents core     one package: about a second after an edit
-    scripts/blood.sh test plugins/agents core      its *_tests.blood
+    scripts/blood.sh test plugins/agents core -k <words>   its *_tests.blood named so
     scripts/blood.sh build plugins/agents <out>    the whole program
 
     scripts/hub-tests.sh '^TestClaude'

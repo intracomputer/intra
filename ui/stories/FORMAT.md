@@ -51,6 +51,11 @@ real-size sidebar the strict 250 ms story slice must hold), `code:follow-fixed`,
 `code:follow-empty`;
 an explicit `hub` answer overrides the named route.
 
+A story holds on every system. `{machine}` and `{files}` in it are the screens' words for this system's computer and its
+file manager ("This {machine}", "Show in {files}"). Where a screen does something else off the Mac, `{"$mac": …, "$elsewhere": …}`
+stands for the one of the two that holds, anywhere a value does; in an array, an array is spliced, so `"$elsewhere": []` drops
+a step. No story is switched off for a system's words.
+
 Many like items are written once, never spelled out: in any array of a story file or a House test,
 `{"$repeat": 300, "of": x}` stands for 300 copies of `x`, spliced where it stood (`of` may be a
 list, spliced whole each turn). `i` counts from 0 (`"from": 1` starts later; `"as": "j"` names an

@@ -29,6 +29,11 @@ REAL_HOME=$(dscl . -read /Users/$USER NFSHomeDirectory 2>/dev/null | awk '{print
 [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME" ] || REAL_HOME=$HOME
 dylib=Contents/Frameworks/librune_window.dylib
 mkdir -p "$branch_app"
+# One run at a time for this checkout's app: two at once copied into it over each other ("clonefile failed: File exists",
+# INT-53). The second waits, then finds it made. The lock goes with the process.
+zmodload zsh/system
+: >> "$branch_app/.lock"
+zsystem flock "$branch_app/.lock"
 # Clean up legacy pre-dylib / per-branch bundle leftovers if present.
 rm -rf "$branch_app/src" "$branch_app/.clone-stamp" "$branch_app/bundle" "$branch_app/.bundle-stamp"
 
@@ -281,6 +286,8 @@ touch -c "$shared_app_dir"
 if [ ! -x "$shared_app/Contents/Resources/intra/hub" ]; then
   cached_bundle="$bundles_cache/$bundle_key"
   tmp_stage=$(mktemp -d "$apps_cache/.tmp-${app_key}.XXXXXX") library="$tmp_stage/window.dylib"
+  begin "types first" 600
+  "$repo/scripts/types-first.sh" || die "types do not check (above)"
   # The bundle and the window have nothing in common: they are made at once. The window can wait minutes for its turn, and the
   # others prune the cache meanwhile: this app is made from a copy of its own (a clone, so it takes no room).
   touch -c "$cached_bundle"

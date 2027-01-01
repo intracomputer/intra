@@ -131,11 +131,14 @@ uint32_t ui_metal_upload_image(UiMetal *m, uint32_t image, const uint8_t *rgba, 
 void     ui_metal_release_image(UiMetal *m, uint32_t image);
 // A new image that shows the picture `src` names (a file's path, a file:// URL or a data:...;base64,
 // one) in w x h points. It is read and decoded on a worker, and at once with no window; ask for its
-// size to take it in: 0 while it is coming, UI_PICTURE_FAILED, or its own width << 32 | height.
+// size to take it in: 0 while it is coming (UI_PICTURE_SHAPE | width << 32 | height once its header said its size),
+// UI_PICTURE_FAILED, or its own width << 32 | height.
 #define UI_PICTURE_FAILED UINT64_MAX
 // In its height: it is lines and fills, as sharp at any size; one sees through it somewhere.
 #define UI_PICTURE_DRAWN 0x80000000u
 #define UI_PICTURE_CLEAR 0x40000000u
+// In all of it: still coming, and this is its size.
+#define UI_PICTURE_SHAPE 0x8000000000000000ull
 // `fit`: over all of w x h; whole in it; whole in it and a still at most a point a pixel; or `part` alone
 // (x, y, w, h in shares of the picture), over all of it.
 enum { UI_PICTURE_OVER, UI_PICTURE_WHOLE, UI_PICTURE_OWN, UI_PICTURE_PART };

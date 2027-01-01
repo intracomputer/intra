@@ -12,14 +12,29 @@ const RUN: str = "f=$$1; shift; exec \"$$@\" <\"$$f/prompt\" >\"$$f/out\" 2>\"$$
 fn no_plugins() -> Vec<str> { ["--config", "features.connectors=false", "--config", "features.plugins=false", "--config", "features.apps=false"] }
 
 /// Runs the CLI over a folder's `prompt` and answers its exit code; none when its time ran out.
-fn run_codex(home: contracts.Home, program: str, folder: str, args: Vec<str>, limit_ms: i64) -> Option<i32> needs { Catalog, contracts.Environment, intra.Processes, std.sys.Clock } fails { contracts.ProviderError } {
+fn run_codex(home: contracts.Home, program: str, folder: str, args: Vec<str>, limit_ms: i64) -> Option<i32> needs { Catalog, contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { contracts.ProviderError } {
+    // Windows has no shell of ours to do the files: the program is started itself and they are done here.
+    let windows = std.os.target() is .Windows
     let whole = ["-c", RUN, "codex", folder.clone(), program.clone()]
-    let given: Vec<str> = [one.clone() for one in whole]
+    let given: Vec<str> = if windows { [] } else { [one.clone() for one in whole] }
     for one in args { given.push(one.clone()) }
     let env: Vec<str> = ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Intra"]
     for pair in environment_of(home) { if pair.0 != "CODEX_INTERNAL_ORIGINATOR_OVERRIDE" { env.push("${pair.0}=${pair.1}") } }
-    let child = try { intra.Processes.start(intra.Start { program: "/bin/sh", args: given, cwd: folder.clone(), env })? } catch {
+    let child = try { intra.Processes.start(intra.Start { program: if windows { program.clone() } else { "/bin/sh" }, args: given, cwd: folder.clone(), env })? } catch {
         _ => fail contracts.ProviderError { reason: "Failed to spawn Codex CLI process" },
+    }
+    if windows {
+        let asked = try { std.sys.Fs.read(std.path.join(folder, "prompt"))? } catch { _ => [] }
+        let prompt = std.bytes.Bytes.new()
+        prompt.push_bytes(asked.view_of())
+        // Until all of it is out: one send of a long one takes only a part.
+        let sent: u64 = 0
+        while sent < prompt.len() {
+            let more = std.sys.Net.send_from(child.io, prompt, sent) catch { _ => 0 }
+            if more == 0 { break }
+            sent += more
+        }
+        let _ = try std.sys.Net.shutdown_write(child.io)
     }
     let end = wall_ms() + limit_ms
     while !intra.Processes.ended(child) {
@@ -29,10 +44,19 @@ fn run_codex(home: contracts.Home, program: str, folder: str, args: Vec<str>, li
         }
         std.sys.Clock.sleep(std.time.millis(25))
     }
+    if windows {
+        // What it said is read once it has ended: it fits what the system holds of a connection.
+        let _ = intra.Processes.signal(child.pid, 9)
+        let said = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(child.io, mut said, 65_536) catch { _ => 0 }) > 0 {}
+        let code = intra.Processes.reap(move child)
+        write_in(folder, "out", std.text.from_utf8_lossy(said.view_of()))?
+        return .Some(code)
+    }
     .Some(intra.Processes.reap(move child))
 }
 
-fn title_for(home: contracts.Home, program: str, seen: Seen, request: contracts.TitleRequest, asked: str) -> str needs { Catalog, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { contracts.ProviderError } {
+fn title_for(home: contracts.Home, program: str, seen: Seen, request: contracts.TitleRequest, asked: str) -> str needs { Catalog, contracts.Environment, contracts.Folders, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { contracts.ProviderError } {
     let id = contracts.new_id("title", []) catch { _ => fail contracts.ProviderError { reason: "Failed to write temp file" } }
     let folder = std.path.join(std.path.join(contracts.Folders.data(), "scratch"), id.replace(":", "-"))
     try { std.sys.Fs.make_dir_all(folder)? } catch { _ => fail contracts.ProviderError { reason: "Failed to write temp file" } }
@@ -73,7 +97,7 @@ fn title_for(home: contracts.Home, program: str, seen: Seen, request: contracts.
 
 /// The CLI's own servers that are on. No setting turns every one off, so without their names nothing
 /// is run.
-fn servers_on(home: contracts.Home, program: str, folder: str) -> Vec<str> needs { Catalog, contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Fs } fails { contracts.ProviderError } {
+fn servers_on(home: contracts.Home, program: str, folder: str) -> Vec<str> needs { Catalog, contracts.Environment, intra.Processes, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { contracts.ProviderError } {
     let args = no_plugins()
     for one in ["mcp", "list", "--json"] { args.push(one.clone()) }
     let unknown = contracts.ProviderError { reason: "Codex could not list its MCP servers to turn them off for this request." }

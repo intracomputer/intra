@@ -79,7 +79,7 @@ size_t shell_link(uint64_t shell, uint8_t* out, size_t n);
 void shell_gives(uint64_t shell, uint32_t what, const uint8_t* json, size_t n);
 
 enum { SHELL_AT_PAGE, SHELL_AT_OURS, SHELL_AT_STRIP };      // live.blood AT_*
-enum { SHELL_FILES_NONE, SHELL_FILES_PICK, SHELL_FILES_PASTE, SHELL_FILES_OVER, SHELL_FILES_OUT, SHELL_FILES_DROP, SHELL_FILES_FOLDERS, SHELL_FILES_LINK, SHELL_FILES_SHOW, SHELL_FILES_SAVE, SHELL_FILES_COPY_PICTURE, SHELL_FILES_COPY_FILE };  // files.blood
+enum { SHELL_FILES_NONE, SHELL_FILES_PICK, SHELL_FILES_PASTE, SHELL_FILES_OVER, SHELL_FILES_OUT, SHELL_FILES_DROP, SHELL_FILES_FOLDERS, SHELL_FILES_LINK, SHELL_FILES_SHOW, SHELL_FILES_SAVE, SHELL_FILES_COPY_PICTURE, SHELL_FILES_COPY_FILE, SHELL_FILES_CARRY, SHELL_FILES_TRASH, SHELL_FILES_BACK, SHELL_FILES_FOLDER };  // files.blood
 
 typedef void (*TellFn)(void* ctx, const char* json);
 
@@ -105,7 +105,7 @@ typedef void (*TellFn)(void* ctx, const char* json);
 @end
 BOOL IntraIsHere(NSURL* url);
 
-@interface IntraView : NSView <NSDraggingDestination>
+@interface IntraView : NSView <NSDraggingDestination, NSDraggingSource>
 @property(nonatomic, readonly, getter=host) uint64_t shell;  // the drive asks for `host`
 @property(nonatomic, readonly) uint64_t surface;  // Blood UI's, 0 when closed
 @property(nonatomic, readonly) NSView* ours;
@@ -113,6 +113,8 @@ BOOL IntraIsHere(NSURL* url);
 @property(nonatomic, readonly) NSView* glass;
 @property(nonatomic) TellFn tell;
 @property(nonatomic) BOOL carrying;  // files are held over ours
+@property(nonatomic) BOOL lifting;   // a file of ours is in the hand
+@property(nonatomic) NSEvent* held;  // the last of a press that is not let go, which a drag begins from
 @property(nonatomic) BOOL moving;  // the window's keys are changing hands
 @property(nonatomic) void* tellCtx;
 @property(nonatomic, readonly) BOOL offScreen;                // a page in full screen hides us

@@ -18,6 +18,10 @@ pub enum SideMsg {
     Stopped(kit.Answer)
     /// Ticks a choice of what the chat asks; a single one answers by itself, after a moment.
     Choose(u64)
+    /// To the question before.
+    Previous
+    /// Nothing was typed since this beat: a question that waited may show.
+    Quiet(u64)
     Chose(str, u64, u64)
     Skip
     Decide(hub.ApprovalOptionDecision)
@@ -39,7 +43,7 @@ const SIDE_ROOM: f32 = 5.0
 const SIDE_WAYS: str = "lane-approval-more"
 const SIDE_LINK: str = "lane-question-link"
 
-fn side_name(w: code.Shared, id: str) -> str { if w.thread(id) is .Some(t) && code.stands_alone(t) { "thread" } else { "side chat" } }
+fn side_name(w: code.Shared, id: str) -> str { if w.thread(id) is .Some(t) && code.stands_alone(t) { "thread" } else { "fork" } }
 
 /// The field with what is written to the side chat shown. The words are kept with every other chat's, in `code.Drafts`.
 pub struct SideBox {
@@ -50,8 +54,12 @@ pub struct SideBox {
     /// The words on their way: each send, its chat and what it says.
     sending: Vec<(str, str, str)> = []
     seq: u64 = 0
-    /// The request that was answered, so that its card is gone at once.
+    /// The request that was answered, so that its card is gone at once, and what was sent for it.
     answered: str = ""
+    sent: Vec<(str, Vec<(str, code.Draft)>, shell.Answers)> = []
+    /// Whose draft is in the field.
+    key: str = ""
+    guard: code.Guard = code.Guard.new()
 }
 
 pub fn SideBox.new() -> SideBox {
@@ -65,21 +73,36 @@ fn side_steers(w: code.Shared, id: str) -> bool { w.thread(id) is .Some(t) && t.
 /// What is written in the box.
 pub fn SideBox.text(s: SideBox) -> view str { s.field.text }
 
-/// Keeps what is in the field as the side chat's own draft.
+/// Keeps what is in the field as the draft of what it shows: the side chat's own message, or an answer.
 fn SideBox.keep(mut s: SideBox, mut w: code.Shared) {
-    s.field.mark(with_mentions(s.field.text, s.field.atoms, s.field.caret))
-    if s.id.is_empty() { return }
-    let d = draft_of(w, s.id)
+    if s.question(w) is .Some(q) && code.choices_only(q, w.stands(q.request_id).at(q.questions)) { s.field.set("", [], 0) }
+    s.field.mark(with_links(s.field.text, s.field.atoms))
+    if s.key.is_empty() { return }
+    let d = draft_of(w, s.key)
     if d.text == s.field.text { return }
     d.text = s.field.text.clone()
     d.atoms = []
-    w.drafts.set(s.id, move d)
+    w.drafts.set(s.key, move d)
+    if code.answers_a_question(s.key) && !s.field.text.trim().is_empty() && s.question(w) is .Some(q) { w.typed_answer(q) }
+}
+
+/// Puts the draft of what it shows now in the field.
+fn SideBox.show_draft(mut s: SideBox, w: code.Shared) {
+    let key = if s.question(w) is .Some(q) { w.answer_key(s.id, q) } else { s.id.clone() }
+    let text = if w.drafts.get(key) is .Some(d) { d.text.clone() } else { "" }
+    if key == s.key && s.field.text == text { return }
+    s.key = key
+    if s.field.text != text { s.field.set(text, [], text.len()) }
 }
 
 /// A reply that runs there takes it at its next step. The words leave the box at once, and are back when they did not go.
 fn SideBox.submit(mut s: SideBox, mut w: code.Shared, mut out: kit.Out<SideMsg>) {
     if s.id.is_empty() { return }
-    if s.question(w) is .Some(q) { s.reply(mut w, w.task_begun(q.request_id).answers.said(q.questions, s.field.text), mut out); return }
+    if s.question(w) is .Some(q) { s.reply(mut w, mut out) } else { s.write(mut w, mut out) }
+    s.guard.release()
+}
+
+fn SideBox.write(mut s: SideBox, mut w: code.Shared, mut out: kit.Out<SideMsg>) {
     if s.field.text.trim().is_empty() { return }
     let (thread, text) = (s.id.clone(), s.field.text.clone())
     s.seq += 1
@@ -123,7 +146,7 @@ impl kit.Pane<code.Shared, SideMsg> for SideBox {
                 kit.row(mut v, cx, "lane-composer", .{ pl: .Some(.S3), pr: .Some(.S1_5), py: .Some(.S1_5), gap: .S2, align: .End, cursor: .Text }) { mut v =>
                     v.on_click(.Say(.Focus))
                     v.col("lane-composer-text", ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, top: SIDE_ROOM, right: 0.0, bottom: SIDE_ROOM } }) { mut v =>
-                        let says = if s.question(w) is .Some(_) { "Or answer in your own words" } else { "Message the ${side_name(w, id)}" }
+                        let says = if s.question(w) is .Some(q) { code.question_placeholder(q, w.stands(q.request_id).at(q.questions)) } else { "Message the ${side_name(w, id)}" }
                         kit.input(mut v, cx, SIDE_FIELD, says.clone(), s.field, .{ placeholder: says }, SideMsg.Edit)
                     }
                     kit.row(mut v, cx, "lane-composer-trail", .{ w: .Hug, h: .Pt(t.sizes.c_sm), align: .Center }) { mut v => s.knob(w, cx, mut v) }
@@ -140,8 +163,11 @@ impl kit.Pane<code.Shared, SideMsg> for SideBox {
     fn on(mut s: SideBox, mut w: code.Shared, msg: SideMsg, mut out: kit.Out<SideMsg>) {
         match msg {
             .Edit(e) => {
-                if kit.typed(mut s.field, e, mut out, SideMsg.Pasted) { s.submit(mut w, mut out) }
+                let was = s.field.text.clone()
+                let sent = kit.typed(mut s.field, e, mut out, SideMsg.Pasted)
+                if sent { s.submit(mut w, mut out) }
                 s.keep(mut w)
+                if e.kind is .Blur { s.guard.release() } else if !sent && s.field.text != was { out.after(code.TYPING_IDLE_MS, .Quiet(s.guard.typed())) }
             }
             .Focus => out.focus(SIDE_FIELD)
             .Pasted(a) => { kit.paste(mut s.field, a); s.keep(mut w) }
@@ -157,21 +183,32 @@ impl kit.Pane<code.Shared, SideMsg> for SideBox {
             .Noted => ()
             .Choose(i) => {
                 let .Some(q) = s.question(w) else { return }
-                let b = w.task_begun(q.request_id)
-                let at = b.answers.at(q.questions)
-                if b.answers.tick(q.questions, i) { out.after(shell.ADVANCE_MS, .Chose(q.request_id.clone(), at, i)) }
-                w.task_begin(q.request_id, move b)
+                let at = w.stands(q.request_id).at(q.questions)
+                if w.tick_choice(s.id, q, i, s.id) { out.after(shell.ADVANCE_MS, .Chose(q.request_id.clone(), at, i)) }
+                s.show_draft(w)
             }
             .Chose(id, at, i) => {
                 let .Some(q) = s.question(w) else { return }
-                let a = w.task_begun(q.request_id).answers
-                if q.request_id == id && a.at(q.questions) == at && a.ticked == [i] { s.reply(mut w, a.words(q.questions), mut out) }
+                let a = w.stands(q.request_id)
+                if q.request_id == id && a.at(q.questions) == at && a.ticked(at) == [i] { s.reply(mut w, mut out) }
             }
-            .Skip => s.take(mut w, [], mut out)
+            .Previous => {
+                let .Some(q) = s.question(w) else { return }
+                w.previous_question(q)
+                s.show_draft(w)
+            }
+            .Quiet(beat) => s.guard.quiet(beat)
+            .Skip => {
+                let .Some(q) = s.question(w) else { return }
+                if w.skip_question(s.id, q) is .Some(all) { s.answer(mut w, .None, .Some(move all), mut out) }
+                s.show_draft(w)
+            }
             .Decide(how) => s.answer(mut w, .Some(shell.sent_as(how)), .None, mut out)
             .More => out.open(SIDE_WAYS, "lane")
             .Answered(id, a) => {
                 let taken = (try a.read<hub.ThreadsAnswerOutput>()).ok() is .Some(o) && o.answered
+                let i = s.sent.find_index({ x => x.0 == id })
+                if i is .Some(i) && (try s.sent.remove(i)).ok() is .Some(x) && !taken { w.answer_back(id, x.2, x.1) }
                 if taken || s.answered != id { return }
                 s.answered = ""
                 w.trouble = .Some(NOT_ANSWERED.clone())
@@ -192,11 +229,13 @@ impl kit.Pane<code.Shared, SideMsg> for SideBox {
 
     fn catch_up(mut s: SideBox, w: code.Shared) {
         let now = if w.beside is .Some(f) { f.id.clone() } else { "" }
-        let text = if w.drafts.get(now) is .Some(d) { d.text.clone() } else { "" }
-        if now == s.id && s.field.text == text { return }
-        if s.id != now { s.answered = "" }
-        s.id = now
-        s.field.set(text, [], text.len())
+        if s.id != now { s.answered = ""; s.key = "" }
+        s.id = now.clone()
+        let asks: Vec<str> = []
+        let loaded: Option<Vec<hub.Row>> = if w.beside is .Some(f) && f.id == now && f.live.value is .Some(r) { .Some(r.thread.asks.clone()) } else { .None }
+        if loaded is .Some(all) { for row in all { if row.request is .Some(q) { asks.push(q.request_id.clone()) } } }
+        s.guard.see(now, asks)
+        s.show_draft(w)
     }
 
     fn children(mut s: SideBox, mut _w: code.Shared, mut c: kit.Children<SideMsg>) {
@@ -209,8 +248,7 @@ fn SideBox.knob(s: SideBox, w: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<Si
     let has = !s.field.text.trim().is_empty()
     let working = side_working(w, s.id)
     if s.question(w) is .Some(q) {
-        let a = w.task_begun(q.request_id).answers
-        kit.button(mut v, cx, "lane-question-submit", a.button(q.questions), .{ size: .Sm, disabled: a.ticked.is_empty() && !has }, .Submit)
+        kit.button(mut v, cx, "lane-question-submit", w.stands(q.request_id).button(q.questions), .{ size: .Sm, disabled: !w.answer_ready(s.id, q) }, .Submit)
     } else if working && !has {
         kit.icon_button(mut v, cx, "lane-composer-stop", .Stop, "Stop", .{ variant: .Default, size: .Sm, round: true, filled: true }, .Stop)
     } else {
@@ -224,7 +262,7 @@ fn SideBox.waits_for(s: SideBox, w: code.Shared) -> Option<hub.Request> {
     let .Some(f) = w.beside else { return .None }
     if f.id != s.id { return .None }
     let .Some(r) = f.live.value else { return .None }
-    for row in r.thread.asks { if row.request is .Some(q) && q.request_id != s.answered { return .Some(q.clone()) } }
+    for row in r.thread.asks { if row.request is .Some(q) && q.request_id != s.answered && !s.guard.holds(q.request_id) { return .Some(q.clone()) } }
     .None
 }
 
@@ -237,35 +275,33 @@ fn SideBox.asks(s: SideBox, w: code.Shared, cx: kit.Cx, mut v: ui.View<kit.Ev<Si
     else if q.questions.is_empty() { return }
     else {
         kit.col(mut v, cx, "lane-question", .{ px: .Some(.S3), pt: .Some(.S2_5), pb: .Some(.S2), gap: .S2 }) { mut v =>
-            shell.question(mut v, cx, "lane", q, w.task_begun(q.request_id).answers, .{ most: cx.frame.h * QUESTION_MOST }, SideMsg.Followed, { i => .Choose(i) }, { all, i => .Look(all.clone(), i) })
-            kit.row(mut v, cx, "lane-question-acts", .{ justify: .End }) { mut v => kit.button(mut v, cx, "lane-question-skip", "Skip", .{ variant: .Ghost, size: .Sm }, .Skip) }
+            shell.question(mut v, cx, "lane", q, w.stands(q.request_id), .{ keys: .Some(ui.Mods { opt: true }), most: cx.frame.h * QUESTION_MOST }, SideMsg.Followed, { i => .Choose(i) }, { all, i => .Look(all.clone(), i) })
+            kit.row(mut v, cx, "lane-question-acts", .{ justify: .End }) { mut v => 
+                if w.stands(q.request_id).at(q.questions) > 0 { kit.button(mut v, cx, "lane-question-previous", "Previous", .{ variant: .Ghost, size: .Sm }, .Previous) }
+                kit.button(mut v, cx, "lane-question-skip", "Skip", .{ variant: .Ghost, size: .Sm }, .Skip)
+            }
         }
     }
     kit.separator(mut v, cx, "lane-asks-line")
 }
 
-/// Answers the question that stands with `said`; words that were typed leave the box with it.
-fn SideBox.reply(mut s: SideBox, mut w: code.Shared, move said: Vec<str>, mut out: kit.Out<SideMsg>) {
-    if said.is_empty() { return }
-    if !s.field.text.is_empty() {
-        s.field.set("", [], 0)
-        s.keep(mut w)
-    }
-    s.take(mut w, move said, mut out)
-}
-
-/// Takes `said` for the question that stands, or nothing when it is skipped. The last one sends them all.
-fn SideBox.take(mut s: SideBox, mut w: code.Shared, move said: Vec<str>, mut out: kit.Out<SideMsg>) {
+/// Goes on from the question that stands; the last one sends them all.
+fn SideBox.reply(mut s: SideBox, mut w: code.Shared, mut out: kit.Out<SideMsg>) {
     let .Some(q) = s.question(w) else { return }
-    let b = w.task_begun(q.request_id)
-    let all = b.answers.take(q.questions, move said)
-    w.task_begin(q.request_id, move b)
-    if all is .Some(given) { s.answer(mut w, .None, if given.len() == 0 { .None } else { .Some(given.clone()) }, mut out) }
+    if !w.answer_ready(s.id, q) { return }
+    if w.next_question(s.id, q) is .Some(all) { s.answer(mut w, .None, .Some(move all), mut out) }
+    s.show_draft(w)
 }
 
-fn SideBox.answer(mut s: SideBox, mut w: code.Shared, decision: Option<hub.ThreadsAnswerInputDecision>, move answers: Option<Map<str, Vec<str>>>, mut out: kit.Out<SideMsg>) {
+fn SideBox.answer(mut s: SideBox, mut w: code.Shared, decision: Option<hub.ThreadsAnswerInputDecision>, move taken: Option<code.Taken>, mut out: kit.Out<SideMsg>) {
     let .Some(q) = s.waits_for(w) else { return }
     s.answered = q.request_id.clone()
-    w.task_begun_over(q.request_id)
-    out.ask_for(q.request_id, hub.threads_answer(.{ thread_id: s.id.clone(), request_id: q.request_id.clone(), decision, answers: move answers }), SideMsg.Answered)
+    let answers: Option<Map<str, Vec<str>>> = .None
+    let files: Option<Map<str, Vec<hub.Attachment>>> = .None
+    if taken is .Some(t) {
+        if t.answers.len() > 0 { answers = .Some(t.answers.clone()) }
+        if t.files.len() > 0 { files = .Some(t.files.clone()) }
+        s.sent.push((q.request_id.clone(), t.drafts.clone(), t.stood.clone()))
+    }
+    out.ask_for(q.request_id, hub.threads_answer(.{ thread_id: s.id.clone(), request_id: q.request_id.clone(), decision, answers: move answers, attachments: move files }), SideMsg.Answered)
 }

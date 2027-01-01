@@ -274,6 +274,7 @@ func TestAYesTakesAPressInTheBrowser(t *testing.T) {
 		"phone.line": `{"on":false}`, "mcpservers.resolve-request": `{"id":"r1","decision":"allow"}`,
 		"providers.install":             `{"provider":"no-such","confirmed":true}`,
 		"browser-native.download-retry": `{"id":"7"}`,
+		"browser-native.download-set":   `{"id":"7","opensKind":true}`,
 		"threads.app-yes":               `{"threadId":"t1","rowId":"i1","text":"Move it"}`,
 	} {
 		if _, refused := h.call(h.addr.Token, method, params); !strings.Contains(refused, "only a press on its button in Intra may") {

@@ -45,6 +45,17 @@ static NSURL *movie_file(const uint8_t *src, uint64_t len) {
     return regular.boolValue ? url : nil;
 }
 
+// How large it is, the way up it was filmed, from the file's own index: said before its first frame is here.
+static void movie_shape(UiMovie *v) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    AVAssetTrack *track = [v->asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    CGSize of = CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+#pragma clang diagnostic pop
+    v->w = (float)fabs(of.width);
+    v->h = (float)fabs(of.height);
+}
+
 static bool movie_new_frame(UiMovie *v) {
     return v->frames && [v->frames hasNewPixelBufferForItemTime:[v->frames itemTimeForHostTime:CACurrentMediaTime()]];
 }
@@ -202,6 +213,7 @@ void *ui_movie_open(UiMetal *m, uint32_t slot, const uint8_t *src, uint64_t len,
     }
     // It reads that file and nothing it names.
     v->asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
+    movie_shape(v);
     if (live) movie_live(v); else movie_still(v);
     return (void *)CFBridgingRetain(v);
 }

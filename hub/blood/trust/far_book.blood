@@ -1,0 +1,215 @@
+/// The lines this hub keeps to other computers of the account, as the client (relay/LINE.md): which are up, what waits to go
+/// on each, and who else there is. `far_road.blood` is one of them.
+namespace trust
+
+/// One call on its way to another computer. `io`: our end of the door's connection, where its answer goes; this side closes it.
+pub struct Wanted { pub ask: contracts.FarCall, pub io: i32 }
+
+/// A computer as the accounts service tells of it. `key` names it for good; `session` is where its hub hosts now.
+@derive(std.Json)
+pub struct Computer { pub session: str = "", pub name: str = "", pub key: str = "" }
+
+/// For the keeper of the lines.
+pub enum FarNews {
+    /// A call for a computer that has no line now.
+    Want { call: Wanted },
+    /// The accounts service said which computer a call means.
+    Found { call: Wanted, to: Computer },
+    /// Whether a computer is there is wanted, and no call for it.
+    Look { to: Computer },
+    /// A line ended.
+    Ended,
+    /// The hub ends.
+    Over,
+}
+
+pub shareable service Lines {
+    /// Puts the call on the line to that computer, by its id or name. False: there is none.
+    fn put(call: Wanted) -> bool;
+    fn tell(move news: FarNews);
+    fn news() -> FarNews;
+    /// Keeps a call for the task that asks which computer it means, as a task takes numbers alone.
+    fn hold(move call: Wanted) -> u64;
+    fn held(number: u64) -> Option<Wanted>;
+    /// A new line to `to`, signed in as `by`, which wakes at `waker`. Its number. `looks`: it was opened for no call.
+    fn open(by: Signed, to: Computer, waker: i32, looks: bool) -> u64;
+    /// What the line was opened with: a task takes numbers alone.
+    fn opened(which: u64) -> Option<(Signed, Computer, bool)>;
+    /// What was put on it since the last look.
+    fn take(which: u64) -> Vec<Wanted>;
+    /// What the line has heard of the relay: whether the computer is there.
+    fn found(which: u64, on: bool);
+    /// Takes no more calls, and gives those that were never taken.
+    fn close(which: u64) -> Vec<Wanted>;
+    /// Whether there is a line to this computer, which is then told to find out anew whether it is there.
+    fn ask_again(key: str) -> bool;
+    /// Whether it was told so since the last look.
+    fn is_asked(which: u64) -> bool;
+    /// From here on, what the lines hear.
+    fn mark() -> u64;
+    /// What was heard of this computer since `mark`. Nothing of it is kept for longer than a look.
+    fn heard(key: str, mark: u64) -> Option<bool>;
+    /// The person turned the line off or on, or named another service: every line ends.
+    fn hang_up_all();
+    fn is_hung_up(which: u64) -> bool;
+    fn is_over() -> bool;
+    fn end();
+}
+
+priv struct FarLine {
+    which: u64,
+    by: Signed,
+    to: Computer,
+    waker: i32,
+    inbox: Vec<Wanted> = [],
+    closed: bool = false,
+    hung: bool = false,
+    there: bool = false,
+    looks: bool = false,
+    asked: bool = false,
+}
+
+priv struct Held { number: u64, call: Wanted }
+
+priv struct Said { key: str, on: bool, at: u64 }
+
+priv fn FarBook.say(mut b: FarBook, key: str, on: bool) {
+    b.words += 1
+    let word = Said { key: key.clone(), on, at: b.words }
+    if b.said.find_index({ it => it.key == key }) is .Some(at) { b.said[at] = word } else { b.said.push(word) }
+}
+
+priv struct FarBook {
+    lines: Vec<FarLine> = [],
+    held: Vec<Held> = [],
+    /// The newest word of each computer, and when it came, counted.
+    said: Vec<Said> = [],
+    words: u64 = 0,
+    last: u64 = HOSTED,
+    over: bool = false,
+}
+
+/// A byte, so that the line's task looks at what is new.
+priv fn FarLine.wake(it: FarLine) needs { std.sys.Net } { wake_socket(it.waker) }
+
+priv fn drop_far(move news: std.sync.Channel<FarNews>) { std.sync.Channel.release(move news) }
+
+pub layer Lines.Live: Lines needs { std.sys.Net } {
+    let book: std.sync.Shared<std.sync.Mutex<FarBook>> = std.sync.Shared.new_mutex(FarBook {})
+    let told: std.sync.Channel<FarNews> = std.sync.Channel.unbounded()
+    defer drop_far(move told)
+
+    fn put(call: Wanted) -> bool {
+        book.with_mutex { mut b =>
+            let wanted = call.ask.computer.clone()
+            // The id first: a name that is another one's id is nobody's.
+            let at = b.lines.find_index { it => !it.closed && !it.hung && it.to.key == wanted }
+            if at is .None {
+                let named = b.lines.filter { it => !it.closed && !it.hung && it.to.name == wanted }
+                if named.len() == 1 { at = b.lines.find_index { it => it.which == named[0].which } }
+            }
+            let .Some(place) = at else { return false }
+            b.lines[place].inbox.push(Wanted { ask: call.ask.clone(), io: call.io })
+            b.lines[place].wake()
+            true
+        }
+    }
+    fn tell(move news: FarNews) { let _ = told.send(move news) }
+    fn news() -> FarNews { told.recv() ?? .Over }
+    fn hold(move call: Wanted) -> u64 {
+        book.with_mutex { mut b =>
+            b.last += 1
+            b.held.push(Held { number: b.last, call: Wanted { ask: call.ask.clone(), io: call.io } })
+            b.last
+        }
+    }
+    fn held(number: u64) -> Option<Wanted> {
+        book.with_mutex { mut b =>
+            let at = b.held.find_index { it => it.number == number }?
+            let it = b.held.try_remove(at)?
+            .Some(Wanted { ask: it.call.ask.clone(), io: it.call.io })
+        }
+    }
+    fn open(by: Signed, to: Computer, waker: i32, looks: bool) -> u64 {
+        book.with_mutex { mut b =>
+            b.last += 1
+            b.lines.push(FarLine { which: b.last, by: by.clone(), to: to.clone(), waker, hung: b.over, looks })
+            b.last
+        }
+    }
+    fn opened(which: u64) -> Option<(Signed, Computer, bool)> {
+        book.with_mutex { mut b =>
+            let at = b.lines.find_index { it => it.which == which }?
+            .Some((b.lines[at].by.clone(), b.lines[at].to.clone(), b.lines[at].looks))
+        }
+    }
+    fn take(which: u64) -> Vec<Wanted> {
+        book.with_mutex { mut b =>
+            let .Some(at) = b.lines.find_index { it => it.which == which } else { return [] }
+            std.mem.replace(mut b.lines[at].inbox, [])
+        }
+    }
+    fn found(which: u64, on: bool) {
+        book.with_mutex { mut b =>
+            let .Some(at) = b.lines.find_index { it => it.which == which } else { return }
+            b.lines[at].there = on
+            let key = b.lines[at].to.key.clone()
+            b.say(key, on)
+        }
+    }
+    fn close(which: u64) -> Vec<Wanted> {
+        book.with_mutex { mut b =>
+            let .Some(at) = b.lines.find_index { it => it.which == which } else { return [] }
+            let gone = b.lines.try_remove(at) ?? return []
+            // One that ended before the relay said anything found nobody.
+            if !gone.there { b.say(gone.to.key, false) }
+            gone.inbox
+        }
+    }
+    fn ask_again(key: str) -> bool {
+        book.with_mutex { mut b =>
+            let .Some(at) = b.lines.find_index { it => it.to.key == key && !it.closed && !it.hung } else { return false }
+            b.lines[at].asked = true
+            b.lines[at].wake()
+            true
+        }
+    }
+    fn is_asked(which: u64) -> bool {
+        book.with_mutex { mut b =>
+            let .Some(at) = b.lines.find_index { it => it.which == which } else { return false }
+            std.mem.replace(mut b.lines[at].asked, false)
+        }
+    }
+    fn mark() -> u64 { book.with_mutex { mut b => b.words } }
+    fn heard(key: str, mark: u64) -> Option<bool> {
+        book.with_mutex { mut b =>
+            let at = b.said.find_index { it => it.key == key && it.at > mark }?
+            .Some(b.said[at].on)
+        }
+    }
+    fn hang_up_all() {
+        book.with_mutex { mut b =>
+            for one in mut b.lines {
+                one.hung = true
+                one.wake()
+            }
+        }
+    }
+    fn is_hung_up(which: u64) -> bool {
+        book.with_mutex { mut b =>
+            let .Some(at) = b.lines.find_index { it => it.which == which } else { return true }
+            b.lines[at].hung
+        }
+    }
+    fn is_over() -> bool { book.with_mutex { mut b => b.over } }
+    fn end() {
+        book.with_mutex { mut b =>
+            b.over = true
+            for one in mut b.lines {
+                one.hung = true
+                one.wake()
+            }
+        }
+        let _ = told.send(.Over)
+    }
+}

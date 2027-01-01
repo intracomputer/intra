@@ -36,9 +36,9 @@ SHOT_BIN=${SHOT_BIN:-$REAL_HOME/Development/intra/ops/ops/bin/shot.sh}
 [ -n "${INTRA_QUIET_CHROMIUM_FLAGS-}" ] || { echo "walk: run it through ./dev qa: INTRA_QUIET_CHROMIUM_FLAGS is unset, so this launch would not be quiet" >&2; exit 2; }
 REAL_HUB=1
 if [ "${DRIVE_REUSE:-0}" = 1 ] && [ -d $R ]; then
-  mkdir -p $R/home
+  mkdir -p $R/home/Desktop
 else
-  rm -rf $R; mkdir -p $R/home
+  rm -rf $R; mkdir -p $R/home/Desktop
 fi
 # A flow that imports a synthetic huge profile (import-freeze) puts it in place before the app
 # launches, the way a person's real profile already exists on first run: Browser's import list
@@ -90,7 +90,8 @@ quiet=(${=INTRA_QUIET_CHROMIUM_FLAGS})
 # Chromium keeps its crash folder in the person's own ~/Library whatever --user-data-dir says: this names one of the run's own.
 export BREAKPAD_DUMP_LOCATION=$R/prof/Crashpad
 # An import asks this made-up keychain for the other browser's key, never the Mac's own: that one asks on the screen.
-env HOME=$R/home INTRA_AGENTS_MOCK=1 INTRA_IMPORT_KEYCHAIN=$R/home/Library/Keychains/made-up.keychain-db $LAUNCH_ENV "$("$ENGINE_DIR/scripts/app-exe.sh" "$APP")" --intra-background \
+# macOS's own folders (Applications, Downloads) don't follow HOME, only this one: without it a web app lands in the person's own.
+env HOME=$R/home CFFIXED_USER_HOME=$R/home INTRA_AGENTS_MOCK=1 INTRA_IMPORT_KEYCHAIN=$R/home/Library/Keychains/made-up.keychain-db $LAUNCH_ENV "$("$ENGINE_DIR/scripts/app-exe.sh" "$APP")" --intra-background \
   ${=DRIVE_FLAGS-} \
   --user-data-dir=$R/prof ${=INTRA_QUIET_CHROMIUM_FLAGS} --intra-root=$R/root \
   --window-size=1440,900 --window-position=40,60 $URLS > $R/browser.log 2>&1 &

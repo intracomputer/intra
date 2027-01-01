@@ -72,8 +72,8 @@ func TestAChatThatWaitsForItsBuildGoesOnAfterARestart(t *testing.T) {
 	followUntilIdle(t, h, leaves)
 
 	b := bossOf(t, h, waits)
-	if raw := b.tool("background_wait", `{"taskIds":["gone"]}`); !strings.Contains(raw, "None of these ids is a command") {
-		t.Errorf("a command nobody left: %s", raw)
+	if raw := b.tool("background_wait", `{"taskIds":["gone"]}`); !strings.Contains(raw, "not running: each has already ended") {
+		t.Errorf("a command that runs no more: %s", raw)
 	}
 	var now struct{ Matched, Unmatched []string }
 	raw := b.tool("background_wait", `{"taskIds":["bc9gkn8ei","gone"]}`)

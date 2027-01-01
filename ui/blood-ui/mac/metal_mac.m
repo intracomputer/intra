@@ -410,6 +410,7 @@ static atomic_uint_fast64_t g_trace_win_seq = 0;
 @public
     uint8_t         *rgba;
     uint32_t         w, h;
+    uint64_t         shape; // the picture's own size, from its header; said while `size` is still 0
     bool             taken;
     _Atomic uint64_t size;
 }
@@ -2070,6 +2071,41 @@ static double picture_scale(double nw, double nh, uint32_t w, uint32_t h, uint32
     return fit == UI_PICTURE_OWN && still ? fmin(by, most) : by;
 }
 
+// A picture's own size in pixels, the way up it says, from its header alone: nothing is decoded. False when it says none.
+static bool picture_natural(CGImageSourceRef from, double *nw, double *nh) {
+    NSDictionary *is = from ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(from, 0, NULL)) : nil;
+    *nw = [is[(__bridge NSString *)kCGImagePropertyPixelWidth] doubleValue];
+    *nh = [is[(__bridge NSString *)kCGImagePropertyPixelHeight] doubleValue];
+    if ([is[(__bridge NSString *)kCGImagePropertyOrientation] intValue] > 4) { double t = *nw; *nw = *nh; *nh = t; }
+    return *nw >= 1.0 && *nh >= 1.0;
+}
+
+// The same for what `src` names, packed as a size that is still on its way (UI_PICTURE_SHAPE); 0 when the header says none.
+static uint64_t picture_shape(NSString *src) {
+    CGImageSourceRef from = NULL;
+    if ([src hasPrefix:@"data:"]) {
+        NSData *data = picture_bytes(src);
+        if (data) from = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    } else {
+        NSURL *url = [src hasPrefix:@"/"] ? [NSURL fileURLWithPath:src] : [src hasPrefix:@"file://"] ? [NSURL URLWithString:src] : nil;
+        NSNumber *regular = nil;
+        url = url.URLByResolvingSymlinksInPath;
+        if (url.isFileURL && [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] && regular.boolValue) from = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    }
+    double nw = 0.0, nh = 0.0;
+    // Lines and fills have no header of pixels: AppKit reads their size, which is little to read.
+    if ([src.lowercaseString hasSuffix:@".svg"]) {
+        NSImage *svg = from ? [[NSImage alloc] initByReferencingFile:src] : nil;
+        nw = svg.size.width;
+        nh = svg.size.height;
+        if (from) CFRelease(from);
+        return nw >= 1.0 && nh >= 1.0 ? UI_PICTURE_SHAPE | (uint64_t)nw << 32 | (uint64_t)nh : 0u;
+    }
+    uint64_t shape = picture_natural(from, &nw, &nh) && nw * nh <= PICTURE_PIXELS_MAX ? UI_PICTURE_SHAPE | (uint64_t)nw << 32 | (uint64_t)nh : 0u;
+    if (from) CFRelease(from);
+    return shape;
+}
+
 // Draws the picture into w x h pixels as `fit` says. Returns the picture's own size and what it is, or UI_PICTURE_FAILED.
 static uint64_t picture_raster(NSString *src, uint32_t w, uint32_t h, uint32_t fit, const float part[4], double most, uint8_t *rgba) {
     // An app has no picture in it to read: AppKit says its icon.
@@ -2091,11 +2127,7 @@ static uint64_t picture_raster(NSString *src, uint32_t w, uint32_t h, uint32_t f
         nh = svg.size.height;
     } else {
         CGImageSourceRef from = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-        NSDictionary *is = from ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(from, 0, NULL)) : nil;
-        nw = [is[(__bridge NSString *)kCGImagePropertyPixelWidth] doubleValue];
-        nh = [is[(__bridge NSString *)kCGImagePropertyPixelHeight] doubleValue];
-        if ([is[(__bridge NSString *)kCGImagePropertyOrientation] intValue] > 4) { double t = nw; nw = nh; nh = t; }
-        if (nw >= 1.0 && nh >= 1.0 && nw * nh <= PICTURE_PIXELS_MAX) {
+        if (picture_natural(from, &nw, &nh) && nw * nh <= PICTURE_PIXELS_MAX) {
             double by = picture_scale(nw, nh, w, h, fit, part, true, most);
             // Decoded no larger than it is shown, and turned the way up it says.
             still = CGImageSourceCreateThumbnailAtIndex(from, 0, (__bridge CFDictionaryRef)@{
@@ -2159,6 +2191,7 @@ uint32_t ui_metal_open_picture(UiMetal *m, const uint8_t *src, uint64_t len, flo
     PictureJob *job = [PictureJob new];
     job->w = pw;
     job->h = ph;
+    job->shape = picture_shape(name);
     m->pictures[image - 1u] = job;
     void (^work)(void) = ^{
         @autoreleasepool {
@@ -2189,7 +2222,8 @@ uint64_t ui_metal_picture_size(UiMetal *m, uint32_t image) {
     PictureJob *job = m->pictures[image - 1u];
     if (!job) return UI_PICTURE_FAILED;
     uint64_t size = atomic_load_explicit(&job->size, memory_order_acquire);
-    if (size == 0u || job->taken) return size;
+    if (size == 0u) return job->shape;
+    if (job->taken) return size;
     job->taken = true;
     if (size != UI_PICTURE_FAILED && ui_metal_upload_image(m, image, job->rgba, (uint64_t)job->w * job->h * 4u, job->w, job->h) == 0u) {
         size = UI_PICTURE_FAILED;

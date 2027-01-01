@@ -25,7 +25,7 @@ pins = {re.search(r'name: "(.+)"', block)[1]: block for block in blocks}
 def write(path, text):
     with open(f"{path}.{os.getpid()}", "w") as file:
         file.write(text)
-    os.rename(f"{path}.{os.getpid()}", path)
+    os.replace(f"{path}.{os.getpid()}", path)
 
 
 if every:

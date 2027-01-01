@@ -12,6 +12,7 @@ static NSString* const kPolicy =
     @"<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; "
      "script-src 'unsafe-inline'; img-src data:; font-src data:\">";
 static NSString* const kDiagrams = @"<script id=\"diagrams\"></script>";  // web.blood DIAGRAMS
+static NSString* const kFills = @"<script id=\"fills\"></script>";        // web.blood FILLS
 
 // The page's height, once it is laid and whenever it changes; 0 once when it only follows its room (a viewport
 // height unit), which would grow without end. Growth right after the room grew, twice running, is only a
@@ -32,16 +33,17 @@ static NSString* const kHeight =
      "if(o){o.observe(document.documentElement);if(document.body)o.observe(document.body);}"
      "window.addEventListener('load',measure);window.addEventListener('resize',measure);measure();})();";
 
-// The wheel scrolls the chat, unless the page is taller than its room. With Command or Control, and two fingers that pinch, it is
+// The wheel scrolls the chat, unless the page is taller than its room or has all of it (it may scroll parts of its own). With Command or Control, and two fingers that pinch, it is
 // for what holds the page, which says how large it is.
 @interface IntraWeb : WKWebView
 @property(nonatomic, weak) NSView* under;
 @property(nonatomic) CGFloat tall;
+@property(nonatomic) BOOL fills;
 @end
 @implementation IntraWeb
 - (void)scrollWheel:(NSEvent*)e {
   BOOL sizes = (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
-  if (self.under && (sizes || self.tall <= self.bounds.size.height + 1)) [self.under scrollWheel:e];
+  if (self.under && (sizes || (!self.fills && self.tall <= self.bounds.size.height + 1))) [self.under scrollWheel:e];
   else [super scrollWheel:e];
 }
 - (void)magnifyWithEvent:(NSEvent*)e {
@@ -130,6 +132,7 @@ static NSString* const kHeight =
   }
   w.loaded = NO;
   ((IntraWeb*)w.web).tall = 0;
+  ((IntraWeb*)w.web).fills = [said hasPrefix:kFills];
   [w.web loadHTMLString:[kPolicy stringByAppendingString:said] baseURL:nil];
 }
 

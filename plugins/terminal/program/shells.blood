@@ -36,7 +36,7 @@ linear struct Room { id: str, key: u64, shell: Shell, watched: Watched }
 @derive(Copy, Eq)
 enum Watched { Not, Reading, Both }
 
-linear struct Floor { rooms: Vec<Room>, next: u64, waker: Option<std.sys.Waker>, stopped: bool }
+linear struct Floor { rooms: Vec<Room>, next: u64, waker: Option<std.sys.Waker>, stopped: bool, spoke: u64 = 0 }
 
 fn Floor.new() -> Floor { Floor { rooms: Vec.new_linear(), next: 1, waker: .None, stopped: false } }
 
@@ -75,6 +75,23 @@ fn Floor.watch(mut floor: Floor, mut poller: std.sys.Poller) needs { std.sys.Pol
     }
 }
 
+/// Windows: a ConPTY tells nobody that it has something to say, so each is asked. How long until the next look: a frame while
+/// one talks or is typed in, and longer once all are quiet.
+fn Floor.hear_all(mut floor: Floor, now: u64) -> Option<u64> needs { pty.PtySys, std.os.Libc } {
+    let next: Option<u64> = .None
+    for i in 0..floor.rooms.len_linear() {
+        if floor.rooms[i].shell.over { continue }
+        let before = floor.rooms[i].shell.said.end
+        floor.rooms[i].shell.flush()
+        floor.rooms[i].shell.hear(now)
+        if floor.rooms[i].shell.said.end != before { floor.spoke = now }
+        next = .Some(if now < floor.spoke + LIVELY_NS { 8_000_000 } else { 60_000_000 })
+    }
+    next
+}
+
+priv const LIVELY_NS: u64 = 2_000_000_000
+
 fn Floor.hear(mut floor: Floor, key: u64, now: u64) needs { pty.PtySys, std.os.Libc } {
     for i in 0..floor.rooms.len_linear() {
         if floor.rooms[i].key != key { continue }
@@ -97,6 +114,7 @@ fn Floor.enter(mut floor: Floor, id: str, move shell: Shell) -> Option<Shell> {
 fn Floor.write(mut floor: Floor, id: str, text: str, paste: bool, now: u64) -> Option<bool> needs { pty.PtySys, std.os.Libc } {
     let .Some(i) = floor.at(id) else { return .None }
     if !floor.rooms[i].shell.is_alive(now) { return .Some(false) }
+    floor.spoke = now
     // Enter alone leaves an empty line behind it, and so does Control-C.
     floor.rooms[i].shell.typed_on = paste || !(text.ends_with("\r") || text.ends_with("\u{3}"))
     if paste { floor.rooms[i].shell.tell(floor.rooms[i].shell.screen.pasted(text).view_of()) } else { floor.rooms[i].shell.tell(text) }
@@ -185,14 +203,14 @@ layer Shells.Live(command: str, env: Vec<(str, str)>): Shells needs { Kernel, pt
     fn write(id: str, text: str, paste: bool) -> Option<bool> {
         let now = std.sys.Clock.now()
         let (answer, waits) = floor.with_mutex { mut all => (all.write(id, text, paste, now), all.is_waiting()) }
-        if waits { nudge(floor) }
+        if waits || std.os.target() is .Windows { nudge(floor) }
         answer
     }
 
     fn run(ids: Vec<str>, cwd: str, command: str) -> str {
         let now = std.sys.Clock.now()
         let (answer, waits) = floor.with_mutex { mut all => (all.run(ids, cwd, command, now), all.is_waiting()) }
-        if waits { nudge(floor) }
+        if waits || std.os.target() is .Windows { nudge(floor) }
         answer
     }
 
@@ -225,12 +243,15 @@ layer Shells.Live(command: str, env: Vec<(str, str)>): Shells needs { Kernel, pt
         if move older is .Some(one) { std.sys.Waker.release(move one) }
         let ready: Vec<std.sys.PollEvent> = []
         loop {
-            let stopped = floor.with_mutex { mut all =>
-                all.watch(mut poller)
-                all.stopped
+            let looked = std.sys.Clock.now()
+            let (stopped, next) = floor.with_mutex { mut all =>
+                if std.os.target() is .Windows { (all.stopped, all.hear_all(looked)) } else {
+                    all.watch(mut poller)
+                    (all.stopped, Option<u64>.None)
+                }
             }
             if stopped { return }
-            let _ = try std.sys.Poll.wait(mut poller, mut ready, .None)
+            let _ = try std.sys.Poll.wait(mut poller, mut ready, next)
             let now = std.sys.Clock.now()
             // The lock is let go between two shells: a key typed in one waits for no other's flood.
             for event in ready { floor.with_mutex { mut all => all.hear(event.token.raw, now) } }

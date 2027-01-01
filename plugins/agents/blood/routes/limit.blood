@@ -11,8 +11,13 @@ const MOST: contracts.DispatchLimit = contracts.DispatchLimit { runtime_mode: .F
 /// Who calls. `limit` None: the person.
 struct Who {
     limit: Option<contracts.DispatchLimit>,
-    /// The chat the calling agent works in; empty for any other caller.
+    /// The chat of this computer the calling agent works in; empty for any other caller.
     thread: str,
+    /// Of an agent on another computer: that computer, and its chat there.
+    far: Option<contracts.DelegatedFrom> = .None,
+    /// The other computer an agent's chat came from: where it calls from, or, of a chat here, who started the chat or
+    /// one above it. None: a chat of this computer's own.
+    origin: Option<str> = .None,
 }
 
 fn who(caller: Option<intra.Caller>) -> Who needs { contracts.Threads } fails { intra.Refusal } {
@@ -22,10 +27,111 @@ fn who(caller: Option<intra.Caller>) -> Who needs { contracts.Threads } fails { 
         "person" | "device" | "plugin" => return Who { limit: .None, thread: one.thread.clone() },
         _ => {},
     }
+    // Its chat is another computer's, so it is never looked up here: that computer said what it may.
+    if !one.host.is_empty() {
+        let from = contracts.DelegatedFrom { environment_id: one.host.clone(), thread_id: one.thread.clone(), title: "" }
+        return Who { limit: .Some(said_limit(one.permission, one.plan)), thread: "", far: .Some(from), origin: .Some(one.host.clone()) }
+    }
     if one.thread.is_empty() { return Who { limit: .Some(LEAST), thread: "" } }
     let own = try { contracts.Threads.shell(one.thread)? } catch { error => fail no_store(error) }
     let limit = if own is .Some(shell) { least_of(shell) } else { LEAST }
-    Who { limit: .Some(limit), thread: one.thread.clone() }
+    Who { limit: .Some(limit), thread: one.thread.clone(), origin: came_from(one.thread)? }
+}
+
+/// The one walk from a chat to the other computer it came from: by who started it, and for a subagent or a fork by its
+/// parent. A deleted chat is still read on the way, so taking one away frees nothing under it.
+fn came_from(thread_id: str) -> Option<str> needs { contracts.Threads } fails { intra.Refusal } {
+    let at = thread_id.clone()
+    let seen: Vec<str> = []
+    while !seen.contains(at) {
+        seen.push(at.clone())
+        let chat = try { contracts.Threads.thread(at)? } catch { error => fail no_store(error) }
+        let .Some(it) = chat else { break }
+        if it.delegated_from is .Some(by) {
+            if !by.environment_id.is_empty() { return .Some(by.environment_id.clone()) }
+            // Started by a chat of this computer, which may itself have come from there.
+            at = by.thread_id.clone()
+            continue
+        }
+        let .Some(up) = it.lineage.parent_thread_id else { break }
+        at = up.clone()
+    }
+    .None
+}
+
+/// What another computer said its chat may do, in the words `threads.limit` answers. Any other word is the least.
+fn said_limit(permission: str, plan: bool) -> contracts.DispatchLimit {
+    let runtime_mode: contracts.RuntimeMode = match permission { "full" => .FullAccess, "auto" => .Auto, "edits" => .AutoAcceptEdits, _ => .ApprovalRequired }
+    contracts.DispatchLimit { runtime_mode, interaction_mode: if plan { .Plan } else { .Default } }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct LimitInput { thread_id: Option<str> }
+
+@derive(std.Json)
+struct Limit { permission: str, plan: bool, held: bool }
+
+/// threads.limit, which the hub alone asks, for a call a chat of this computer makes to another one.
+fn chat_limit(call: intra.Call) -> str needs { contracts.Threads } fails { intra.Refusal } {
+    let input = read<LimitInput>(call)?
+    let shell = shell_of(need(input.thread_id, "threadId")?)?
+    let own = least_of(shell)
+    let held = Who { limit: .Some(own), thread: shell.id.clone(), origin: came_from(shell.id)? }.is_held()
+    let permission = match own.runtime_mode { .FullAccess => "full", .Auto => "auto", .AutoAcceptEdits => "edits", .ApprovalRequired => "ask" }
+    std.json.encode(Limit { permission, plan: own.interaction_mode is .Plan, held })
+}
+
+/// Who started a chat, when an agent of a chat did: the computer, "" for this one, and its chat there.
+fn Who.starter(who: Who) -> Option<contracts.DelegatedFrom> {
+    if who.far is .Some(from) { return if from.thread_id.is_empty() { .None } else { .Some(from.clone()) } }
+    if !who.is_agent() || who.thread.is_empty() { return .None }
+    .Some(contracts.DelegatedFrom { environment_id: "", thread_id: who.thread.clone(), title: "" })
+}
+
+/// The one question of every rule for another computer, as T3 Code fences a link (`linkOrigin.ts`, `McpToolAccess.ts`):
+/// an agent whose chat came from there and has less than full access, or plans. The person and the agents of this computer's
+/// own chats never are. Full access, which only the person can give such a chat, lifts it.
+fn Who.is_held(who: Who) -> bool {
+    if who.origin.is_none() { return false }
+    !(who.limit is .Some(limit) && limit.runtime_mode is .FullAccess && limit.interaction_mode is .Default)
+}
+
+/// A held one changes only its own chat and those that came from the same computer. Reading isn't held.
+fn Who.may_change(who: Who, thread_id: str) needs { contracts.Threads } fails { intra.Refusal } {
+    if !who.is_held() || (!who.thread.is_empty() && who.thread == thread_id) { return }
+    if came_from(thread_id)? == who.origin { return }
+    fail refuse(FORBIDDEN, "This chat was not started from the computer yours came from. You may only read it, unless your own chat has Full access.")
+}
+
+/// A scheduled run starts a chat by no chat, so a held one schedules, runs and deletes nothing.
+fn Who.may_schedule(who: Who) fails { intra.Refusal } {
+    if who.is_held() { fail refuse(FORBIDDEN, "Scheduled work needs Full access in a chat that came from another computer. Ask the person for it.") }
+}
+
+/// A held one adds no project here, and brings no removed one back.
+fn Who.may_add_project(who: Who) fails { intra.Refusal } {
+    if who.is_held() { fail refuse(FORBIDDEN, "Adding a project on this computer from another one needs Full access. Start the chat in a project that is there already (projects.list), or with no folder.") }
+}
+
+/// A start adds the project of a folder that has none, so a held one starts only where the project is there: its folder, a
+/// worktree of it, or no folder (the scratch project, as T3 Code lets it). `repo`: the worktree asked for, and the
+/// repository inside the project it is of.
+fn Who.may_start_in(who: Who, cwd: Option<str>, repo: Option<str>) needs { Writing } fails { intra.Refusal } {
+    let .Some(folder) = cwd else { return }
+    // What is no folder is refused as that, to everybody.
+    if !who.is_held() || !is_folder(folder) || has_project(folder)? { return }
+    // A worktree of a repository inside a project is asked for by the project's folder alone.
+    if or_else(repo, "").is_empty() && gitcli.Git.linked_worktree(folder) is .Some(linked) {
+        if has_project(linked.project_root)? || (repo.is_none() && made_for(linked)? is .Some(_)) { return }
+    }
+    who.may_add_project()?
+}
+
+/// On a message of an agent on another computer: where it is from.
+fn Who.linked_sender(who: Who) -> Option<contracts.LinkedSender> {
+    let from = who.far?
+    .Some(contracts.LinkedSender { environment_id: from.environment_id.clone(), thread_id: from.thread_id.clone(), title: "" })
 }
 
 fn modes_of(shell: contracts.ThreadShell) -> contracts.DispatchLimit {

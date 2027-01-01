@@ -1,0 +1,82 @@
+/// A thread under a lead that is stuck: its turn is open, and nothing new has come from it for long, or the same command
+/// fails again and again with no file changed in between. The lead is told once of each, the way it hears that one ended.
+/// Silence brings no event, so this is the one thing looked at by the clock, and it asks the hub alone.
+namespace program
+
+const LOOK_EVERY_MS: i64 = 300_000
+const SILENT_MS: i64 = 1_200_000
+const SAME_FAILURES: u64 = 3
+/// The items looked back at, the newest.
+const STEPS: u64 = 60
+
+/// One item of a chat, as `threads.read` has it. `input` is a command's words, or what else a tool was given.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Step {
+    r#type: str = "",
+    status: str = "",
+    run_id: Option<str> = .None,
+    updated_at: str = "",
+    @std.Json(raw: true) input: str = "null",
+    exit_code: Option<i64> = .None,
+}
+
+@derive(std.Json)
+struct StepData { data: Step }
+
+@derive(std.Json)
+struct Steps { items: Vec<StepData> = [] }
+
+/// "silent", "failing", or neither, of the newest items of a chat, oldest first. `quiet_since`: one that said nothing
+/// after that is silent.
+fn stuck_of(items: Vec<StepData>, quiet_since: str) -> Option<str> {
+    if items.is_empty() { return .None }
+    let run = items[items.len() - 1].data.run_id.clone()
+    let newest = ""
+    let failed: Map<str, u64> = Map.new()
+    for item in items {
+        let step = item.data
+        if step.updated_at > newest { newest = step.updated_at.clone() }
+        if step.run_id != run { continue }
+        if step.r#type == "file_change" { failed = Map.new() }
+        if step.r#type != "command_execution" || step.status == "running" { continue }
+        if step.status == "failed" || (step.exit_code ?? 0) != 0 {
+            failed.insert(step.input.clone(), (failed.get_cloned(step.input) ?? 0) + 1)
+        } else { let _ = failed.remove(step.input) }
+    }
+    if failed.keys().any({ command => (failed.get_cloned(command) ?? 0) >= SAME_FAILURES }) { return .Some("failing") }
+    if newest < quiet_since { .Some("silent") } else { .None }
+}
+
+/// Every thread at work under a lead, looked at now. One that waits for the person is theirs, not stuck.
+fn look_for_stuck(book: Book, now: i64) needs { intra.Hub, std.sys.Clock, std.sys.Stdio } fails { intra.Refusal } {
+    loaded(book)?
+    let running = book.held.with_mutex { mut held => [t.clone() for t in held.threads.values() if t.status == "running" && t.pending_request.is_empty() && !t.archived] }
+    for thread in running {
+        let .Some(lead) = lead_over(thread)? else { continue }
+        // One that can't be read is tried at the next look, and stops no other.
+        let read = ask<ReadInput, Steps>("threads.read", ReadInput { thread: thread.id.clone(), limit: STEPS }) catch { why => {
+            std.sys.Stdio.eprintln("tasks: ${why.message}")
+            continue
+        } }
+        let .Some(what) = stuck_of(read.items, text_at((now - SILENT_MS) * 1_000_000)) else { continue }
+        let mark = "${read.items[read.items.len() - 1].data.run_id ?? ""}:$what"
+        take_turn(book)
+        let done = try {
+            let was = watch_of(book, thread.id) ?? Watch {}
+            if was.stuck != mark {
+                tell(thread, lead.thread, [Change { thread: thread.id.clone(), what: what.clone(), at: now }])?
+                keep_watch(book, thread.id, Watch { busy: true, stuck: mark.clone(), ..was.clone() })?
+            }
+        }
+        give_turn(book)
+        done?
+    }
+}
+
+fn watch_stuck(book: Book) needs { intra.Hub, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        std.sys.Clock.sleep(std.time.millis(LOOK_EVERY_MS))
+        try { look_for_stuck(book, wall_ms())? } catch { why => std.sys.Stdio.eprintln("tasks: ${why.message}") }
+    }
+}

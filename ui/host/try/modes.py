@@ -79,7 +79,7 @@ part("two windows")
 
 go("Second chat")
 side = call("threads.fork", {"threadId": ids["Second chat"], "title": "Beside the second"})["thread"]; say(side.get("permission") == "ask", f"a side chat has its chat's mode: {side.get('permission')}")
-go("First chat"); pick("Full access"); go("Second chat"); press("details-toggle"); time.sleep(0.6); press("Beside the second"); time.sleep(1); shot("side")
+go("First chat"); pick("Full access"); go("Second chat"); press("Beside the second"); time.sleep(1); shot("side")
 n = len(ran(side["id"])); press("lane-composer-input"); ask("type /say Done."); key("- enter", 0.6); until(15, lambda: len(ran(side["id"])) > n)
 say(ran(side["id"])[n:] == [ASK], f"Full access picked in another chat, the side chat ran {ran(side['id'])[n:]}")
 part("a side chat")

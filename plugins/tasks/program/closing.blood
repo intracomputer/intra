@@ -1,0 +1,104 @@
+/// A commit that reached main, or a merged pull request, whose words say "Closes INT-29" sets that task done. Only naming
+/// the task does not.
+namespace program
+
+const CLOSING: [str; 9] = ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"]
+
+/// The task ids these words say are finished, in small letters, as GitHub and Linear read them: after close, fix or
+/// resolve, on the same line, several at once too.
+fn closes(words: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in words.split("\n") {
+        let plain = line.replace(",", " ").replace("[", " ").replace("]", " ").replace("(", " ").replace(")", " ").replace("*", " ").replace("`", " ").replace("\r", " ").replace("\t", " ")
+        let after = false
+        for raw in plain.split(" ") {
+            if raw.is_empty() { continue }
+            let word = std.text.lower(raw)
+            if CLOSING.any({ one => word == one || word == "$one:" }) { after = true; continue }
+            if !after || word == "and" || word == "&" { continue }
+            let id = word.clone()
+            while id.ends_with(".") || id.ends_with(";") || id.ends_with("!") || id.ends_with(":") { id = id[0..id.len() - 1].clone() }
+            if !is_id(id) { after = false; continue }
+            out.push(id.clone())
+            // A sentence that ends takes no more.
+            after = id == word
+        }
+    }
+    out
+}
+
+/// Letters, a dash, a number.
+priv fn is_id(word: str) -> bool {
+    let parts = word.split("-")
+    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && std.bytes.of_str(parts[0]).all({ c => c >= 'a' && c <= 'z' }) && std.bytes.of_str(parts[1]).all({ c => c >= '0' && c <= '9' })
+}
+
+/// Sets done the tasks named that are to do or in progress, and were there when it was finished, at `ns`.
+priv fn finish(book: Book, ids: Vec<str>, ns: i64, what: str) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    if ids.is_empty() { return }
+    let at = text_at(ns)
+    take_turn(book)
+    let done = try {
+        load(book)?
+        for was in tasks_of(book) {
+            if (was.state != "todo" && was.state != "working") || !ids.contains(std.text.lower(was.id)) || was.at > at { continue }
+            let task = was.clone()
+            task.state = "done"
+            task.note = ""
+            task.changed_at = now_text()
+            add_happened(mut task, "done", what, at)
+            keep(book, task)?
+        }
+    }
+    give_turn(book)
+    done?
+}
+
+/// Closes what the merged ones of these say they finish.
+fn close_merged(book: Book, states: States) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    for one in states.prs {
+        if one.pr is .Some(pr) && pr.state == "merged" && pr.merged_at is .Some(when) {
+            let merged = std.time.parse_rfc3339(when) catch { _ => continue }
+            // To the end of that second: a time to the second is not one before the task made in it.
+            finish(book, closes("${pr.title}\n${pr.body}"), merged.ns + 999_000_000, "Closed by pull request #${pr.number}")?
+        }
+    }
+}
+
+/// Where one ref stood when it was last looked at, under `landed`.
+@derive(std.Json, Eq)
+struct MainHead { repo: str, r#ref: str, head: str }
+
+@derive(std.Json)
+struct MainHeads { heads: Vec<MainHead> = [] }
+
+@derive(std.Json)
+struct LandedAsked { folders: Vec<str>, seen: Vec<MainHead> }
+
+@derive(std.Json)
+struct LandedCommit { at: i64, message: str }
+
+@derive(std.Json)
+struct Landed { heads: Vec<MainHead> = [], commits: Vec<LandedCommit> = [] }
+
+/// Looks at the main branches of the projects with tasks still open.
+fn close_landed(book: Book) needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+    let open = all_tasks()?.filter { t => t.state == "todo" || t.state == "working" }
+    if open.is_empty() { return }
+    let threads = all_threads()?
+    let folders: Vec<str> = []
+    for task in open {
+        let at: Vec<str> = [task.project.clone()]
+        for id in task.threads { if threads.find({ t => t.id == id }) is .Some(one) { at.push(one.project_path.clone()) } }
+        for folder in at { if !folder.is_empty() && !folders.contains(folder) { folders.push(folder.clone()) } }
+    }
+    if folders.is_empty() { return }
+    let kept = kept_raw("landed")?
+    let seen = if kept == "null" { [] } else { answered<MainHeads>("data.get", kept)?.heads.clone() }
+    let found = ask<LandedAsked, Landed>("code.landed", LandedAsked { folders, seen: seen.clone() })?
+    for commit in found.commits { finish(book, closes(commit.message), commit.at * 1_000_000_000 + 999_000_000, "Closed by a commit")? }
+    // A repository not looked at this time keeps its place.
+    let heads = found.heads.clone()
+    for one in seen { if !heads.any({ h => h.repo == one.repo && h.r#ref == one.r#ref }) { heads.push(one.clone()) } }
+    if heads != seen { put("landed", std.json.encode(MainHeads { heads }))? }
+}

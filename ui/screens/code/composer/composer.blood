@@ -75,6 +75,10 @@ pub enum Msg {
     Options(str)
     /// Ticks the nth choice of the question.
     Choose(u64)
+    /// To the question before.
+    Previous
+    /// Nothing was typed since this beat: a question that waited may show.
+    Quiet(u64)
     /// A single choice was shown long enough: the request, the question and the choice.
     Advance(str, u64, u64)
     Skip
@@ -180,8 +184,7 @@ pub struct Composer {
     stopping: str = ""
     menus: Mentions = Mentions {}
     recall: Recall = Recall {}
-    /// What was answered of each request that still waits.
-    answers: Map<str, shell.Answers>
+    guard: code.Guard = code.Guard.new()
     answering: Vec<Answering> = []
     spot: Spot
     starts: Vec<Beginning> = []
@@ -217,7 +220,6 @@ pub fn Composer.new() -> Composer {
         // The face is the theme's from the first measuring on (`kit.children`).
         field: input.Input { face: input.Face { font: ui.Font {}, line_h: 16.0 } }
         models: kit.Slot.of("composer-models", models.ModelPicker.new())
-        answers: Map.new<str, shell.Answers>()
         spot: Spot.new()
         tray: Tray.new("")
         led: kit.Slot.of("composer-led", tasks.Tasks.over_box())
@@ -229,14 +231,41 @@ pub fn Composer.text(s: Composer) -> view str { s.field.text }
 
 /// Keeps what is in the field as the draft of what is open.
 fn Composer.keep(mut s: Composer, mut w: code.Shared) {
-    s.field.mark(with_mentions(s.field.text, s.field.atoms, s.field.caret))
+    // A question that takes no words of one's own takes none.
+    if s.asked(w) is .Some((_, q)) && code.choices_only(q, w.stands(q.request_id).at(q.questions)) { s.field.set("", [], 0) }
+    s.field.mark(dressed(w, with_links(s.field.text, s.field.atoms)))
     if s.key.is_empty() { return }
     let d = draft_of(w, s.key)
     if d.text == s.field.text && d.atoms == s.field.atoms { return }
-    if !s.wants_answer(w) { follow_names(mut d.attachments, mut s.away, d.text, s.field.text) }
+    let answering = code.answers_a_question(s.key)
+    if !answering { follow_names(mut d.attachments, mut s.away, d.text, s.field.text) }
     d.text = s.field.text.clone()
     d.atoms = s.field.atoms.clone()
     w.drafts.set(s.key, move d)
+    if answering && !s.field.text.trim().is_empty() && s.asked(w) is .Some((_, q)) { w.typed_answer(q) }
+}
+
+/// The question the box answers, with its thread: the chat's own, else that of a task it leads, open over the box.
+fn Composer.asked(s: Composer, w: code.Shared) -> Option<(str, hub.Request)> {
+    if s.fresh { return .None }
+    if s.waits_on(w, .Question) is .Some(r) && r.request is .Some(q) {
+        let .Some(t) = w.open_id() else { return .None }
+        return .Some((t.to_owned(), q.clone()))
+    }
+    if !s.led_open(w) { return .None }
+    let .Some(q) = s.led.screen.question() else { return .None }
+    if s.guard.holds(q.request_id) || q.kind != .Question || q.questions.is_empty() { return .None }
+    .Some((s.led.screen.from.clone(), q.clone()))
+}
+
+/// What waits now, for the guard.
+fn Composer.see_asks(mut s: Composer, w: code.Shared) {
+    if s.fresh { return }
+    let asks: Vec<str> = []
+    if w.waiting() is .Some(r) && r.request is .Some(q) { asks.push(q.request_id.clone()) }
+    if s.led_shows(w) && s.led.screen.question() is .Some(q) { asks.push(q.request_id.clone()) }
+    let chat = if w.open_id() is .Some(id) { id.to_owned() } else { "" }
+    s.guard.see(chat, asks)
 }
 
 fn draft_of(w: code.Shared, key: str) -> code.Draft {
@@ -244,16 +273,12 @@ fn draft_of(w: code.Shared, key: str) -> code.Draft {
     d.to_owned()
 }
 
-/// Its pills, the files' with their names again: a saved draft has them without.
-fn named_atoms(d: code.Draft) -> Vec<input.Atom> {
-    let out = refs(d.text)
-    for a in d.atoms { if !out.any({ r => r.from == a.from }) { out.push(a.clone()) } }
-    with_mentions(d.text, out, d.text.len())
-}
+/// Its pills, with their names again: a saved draft has them without.
+fn named_atoms(d: code.Draft) -> Vec<input.Atom> { with_links(d.text, d.atoms) }
 
 /// Shows the draft of what is open, when the field has another.
 fn Composer.show_draft(mut s: Composer, w: code.Shared) {
-    let key = if s.fresh { code.new_draft(s.folder) } else { w.draft_key() }
+    let key = if s.fresh { code.new_draft(s.folder) } else if s.asked(w) is .Some((t, q)) { w.answer_key(t, q) } else { w.draft_key() }
     let (text, atoms): (str, Vec<input.Atom>) = if w.drafts.get(key) is .Some(d) { (d.text.clone(), named_atoms(d)) } else { ("", []) }
     if s.key == key && s.field.text == text { return }
     if s.key != key { s.recall = Recall {}; s.away = [] }
@@ -311,7 +336,7 @@ impl kit.Pane<code.Shared, Msg> for Composer {
     fn on(mut s: Composer, mut w: code.Shared, msg: Msg, mut out: kit.Out<Msg>) {
         match msg {
             .Edit(e) => {
-                if e.kind is .Text { text } && s.digit(w, text) is .Some(i) { s.choose(w, i, mut out); return }
+                let was = s.field.text.clone()
                 if e.kind is .Key { key, .. } && e.mods == (ui.Mods {}) && (s.menu_key(mut w, key, mut out) || s.walk(w, key)) {
                     s.keep(mut w)
                     return
@@ -319,8 +344,10 @@ impl kit.Pane<code.Shared, Msg> for Composer {
                 if e.kind is .Key { key, .. } && s.queue_or_later(mut w, key, e.mods, mut out) { return }
                 // A press on a picture's name opens it; one that dragged has picked words.
                 if e.kind is .Up { .. } && s.field.pressed_pill() is .Some(p) { for f in s.shown { if f.image && context_id(true, f.id) == p { s.preview(w, f.id, mut out) } } }
-                if kit.typed(mut s.field, e, mut out, Msg.Pasted) { s.submit(mut w, mut out) }
+                let sent = kit.typed(mut s.field, e, mut out, Msg.Pasted)
+                if sent { s.submit(mut w, mut out) }
                 s.keep(mut w)
+                if e.kind is .Blur { s.guard.release() } else if !sent && s.field.text != was { out.after(code.TYPING_IDLE_MS, .Quiet(s.guard.typed())) }
             }
             .Focus => out.focus(s.own_field())
             .Ready => out.offer(s.own_field())
@@ -398,7 +425,9 @@ impl kit.Pane<code.Shared, Msg> for Composer {
             .LetApp(id, yes) => { w.mcp_answer(id, yes, mut out, Msg.AppDone); out.offer(s.own_field()) }
             .AppDone(n, a) => w.mcp_done(n, a, mut out)
             .Options(row) => out.open(DECIDE, row)
-            .Choose(i) => s.choose(w, i, mut out)
+            .Choose(i) => s.choose(mut w, i, mut out)
+            .Previous => s.previous_question(mut w)
+            .Quiet(beat) => s.guard.quiet(beat)
             .Advance(id, at, i) => s.advance(mut w, id, at, i, mut out)
             .Skip => s.skip(mut w, mut out)
             .Followed(to) => if !out.linked(QUESTION_LINK, to) { shell.follow(to, mut out) }
@@ -443,7 +472,8 @@ impl kit.Pane<code.Shared, Msg> for Composer {
             .Mention(id) => s.mention(mut w, id, mut out)
             .MentionFile(path) => {
                 let had = std.text.trim_end(s.field.text).len()
-                Edit { from: had, to: s.field.text.len(), text: if had == 0 { "@$path" } else { " @$path" }, atoms: [] }.apply(mut s.field)
+                Edit { from: had, to: s.field.text.len(), text: "", atoms: [] }.apply(mut s.field)
+                s.append_link(path_item(path, false).link)
                 s.keep(mut w)
             }
             .PullJoined(a) => s.pull_joined(mut w, a, mut out)
@@ -475,13 +505,14 @@ impl kit.Pane<code.Shared, Msg> for Composer {
         // What was written for a folder keeps the box there.
         let kept = w.folders.contains(s.folder) && (s.picked || w.drafts.get(code.new_draft(s.folder)) is .Some(_))
         if !kept { s.picked = false; s.folder = if w.folders.is_empty() { "" } else { w.folders[0].clone() } }
-        s.show_draft(w)
-        s.see_files(w)
         if !s.fresh {
             s.tray.see(w)
             s.stand_led(w)
             s.secrets.see(w.secrets)
         }
+        s.see_asks(w)
+        s.show_draft(w)
+        s.see_files(w)
         if !s.stopping.is_empty() && !s.running(w) { s.stopping = "" }
         s.keep_menu(w)
     }

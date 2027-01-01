@@ -5,6 +5,11 @@ namespace routes
 
 const READ_PAGE: u64 = 100
 const READ_MOST: u64 = 500
+/// A page stops at about this many bytes of items, whatever `limit` says: an agent reads it whole, and no answer is
+/// too large for one message of its provider. `next` leads on.
+const READ_BYTES: u64 = 50_000
+/// A field larger than this is cut: an item that alone is too large for one message still arrives.
+const READ_FIELD: u64 = 500_000
 
 @derive(std.Json)
 struct ReadInput { thread: Option<str>, ids: Option<Vec<str>>, before: Option<str>, limit: Option<u64> }
@@ -40,6 +45,25 @@ fn with_field(json: str, name: str, value: str) -> str fails { std.json.Bad } {
     out
 }
 
+/// The item's record with every field that is too large cut to its start, and said so.
+fn cut_long(json: str) -> str fails { std.json.Bad } {
+    if json.len() <= READ_FIELD { return json.clone() }
+    let out = "{"
+    let whole = std.json.Cursor.new(std.bytes.of_str(json))
+    while whole.next_field()? is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(field.key_str()?))
+        out.push(":")
+        let raw: [u8] = field.value.raw()?
+        if raw.len() <= READ_FIELD { out.push(std.text.from_utf8_slice(raw) ?? "null") } else {
+            let start = std.text.from_utf8_lossy(raw[0..READ_FIELD])
+            out.push(std.json.encode("[cut: the first $READ_FIELD of ${raw.len()} bytes, as JSON] $start"))
+        }
+    }
+    out.push("}")
+    out
+}
+
 fn read_item(item: contracts.TurnItem) -> ReadItem needs { contracts.Attachments } fails { intra.Refusal } {
     let data = std.json.encode(item)
     if item.kind is .UserMessage(said) {
@@ -49,6 +73,7 @@ fn read_item(item: contracts.TurnItem) -> ReadItem needs { contracts.Attachments
             data = with_field(data, "attachments", std.json.encode(files)) catch { error => fail broke(error.format()) }
         }
     }
+    data = cut_long(data) catch { error => fail broke(error.format()) }
     ReadItem { id: row_id(item), event: "item.updated", data: contracts.Any { text: data } }
 }
 
@@ -78,7 +103,15 @@ fn read_thread(call: intra.Call) -> str needs { contracts.Threads, contracts.Att
         end = at
     }
     let limit = std.num.clamp(input.limit ?? READ_PAGE, 1, READ_MOST)
-    let start: u64 = if end > limit { end - limit } else { 0 }
-    for at in start..end { page.push(read_item(items[at])?) }
+    let start = end
+    let bytes: u64 = 0
+    while start > 0 && page.len() < limit {
+        let one = read_item(items[start - 1])?
+        bytes += one.data.text.len()
+        if bytes > READ_BYTES && !page.is_empty() { break }
+        page.push(move one)
+        start -= 1
+    }
+    page.reverse()
     std.json.encode(ReadAnswer { thread, items: page, next: if start > 0 { .Some(row_id(items[start])) } else { .None } })
 }

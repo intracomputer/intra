@@ -30,7 +30,7 @@
 #     run whose owner is still alive.
 #   runs/keep and the agents' scratch folders, once a day (once an hour while little is free): what drives, builds and test apps
 #     left beside their pictures, films, logs and notes goes when it is a day old (scripts/lib/thin.py).
-#     Pictures and logs in runs/keep go after three days; notes (.md) and the stories' kept frames stay.
+#     Pictures and logs in runs/keep go after three days; notes (.md) stay.
 #   what a killed test left in the system's temp folder, and Go's build cache, a day old: once a day (reap_temp).
 #   a killed browser's clone of its app, in the system's temp folder, once nothing runs its program (reap_clones).
 #   published browsers (browser-builds.sh): the snapshot `current` points at, the newest three, and any the installed or staged app came
@@ -620,7 +620,7 @@ reap_temp() {
     done
   done
   [[ ! -d $go_cache ]] || find "$go_cache" -type f -mmin +1440 -delete 2>/dev/null
-  [[ ! -d $runs_root/keep ]] || find "$runs_root/keep" -type f -mtime +3 ! -name '*.md' ! -path "$runs_root/keep/frames/*" -delete 2>/dev/null
+  [[ ! -d $runs_root/keep ]] || find "$runs_root/keep" -type f -mtime +3 ! -name '*.md' -delete 2>/dev/null
 }
 
 reap_all() {

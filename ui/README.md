@@ -6,7 +6,7 @@ screen is written. `example` is one small screen, to copy from. `stories` runs t
 one line layout for a label, a field and a page of markdown (`Doc`, read as it arrives), and code as rows: a file or a
 diff (`Sheet`), compared by `changes`. It does not know the kit, which draws with it. Each screen is its own package beside them: a folder with a `package.blood`.
 
-`scripts/blood.sh check ui [<package>]`, `test ui <package> [-k "<words>"]`. Colours and sizes come from
+`scripts/blood.sh check ui [<package>]`, `test ui [<package>] -k "<words>"`. Colours and sizes come from
 `hub/theme-defaults.json`, written to `kit/defaults.blood` on every run.
 
 The loop, while you change a screen:
@@ -20,11 +20,10 @@ The loop, while you change a screen:
 
   What does it is `reload`; it is no part of the app's library.
 
-- `scripts/blood.sh stories ui 01-tabs-render` plays the files or stories named so and says what differs. About 5 s after an edit, 2 s
-  with nothing changed. `kit`, `code`, `browser` or `viewer` alone plays that screen; no word plays all (10 s once built).
-- `--picture <folder>` draws each as it was kept beside how it looks now. One that should look different is kept anew with `--keep`.
-- Before you land: `check ui`, `test ui <package>` for each package you changed, and the stories that show what you changed, by their
-  words. No word plays all: for a change to the kit that every screen shows, never as a matter of course.
+- `scripts/blood.sh stories ui 01-tabs-render` plays the files or stories named so and says which do not pass. About 5 s after an edit, 2 s
+  with nothing changed. A whole screen or no word is refused.
+- `--picture <folder>` draws each one's last frame there, dark and light. A look is judged by eye: nothing is compared with an earlier one.
+- Before you land: `check ui`, then the tests and the stories of what you changed, by name.
 
 A package that uses `ui`, `text` or `input` says `allow_ffi: true` on that line of its `package.blood`. Without it, `check ui`
 refuses _their_ window tests ("does not declare capability `.Ffi`"), while a check of either package alone passes.

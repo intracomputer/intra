@@ -52,41 +52,14 @@ A flag nobody passes isn't there.
 ## Commands
 
     scripts/blood.sh check hub [state]     types, ownership and lints, of all or of one package
-    scripts/blood.sh test hub [state]      its *_tests.blood
+    scripts/blood.sh test hub [state] -k <words>   its *_tests.blood named so
     scripts/blood.sh build hub <out>       the hub
     scripts/blood.sh build hub <out> test_hub   the hub for the tests below
     scripts/blood.sh build hub <folder>/intra command   the command; the hub knows it by that name, beside the hub
 
-## Windows
-
-Experimental, as Blood's own Windows is, and tried under Wine alone, never on Windows.
-
-| Program | Under Wine |
-| --- | --- |
-| `intra` | works |
-| hub | serves, starts its programs and proves them (`trust/WINDOWS.md`). Keeps no secret, takes no delivery |
-| `git`, `code` | answer their routes. `code` asks for sets whose programs can't all run there yet |
-| `agents` | a recorded Codex chat plays through an npm-style `codex.cmd`. Chats are not named (`/bin/sh`), and paths in places are still taken as Unix ones |
-| `terminal` | builds. Not run: Wine 9's ConPTY ends `cmd.exe` at once |
-| `files` | lists and reads. Saves nothing; its folder watch is a call Wine 9 lacks |
-
-A program and the hub speak over 127.0.0.1, each proven to the other (`plugins/blood-sdk/proof.blood`).
-
-    hub/blood/windows-check.sh hub command.main                             its Windows IR, on a Linux machine
-    LLVM_MINGW=<dir> hub/blood/windows-check.sh hub main.main <out>.exe     and a trial link for Wine
-    LLVM_MINGW=<dir> hub/blood/windows-check.sh prove <out>                 what `windows-prove.ps1` takes to a Windows
-
-- Each `windows.c` stands beside its `linux.c`, and answers no to every check that is not written.
-- Wine 9 names no process for an accepted socket and keeps no label, so there the hub trusts no program and serves no
-  root without `windows-wine9.diff` and `WINE_TRIAL=1` (`trust/WINDOWS.md`, "To run again").
-- The hub's root must be in `%LOCALAPPDATA%`: the Mac's 0600 means nothing on Windows.
-- `std.path.parent`, `join` and `file_name` split at `/` alone. A path that Windows gave takes the `_in` form with
-  `std.path.host_flavor()`.
-
 ## The black-box tests
 
-    scripts/hub-tests.sh                 all of them, on the programs built from this checkout
-    scripts/hub-tests.sh '^TestWiredHub$'   those the pattern names
+    scripts/hub-tests.sh '^TestWiredHub$'   those the pattern names, on the programs built from this checkout
 
 `hub/*_test.go` and `hub/command` are written in Go and hold nothing of the hub: they start its programs and speak to them.
 What a test needs of a running hub's insides it asks `test-hub` for on stdin, one JSON line each way (`hub/harness_test.go`).

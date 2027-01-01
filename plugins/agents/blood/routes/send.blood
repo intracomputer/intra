@@ -49,7 +49,7 @@ const MOST_BYTES: u64 = 52_428_800
 
 /// The last part of a path: a file is kept by its name alone.
 fn file_name(path: str) -> str {
-    let parts = path.split("/")
+    let parts = if std.os.target() is .Windows { std.text.join(path.split("\\"), "/").split("/") } else { path.split("/") }
     let last = parts[parts.len() - 1].clone()
     if last == "." || last == ".." { "" } else { last }
 }
@@ -69,25 +69,33 @@ fn keep_files(thread_id: str, files: Vec<Sent>) -> Vec<contracts.Attachment> nee
 
 const TITLE: u64 = 80
 
-/// The names a message carries, `[plan.pdf](intra-context://…)`, `[Fix the login](intra-chat:id)`, a task's and a pasted
+/// The names a message carries, `[plan.pdf](intra-context://…)`, `[Fix the login](intra-chat:id)`, a task's, a file's and a pasted
 /// picture's, each as the name alone: a chat's title is one line of words. One cut off before its end still reads so.
 fn named_alone(words: str) -> str {
     let out = ""
     let at: u64 = 0
     let from: u64 = 0
-    while (try words.find_from("](intra", from)).ok() is .Some(close) {
+    while (try words.find_from("](", from)).ok() is .Some(close) {
         from = close + 2
         let open = close
         while open > at && words.byte(open - 1) != '\n' && !(words.byte(open - 1) == '[' && !(open >= 2 && words.byte(open - 2) == '\\')) { open -= 1 }
         if open == at || words.byte(open - 1) != '[' { continue }
         let end = (try words.find_from(")", from)).ok() ?? words.len()
+        if !words[from..words.len()].starts_with("intra") && !is_file_link(words[open..close].clone(), words[from..end].clone()) { continue }
         out.push(words[at..if open >= 2 && words.byte(open - 2) == '!' { open - 2 } else { open - 1 }])
-        out.push(words[open..close].clone().replace("\\[", "[").replace("\\]", "]"))
+        out.push(words[open..close].clone().replace("\\[", "[").replace("\\]", "]").replace("\\_", "_"))
         at = std.num.min(end + 1, words.len())
         from = at
     }
     out.push(words[at..words.len()])
     out
+}
+
+/// A picked file or folder: a path called by its last part.
+fn is_file_link(label: str, href: str) -> bool {
+    if href.contains("://") || href.contains(" ") { return false }
+    let parts = [p.clone() for p in href.split("/") if !p.is_empty()]
+    !parts.is_empty() && !parts[0].contains(":") && parts[parts.len() - 1] == label.replace("\\_", "_").replace("\\*", "*").replace("\\~", "~")
 }
 
 /// The first line with something in it, of the title given or of what is said.
@@ -145,7 +153,7 @@ fn dispatch(message: Message, mode: contracts.DispatchMode, who: Who) needs { co
         scheduled_task_id: .None,
         // The chat an agent writes from is named on it, its own too, as T3 Code does.
         sender_thread_id: if who.is_agent() && !who.thread.is_empty() { .Some(who.thread.clone()) } else { .None },
-        linked_sender: .None, from_app: message.from_app.clone(), secret: message.secret.clone(), idle_compaction: .None, fresh_context: if message.is_fresh { .Some(true) } else { .None }, output_schema: .None,
+        linked_sender: who.linked_sender(), from_app: message.from_app.clone(), secret: message.secret.clone(), idle_compaction: .None, fresh_context: if message.is_fresh { .Some(true) } else { .None }, output_schema: .None,
         command_id: command_id(message.key, "send"),
         thread_id: message.thread_id.clone(),
         message_id: message.key.clone(),
@@ -168,7 +176,7 @@ fn dispatch(message: Message, mode: contracts.DispatchMode, who: Who) needs { co
 struct RunAnswer { run_id: str }
 
 @derive(std.Json)
-struct BriefAsked { thread: str, session: str }
+struct BriefAsked { thread: str, session: str, named: Vec<str> = [] }
 
 @derive(std.Json)
 struct Briefed { context: str = "" }
@@ -176,12 +184,26 @@ struct Briefed { context: str = "" }
 /// Longer than this and the message goes without it.
 const BRIEF_MS: u64 = 1_000
 
-/// What the message brings beside its words: what it came with, and for a lead what Tasks has for that session.
-fn lead_context(call: intra.Call, shell: contracts.ThreadShell, input: SendInput) -> Option<str> needs { intra.Hub, std.sys.Stdio } {
+/// The tasks a message tags, `[title](intra:task/id)`, by their ids, each once.
+fn tasks_named(words: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    let from: u64 = 0
+    while (try words.find_from("](intra:task/", from)).ok() is .Some(at) {
+        from = at + "](intra:task/".len()
+        let .Some(end) = (try words.find_from(")", from)).ok() else { break }
+        let id = words[from..end].clone()
+        if !id.is_empty() && !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+/// What the message brings beside its words: what it came with, and what Tasks has for that session, the tasks it tags and, for a
+/// lead, its own.
+fn lead_context(call: intra.Call, shell: contracts.ThreadShell, text: str, own: Option<str>) -> Option<str> needs { intra.Hub, std.sys.Stdio } {
     let is_theirs = call.caller is .Some(caller) && (caller.kind == "person" || caller.kind == "device")
     // A command is the message's own first word and last.
-    if !is_theirs || or_else(input.text, "").trim().starts_with("/") { return input.context.clone() }
-    let asked = BriefAsked { thread: shell.id.clone(), session: or_else(shell.active_provider_thread_id, "") }
+    if !is_theirs || text.trim().starts_with("/") { return own.clone() }
+    let asked = BriefAsked { thread: shell.id.clone(), session: or_else(shell.active_provider_thread_id, ""), named: tasks_named(text) }
     let more = try { std.json.decode<Briefed>(intra.Hub.call_within("tasks.brief", std.json.encode(asked), BRIEF_MS)?)?.context.clone() } catch {
         intra.Refusal { code, message, .. } => {
             // -32601: Tasks is not there, so nobody leads.
@@ -190,8 +212,8 @@ fn lead_context(call: intra.Call, shell: contracts.ThreadShell, input: SendInput
         },
         _ => "",
     }
-    if more.is_empty() { return input.context.clone() }
-    .Some(if input.context is .Some(own) { "$own\n\n$more" } else { more })
+    if more.is_empty() { return own.clone() }
+    .Some(if own is .Some(had) { "$had\n\n$more" } else { more })
 }
 
 /// Sends a message: it starts a reply, or waits behind the one that is running. An agent's joins that one, as the person's own do
@@ -199,12 +221,13 @@ fn lead_context(call: intra.Call, shell: contracts.ThreadShell, input: SendInput
 fn send(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
     let input = read<SendInput>(call)?
     let shell = shell_of(need(input.thread_id, "threadId")?)?
+    who.may_change(shell.id)?
     let is_fresh = input.fresh ?? false
     let notice: Option<str> = if or_else(input.notice, "").trim().is_empty() { .None } else { input.notice.clone() }
     if (is_fresh || notice.is_some()) && !is_plugin(call) { fail refuse(FORBIDDEN, "Only a plug-in may send a message that begins a fresh session or shows as a notice.") }
     let provider = runs_on(shell, input.provider)?
     signed_in(provider)?
-    let key = key_of(input.idempotency_key)?
+    let key = own_id("message", shell.id, input.idempotency_key, who)?
     let chosen = picked(shell, provider, input)?
     let modes = modes_asked(input.permission, .None, who)?
     // Only a plug-in of the app can say what the person gave: an agent's word for it is only words.
@@ -213,7 +236,7 @@ fn send(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refus
     let joins = (who.is_agent() || secret.is_some()) && !(input.queue ?? false)
     let mode: contracts.DispatchMode = if joins && shell.active_run_id is .Some(active) { .SteerActive { target_run_id: active.clone() } } else if works(shell)? { .QueueAfterActive } else { .StartImmediately }
     let files: Vec<Sent> = if input.attachments is .Some(given) { given.clone() } else { [] }
-    dispatch(Message { thread_id: shell.id.clone(), key: key.clone(), text: or_else(input.text, ""), context: lead_context(call, shell, input), files, selection: chosen, modes, by_person: is_the_person(call), is_fresh, notice, or_waits: joins, secret }, mode, who)?
+    dispatch(Message { thread_id: shell.id.clone(), key: key.clone(), text: or_else(input.text, ""), context: lead_context(call, shell, or_else(input.text, ""), input.context), files, selection: chosen, modes, by_person: is_the_person(call), is_fresh, notice, or_waits: joins, secret }, mode, who)?
     std.json.encode(RunAnswer { run_id: key })
 }
 
@@ -228,6 +251,7 @@ struct Stopped { stopped: bool }
 fn stop_thread(call: intra.Call, who: Who) -> str needs { Writing } fails { intra.Refusal } {
     let input = read<StopInput>(call)?
     let thread_id = need(input.thread_id, "threadId")?
+    who.may_change(thread_id)?
     let key = key_of(input.idempotency_key)?
     let .Some(active) = stoppable(thread_id)? else { return std.json.encode(Stopped { stopped: false }) }
     if input.run_id.is_some() {

@@ -649,6 +649,7 @@ static void SendEvent(NSWindow* self, SEL sel, NSEvent* e) {
   IntraView* v = IntraViewIn(self);
   BOOL down = e.type == NSEventTypeLeftMouseDown;
   if (v && (down || e.type == NSEventTypeKeyDown)) [v noteTab:e];
+  if (v && (down || e.type == NSEventTypeLeftMouseDragged || e.type == NSEventTypeLeftMouseUp)) v.held = e.type == NSEventTypeLeftMouseUp ? nil : e;
   if (v && (down || e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeOtherMouseDown)) [v pageTakes:e.locationInWindow];
   if (v && (e.type == NSEventTypeKeyDown || e.type == NSEventTypeMouseMoved) && !(NSEvent.pressedMouseButtons & 1)) [v letGo];
   // Another page may stand there since the last step, and no key may go to one that is gone.
@@ -724,7 +725,8 @@ static void SetEnabled(NSMenuItem* self, SEL sel, BOOL on) {
   if (v.shell && Commands(self)) {
     if (self.tag == 34015 && !IntraViewIn(key)) on = NO;
     else if (shell_menu_ours(self.tag)) on = shell_menu(v.shell, self.tag, false);
-    else if (PagesOff(key)) on = NO;
+    // Close Window (34012) is the window's, whatever it shows.
+    else if (self.tag != 34012 && PagesOff(key)) on = NO;
   }
   // Chromium writes some of its titles anew each time a menu opens, and shows what it hid.
   if (self.menu && Commands(self)) Named(self, v.shell);

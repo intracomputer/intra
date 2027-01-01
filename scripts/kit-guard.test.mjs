@@ -48,6 +48,8 @@ try {
       'kit.icon(mut v, cx, "$key-caret", .Caret, .{ size: 12.0, ink: .MutedForeground })',
     "a round button in a row":
       'kit.icon_button(mut v, cx, "x", .X, "Dismiss", .{ ink: .Some(.MutedForeground), size: .Xs, round: true }, .Shut)',
+    "a thread's marks":
+      'kit.provider_mark(mut v, cx, "x-logo", models.mark_of(w.providers(), x.provider), small)',
     "a first letter cut by bytes": 'let first = "${words[0..1].upper()}${words[1..]}"',
     "two ways that are one":
       ".{ type: .Small, ink: if on { .MutedForeground } else { .MutedForeground } }",

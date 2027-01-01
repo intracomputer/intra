@@ -185,9 +185,9 @@ func TestARealTeamOfLeads(t *testing.T) {
 		if !slices.ContainsFunc(tasks, func(task listedTask) bool { return task.Lead == lead && task.State == "done" }) {
 			t.Errorf("no job of %s is done: %+v", names[lead], tasks)
 		}
-		// It was not the one that was asked: it stays quiet, and costs nothing.
-		if said := len(claudeRowsNow(t, h, lead)); said > 0 {
-			t.Errorf("%s was woken too: %d rows", names[lead], said)
+		// It had the job, so it tells the person.
+		if countOf(itemsOf(t, h, lead), "notification") < 1 {
+			t.Errorf("%s was not told of its job", names[lead])
 		}
 	}
 	probe := exec.Command("node", "-e", "process.stdout.write(String(require('./cart').total([{price:2.5,count:2}])))")
@@ -198,15 +198,9 @@ func TestARealTeamOfLeads(t *testing.T) {
 	if page, err := os.ReadFile(filepath.Join(clinic, "index.html")); err != nil || !strings.Contains(string(page), "Book a visit for your pet") {
 		t.Errorf("the page is as it was: %s (%v)", page, err)
 	}
-	// Whoever was asked tells the person, in the same chat.
-	said := ""
-	for _, row := range claudeRowsNow(t, h, everything) {
-		if row.Kind == "assistant_message" {
-			said += row.Text + "\n"
-		}
-	}
-	if told := countOf(itemsOf(t, h, everything), "notification"); told < 1 || told > 2 || !strings.Contains(said, "clinic") || !strings.Contains(said, "cart") {
-		t.Errorf("the one that was asked was told %d times, and said: %s", told, said)
+	// The one that handed them over stays quiet.
+	if told := countOf(itemsOf(t, h, everything), "notification"); told != 0 {
+		t.Errorf("the one that was asked was told %d times of jobs it gave away", told)
 	}
 	tell("after the two jobs")
 

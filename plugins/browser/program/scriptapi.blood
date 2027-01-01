@@ -16,6 +16,9 @@ const asked = (what) => {
 // A script may call it: the parent knows every step there is and refuses the rest.
 const __step = (globalThis.__step = (verb, input) => asked({ step: verb, input }));
 const __sleep = (ms) => asked({ sleep: Number(ms) > 0 ? Math.floor(Number(ms)) : 0 });
+// The pages whose console a script listens to.
+const listening = new Set();
+const hear = () => listening.forEach((page) => page._hear());
 {
 const PATIENCE = 5000;
 const LOADING = 15000;
@@ -312,6 +315,10 @@ class Locator {
   async isDisabled(options) {
     return this._one(options).states.includes("disabled");
   }
+  async screenshot(options) {
+    const { ref } = this._one(options);
+    return this._page._ask("screenshot", { ref });
+  }
   async scrollIntoViewIfNeeded() {}
   async waitFor(options = {}) {
     if (options.state === "hidden" || options.state === "detached") {
@@ -417,6 +424,31 @@ class Page {
       type: async (text) => this._act({ kind: "type", text: String(text) }),
     };
     this.mouse = { wheel: async (dx, dy) => this._act({ kind: "scroll", dx, dy }) };
+    this._onConsole = [];
+    this._heard = {};
+  }
+  // What the console said since last asked, to whoever listens.
+  _hear() {
+    if (!this._tab || !this._onConsole.length) return;
+    let answer;
+    // A page that may not be read now says nothing; what the script did stands.
+    try {
+      answer = step("console-new", { tab: this._tab });
+    } catch {
+      return;
+    }
+    const { messages, said } = answer;
+    const fresh = Math.min(said - (this._heard[this._tab] ?? 0), messages.length);
+    this._heard[this._tab] = said;
+    for (const { level, text, at = "" } of fresh > 0 ? messages.slice(-fresh) : []) {
+      const [, url, line] = /^(.*?)(?::(\d+))?$/.exec(at);
+      const message = {
+        type: () => level,
+        text: () => text,
+        location: () => ({ url, lineNumber: line ? line - 1 : 0 }),
+      };
+      for (const handler of this._onConsole) handler(message);
+    }
   }
   _look(more = {}) {
     if (!this._tab)
@@ -453,17 +485,29 @@ class Page {
     }
   }
   on(event, handler) {
+    if (event === "console") {
+      // Only what is said from now on; before a first page, everything its own says.
+      if (this._tab) this._heard[this._tab] = step("console-new", { tab: this._tab }).said;
+      this._onConsole.push(handler);
+      listening.add(this);
+      return;
+    }
     if (event !== "dialog")
       throw new Error(
-        "page.on knows only dialog. Read the console with page.consoleMessages(), and new tabs with tabs().",
+        "page.on knows dialog and console. New tabs: page.waitForEvent('popup') or tabs().",
       );
     this._onDialog = handler;
   }
   once(event, handler) {
-    this.on(event, (dialog) => {
-      this._onDialog = undefined;
-      return handler(dialog);
-    });
+    const first = (given) => {
+      this.off(event, first);
+      return handler(given);
+    };
+    this.on(event, first);
+  }
+  off(event, handler) {
+    if (event === "console") this._onConsole = this._onConsole.filter((one) => one !== handler);
+    else if (event === "dialog") this._onDialog = undefined;
   }
   waitForEvent(event, options = {}) {
     if (event !== "popup" && event !== "download")
@@ -502,9 +546,10 @@ class Page {
     const before = presses && new Set(listed().map((one) => one.id));
     const answer = step("act", { tab: this._tab, ...input });
     if (!answer.done) throw new Error(answer.problem || "The page did not take it.");
-    if (!presses) return;
+    if (!presses) return hear();
     __sleep(POLL / 2);
     this._loaded();
+    hear();
     const fresh = opened(this._tab, before);
     if (fresh)
       console.log(
@@ -529,9 +574,10 @@ class Page {
     const until = now() + timeout;
     while (now() < until) {
       const tab = listed().find((one) => one.id === this._tab);
-      if (!tab || !tab.loading) return;
+      if (!tab || !tab.loading) break;
       __sleep(POLL);
     }
+    hear();
   }
   async goto(url, options = {}) {
     if (!this._tab) return void (await V.open(url));
@@ -669,7 +715,7 @@ class Page {
     this._loaded();
   }
   async waitForTimeout(ms) {
-    __sleep(ms);
+    V.sleep(ms);
   }
   toJSON() {
     return {
@@ -898,9 +944,13 @@ V.browser = {
     removeFolder: async (folder) => step("folder-remove", { folder: folderOf(folder) }),
   },
 };
-V.sleep = async (ms) => __sleep(ms);
+V.sleep = async (ms) => {
+  __sleep(ms);
+  hear();
+};
 V.setTimeout = (then, ms = 0) => {
   __sleep(ms);
+  hear();
   then();
 };
 V.page = current;
@@ -978,6 +1028,7 @@ const run = async (source) => {
   let getters = {};
   try {
     const value = await ready(source)(V, (given) => void (getters = given));
+    hear();
     ended = { value: value === undefined ? "" : typeof value === "string" ? value : (stringify(value, null, 1) ?? String(value)) };
   } catch (error) {
     ended = { error: String(error?.message ?? error).replace(/^Can't find variable: (\S+)$/, "Unknown identifier '$1'") };

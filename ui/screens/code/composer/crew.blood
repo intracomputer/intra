@@ -12,12 +12,17 @@ struct Tray {
     /// The tasks it leads, open or folded by the person; until then, and again once another one asks, they open by themselves when one asks.
     led: Option<bool> = .None
     led_asked: Vec<str> = []
+    /// The list last opened or folded: the drawer still draws it on its way shut.
+    last: OfList = .Crew
     /// Agents seen at work, and those that ended a moment ago, which keep their place until they are read.
     live: Set<str>
     resting: Map<str, u64>
 }
 
 fn Tray.new(chat: str) -> Tray { Tray { chat: chat.clone(), live: Set.new<str>(), resting: Map.new<str, u64>() } }
+
+@derive(Copy, Eq)
+enum OfList { Crew, Led, Scheduled }
 
 @derive(Eq)
 pub enum TrayDo {
@@ -38,7 +43,7 @@ pub enum TrayDo {
 }
 
 /// An answer for an agent on its way: the agent as it was and as it shows meanwhile.
-struct Told { was: hub.SubAgent, now: hub.SubAgent }
+struct Told { was: hub.SubAgent, now: hub.SubAgent, request: str = "", drafts: Vec<(str, code.Draft)> = [], stood: shell.Answers = shell.Answers {} }
 
 const REST_MS: u64 = 900
 const NOT_ENDED: str = "Couldn't stop that subagent — it is still running above."
@@ -68,7 +73,7 @@ fn asks_here(w: code.Shared, id: str) -> bool { !w.task_beside(id) && w.task_sta
 /// The tasks over the box are those of the open chat, and are read only while they show.
 fn Composer.stand_led(mut s: Composer, w: code.Shared) {
     let chat = s.tray.chat.clone()
-    if w.leads.get_view(chat) is .Some(l) { s.led.screen.stand_beside(chat, l.all) }
+    if w.leads.contains(chat) { s.led.screen.stand_beside(chat) }
     s.led.screen.turn(s.led_open(w))
 }
 
@@ -102,10 +107,11 @@ fn agent_at(w: code.Shared, id: str) -> Option<hub.SubAgent> {
 fn Composer.crew(mut s: Composer, mut w: code.Shared, d: TrayDo, mut out: kit.Out<Msg>) {
     match d {
         .Tasks => s.tray.tasks = !s.tray.tasks
-        .Open(on) => s.tray.open = .Some(on)
+        // One list at a time: what is opened folds the others.
+        .Open(on) => { s.tray.open = .Some(on); s.tray.last = .Crew; if on { s.tray.led = .Some(false); s.tray.scheduled = false } }
         .Finished => s.tray.finished = !s.tray.finished
-        .Scheduled => s.tray.scheduled = !s.tray.scheduled
-        .Led(on) => s.tray.led = .Some(on)
+        .Scheduled => { s.tray.scheduled = !s.tray.scheduled; s.tray.last = .Scheduled; if s.tray.scheduled { s.tray.open = .Some(false); s.tray.led = .Some(false) } }
+        .Led(on) => { s.tray.led = .Some(on); s.tray.last = .Led; if on { s.tray.open = .Some(false); s.tray.scheduled = false } }
         .Unschedule(id) => {
             w.drop_scheduled(id)
             out.ask(hub.delete_scheduled_task(.{ scheduled_task_id: id.clone() }), Msg.Unscheduled)
@@ -120,15 +126,14 @@ fn Composer.crew(mut s: Composer, mut w: code.Shared, d: TrayDo, mut out: kit.Ou
         .Decide(id, how) => s.tell(mut w, id, .Some(shell.sent_as(how)), .None, mut out)
         .Choose(id, i) => {
             let .Some(q) = asked_by(w, id) else { return }
-            let a = s.answers(q.request_id)
-            let at = a.at(q.questions)
-            if a.tick(q.questions, i) { out.after(shell.ADVANCE_MS, .Tray(.Chose(id.clone(), at, i))) }
-            s.answers.insert(q.request_id.clone(), move a)
+            let thread = thread_of(w, id)
+            let at = w.stands(q.request_id).at(q.questions)
+            if w.tick_choice(thread, q, i, thread) { out.after(shell.ADVANCE_MS, .Tray(.Chose(id.clone(), at, i))) }
         }
         .Chose(id, at, i) => {
             let .Some(q) = asked_by(w, id) else { return }
-            let a = s.answers(q.request_id)
-            if a.at(q.questions) == at && a.ticked == [i] { s.reply_for(mut w, id, mut out) }
+            let a = w.stands(q.request_id)
+            if a.at(q.questions) == at && a.ticked(at) == [i] { s.reply_for(mut w, id, mut out) }
         }
         .Submit(id) => s.reply_for(mut w, id, mut out)
     }
@@ -141,29 +146,38 @@ fn asked_by(w: code.Shared, id: str) -> Option<hub.Request> {
     if q.questions.is_empty() { .None } else { .Some(q.clone()) }
 }
 
+/// The chat of agent `id`.
+fn thread_of(w: code.Shared, id: str) -> str { if agent_at(w, id) is .Some(a) && a.thread_id is .Some(t) { t.clone() } else { "" } }
+
 /// Takes what is ticked for agent `id`, and answers it after its last question.
 fn Composer.reply_for(mut s: Composer, mut w: code.Shared, id: str, mut out: kit.Out<Msg>) {
     let .Some(q) = asked_by(w, id) else { return }
-    let a = s.answers(q.request_id)
-    let said = a.words(q.questions)
-    if said.is_empty() { return }
-    let all = a.take(q.questions, move said)
-    if all.is_none() { s.answers.insert(q.request_id.clone(), move a); return }
-    let _ = s.answers.remove(q.request_id)
-    s.tell(mut w, id, .None, move all, mut out)
+    let thread = thread_of(w, id)
+    if !w.answer_ready(thread, q) { return }
+    if w.next_question(thread, q) is .Some(taken) { s.tell(mut w, id, .None, .Some(move taken), mut out) }
 }
 
 /// Answers what an agent asks, in its own chat. Its row says it goes on before the hub does.
-fn Composer.tell(mut s: Composer, mut w: code.Shared, id: str, decision: Option<hub.ThreadsAnswerInputDecision>, move answers: Option<Map<str, Vec<str>>>, mut out: kit.Out<Msg>) {
+fn Composer.tell(mut s: Composer, mut w: code.Shared, id: str, decision: Option<hub.ThreadsAnswerInputDecision>, move taken: Option<code.Taken>, mut out: kit.Out<Msg>) {
     let .Some(was) = agent_at(w, id) else { return }
     let .Some(chat) = was.thread_id else { return }
-    let .Some(q) = was.ask else { return }
+    let .Some(q) = was.ask.clone() else { return }
     let now = was.clone()
     now.state = .Working
     now.ask = .None
     let _ = w.put_agent(was, now)
-    out.ask_for(id, hub.threads_answer(hub.ThreadsAnswerInput { thread_id: chat.clone(), request_id: q.request_id.clone(), decision, answers: move answers, attachments: .None }), Msg.Told)
-    s.told.push(Told { was, now })
+    let answers: Option<Map<str, Vec<str>>> = .None
+    let files: Option<Map<str, Vec<hub.Attachment>>> = .None
+    let drafts: Vec<(str, code.Draft)> = []
+    let stood = shell.Answers {}
+    if taken is .Some(t) {
+        answers = .Some(t.answers.clone())
+        if t.files.len() > 0 { files = .Some(t.files.clone()) }
+        drafts = t.drafts.clone()
+        stood = t.stood.clone()
+    }
+    out.ask_for(id, hub.threads_answer(hub.ThreadsAnswerInput { thread_id: chat.clone(), request_id: q.request_id.clone(), decision, answers: move answers, attachments: move files }), Msg.Told)
+    s.told.push(Told { was, now, request: q.request_id.clone(), drafts: move drafts, stood: move stood })
     out.focus(s.own_field())
 }
 
@@ -171,6 +185,7 @@ fn Composer.heard_told(mut s: Composer, mut w: code.Shared, id: str, a: kit.Answ
     let .Some(i) = s.told.find_index(|x: Told| -> bool { x.was.id == id }) else { return }
     let .Some(t) = (try s.told.remove(i)).ok() else { return }
     if (try a.read<hub.ThreadsAnswerOutput>()).ok() is .Some(o) && o.answered { out.refresh("threads.subagents"); return }
+    if !t.request.is_empty() { w.answer_back(t.request, t.stood, t.drafts) }
     if w.put_agent(t.now, t.was) { w.trouble = .Some(NOT_TOLD) }
 }
 
@@ -182,8 +197,8 @@ fn Composer.lists_h(s: Composer, w: code.Shared) -> f32 {
     let out: f32 = 0.0
     let steps = s.tasks_of(w).len()
     if steps > 0 { out += 44.0 + if s.tray.tasks { std.f32.min(200.0, 28.0 * steps.to_f32()) } else { 28.0 } }
-    if s.tray.shows(w) && s.tray.unfolded(w) { out += 56.0 + std.f32.min(CREW_MAX_H, 32.0 * w.agents().len().to_f32()) }
-    if s.led_open(w) { out += 56.0 + std.f32.min(CREW_MAX_H, 32.0 * w.live_tasks(s.tray.chat).len().to_f32()) }
-    if s.shows_scheduled(w) { out += 56.0 + std.f32.min(CREW_MAX_H, 32.0 * w.waits_for().to_f32()) }
+    if s.tray.shows(w) && s.tray.unfolded(w) { out += 48.0 + std.f32.min(CREW_MAX_H, 32.0 * w.agents().len().to_f32()) }
+    if s.led_open(w) { out += 48.0 + std.f32.min(CREW_MAX_H, 32.0 * w.live_tasks(s.tray.chat).len().to_f32()) }
+    if s.shows_scheduled(w) { out += 48.0 + std.f32.min(CREW_MAX_H, 32.0 * w.waits_for().to_f32()) }
     out
 }

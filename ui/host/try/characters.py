@@ -27,7 +27,7 @@ def comes(name, where, what, cap):
 
 ready()
 if not os.environ.get("WALK_AGAIN"):
-    press("side-tile-tasks-open"); time.sleep(4)  # as long as anyone takes to get here; the shader is on its way since the start
+    press("side-tasks-open"); time.sleep(4)  # as long as anyone takes to get here; the shader is on its way since the start
     press("tasks-empty-leads"); comes("dialog", "", "the dialog, just opened", 0)
     ask("key - esc")
     os.makedirs(f"{run}/home/shop", exist_ok=True)

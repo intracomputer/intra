@@ -1,32 +1,104 @@
 namespace link
 
-/// The kernel's list of which connections have something for us. Its own descriptor turns readable when
-/// one does, so whoever runs the window's loop has one thing to watch.
+/// The kernel's list of which connections have something for us: kqueue on a Mac, epoll on Linux, and on Windows an event
+/// they set (windows.c). Its own descriptor turns readable when one does, or that event is set, so whoever runs the window's
+/// loop has one thing to watch.
 struct Queue { fd: i32 }
 
 enum For { Reading, Writing }
 
-fn Queue.new() -> Queue needs { std.os.KqueueSys } {
-    Queue { fd: std.os.KqueueSys.kqueue() catch { std.os.Errno { .. } => -1 } }
+/// Linux's three calls. An event is `events`, then the 64 bits we hand it: 3 words on x86_64, 4 on arm64 (`std.os.epoll_layout`).
+pub shareable extern service Epoll {
+    priv fn epoll_create1(flags: i32) -> i32 = "epoll_create1";
+    priv fn epoll_ctl(ep: i32, op: i32, fd: i32, @ptr event: [u32]) -> i32 = "epoll_ctl";
+    priv fn epoll_wait(ep: i32, @ptr mut events: [u32], most: i32, ms: i32) -> i32 = "epoll_wait";
+}
+
+/// Windows' own (windows.c). Blood's number for a connection is not Windows' there, so both are told.
+pub shareable extern service Bell {
+    @target(os: "windows")
+    priv fn bell_new() -> i32 = "link_bell_new";
+    @target(os: "windows")
+    priv fn bell_watch(bell: i32, fd: i32, socket: u64, writing: i32, on: i32) = "link_bell_watch";
+    @target(os: "windows")
+    priv fn bell_ready(bell: i32, @ptr mut fds: [i32], most: i32, ms: i32) -> i32 = "link_bell_ready";
+    @target(os: "windows")
+    priv fn bell_close(bell: i32) = "link_bell_close";
+}
+
+/// The queue's calls of each system. Each function below picks its own.
+pub bundle Kernel = { std.os.KqueueSys, Epoll, Bell }
+
+/// `<sys/epoll.h>`: close on exec, the two operations, and readable and writable.
+const EPOLL_CLOEXEC: i32 = 524288
+const CTL_ADD: i32 = 1
+const CTL_DEL: i32 = 2
+const CTL_MOD: i32 = 3
+const EPOLLIN: u32 = 1
+const EPOLLOUT: u32 = 4
+
+fn Queue.new() -> Queue needs { Kernel } {
+    if std.os.target() is .MacOs {
+        Queue { fd: std.os.KqueueSys.kqueue() catch { std.os.Errno { .. } => -1 } }
+    } else if std.os.target() is .Windows {
+        Queue { fd: Bell.bell_new() }
+    } else {
+        Queue { fd: Epoll.epoll_create1(EPOLL_CLOEXEC) }
+    }
 }
 
 /// Closing the connection ends it too.
-fn Queue.watch(q: Queue, fd: i32, what: For, on: bool) needs { std.os.KqueueSys } {
-    let filter = if what is .Reading { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE }
-    let change = std.os.Kevent64.change(fd.to_u64(), filter, if on { std.os.EV_ADD } else { std.os.EV_DELETE }, 0)
-    let got = std.os.Kevent64.zero()
-    let _ = std.os.KqueueSys.kevent64_one(q.fd, change, 1, mut got, 0, 0, .None) catch { std.os.Errno { .. } => 0 }
+fn Queue.watch(q: Queue, fd: i32, what: For, on: bool) needs { Kernel } {
+    if std.os.target() is .MacOs {
+        let filter = if what is .Reading { std.os.EVFILT_READ } else { std.os.EVFILT_WRITE }
+        let change = std.os.Kevent64.change(fd.to_u64(), filter, if on { std.os.EV_ADD } else { std.os.EV_DELETE }, 0)
+        let got = std.os.Kevent64.zero()
+        let _ = std.os.KqueueSys.kevent64_one(q.fd, change, 1, mut got, 0, 0, .None) catch { std.os.Errno { .. } => 0 }
+    } else if std.os.target() is .Windows {
+        let io = std.os.from_raw(fd)
+        let socket = std.os.with_win32_socket(io.borrow(), { one => one }) ?? 0
+        let _ = std.os.into_raw(move io)
+        Bell.bell_watch(q.fd, fd, socket, if what is .Writing { 1 } else { 0 }, if on { 1 } else { 0 })
+    } else {
+        // epoll holds one set of wants for a descriptor, and a connection here waits for one thing at a time.
+        let event: [u32; 4] = [if what is .Reading { EPOLLIN } else { EPOLLOUT }, 0, 0, 0]
+        event[std.os.epoll_layout(std.os.host_cpu()).data_at] = fd.to_u32()
+        if !on {
+            let _ = Epoll.epoll_ctl(q.fd, CTL_DEL, fd, event)
+        } else if Epoll.epoll_ctl(q.fd, CTL_ADD, fd, event) != 0 {
+            let _ = Epoll.epoll_ctl(q.fd, CTL_MOD, fd, event)
+        }
+    }
 }
 
 /// The connections with something for us, waiting `ms` at most for the first.
-fn Queue.ready(q: Queue, ms: u64) -> Vec<i32> needs { std.os.KqueueSys } {
-    let got = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
-    let most = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() }
-    let n = std.os.KqueueSys.kevent64_64(q.fd, .None, 0, mut got, 64, 0, .Some(most)) catch { std.os.Errno { .. } => 0 }
+fn Queue.ready(q: Queue, ms: u64) -> Vec<i32> needs { Kernel } {
     let fds: Vec<i32> = []
-    for i in 0..n.to_u64() {
-        let fd = got.items[i].ident.to_i32()
-        if !fds.contains(fd) { fds.push(fd) }
+    if std.os.target() is .MacOs {
+        let got = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+        let most = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() }
+        let n = std.os.KqueueSys.kevent64_64(q.fd, .None, 0, mut got, 64, 0, .Some(most)) catch { std.os.Errno { .. } => 0 }
+        for i in 0..n.to_u64() {
+            let fd = got.items[i].ident.to_i32()
+            if !fds.contains(fd) { fds.push(fd) }
+        }
+    } else if std.os.target() is .Windows {
+        let got: [i32; 64] = [0; 64]
+        for i in 0..Bell.bell_ready(q.fd, mut got, 64, std.num.min(ms, 60_000).to_i32()).to_u64() { fds.push(got[i]) }
+    } else {
+        let got: [u32; 256] = [0; 256]
+        let n = Epoll.epoll_wait(q.fd, mut got, 64, std.num.min(ms, 60_000).to_i32())
+        let at = std.os.epoll_layout(std.os.host_cpu())
+        // Under a signal it answers -1: nothing yet.
+        for i in 0..(if n > 0 { n.to_u64() } else { 0 }) {
+            let fd = got[i * at.stride + at.data_at].to_i32()
+            if !fds.contains(fd) { fds.push(fd) }
+        }
     }
     fds
+}
+
+fn Queue.close(q: Queue) needs { std.sys.Net, Kernel } {
+    if q.fd < 0 { return }
+    if std.os.target() is .Windows { Bell.bell_close(q.fd) } else { std.sys.Net.close_quiet(std.os.from_raw(q.fd)) }
 }
