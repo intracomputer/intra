@@ -66,9 +66,9 @@ async function phone(browser, name, { width, height, scheme }, use) {
   });
   // The runs of words in the frame the page shows, which is what a person can read on it (as in prove.mjs).
   await page.addInitScript(() => {
-    const instantiate = WebAssembly.instantiate;
-    WebAssembly.instantiate = async (...given) => {
-      const made = await instantiate(...given),
+    const instantiate = WebAssembly.instantiateStreaming;
+    WebAssembly.instantiateStreaming = async (...given) => {
+      const made = await instantiate.call(WebAssembly, ...given),
         wasm = made.instance.exports;
       const handles = [],
         take = (read, bytes, room) => {

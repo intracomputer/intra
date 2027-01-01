@@ -183,9 +183,9 @@ async function phone() {
   });
   // The runs of words in the frame the page shows: what a person can read on it (ui/webchat/prove-phone.mjs).
   await page.addInitScript(() => {
-    const instantiate = WebAssembly.instantiate;
-    WebAssembly.instantiate = async (...given) => {
-      const made = await instantiate(...given);
+    const instantiate = WebAssembly.instantiateStreaming;
+    WebAssembly.instantiateStreaming = async (...given) => {
+      const made = await instantiate.call(WebAssembly, ...given);
       const wasm = made.instance.exports;
       let handle;
       made.instance = {
