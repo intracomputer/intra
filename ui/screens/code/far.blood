@@ -1,0 +1,142 @@
+/// The other computers of the account: their chats stand in the one list, and a new chat can be started on them. This
+/// computer's hub passes each call on, so a route is asked "on" one (`kit.Route.on`), and a chat's own calls find their way
+/// by its id (`kit.Out.belongs`). Nothing of theirs is kept here.
+namespace code
+
+/// A computer of the account, as `computers.list` tells of it.
+@derive(std.Json)
+pub struct Computer { pub id: str = "", pub name: str = "", pub on: bool = false, pub here: bool = false }
+
+@derive(std.Json)
+struct Computers { computers: Vec<Computer> = [] }
+
+/// How often they are asked about: a computer that is turned on or off is seen within this.
+const COMPUTERS_MS: u64 = 10_000
+
+/// What another computer has, as far as it was told.
+priv struct Afar {
+    threads: hub.ThreadsSnapshot = hub.ThreadsSnapshot { sequence: 0, threads: [] }
+    served: hub.ProvidersSnapshot
+    ready: bool = false
+    projects: Vec<hub.Project> = []
+}
+
+priv fn Afar.new() -> Afar { Afar { served: std.Default.default() } }
+
+/// The computer a chat is on, by its id; "" for this one.
+pub fn Shared.host_of(s: Shared, thread: str) -> str { s.hosts.get_cloned(thread) ?? "" }
+
+/// What a computer is called; "" for one that is not of the account.
+pub fn Shared.computer_name(s: Shared, id: str) -> str {
+    for c in s.computers { if c.id == id { return c.name.clone() } }
+    ""
+}
+
+/// Notes that a chat is on another computer, before its list says so.
+pub fn Shared.belongs<M: std.Storable>(mut s: Shared, thread: str, computer: str, mut out: kit.Out<M>) {
+    s.hosts.insert(thread.clone(), computer.clone())
+    out.belongs(thread, computer)
+}
+
+/// A chat as it is kept here. One of another computer comes without its folders: the same path names something else on
+/// this one, and all that takes a chat's folder (git, a shell, Run, an editor) acts on this one.
+pub fn Shared.as_here(s: Shared, t: hub.Thread) -> hub.Thread {
+    let out = t.clone()
+    if !s.host_of(t.id).is_empty() { out.cwd = .None; out.worktree = .None }
+    out
+}
+
+/// This computer's list has these ids: a chat of another computer with one of them is not listed, and no call goes to it.
+fn Shared.claim<M: std.Storable>(mut s: Shared, change: hub.Change, mut out: kit.Out<M>) {
+    let new: Vec<str> = []
+    match change {
+        .Whole => { s.ours = Set.new<str>(); for t in s.listed.now.threads { new.push(t.id.clone()) } }
+        .Put(id) => new.push(id.clone())
+        .Gone(id) => { let _ = s.ours.remove(id) }
+        _ => ()
+    }
+    for id in new {
+        if s.hosts.remove(id) is .Some(_) { out.belongs(id, "") }
+        let _ = s.ours.insert(id.clone())
+    }
+}
+
+/// The projects of another computer, as its hub tells them.
+pub fn Shared.projects_at(s: Shared, computer: str) -> Vec<hub.Project> {
+    let .Some(a) = s.afar.get_view(computer) else { return [] }
+    a.projects.clone()
+}
+
+pub fn Shared.providers_at(s: Shared, computer: str) -> Vec<hub.Provider> {
+    if computer.is_empty() { return s.providers().to_vec() }
+    let .Some(a) = s.afar.get_view(computer) else { return [] }
+    a.served.providers.clone()
+}
+
+pub fn Shared.ready_at(s: Shared, computer: str) -> bool {
+    if computer.is_empty() { return s.providers_ready }
+    let .Some(a) = s.afar.get_view(computer) else { return false }
+    a.ready
+}
+
+fn Shared.heard_computers(mut s: Shared, a: kit.Answer) {
+    let got = a.read<Computers>() catch { kit.Refused { .. } => { return } }
+    let Computers { computers } = move got
+    s.computers = computers
+}
+
+fn Shared.afar_reads(s: Shared, mut r: kit.Reads<Msg>) {
+    r.poll(COMPUTERS_MS, hub.computers_list(), Msg.Computers)
+    for c in s.computers {
+        if c.here || !c.on { continue }
+        r.follow_for(c.id, hub.threads_list().on(c.id), Msg.TheirThreads)
+        r.follow_for(c.id, hub.providers_list().on(c.id), Msg.TheirProviders)
+        r.poll_for(c.id, COMPUTERS_MS, hub.projects_list().on(c.id), Msg.TheirProjects)
+    }
+}
+
+fn Shared.their_threads(mut s: Shared, computer: str, a: kit.Answer, mut out: kit.Out<Msg>) {
+    // One that does not answer keeps what it last said.
+    if a is .Failed { .. } { return }
+    let far = s.afar.remove(computer) ?? Afar.new()
+    let change = hub.fold(mut far.threads, a)
+    if change != .None {
+        let there = Set.new<str>()
+        for t in far.threads.threads { let _ = there.insert(t.id.clone()) }
+        // Gone there.
+        let gone = [t.id.clone() for t in s.listed.now.threads if s.host_of(t.id) == computer && !there.contains(t.id)]
+        s.listed.drop_all(gone.view_of())
+        for t in far.threads.threads { if !s.ours.contains(t.id) { s.belongs(t.id, computer, mut out) } }
+        s.list_theirs(far.threads.threads)
+    }
+    s.afar.insert(computer.clone(), move far)
+    if change != .None { s.heard_threads() }
+}
+
+/// Puts these in the one list, as they are now.
+fn Shared.list_theirs(mut s: Shared, all: [hub.Thread]) {
+    let theirs = [s.as_here(t) for t in all if !s.ours.contains(t.id)]
+    s.listed.put_all(theirs.view_of())
+}
+
+/// A whole list of this computer's takes the place of what was listed, theirs with it.
+fn Shared.list_all_theirs(mut s: Shared) {
+    let all: Vec<hub.Thread> = []
+    for a in s.afar.values() { for t in a.threads.threads { all.push(t.clone()) } }
+    s.list_theirs(all.view_of())
+}
+
+fn Shared.their_providers(mut s: Shared, computer: str, a: kit.Answer) {
+    if a is .Failed { .. } { return }
+    let far = s.afar.remove(computer) ?? Afar.new()
+    if hub.fold(mut far.served, a) != .None { far.ready = true }
+    s.afar.insert(computer.clone(), move far)
+}
+
+fn Shared.their_projects(mut s: Shared, computer: str, a: kit.Answer) {
+    let got = a.read<hub.ProjectsListOutput>() catch { kit.Refused { .. } => { return } }
+    let hub.ProjectsListOutput { projects, removed } = move got
+    let far = s.afar.remove(computer) ?? Afar.new()
+    far.projects = move projects
+    s.afar.insert(computer.clone(), move far)
+}
