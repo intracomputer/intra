@@ -9,7 +9,6 @@ permission check. Nothing outside the folder is edited to add a plug-in.
 
 ```
 ./dev new notes            # plugins/notes: its own data and one tool, answered by a Blood program
-./dev test plugins/notes -k "<words>"   # its program's tests named so
 ./dev serve                # a real hub with it (./dev serve -- <cmd> runs one command against it)
 ```
 
@@ -159,8 +158,8 @@ The scaffold's `program/main.blood` answers all of this through `plugins/blood-s
 
 A new program is Blood (`program/package.blood`; the version is `plugins/blood-sdk/VERSION`, and a
 missing one prints the command that installs it). `./dev setup` fetches the pinned packages; no build
-touches the network. `./dev new`'s plug-in is built, checked and tested by `./dev test`, `./dev check`,
-`./dev qa up` and delivery like any other; its `program/*_tests.blood` run with `./dev test <id> -k <words>`.
+touches the network. `./dev new`'s plug-in is built and checked by `./dev check`,
+`./dev qa up` and delivery like any other.
 `scripts/blood.sh` is the one door to Blood. A program that runs git does it through `plugins/blood-git`
 (`Dep { name: "git" }`), never by a command of its own. Load the `blood` skill before writing it.
 
@@ -176,11 +175,8 @@ A plug-in with the `native` permission may ship a stdio MCP server
 - If it fails to start, the turn shows a failed `start` tool row for it.
 - macOS and Linux only. Windows is unsupported for now: untested, and no Windows build ships.
 
-## Tests
+## Trying it
 
-- `./dev test plugins/<id> -k "<words>"` runs the tests of its Blood program (`program/*_tests.blood`) named so.
-- A screen's stories run with the path of one
-  story file ([`ui/stories/README.md`](../ui/stories/README.md)).
 - `./dev check` checks what the diff touches.
 - `./dev serve -- <cmd>` runs `<cmd>` against a real hub (`INTRA_HUB_URL`, `INTRA_HUB_TOKEN`, `INTRA_ROOT`,
   `INTRA_BIN`: the `intra` CLI path it serves — in a dev tree `intra` is not on `PATH`, so run

@@ -1,12 +1,12 @@
 # The UI in Blood
 
 `blood-ui` is our copy of Blood's `pkg/ui` (its changes: `PATCHES.md`). `kit` is the one kit: theme, pieces, and how a
-screen is written. `example` is one small screen, to copy from. `stories` runs the story files. `lexers` colours code,
+screen is written. `example` is one small screen, to copy from. `stories` opens the story files for `./dev ui`. `lexers` colours code,
 80 languages, from `lexers/highlights.wasm`: its `gen_*.blood` are written on every run and never committed. `text` lays out words, with
 one line layout for a label, a field and a page of markdown (`Doc`, read as it arrives), and code as rows: a file or a
 diff (`Sheet`), compared by `changes`. It does not know the kit, which draws with it. Each screen is its own package beside them: a folder with a `package.blood`.
 
-`scripts/blood.sh check ui [<package>]`, `test ui [<package>] -k "<words>"`. Colours and sizes come from
+`scripts/blood.sh check ui [<package>]`. Colours and sizes come from
 `hub/theme-defaults.json`, written to `kit/defaults.blood` on every run.
 
 The loop, while you change a screen:
@@ -20,30 +20,20 @@ The loop, while you change a screen:
 
   What does it is `reload`; it is no part of the app's library.
 
-- `scripts/blood.sh stories ui 01-tabs-render` plays the files or stories named so and says which do not pass. About 5 s after an edit, 2 s
-  with nothing changed. A whole screen or no word is refused.
-- `--picture <folder>` draws each one's last frame there, dark and light. A look is judged by eye: nothing is compared with an earlier one.
-- Before you land: `check ui`, then the tests and the stories of what you changed, by name.
-
-A package that uses `ui`, `text` or `input` says `allow_ffi: true` on that line of its `package.blood`. Without it, `check ui`
-refuses _their_ window tests ("does not declare capability `.Ffi`"), while a check of either package alone passes.
+- Before you land: `check ui`, and look at what you changed in `./dev ui` or `./dev qa up`.
 
 `hub` is every route and record of the contract, written from `contract/routes` and Code's `routes.json` on every run: `threads.follow` is
 `hub.threads_follow(.{ thread_id, limit: .Some(100) })`, its records are `hub.RowsSnapshot`, `hub.Row`, with their choices as enums
 (`.Running`). `hub.take(mut s.rows, answer)` folds any answer of a stream into a `kit.Data` and says what it changed.
 
 `webchat` is the same screens as a page's wasm, on `blood-ui/web`, reaching a hub by `hub/road.blood` and `hub/road.js`;
-`web/` makes it the page a phone opens. `scripts/web-screen.sh <folder>` builds it, and `node ui/webchat/prove.mjs
-<folder> <pictures>` opens it in headless Chromium over a story's made-up hub and holds it to a press, typed words and the
-wheel. `prove-phone.mjs`, with the same two folders, does it as a phone, with a finger.
+`web/` makes it the page a phone opens. `scripts/web-screen.sh <folder>` builds it.
 
 **A phone** is a window narrower than `kit.PHONE_W` (`kit/phone.blood`): the same screens and pieces, and the theme says so. What is pressed is
 then at least 44 high (`Theme.tap`), nothing waits for a pointer, and the window is one screen at a time (`shell/phone.blood`). A piece that
 stands otherwise there asks `cx.phone()`, never a width of its own. Stories: `phone`.
 
-`host` is the library Chromium loads. `host/try/run.sh` uses it in a plain window of our own (with `turns` after the folder, only the switch between dark and light, picture by picture), `host/try/chromium.sh` in the real
-Chromium with a real hub: the window moves, its buttons act and its edges resize. Both off every display:
-`ui/host/try/chromium.sh <folder>`, about a minute, in four parts side by side; with `TRY_PICTURES=1` it keeps its pictures.
+`host` is the library Chromium loads. See it in the real app with `./dev qa up`.
 
 ## A screen
 
@@ -78,7 +68,7 @@ fn files_list(path: str) -> kit.Route { kit.route("files.list", path) }      // 
 - **A pane** is a screen in a screen that also reads and changes something its parent holds: `impl kit.Pane<Shared, Msg>`, whose functions
   get that value after the state. `Slot.of`, `kit.show_with`, `s.composer.on_with(ev, mut s.shared, mut out, Msg.Composer)` and
   `c.with(mut s.composer, mut s.shared, Msg.Composer)`. Its reads follow the shared value, and `catch_up` is where it works out what it keeps
-  from it. `example/pane_tests.blood` is two of them over one file.
+  from it.
 - **One of several** (a folder, a chat): `r.follow_for(key, route, Msg.Files)` and `out.ask_for` give the message the key beside the answer.
   `out.tell(route)` is for a write nobody waits for.
 
@@ -118,4 +108,3 @@ label, and one without words needs one.
 
 - `match x { .Got(a) => … }` reads; clone what you keep. A message constructor is a function: `Msg.Files`.
 - `from {}` on a trait's function stops its implementations from passing one. Leave it off.
-- A test runs the screen as the host does, `example/home_tests.blood`: events in, asks out through `take_asks`.

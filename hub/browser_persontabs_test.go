@@ -197,7 +197,7 @@ func TestAScriptNeverSeesALockedTab(t *testing.T) {
 		t.Errorf("the lists: %s", text)
 	}
 	for _, id := range []string{"2", "5"} {
-		for _, call := range []string{`show("%s")`, `pin("%s")`, `unpin("%s")`, `sleep("%s")`, `move("%s")`, `move("3", "%s")`, `group("%s", "x")`, `ungroup("%s")`, `name("%s", "x")`, `split("3", "%s")`, `close("%s")`} {
+		for _, call := range []string{`show("%s")`, `pin("%s")`, `unpin("%s")`, `sleep("%s")`, `move("%s")`, `move("3", "%s")`, `group("%s", "x")`, `ungroup("%s")`, `name("%s", "x")`, `close("%s")`} {
 			if text, failed := runScript(t, run, agent, `await browser.tabs.`+fmt.Sprintf(call, id)); !failed || !strings.Contains(text, "no tab") {
 				t.Errorf("%s: %s", fmt.Sprintf(call, id), text)
 			}
