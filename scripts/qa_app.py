@@ -1,10 +1,11 @@
-"""The app behind ./dev qa (scripts/qa.py): starts it once per checkout, brings what was edited
-into it, and ends it.
+"""The app behind ./dev qa (scripts/qa.py): starts one for each chat, brings what was edited into it
+when that chat asks (`up`), and ends it. All of them run the one build of this checkout.
 
-One process per checkout (`serve`, below) owns the app: scripts/dev-launch.py watches it stays
+A chat is known by INTRA_MCP_THREAD, which Intra sets in every chat's shell; without it (a person's
+terminal) there is one. One process per chat and checkout (`serve`, below) owns its app: scripts/dev-launch.py watches it stays
 unseen, ui/host/try/walk.sh starts it with a throwaway home, root and profile, and it ends
 with this process, after IDLE seconds without a command, or on `down`. Its folder is
-<work volume>/qa/<key of this checkout>/:
+<work volume>/qa/<key of this checkout and chat>/:
 
   owner            the owning process: "<pid> <start time>"
   run/             walk.sh's folder: d.sock (the driver), root/ (the hub's), home/, prof/
@@ -182,7 +183,7 @@ class App:
         volume = os.path.join(VOLUME, "qa") if os.path.isdir(VOLUME) else os.path.join(
             subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip() or "/tmp", "intra-qa")
         self.all = volume
-        self.dir = os.path.join(volume, f"{zlib.crc32(REPO.encode()):08x}")
+        self.dir = os.path.join(volume, f"{zlib.crc32((REPO + os.environ.get('INTRA_MCP_THREAD', '')).encode()):08x}")
         self.run = self.at("run")
         self.root = os.path.join(self.run, "root")
 
@@ -191,10 +192,18 @@ class App:
 
     @contextlib.contextmanager
     def starting(self):
-        """This checkout's app is started and brought up to date by one command at a time. The lock
-        stands beside its folder, which `down` removes, and goes with the process."""
+        """A chat's app is started and brought up to date by one command at a time. The lock stands
+        beside its folder, which `down` removes, and goes with the process."""
         os.makedirs(self.all, exist_ok=True)
         with open(self.dir + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    @contextlib.contextmanager
+    def building(self):
+        """The copies share one build: one of them makes it at a time, the others then find it made."""
+        os.makedirs(self.all, exist_ok=True)
+        with open(os.path.join(self.all, f"{zlib.crc32(REPO.encode()):08x}.build"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
@@ -253,18 +262,20 @@ class App:
     # ---- up ----
 
     def need(self):
-        """Before every command: the app runs, on what is on disk now."""
-        if self.running():
-            self.apply()
-        else:
+        """Before every command: the app runs. What was edited since waits for `up`, so that no command
+        restarts an app in the middle of a drive."""
+        if not self.running():
             self.start()
 
     def up(self, new=False, ships=False):
         if self.running() and any(asked and not os.path.exists(self.at(name)) for name, asked in (("new", new), ("ships", ships))):
             self.down()
         if self.running():
-            if not self.apply():
-                print("up, nothing changed since the last command")
+            # A new app starts with the programs of its build; the second pass brings the later ones.
+            if self.apply():
+                self.apply()
+            else:
+                print("up, nothing changed since your last up")
         else:
             self.start(new, ships)
         print("its window is the one an update takes" if os.path.exists(self.at("ships")) else
@@ -319,6 +330,10 @@ class App:
     def bundle(self, now):
         """This checkout's app and the sources it was made from. Built again only when one that needs a
         new app changed: a program or the hub is delivered to the running app instead (apply)."""
+        with self.building():
+            return self.bundle_locked(now)
+
+    def bundle_locked(self, now):
         home = subprocess.run([os.path.join(REPO, "scripts/branch-app-dir.sh")], capture_output=True, text=True).stdout.strip()
         app, stamp = os.path.join(home, "Intra.app"), os.path.join(home, ".qa-built.json")
         try:
@@ -335,7 +350,7 @@ class App:
     # ---- what was edited ----
 
     def apply(self):
-        """Brings every edit since the last command into the running app; says what, in one line."""
+        """Brings every edit since the last `up` into the running app; says what, in one line."""
         now = sources(os.path.exists(self.at("ships")))
         changed = differing(json.loads(read(self.at("applied.json"))), now)
         if not changed:
@@ -348,7 +363,8 @@ class App:
             self.ready(now)
             said = f"rebuilt the app and started it again on the same data ({few(changed['app'])})"
         else:
-            self.deliver(changed)
+            with self.building():
+                self.deliver(changed)
             self.ask("rest 60 60 1500")
             write(self.at("applied.json"), json.dumps(now))
             said = "; ".join(f"rebuilt and restarted {p.replace('program:', '')} ({few(files)})" for p, files in changed.items())
