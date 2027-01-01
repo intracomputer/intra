@@ -2,6 +2,7 @@
 // screen asks carried to whoever answers it (`open`). All else is `ui.web`'s own host.
 import { start } from "./host.js";
 import { pictures } from "./pictures.js";
+import { webs } from "./webs.js";
 import { FACES, widthOf } from "./text.js";
 
 // The kit's font slots (ui/kit/theme.blood, `fonts`): slot, file, weight.
@@ -144,6 +145,7 @@ function own(wasm, handle, lend) {
     app.answer(id, 0, input);
     return true;
   }
+  const pages = webs(wasm, handle, lend, take, () => app.step());
   // The browser's Back takes the top screen away: each has an entry of its own in the history.
   const follow = () => {
     if (leaving) return;
@@ -210,6 +212,7 @@ function own(wasm, handle, lend) {
       }
       app.pump();
       picture();
+      pages();
       follow();
       if (wasm.webchat_clip(handle, words, 0))
         navigator.clipboard

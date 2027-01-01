@@ -147,6 +147,8 @@ const policy = [
   "media-src 'self'",
   "worker-src 'self'",
   "manifest-src 'self'",
+  // A page that is not ours stands in a frame of this origin (webs.js), and can't be sent anywhere else.
+  "frame-src 'self'",
   `connect-src 'self' ${accounts} ${relay}`,
   "base-uri 'none'",
   "form-action 'none'",
@@ -154,6 +156,19 @@ const policy = [
 ].join("; ");
 // A file named by what is in it never changes. Only those say so: what `/*` said of caching would be added to `/`'s own.
 const kept = [...named.values()].map((name) => `/${name}`).concat(`/${fonts}/*`);
+// The frame a lead's Home and a diagram stand in: what an agent wrote runs there, with no origin, no network and nothing of ours.
+const frame = `/${named.get("frame.html")}`;
+const framed = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  "img-src data:",
+  "font-src data:",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'self'",
+  "sandbox allow-scripts",
+].join("; ");
 // `no-transform`: else Cloudflare puts a script of its own on the page, for its counts.
 writeFileSync(
   join(dist, "_headers"),
@@ -168,7 +183,7 @@ writeFileSync(
 /HostGrotesk.ttf
   Access-Control-Allow-Origin: ${accounts}
   Cache-Control: public, max-age=86400
-${kept.map((path) => `${path}\n  Cache-Control: public, max-age=31536000, immutable\n`).join("")}`,
+${kept.map((path) => `${path}\n  Cache-Control: public, max-age=31536000, immutable\n${path === frame ? `  ! Content-Security-Policy\n  Content-Security-Policy: ${framed}\n` : ""}`).join("")}`,
 );
 rmSync(made, { recursive: true, force: true });
 console.log(`web: ${dist}`);
