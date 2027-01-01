@@ -294,7 +294,7 @@ if [[ $cmd == (test|stories) && ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
     case "$cmd ${@[n]}" in
       "test -k") n=$((n + 1)); [[ -z ${@[n]:-} ]] || named_by+=("${@[n]}") ;;
       "stories --picture") n=$((n + 1)) ;;
-      "stories "(browser|code|viewer|kit|welcome|)) whole="${@[n]}" ;;
+      "stories "(browser|code|viewer|kit|)) whole="${@[n]}" ;;
       "stories "*) named_by+=("${@[n]}") ;;
     esac
   done

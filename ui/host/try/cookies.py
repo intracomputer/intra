@@ -95,13 +95,13 @@ def asks(source):
     """The person opens the welcome from Settings, picks this browser and presses "Bring …"."""
     press("side-settings"); press("settings-tab-About"); press("welcome-open")
     press(f"welcome-from-{source}:Default"); press("welcome-bring")
-def ended(cap=90): return until(cap, lambda: "in" if on("welcome-next") and not on("welcome-coming") else "refused" if on("welcome-rest") else None)
+def ended(cap=90): return until(cap, lambda: "refused" if on("welcome-rest") else "in" if on("welcome-next") or on("welcome-later") else None)
 def told():
     """What the welcome says once all is over; it is then left as a person leaves it, for the next browser."""
-    press("welcome-next")
+    press("welcome-next" if on("welcome-next") else "welcome-later")
     until(60, lambda: words() and not words().startswith("Bringing"))
-    said = words(); press("welcome-later")
-    if not until(10, lambda: on("home-head-title") and not on("welcome-later")): sys.exit(f"the welcome did not end: {[e['key'] for e in els()]}")
+    said = words(); press("welcome-skip-all")
+    if not until(10, lambda: on("home-head-title") and not on("welcome-title")): sys.exit(f"the welcome did not end: {[e['key'] for e in els()]}")
     return said
 def bring(source): asks(source); how = ended(); return how, told() if how == "in" else ""
 

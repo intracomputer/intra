@@ -27,7 +27,6 @@
 # TRY=words.py: words picked in a chat or the Shell give the keys back to the page, and é, ã and ç are written in every field. On every cut.
 # TRY=menus.py: every key the Mac's menu bar tells of does what its item says, from a page, a chat and Settings. On every cut.
 # TRY=travels.py: a page that loads is stopped, by Escape and by the button, and Command Left and Right go back and forward. On every cut.
-# TRY=welcome.py: the welcome on a Mac that never had Intra, from its first frame to its end, with a picture of each step.
 # TRY=closes.py: Command W held down closes one thing from wherever the keyboard is, and who has it next. On every cut.
 # TRY=leaves.py: a page that asks before it is left: each way to close it, Leave and Cancel, closed again, and what comes back.
 # TRY=marks.py: several rows marked, the one seen among them: Command W closes those, one Undo brings them back, a pinned page stays.
@@ -150,7 +149,6 @@ if [[ -n ${TRY:-} ]]; then
   [[ ${TRY:t} != failed.py ]] || second="--proxy-bypass-list=*.invalid"
   port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   none=(DRIVE_ENV=INTRA_CLAUDE_BINARY=/nonexistent/claude)  # no provider runs; the mock does not keep it from asking claude its version (#2534)
-  [[ ${TRY:t} != welcome.py ]] || none+=(DRIVE_NEW=1)
   # By its name: the signed app's walks are given by a path, and were never started again (2026-12-24).
   [[ ${TRY:t} == (characters|clear|held|icons|kept|keys|modes|preferences|private|quits|several|unsent|windows).py ]] || { rc=0; start DRIVE_KEEP=0 $none || rc=$?; ends $rc; }
   # All starts are played also when the first one finds something: its rows are one table. The walk quit the app itself.
