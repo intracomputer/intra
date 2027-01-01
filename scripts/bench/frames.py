@@ -196,7 +196,8 @@ def typed(chat, name):
     x, y, _, _ = bench.composer()
     app.ask(f"hclick {x + 60} {y + 14}")
     beats("type", name, "type")
-    app.ask("erase 60")
+    app.ask("key cmd a")
+    app.ask("key - \x7f 51")
 
 
 def stream(chat, name):
