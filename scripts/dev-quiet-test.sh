@@ -65,10 +65,10 @@ DEV_QUIET_TEST_NOTE=$T/note-unread DEV_QUIET_TEST_ASKS="sleep 0.2" DEV_QUIET_TES
 DEV_QUIET_TEST_NOTE=$T/note-stopped DEV_QUIET_TEST_ASKS="sleep 0.2" DEV_QUIET_TEST_MISSED=true expect asks-stopped 143 "signal 15" -- sh -c 'sleep 0.5; kill -TERM $PPID; sleep 8'
 DEV_QUIET_TEST_NOTE=$T/note-stopped-asked DEV_QUIET_TEST_ASKS="sleep 0.2" DEV_QUIET_TEST_MISSED="echo '$QUESTION'" expect asks-stopped-asked 143 "macOS asked the person something" -- sh -c 'sleep 0.5; kill -TERM $PPID; sleep 8'
 DEV_QUIET_TEST_NOTE=$T/note-query DEV_QUIET_TEST_ASKS="echo 'Filtering the log data using \"Prompt shown\"'; sleep 9" expect asks-query 0 - -- sleep 0.6
-# A dialog that comes once the run goes on ends it too, whosever it is. The note says so when it was the "Verifying…" progress, which asks nothing.
+# A dialog that comes once the run goes on ends it too, whosever it is, except the "Verifying…" progress, which asks nothing.
 says() { print -r -- "sleep 2; echo CoreServicesUIAgent > $T/$1; echo '2026-12-25 03:00:27.304 Df CoreServicesUIAgent[675:9] -[CSUICodeEvaluationController $2:]: info: <private>'; echo '2026-12-25 03:00:27.360 Df CoreServicesUIAgent[675:9] -[CSUICodeEvaluationController $3:]: info'; sleep 9" }
 DEV_QUIET_TEST_NOTE=$T/note-verifying DEV_QUIET_TEST_DIALOG_FILE=$T/up1 DEV_QUIET_TEST_ASKS=$(says up1 startProgressForInfo closeProgressForInfo) \
-  expect dialog-verifying 86 'progress for an app new to it, up 03:00:27.304 to 03:00:27.360, and no question' -- sleep 8
+  expect dialog-verifying 0 - -- sleep 4
 DEV_QUIET_TEST_NOTE=$T/note-dialog DEV_QUIET_TEST_DIALOG_FILE=$T/up2 DEV_QUIET_TEST_ASKS=$(says up2 other another) \
   expect dialog 86 "window 7 (it cannot say whose); killing" -- sleep 8
 DEV_QUIET_TEST_NOTE=$T/note-both DEV_QUIET_TEST_DIALOG_FILE=$T/up3 DEV_QUIET_TEST_ASKS="sleep 2; echo CoreServicesUIAgent > $T/up3; echo '2026-12-25 03:00:27.304 Df x startProgressForInfo:'; sleep 0.8; echo '$QUESTION'; sleep 9" \

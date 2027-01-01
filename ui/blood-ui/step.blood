@@ -229,6 +229,8 @@ pub struct Scene<Msg> {
     typed_into: ui.Id = ui.Id.none()
     /// The letter on its way to `App.on`.
     typed: Option<ui.InputEvent> = .None
+    /// A message was heard and nothing is drawn of it yet: the next frame does, or the next input, which has to know what is still there.
+    late: bool = false
     /// See `Scene.check_names`.
     checks_names: bool = false
     misnamed: Option<ui.Misnamed> = .None
@@ -781,6 +783,7 @@ fn purge_retired_simple_fields<Msg: std.Storable>(mut w: Scene<Msg>) {
 priv fn prepare_build_view<Msg: std.Storable>(mut w: Scene<Msg>) -> bool {
     let measure_dropped = w.staged_measure_dropped
     w.staged_measure_dropped = false
+    w.late = false
     if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
         && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
         && !w.draft.measure_stale() && !((w.draft.springs.moving || w.draft.springs.waits()) && w.draft.springs.pref != w.motion.pref) {
@@ -1037,6 +1040,7 @@ pub fn Scene.drag_id<Msg: std.Storable>(w: Scene<Msg>) -> ui.Id {
 /// declaration normally and marks `Rebuild` via `note_measure_stale()` for the next host `step`.
 fn finish_refresh_live<Msg: std.Storable>(mut w: Scene<Msg>) {
     if std.mem.replace(mut w.draft.unread, false) { return }
+    w.late = false
     w.draft.finish_build()
     w.draft.prune_simple_fields()
     w.draft.springs.commit(w.draft.now_ns)
@@ -1703,21 +1707,24 @@ fn dispatch_prepare<Msg: std.Storable>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
     sink.owed = owed
     w.draft.unread = w.typed is .Some(_)
     sink.typed = std.mem.replace(mut w.typed, .None)
+    sink.late = false
     sink
 }
 
 /// Internal to `pkg/ui`: moves `sink`'s effects onto `w.cmd_pending`, returns `sink` to `w`,
-/// and prepares `w.draft` for `draw(app, mut w.draft)`. After a letter there is nothing to prepare, unless an effect
-/// needs what is drawn now.
+/// and prepares `w.draft` for `draw(app, mut w.draft)`. After a letter, or a message that can wait for its frame, there is
+/// nothing to prepare, unless an effect needs what is drawn now.
 fn dispatch_commit<Msg: std.Storable>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
     let from = w.cmd_pending.len()
     drain_sink(mut sink, mut w.cmd_pending)
     sink.typed = .None
-    // Only a turn of the wheel: after any other message a draft is drawn, and that is what shows next.
-    if std.mem.replace(mut sink.slid, .None) is .Some(s) && w.draft.unread && w.cmd_pending.len() == from && w.slide(s.0, s.1) { w.pending = sink.owed.join(.Paint) }
+    let late = std.mem.replace(mut sink.late, false)
+    // Only a turn of the wheel: after any other message all is drawn anew.
+    if std.mem.replace(mut sink.slid, .None) is .Some(s) && w.draft.unread && !late && w.cmd_pending.len() == from && w.slide(s.0, s.1) { w.pending = sink.owed.join(.Paint) }
     w.cmd_buf = move sink
     for i in from..w.cmd_pending.len() { if !(w.cmd_pending[i] is .Send { .. } | .After { .. }) { w.draft.unread = false } }
     if w.draft.unread {
+        w.late = w.late || late
         w.staged = false
         w.draft.clear_pending_measure()
         return
@@ -1992,6 +1999,13 @@ fn InputDriver.for_dispatch(floor: u64) -> InputDriver {
 @budget(max_heap_allocs: 0)
 fn InputDriver.is_refresh_draw(d: InputDriver) -> bool {
     d.phase is .AfterDraw || d.phase is .AfterUpDraw || d.phase is .AfterTickDraw
+}
+
+/// Whether nothing that is left of this input needs what its message changed: a field's letters do, and the start of a drag.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn InputDriver.can_wait(d: InputDriver) -> bool {
+    d.is_refresh_draw() && d.next_drag is .None && (d.flags & (DRV_EDITED | DRV_COMMIT_HAD | DRV_MIRROR_SEL | DRV_KEEP_EDIT)) == 0u8
 }
 
 @inline(always)
@@ -3573,6 +3587,28 @@ priv fn go_on<Msg: std.Clone + std.Storable>(mut d: InputDriver, mut w: ui.Scene
 
 namespace ui
 
+/// Gives `msg` to the app. One that can wait is drawn with its frame: many come between two frames, and a draw of the window for
+/// each is thrown away.
+fn hand_over<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(mut w: ui.Scene<Msg>, mut app: A, msg: Msg, waits: bool) {
+    let sink = dispatch_prepare(mut w)
+    if waits && !w.draft.unread {
+        w.draft.unread = true
+        sink.late = true
+    }
+    ui.App.on(mut app, msg, mut sink)
+    dispatch_commit(mut w, move sink)
+}
+
+/// Draws what waits for its frame, for an input that comes before it: what a message took away can't be pressed any more.
+/// The time and a pointer that holds nothing can wait as well.
+priv fn catch_up<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(mut w: ui.Scene<Msg>, app: A, ev: ui.Input) {
+    if !w.late || ev is .Tick { .. } || (ev is .Move { .. } && w.eph.grip is .None && w.eph.input_grip is .None && w.eph.drag is .None) { return }
+    begin_draft(mut w)
+    w.draft.clear_simple_field_rollback()
+    ui.App.draw(app, mut w.draft)
+    finish_refresh_live(mut w)
+}
+
 /// Shared pump loop for `App<Msg>` entry points driving `InputDriver`.
 fn pump_input_app<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(
     mut w: ui.Scene<Msg>,
@@ -3585,13 +3621,11 @@ fn pump_input_app<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(
         match move pump {
             .Done => break
             .Draw => {
-                ui.App.draw(app, mut w.draft)
+                if !w.draft.unread { ui.App.draw(app, mut w.draft) }
                 pump = drv.after_draw(mut w)
             }
             .On { msg } => {
-                let sink = dispatch_prepare(mut w)
-                ui.App.on(mut app, msg, mut sink)
-                dispatch_commit(mut w, move sink)
+                hand_over(mut w, mut app, msg, drv.can_wait())
                 pump = .Draw
             }
         }
@@ -3633,9 +3667,7 @@ pub fn dispatch_with<A, Msg: std.Clone + std.Storable>(
 /// Hands `msg` to `App.on` and runs the effects it records; the next frame rebuilds.
 pub fn dispatch<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(mut w: ui.Scene<Msg>, mut app: A, msg: Msg) {
     let drv = ui.engine.InputDriver.for_dispatch(w.cmd_pending.len())
-    let sink = dispatch_prepare(mut w)
-    ui.App.on(mut app, msg, mut sink)
-    dispatch_commit(mut w, move sink)
+    hand_over(mut w, mut app, msg, true)
     pump_input_app(mut w, mut app, mut drv, .Draw)
 }
 
@@ -3700,6 +3732,7 @@ pub fn Scene.dispatch_pick_with<A, Msg: std.Clone + std.Storable>(
 /// Dispatch only a confirmed declaration's message, after live admission.
 /// No lookup ever interprets a displayed node in the current declaration.
 pub fn Scene.dispatch_pick<A: App<Msg>, Msg: std.Clone + std.Storable>(mut w: Scene<Msg>, mut app: A, p: ui.authority.Pick) {
+    catch_up(mut w, app, .Cancel)
     let (drv, pump) = ui.engine.InputDriver.begin_pick(mut w, p)
     pump_input_app(mut w, mut app, mut drv, move pump)
 }
@@ -3790,6 +3823,7 @@ pub fn Scene.edit_field_with<A, Msg: std.Clone + std.Storable>(
 /// is data only, already admitted by owner and epoch. Scratch owns its answer;
 /// it cannot change the frame's declaration, geometry, messages or focus.
 pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone + std.Storable>(mut w: Scene<Msg>, mut app: A, id: ui.Id, change: ui.FieldChange) -> bool {
+    catch_up(mut w, app, .Cancel)
     let (drv, pump) = ui.engine.InputDriver.begin_edit(mut w, id, change)
     pump_input_app(mut w, mut app, mut drv, move pump)
     drv.edited()
@@ -4583,6 +4617,7 @@ pub fn Scene.input<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(mut w: ui.Scen
 
 /// `ev`, with what the host said of it beside: which button, what is held, and when.
 pub fn Scene.input_said<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.Input, said: ui.engine.HostEvent) {
+    catch_up(mut w, app, ev)
     let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0, ui.engine.input_meta_from_host(said, w.now_ns))
     pump_input_app(mut w, mut app, mut drv, move pump)
 }
@@ -4590,6 +4625,7 @@ pub fn Scene.input_said<A: ui.App<Msg>, Msg: std.Clone + std.Storable>(mut w: ui
 /// Sources that can reorder releases supply the same nonzero serial on both
 /// sides of a press. An obsolete Up cannot consume a different capture.
 pub fn Scene.input_serial<A: App<Msg>, Msg: std.Clone + std.Storable>(mut w: Scene<Msg>, mut app: A, ev: Input, serial: u64) {
+    catch_up(mut w, app, ev)
     let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, ev, serial)
     pump_input_app(mut w, mut app, mut drv, move pump)
 }

@@ -861,13 +861,12 @@ export async function start(opts = {}) {
 
   let again = () => {}
   const [wasmRes, renRes] = await Promise.allSettled([
-    load('surface.wasm').then(r => r.arrayBuffer()),
+    load('surface.wasm'),
     renderer(back, err => again(err), overlayBack),
   ])
   let destroyRenderer = renRes.status === 'fulfilled' ? renRes.value[2] : () => {}
   if (wasmRes.status === 'rejected') { destroyRenderer(); removeCreatedOverlays(); throw wasmRes.reason }
   if (renRes.status === 'rejected') { removeCreatedOverlays(); throw renRes.reason }
-  const bytes = wasmRes.value
   const [kind, draw, , picture] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
@@ -899,7 +898,7 @@ export async function start(opts = {}) {
   // What the page knows of its own application (ui/webchat/web/boot.js): the field that is written in, and what a finger does.
   let ui, app = null, written = null, touch = null, tapped = null
   try {
-    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches, opts?.boot, opts?.lends)
+    ui = await openWindow(wasmRes.value, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches, opts?.boot, opts?.lends)
     app = opts?.app ?? null
     if (app) Object.assign(app, { picture, scale: () => scale })
   } catch (err) {
@@ -1004,7 +1003,18 @@ export async function start(opts = {}) {
     fail(err)
   }
 
-  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
+  // The screen's own time. While something moves it goes on from picture to picture, and by no more than a slow one takes: a slide that
+  // starts with a screen that is long to draw is seen from its start, where it would be over before its first picture. At rest it is the
+  // page's time again.
+  const SLOW_MS = 40
+  let at = 0, moves = false, unseen = false
+  function clock() {
+    const now = performance.now()
+    at = !moves ? Math.max(at, now) : turning ? Math.min(Math.max(at, now), at + SLOW_MS) : at
+    return at
+  }
+
+  function send(type = 0, mods = 0, a = 0, b = 0, now = clock()) {
     if (tornDown || ui.dead) return null
     const mySeq = ++sendSeq
     let frame
@@ -1014,6 +1024,7 @@ export async function start(opts = {}) {
       if (type === ev.key) lastInputWasPointer = false
       lastStepNow = now
       frame = ui.step(now, type, mods, a, b)
+      moves = frame.wakeup?.kind === 'now'
       if (frame.quit) {
         setText('status', 'Closed')
         setText('counter', `${++serial} · closed`)
@@ -1022,7 +1033,10 @@ export async function start(opts = {}) {
       }
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
-      paint(frame)
+      // Only the picture that is seen is painted: a tap is heard in several steps before the next one.
+      const seen = turning || document.hidden
+      if (seen) paint(frame)
+      unseen = !seen
       tell(frame, now, type === ev.down)
       if (!tapped?.pressing) followWritten(frame)
       app?.after?.(frame)
@@ -1036,7 +1050,7 @@ export async function start(opts = {}) {
     setText('counter', `${++serial} · ${state}`)
     if (el('stats')) setText('stats', `${frame.count} shapes · ${frame.runs.length} labels · ${frame.controls.length} HTML controls`)
     clearSchedule()
-    if (frame.wakeup.kind === 'now' || turns.length || moved) {
+    if (frame.wakeup.kind === 'now' || turns.length || moved || unseen) {
       raf = requestAnimationFrame(turn)
     } else if (frame.wakeup.kind === 'at') {
       const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
@@ -1092,7 +1106,7 @@ export async function start(opts = {}) {
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
   function dispatchScroll(movePt, sx, sy) {
-    const now = movePt ? performance.now() : lastStepNow
+    const now = movePt ? clock() : lastStepNow
     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
@@ -1172,7 +1186,7 @@ export async function start(opts = {}) {
       lastFrame = null
       lastInterleaved = false
       try {
-        const ok = ui.edit(performance.now(), id, op, anchor, caret, text, basis)
+        const ok = ui.edit(clock(), id, op, anchor, caret, text, basis)
         send()
         return ok
       } catch (err) {

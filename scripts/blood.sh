@@ -43,6 +43,7 @@
 # in (scripts/lib/blood-kept.py), the programs up to INTRA_BLOOD_BUILT_MB. DEV_CACHE=0 makes it again.
 # All commands of all checkouts may use all the memory the Mac has: one that would leave it under 6 GB waits
 # (scripts/lib/blood-memory.py).
+{  # Read whole before it starts: zsh reads a script while it runs it, so one changed meanwhile skipped a line and lost a build.
 set -eu
 setopt extended_glob no_bg_nice
 zmodload zsh/system
@@ -651,3 +652,4 @@ case $cmd in
     build $entry "$out" $kind
     ;;
 esac
+exit; }
