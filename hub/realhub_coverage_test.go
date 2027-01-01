@@ -24,8 +24,6 @@ import (
 // before the contract did, the hub refused its whole set on program.routes, and every
 // mock test stayed green). These tests close that hole:
 //
-//   - hub/lists: static, fast. Every route a screen names by hand exists in the route files;
-//     every program manifest names real sets.
 //   - TestRealHubCoverage: one real hub (Start) over a synthetic root/HOME serving
 //     the real programs (Agents on its scripted provider,
 //     never a real provider, Keychain, clipboard or browser profile), driven the way
