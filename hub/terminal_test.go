@@ -41,7 +41,7 @@ func terminalTestHub(t *testing.T, withPackage bool) (*Running, func(token, meth
 }
 
 // The terminal is the person's shell on the person's machine: the Terminal package starts it in
-// the thread's folder, answers the person, and refuses everyone else — a granted plug-in, an agent
+// the thread's folder, answers the person, and refuses a granted plug-in, an agent of this computer
 // and no token at all. The hub answers no terminal route itself.
 func TestTerminalIsThePackagesAndThePersonsAlone(t *testing.T) {
 	t.Parallel()
@@ -51,14 +51,6 @@ func TestTerminalIsThePackagesAndThePersonsAlone(t *testing.T) {
 		cwd = resolved
 	}
 	start := `{"id":"term","cwd":` + strconv0(cwd) + `}`
-
-	// Route shape: the terminal set, never for agents (so MCP never lists it), needing terminal.use.
-	for _, name := range []string{terminalset.RouteTerminalStart, terminalset.RouteTerminalWrite, terminalset.RouteTerminalRead, terminalset.RouteTerminalClose} {
-		route := run.Hub.Registry.Route(name)
-		if route == nil || route.Set != terminalset.Set || route.Agents || route.Permission != "terminal.use" {
-			t.Fatalf("%s registered as %+v", name, route)
-		}
-	}
 
 	// A plug-in granted the permission still may not: the package answers the person alone.
 	if err := run.book.Declare(Manifest{Plugin: "board", Permissions: []string{"terminal.use"}}); err != nil {

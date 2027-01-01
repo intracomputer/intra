@@ -102,18 +102,24 @@ for (const name of files.keys()) put(name);
 cpSync(join(screen, "fonts/HostGrotesk.ttf"), join(dist, "HostGrotesk.ttf"));
 
 const brand = readFileSync(join(web, "src/field/intra.svg"), "utf8").trim();
-const page = readFileSync(join(screen, "index.html"), "utf8")
-  .replace(
-    '<meta charset="utf-8">',
-    '<meta charset="utf-8">\n<meta name="referrer" content="no-referrer">',
-  )
-  .replace(
-    '<link rel="stylesheet" href="screen.css">',
-    '<link rel="stylesheet" href="screen.css">\n<link rel="stylesheet" href="gate.css">\n<link rel="stylesheet" href="page.css">',
-  )
-  .replace(
-    '<script type="module" src="main.js"></script>',
-    `<div id="gate" class="gate" hidden>
+let page = readFileSync(join(screen, "index.html"), "utf8");
+/** Puts `add` beside a line of the screen's own page. A line that is no longer there stops the build: without it the sign-in has no styles. */
+const beside = (line: string, add: (line: string) => string) => {
+  if (!page.includes(line)) throw new Error(`web: the screen's index.html has no ${line}`);
+  page = page.replace(line, add);
+};
+beside(
+  '<meta charset="utf-8" />',
+  (line) => `${line}\n  <meta name="referrer" content="no-referrer" />`,
+);
+beside(
+  '<link rel="stylesheet" href="screen.css" />',
+  (line) =>
+    `${line}\n  <link rel="stylesheet" href="gate.css" />\n  <link rel="stylesheet" href="page.css" />`,
+);
+beside(
+  '<script type="module" src="main.js"></script>',
+  (line) => `<div id="gate" class="gate" hidden>
   <div class="brand">${brand}</div>
   <div class="says">
     <h1 id="title"></h1>
@@ -128,8 +134,8 @@ const page = readFileSync(join(screen, "index.html"), "utf8")
   </div>
 </div>
 <div id="banner" hidden><span id="said" role="status"></span><button id="again" type="button" hidden>Try again</button></div>
-<script type="module" src="main.js"></script>`,
-  );
+${line}`,
+);
 writeFileSync(join(dist, "index.html"), rename(page));
 
 // The one style a script writes: the screen's own fallback for what a screen reader is given (ui/blood-ui/web/js/host.js).
