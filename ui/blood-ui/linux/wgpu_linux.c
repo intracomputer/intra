@@ -732,6 +732,7 @@ uint32_t ui_gpu_open_picture(UiGpu *g, const uint8_t *src, uint64_t len, float w
     if (slot == UINT32_MAX) return 0;
     uint32_t pw = (uint32_t)fminf(ceilf(w * g->scale), 4096.0f), ph = (uint32_t)fminf(ceilf(h * g->scale), 4096.0f);
     uint8_t *rgba = pw && ph ? malloc((size_t)pw * ph * 4u) : NULL;
+    fit &= ~UI_PICTURE_NOW;
     uint64_t size = rgba ? ui_picture_draw(src, len, pw, ph, fit, part, g->scale, rgba) : UI_PICTURE_FAILED;
     // With no decoder it still has its size, so a screen is laid out as it will be.
     uint64_t own = size == UI_PICTURE_FAILED ? ui_picture_size_of(src, len) : size;
