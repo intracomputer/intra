@@ -1940,6 +1940,7 @@ uint32_t ui_gpu_open_picture(UiGpu *g, const uint8_t *src, uint64_t len, float w
     if (!g || !src || len == 0u || !(w > 0.0f) || !(h > 0.0f)) return 0u;
     uint32_t pw = (uint32_t)fminf(ceilf(w * g->scale), 4096.0f), ph = (uint32_t)fminf(ceilf(h * g->scale), 4096.0f);
     uint8_t *rgba = malloc((size_t)pw * ph * 4u);
+    fit &= ~UI_PICTURE_NOW;
     uint64_t size = rgba ? ui_win_picture(src, len, pw, ph, fit, part, g->scale, rgba) : UI_PICTURE_FAILED;
     // One that can't be read keeps its place and shows nothing.
     const uint8_t clear[4] = { 0 };

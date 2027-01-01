@@ -413,6 +413,7 @@ static atomic_uint_fast64_t g_trace_win_seq = 0;
     uint64_t         shape; // the picture's own size, from its header; said while `size` is still 0
     bool             taken;
     _Atomic uint64_t size;
+    dispatch_group_t now; // left when the picture is read, for one that is waited for
 }
 @end
 @implementation PictureJob
@@ -2188,6 +2189,8 @@ uint32_t ui_metal_open_picture(UiMetal *m, const uint8_t *src, uint64_t len, flo
     if (image == 0u) return 0;
     const float px = part[0], py = part[1], sw = part[2], sh = part[3];
     const double most = m->scale;
+    const bool now = (fit & UI_PICTURE_NOW) != 0u;
+    fit &= ~UI_PICTURE_NOW;
     PictureJob *job = [PictureJob new];
     job->w = pw;
     job->h = ph;
@@ -2205,9 +2208,15 @@ uint32_t ui_metal_open_picture(UiMetal *m, const uint8_t *src, uint64_t len, flo
         return image;
     }
     if (!m->picture_grp) m->picture_grp = dispatch_group_create();
+    if (now) {
+        job->now = dispatch_group_create();
+        dispatch_group_enter(job->now);
+    }
     dispatch_group_async(m->picture_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (atomic_load(&m->icon_shutdown)) return;
-        work();
+        bool gone = atomic_load(&m->icon_shutdown);
+        if (!gone) work();
+        if (job->now) dispatch_group_leave(job->now);
+        if (gone) return;
         pthread_mutex_lock(&m->icon_mu);
         void (*cb)(void *) = m->icon_ready_cb;
         void *ctx = m->icon_ready_ctx;
@@ -2222,6 +2231,11 @@ uint64_t ui_metal_picture_size(UiMetal *m, uint32_t image) {
     PictureJob *job = m->pictures[image - 1u];
     if (!job) return UI_PICTURE_FAILED;
     uint64_t size = atomic_load_explicit(&job->size, memory_order_acquire);
+    // All of them were set going before the first is asked about, so they are read side by side.
+    if (size == 0u && job->now) {
+        dispatch_group_wait(job->now, DISPATCH_TIME_FOREVER);
+        size = atomic_load_explicit(&job->size, memory_order_acquire);
+    }
     if (size == 0u) return job->shape;
     if (job->taken) return size;
     job->taken = true;
