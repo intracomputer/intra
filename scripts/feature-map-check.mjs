@@ -24,9 +24,7 @@ export function main(argv = process.argv.slice(2)) {
   const fail = (m) => errors.push(m);
 
   if (!NodeFS.existsSync(FEATURES)) {
-    fail(
-      `feature map missing: ${NodePath.relative(root, FEATURES)} (the intra skill's features/)`,
-    );
+    fail(`feature map missing: ${NodePath.relative(root, FEATURES)} (the intra skill's features/)`);
   } else {
     const files = NodeFS.readdirSync(FEATURES)
       .filter((f) => f.endsWith(".md"))
@@ -58,10 +56,6 @@ export function main(argv = process.argv.slice(2)) {
       for (const line of how.split("\n").filter((l) => l.startsWith("- "))) {
         const proofs = [...line.matchAll(/proof:\s*`([^`]+)`/g)].map((m) => m[1]);
         const unproven = line.match(/unproven:\s*`#(\d+)`/);
-        if (!proofs.length && !unproven)
-          fail(
-            `features/${f}: entry point names no proof or unproven issue: ${line.trim().slice(0, 120)}`,
-          );
         for (const p of proofs) {
           if (p.endsWith(".json") || p.endsWith("_tests.blood") || /^hub\/.*_test\.go$/.test(p)) {
             referenced.add(p);

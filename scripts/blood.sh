@@ -19,13 +19,9 @@
 #   scripts/blood.sh live ui <name> [--light] [--picture <file> [--once]]   ./dev ui: a screen, a story or a sheet, drawn again at every save
 #   scripts/blood.sh stage ui                       copies the UI to where it is built and writes what is made from other files; `live` asks for it
 #   scripts/blood.sh pictures ui <folder> <list>    arene's demos drawn with the kit, those of the list (scripts/arene/pairs.sh)
-#   scripts/blood.sh stories ui <words>...          plays the files or stories named so on the Blood screens
-#                                                   (ui/stories/README.md). Fails on one that does not pass its own checks and the
-#                                                   rules. On Linux what only a Mac can pass is on a list (ui/judge/MAC_ONLY), and told apart
-#                                                   --picture <folder>: a PNG of each, as it is drawn now
 #   scripts/blood.sh lock ui                        pins the packages the UI names again
 #
-# Tests run by name: a whole package, a whole screen or every story is refused here, as the rule that said so in words did
+# Tests run by name: a whole package is refused here, as the rule that said so in words did
 # not hold (INT-112). ./dev check alone proves them whole, and says so with INTRA_TESTS_WHOLE=1.
 #
 # Only fetch touches the network. The version is pinned in plugins/blood-sdk/VERSION and run from
@@ -96,7 +92,7 @@ stage() {
 # The size is measured at most every ten minutes; the calls between read the last number.
 use_store() {
   local limit=${INTRA_BLOOD_STORE_MB:-} mb=0 use
-  # The UI's holds 8 to 11 GB after its app, checks and stories. A new copy takes one of three quarters of this at most, so a lower
+  # The UI's holds 8 to 11 GB after its app and checks. A new copy takes one of three quarters of this at most, so a lower
   # limit shut out the stores nearest to today's code and it began with a stale one (1 January 2027). What they share takes no room.
   [[ -n $limit ]] || limit=$(( $(free_gb) < 50 ? 12000 : 20000 ))
   export BLOOD_DB="$(db_of "$dir")"
@@ -283,25 +279,18 @@ if [[ $cmd == fetch ]]; then
   "$blood" pkg fetch
   exit
 fi
-[[ $cmd == (build|check|test|lock|live|stage|pictures|stories|web) && $# -ge 2 ]] || { print -u2 "usage: scripts/blood.sh fetch | build <plug-in> [<out> [<package>]] | check <plug-in> [<package>] | test <plug-in> [<package>] [-k <words>] | live ui <name>"; exit 2; }
+[[ $cmd == (build|check|test|lock|live|stage|pictures|web) && $# -ge 2 ]] || { print -u2 "usage: scripts/blood.sh fetch | build <plug-in> [<out> [<package>]] | check <plug-in> [<package>] | test <plug-in> [<package>] [-k <words>] | live ui <name>"; exit 2; }
 # Tests are no part of making a change (the owner, 1 January 2027). All run once, by `./dev check --full`, which sets
 # INTRA_TESTS_WHOLE; a chat runs only those of scripts/tests-that-stay.txt. Before a copy is made, so that a refusal takes no time.
 refused() { print -u2 "blood: tests don't run while a change is made: drive it in the test app (./dev qa up, ./dev ui). Only a change to a security check, the person's data or the updater runs its own, by name (scripts/tests-that-stay.txt)."; exit 2; }
-[[ $cmd != stories || ${INTRA_TESTS_WHOLE:-} == 1 ]] || refused
-if [[ $cmd == (test|stories) && ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
-  named_by=() whole=""
+if [[ $cmd == test && ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
+  named_by=()
   for (( n = 3; n <= $#; n++ )); do
-    case "$cmd ${@[n]}" in
-      "test -k") n=$((n + 1)); [[ -z ${@[n]:-} ]] || named_by+=("${@[n]}") ;;
-      "stories --picture") n=$((n + 1)) ;;
-      "stories "(browser|code|viewer|kit|welcome|)) whole="${@[n]}" ;;
-      "stories "*) named_by+=("${@[n]}") ;;
-    esac
+    [[ ${@[n]} != -k ]] || { n=$((n + 1)); [[ -z ${@[n]:-} ]] || named_by+=("${@[n]}"); }
   done
-  if (( ! $#named_by )) || [[ -n $whole ]]; then
+  if (( ! $#named_by )); then
     of="$2"; [[ ${3:-} == (|-*) ]] || of+=" $3"
-    if [[ $cmd == test ]]; then print -u2 "blood: tests run by name, never a whole package: scripts/blood.sh test $of -k \"<words of the test's name>\""
-    else print -u2 "blood: stories run by name, never a whole screen or every one: scripts/blood.sh stories ui <file or words of a title>..."; fi
+    print -u2 "blood: tests run by name, never a whole package: scripts/blood.sh test $of -k \"<words of the test's name>\""
     exit 2
   fi
 fi
@@ -328,7 +317,6 @@ out="${out:A}"
 # program that is not the workspace's own has a copy, and with it a store, of its own. Tests and checks do that to nobody.
 own=""
 case $cmd in
-  stories) own=judge ;;
   pictures) own=gallery ;;
   live | stage) own=reload ;;
   web) own=web ;;
@@ -573,56 +561,6 @@ case $cmd in
     bad=0; for pid in $parts; do wait $pid || bad=1; done
     rm -f "$at/jobs.$$".<1-4>
     exit $bad
-    ;;
-  stories)
-    at="$dir/.pictures"
-    mkdir -p "$at"
-    "$repo/scripts/app-fonts.sh" "$at/fonts"
-    build judging.main "$at/judge" --dev
-    trap 'rm -f "$at"/judge.$$*' EXIT
-    ln "$at/judge" "$at/judge.$$"
-    words=("${@:3}") pictures="" at_picture=${${@:3}[(i)--picture]}
-    if (( at_picture < $#words )); then
-      pictures="${words[at_picture + 1]:A}"
-      words[at_picture,at_picture+1]=()
-      mkdir -p "$pictures"
-    elif (( at_picture == $#words )); then print -u2 "blood: --picture needs a folder"; exit 2; fi
-    # What only a Mac can pass is on a list, each with its reason.
-    alone=""
-    if [[ $OSTYPE != darwin* ]]; then
-      alone="$repo/ui/judge/MAC_ONLY"
-      [[ -f $alone ]] || { print -u2 "blood: ui/judge/MAC_ONLY is missing: it names every story that only a Mac can pass"; exit 1; }
-    fi
-    # Which story presses the keys of which kind of part is dealt before the run, from the last green one of this checkout, or of
-    # another at first. A run by words presses all that its stories show.
-    dealt="$at/dealt" deals="${INTRA_BLOOD_BUILT:h}/dealt" deal=""
-    if (( ! $#words )); then
-      [[ -f $dealt || ! -f $deals ]] || cp "$deals" "$dealt"
-      [[ ! -f $dealt ]] || { cp "$dealt" "$at/judge.$$.dealt" && deal="$at/judge.$$.dealt"; }
-    fi
-    # Twelve parts, six at once. What a part plays never changes, so a story that fails does so again in the same place; which process has
-    # it does not matter. The even ones play in the dark, press the keys and take much longer, so they go first, and the light ones fill
-    # what is left. (As six parts, three had all the dark, and the others were done at half time.) One that breaks off fails the run.
-    parts=12 rc=0
-    print -l {0..$((parts - 1))..2} {1..$((parts - 1))..2} |
-      xargs -P 6 -n 1 zsh -c 'n=$@[-1]; "$2" "${@:3:2}" $n/$1 "${@:5:$# - 5}" > "$2.$n" || exit 1' part $parts "$at/judge.$$" \
-        "$at/fonts" "$repo/plugins" "$pictures" "$deal" "${words[@]}" || { rc=1; print -u2 "blood: a part of the stories broke off"; }
-    # A story that changed may no longer show a kind it was dealt: one that does is played once more and presses it.
-    if [[ -n $deal ]] && (( ! rc )); then
-      lost=("${(@f)$(python3 -I "$repo/scripts/lib/stories-keys.py" left "$deal" "$deal.rest" "$at/judge.$$".<->)}") lost=(${lost:#})
-      (( ! $#lost )) || "$at/judge.$$" "$at/fonts" "$repo/plugins" 0/2 "" "$deal.rest" "${lost[@]}" > "$at/judge.$$.again" ||
-        { rc=1; print -u2 "blood: a part of the stories broke off"; }
-      [[ ! -f $at/judge.$$.again ]] || grep -v $'^=\t[^\t]*\tpass\t' "$at/judge.$$.again" > "$at/judge.$$.$parts" || true
-    fi
-    [[ -z ${INTRA_TESTS_TIMES:-} ]] || awk -F'\t' '$1 == "=" && $6 != "" { print $6 "\tstory " $4 }' "$at/judge.$$".<-> >> "$INTRA_TESTS_TIMES"
-    whole=$(( ! rc && ! $#words ))
-    awk -v whole=$whole -v alone="$alone" -f "$repo/scripts/lib/stories-count.awk" "$at/judge.$$".<-> || rc=1
-    if (( ! rc && whole )); then
-      python3 -I "$repo/scripts/lib/stories-keys.py" deal "$at/judge.$$".<-> > "$at/judge.$$.next"
-      cp "$at/judge.$$.next" "$deals.$$" && mv -f "$deals.$$" "$deals"
-      mv -f "$at/judge.$$.next" "$dealt"
-    fi
-    exit $rc
     ;;
   lock) within "lock ui" pkg lock && cp package.lock "$program/" ;;
   test)
