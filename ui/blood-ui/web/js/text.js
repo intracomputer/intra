@@ -416,48 +416,68 @@ export class Glyphs {
     this.full = false
   }
 
-  raster(face, px, piece, bin) {
-    const font = fontOf(face, px), key = `${bin}${font}|${piece}`
-    const had = this.known.get(key)
-    if (had) return had
-    const { pen } = this
-    pen.setTransform(1, 0, 0, 1, 0, 0)
-    pen.clearRect(0, 0, SHEET, SHEET)
+  // Makes the letters of `lack` (key -> [piece, bin]), all of one font. They are drawn beside each other and read at once: a reading costs
+  // about the same for one letter as for a line of them.
+  cut(font, lack) {
+    const { pen } = this, cells = []
+    let x = 0, y = 0, tall = 0, wide = 0
+    const clean = () => {
+      pen.setTransform(1, 0, 0, 1, 0, 0)
+      pen.clearRect(0, 0, SHEET, SHEET)
+    }
+    const read = () => {
+      const { data } = pen.getImageData(0, 0, wide, y + tall)
+      for (const cell of cells) this.keep(cell, data, wide)
+      cells.length = x = y = tall = wide = 0
+    }
+    clean()
     pen.font = font
     pen.fontKerning = 'none'
     pen.textBaseline = 'alphabetic'
     pen.fillStyle = '#fff'
-    const m = pen.measureText(piece)
-    const ox = Math.ceil(Math.max(m.actualBoundingBoxLeft, 0)) + 2, oy = Math.ceil(Math.max(m.actualBoundingBoxAscent, 0)) + 2
-    const w = Math.min(ox + Math.ceil(Math.max(m.actualBoundingBoxRight, 0)) + 3, SHEET), h = Math.min(oy + Math.ceil(Math.max(m.actualBoundingBoxDescent, 0)) + 2, SHEET)
-    pen.fillText(piece, ox + bin / BINS, oy)
-    const { data } = pen.getImageData(0, 0, w, h)
+    for (const [key, [piece, bin]] of lack) {
+      const m = pen.measureText(piece)
+      const ox = Math.ceil(Math.max(m.actualBoundingBoxLeft, 0)) + 2, oy = Math.ceil(Math.max(m.actualBoundingBoxAscent, 0)) + 2
+      const w = Math.min(ox + Math.ceil(Math.max(m.actualBoundingBoxRight, 0)) + 3, SHEET), h = Math.min(oy + Math.ceil(Math.max(m.actualBoundingBoxDescent, 0)) + 2, SHEET)
+      if (x + w > SHEET) { y += tall; x = tall = 0 }
+      if (y + h > SHEET) { read(); clean() }
+      pen.fillText(piece, x + ox + bin / BINS, y + oy)
+      cells.push({ key, x, y, w, h, ox, oy })
+      x += w
+      wide = Math.max(wide, x)
+      tall = Math.max(tall, h)
+    }
+    read()
+  }
+
+  // Takes one letter from the sheet into its atlas.
+  keep({ key, x: cx, y: cy, w, h, ox, oy }, data, wide) {
     let x0 = w, y0 = h, x1 = 0, y1 = 0, coloured = false
-    for (let i = 3, n = 0; i < data.length; i += 4, n++) {
-      if (!data[i]) continue
-      const x = n % w, y = n / w | 0
-      if (x < x0) x0 = x
-      if (x >= x1) x1 = x + 1
-      if (y < y0) y0 = y
-      y1 = y + 1
-      // White at half its alpha is still white, but for the rounding of what is nearly clear.
-      if (data[i] > 64 && Math.min(data[i - 3], data[i - 2], data[i - 1]) < 240) coloured = true
+    for (let y = 0; y < h; y++) {
+      for (let x = 0, i = ((cy + y) * wide + cx) * 4 + 3; x < w; x++, i += 4) {
+        if (!data[i]) continue
+        if (x < x0) x0 = x
+        if (x >= x1) x1 = x + 1
+        if (y < y0) y0 = y
+        y1 = y + 1
+        // White at half its alpha is still white, but for the rounding of what is nearly clear.
+        if (data[i] > 64 && Math.min(data[i - 3], data[i - 2], data[i - 1]) < 240) coloured = true
+      }
     }
     const glyph = { x: 0, y: 0, w: Math.max(x1 - x0, 0), h: Math.max(y1 - y0, 0), left: x0 - ox, top: y0 - oy, coloured }
     if (glyph.w > 0) {
       const shelf = coloured ? this.colours : this.letters, at = shelf.take(glyph.w, glyph.h)
-      if (!at) { this.full = true; return null }
+      if (!at) { this.full = true; return }
       ;[glyph.x, glyph.y] = at
       for (let y = 0; y < glyph.h; y++) {
         for (let x = 0; x < glyph.w; x++) {
-          const from = ((y0 + y) * w + x0 + x) * 4, to = ((at[1] + y) * shelf.side + at[0] + x) * shelf.deep
+          const from = ((cy + y0 + y) * wide + cx + x0 + x) * 4, to = ((at[1] + y) * shelf.side + at[0] + x) * shelf.deep
           if (!coloured) shelf.bytes[to] = data[from + 3]
           else for (let c = 0; c < 4; c++) shelf.bytes[to + c] = c === 3 ? data[from + 3] : Math.round(data[from + c] * data[from + 3] / 255)
         }
       }
     }
     this.known.set(key, glyph)
-    return glyph
   }
 
   // Adds a run's glyphs to `out` (`{ bytes, data, floats, ints, count, room(more) }`), cut by clip `slot`. What moved is only put elsewhere:
@@ -496,30 +516,36 @@ export class Glyphs {
     const ink = [0, 1, 2].map(c => srgbToLinear(run.rgba[c] / 255) * alpha), lit = [0, 1, 2].map(c => srgbToLinear(run.lit[c] / 255) * alpha)
     const room = lines.reduce((n, line) => n + line.pieces.length, 0)
     const bytes = new Uint8Array(room * STRIDE.glyph), data = new DataView(bytes.buffer), at = new Float64Array(4 * room)
-    let count = 0
+    const font = fontOf(run.face, px), stand = [], lack = new Map()
     for (const { pieces, at: along, y } of lines) {
       for (let i = 0; i < pieces.length; i++) {
         if (pieces[i] === ' ') continue
-        const x = left + along[i], whole = Math.floor(x), bin = Math.floor((x - whole) * BINS) & (BINS - 1)
-        const g = this.raster(run.face, px, pieces[i], bin)
-        if (!g || !g.w) continue
-        const gx = whole + g.left
-        const lightness = g.coloured ? 0 : lightAt(run, (gx + g.w / 2 - left) / scale), kept = leftAt(run, (gx + g.w - left) / scale)
-        at.set([gx, x - whole - bin / BINS, y, g.top], 4 * count)
-        const p = count++ * STRIDE.glyph
-        const half = (to, v) => data.setUint16(p + to, encodeHalf(v), true)
-        // An alpha below 0 asks for the texel's own colour.
-        for (let c = 0; c < 3; c++) half(GLYPH.color + 2 * c, g.coloured ? 0 : (ink[c] + (lit[c] - ink[c]) * lightness) * kept)
-        half(GLYPH.color + 6, g.coloured ? -alpha * (1 - run.faint) * kept : alpha * kept)
-        const side = g.coloured ? COLOURS : LETTERS
-        half(GLYPH.size, g.w)
-        half(GLYPH.size + 2, g.h)
-        half(GLYPH.uvPos, g.x / side)
-        half(GLYPH.uvPos + 2, g.y / side)
-        half(GLYPH.uvSize, g.w / side)
-        half(GLYPH.uvSize + 2, g.h / side)
-        for (let c = 0; c < 4; c++) half(GLYPH.bend + 2 * c, run.bend ? run.bend[c] : 0)
+        const x = left + along[i], whole = Math.floor(x), bin = Math.floor((x - whole) * BINS) & (BINS - 1), key = `${bin}${font}|${pieces[i]}`
+        stand.push({ x, y, whole, bin, key })
+        if (!this.known.has(key)) lack.set(key, [pieces[i], bin])
       }
+    }
+    if (lack.size) this.cut(font, lack)
+    let count = 0
+    for (const { x, y, whole, bin, key } of stand) {
+      const g = this.known.get(key)
+      if (!g || !g.w) continue
+      const gx = whole + g.left
+      const lightness = g.coloured ? 0 : lightAt(run, (gx + g.w / 2 - left) / scale), kept = leftAt(run, (gx + g.w - left) / scale)
+      at.set([gx, x - whole - bin / BINS, y, g.top], 4 * count)
+      const p = count++ * STRIDE.glyph
+      const half = (to, v) => data.setUint16(p + to, encodeHalf(v), true)
+      // An alpha below 0 asks for the texel's own colour.
+      for (let c = 0; c < 3; c++) half(GLYPH.color + 2 * c, g.coloured ? 0 : (ink[c] + (lit[c] - ink[c]) * lightness) * kept)
+      half(GLYPH.color + 6, g.coloured ? -alpha * (1 - run.faint) * kept : alpha * kept)
+      const side = g.coloured ? COLOURS : LETTERS
+      half(GLYPH.size, g.w)
+      half(GLYPH.size + 2, g.h)
+      half(GLYPH.uvPos, g.x / side)
+      half(GLYPH.uvPos + 2, g.y / side)
+      half(GLYPH.uvSize, g.w / side)
+      half(GLYPH.uvSize + 2, g.h / side)
+      for (let c = 0; c < 4; c++) half(GLYPH.bend + 2 * c, run.bend ? run.bend[c] : 0)
     }
     return { count, bytes: bytes.subarray(0, count * STRIDE.glyph), at }
   }
