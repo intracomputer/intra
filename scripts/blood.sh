@@ -95,8 +95,9 @@ stage() {
 # The size is measured at most every ten minutes; the calls between read the last number.
 use_store() {
   local limit=${INTRA_BLOOD_STORE_MB:-} mb=0 use
-  # The UI's holds 7 GB after its app, tests and stories. With little room left on the disk one stays smaller.
-  [[ -n $limit ]] || limit=$(( $(free_gb) < 50 ? 8000 : 12000 ))
+  # The UI's holds 8 to 11 GB after its app, checks and stories. A new copy takes one of three quarters of this at most, so a lower
+  # limit shut out the stores nearest to today's code and it began with a stale one (1 January 2027). What they share takes no room.
+  [[ -n $limit ]] || limit=$(( $(free_gb) < 50 ? 12000 : 20000 ))
   export BLOOD_DB="$(db_of "$dir")"
   mkdir -p .blood "${BLOOD_DB:h}"
   exec {use}>>.blood/store-use
