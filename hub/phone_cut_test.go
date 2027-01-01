@@ -2,6 +2,7 @@ package main
 
 import (
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,23 @@ func TestThisVersionHasNoPhoneControl(t *testing.T) {
 		t.Fatalf("turning it on was answered %q", refused)
 	}
 	off("after that,")
+	// No agent is offered the person's other computers, or may name one.
+	agent := h.mint(`{"agent":true}`)
+	tools := func(method, params string) string {
+		t.Helper()
+		_, raw := h.send(http.MethodPost, "/mcp", agent, `{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`, nil)
+		return string(raw)
+	}
+	offered := tools("tools/list", `{}`)
+	if !strings.Contains(offered, `"threads_list"`) || strings.Contains(offered, "computers_list") || strings.Contains(offered, "A computer of the account") {
+		t.Fatalf("an agent is offered %s", offered)
+	}
+	if said := tools("tools/call", `{"name":"threads_list","arguments":{"computer":"Den"}}`); !strings.Contains(said, "can't be done on another computer") {
+		t.Fatalf("naming a computer was answered %s", said)
+	}
+	if said := tools("tools/call", `{"name":"computers_list","arguments":{}}`); !strings.Contains(said, `"error"`) {
+		t.Fatalf("the list of computers was answered %s", said)
+	}
 	select {
 	case <-called:
 		t.Fatal("the hub called the service")
