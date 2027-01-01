@@ -314,15 +314,17 @@ class Asks:
         os.set_blocking(self.log.stdout.fileno(), False)
         self.text, self.began, self.sure = b"", time.time(), time.time()
 
-    def verifying(self) -> str:
-        """Whether the dialog that just came is macOS's "Verifying…" progress for an app that is new to it, which asks nothing.
-        The log hides which app. It comes a moment after the window, so this waits for it, a second at most."""
+    def verifying(self) -> tuple[str, bool]:
+        """(what macOS asked meanwhile, whether the dialog that just came is its "Verifying…" progress for an app that is new to
+        it, which asks nothing). The log hides which app. Its line comes a moment after the window, so this waits for it. One
+        progress answers for one window: a second window needs its own."""
         since, asked = time.time() - 3, ""
         while not asked and time.time() < since + 4 and not any("closeProgress" in line for at, line in self.progress if at > since):
             time.sleep(0.05)
             asked = self.heard()
-        said = [line[11:23] for at, line in self.progress if at > since]
-        return asked or (f"macOS's own \"Verifying…\" progress for an app new to it, up {' to '.join((said[0], said[-1]) if len(said) > 1 else said)}, and no question" if said else "")
+        progress = any(at > since and "startProgress" in line for at, line in self.progress)
+        self.progress = []
+        return asked, progress
 
     def heard(self) -> str:
         try:
@@ -457,8 +459,14 @@ class Quiet:
                         self.not_ours.add(w["id"])
                         continue
                     return f"a crash dialog appeared for pid(s) {sorted(crashed & self.seen)} it started"
-                what = self.asks.verifying() if w["owner"] == "CoreServicesUIAgent" else ""
-                return self.note(f"a system dialog appeared during the run: {w['owner']} window {w['id']} (it cannot say whose){what and ': ' + what}")
+                if w["owner"] == "CoreServicesUIAgent":
+                    asked, progress = self.asks.verifying()
+                    if asked:
+                        return self.note(asked)
+                    if progress:
+                        self.not_ours.add(w["id"])
+                        continue
+                return self.note(f"a system dialog appeared during the run: {w['owner']} window {w['id']} (it cannot say whose)")
         if now >= self.next_apps:
             self.next_apps = now + (0 if TEST_APPS else 2.0)
             for pid, typ, checked_in in _apps():

@@ -37,10 +37,12 @@ function toBasisU64(basis, fallback) {
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-export async function openWindow(bytes, width, height, reduced, boot = null, lends = null) {
+// `from`: the wasm as it is served, or its bytes. Served, the browser keeps what it compiled: the next visit starts with the fast code at once,
+// where bytes are compiled anew each time, and run slowly until they have run often.
+export async function openWindow(from, width, height, reduced, boot = null, lends = null) {
   // `lends(memory)`: the functions a page of ours lends its wasm, which reads and calls nothing else of the page.
   const lent = lends?.(() => e.memory.buffer) ?? {}
-  const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, { env: lent })
+  const { module, instance: { exports: e } } = await (from instanceof Response ? WebAssembly.instantiateStreaming(from, { env: lent }) : WebAssembly.instantiate(from, { env: lent }))
   if (WebAssembly.Module.imports(module).some(one => one.module !== 'env' || !(one.name in lent))) throw Error('Unexpected imports')
   let dead = false
   let lastFocus = 0n
