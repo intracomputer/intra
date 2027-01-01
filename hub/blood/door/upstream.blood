@@ -150,7 +150,7 @@ fn Door.ask_program(mut door: Door, number: u64, at: programs.Address, move requ
 
 fn Door.over_a_new_one(mut door: Door, number: u64, move request: std.bytes.Bytes, at: programs.Address, set: str) needs { Needs } {
     let since = intra.proof_moment()
-    let fd = try { dial(at)? } catch {
+    let (fd, dialing) = try { dial(at)? } catch {
         _ => {
             door.broke_off(number, false)
             return
@@ -161,11 +161,13 @@ fn Door.over_a_new_one(mut door: Door, number: u64, move request: std.bytes.Byte
         return
     }
     let .Some(place) = door.at(token) else { return }
+    door.conns[place].dialing = dialing
     if at is .Proven { pid, .. } {
         let mine = intra.proof_hello()
         let hello = std.bytes.Bytes.from_vec(mine.clone())
         door.conns[place].proving = .Some(Proving { pid, mine, since, request: move request })
-        if door.live(number) is .Some(live) { door.expect(live, intra.PROOF_NS) }
+        // Its time to prove itself starts once there is a connection.
+        if !dialing && door.live(number) is .Some(live) { door.expect(live, intra.PROOF_NS) }
         door.send_request(number, place, move hello, at, set)
     } else { door.send_request(number, place, move request, at, set) }
 }
@@ -199,11 +201,15 @@ fn Door.keep(mut door: Door, number: u64, place: u64) {
     door.conns[place].used = false
 }
 
-/// Both answer at once: the program listens on this machine.
-fn dial(at: programs.Address) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
-    let io = match at {
-        .Unix { path } => provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? },
-        .Local { port, path: _ } | .Proven { port, pid: _ } => std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }, .None)?,
+/// The connection, and whether it is still being made: the loop never waits for one, as Windows takes 2 seconds to refuse
+/// a port that nothing listens on any more. A socket file answers at once.
+fn dial(at: programs.Address) -> (i32, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (io, dialing) = match at {
+        .Unix { path } => (provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }, false),
+        .Local { port, path: _ } | .Proven { port, pid: _ } => match std.sys.Net.connect_start(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port })? {
+            .Connected { fd } => (fd, false),
+            .InProgress { fd } => (fd, true),
+        },
     }
     try { std.sys.Net.set_nonblocking(io, true)? } catch {
         error => {
@@ -211,7 +217,23 @@ fn dial(at: programs.Address) -> i32 needs { std.sys.Net } fails { std.sys.IoErr
             fail error
         },
     }
-    std.os.into_raw(move io)
+    (std.os.into_raw(move io), dialing)
+}
+
+/// The system has settled a connection that was being made: what waited for it goes, or the call hears that there is none.
+fn Door.dialled(mut door: Door, token: u64) needs { Needs } {
+    let place = door.at(token) ?? return
+    let number = door.conns[place].call
+    let io = std.os.from_raw(door.conns[place].fd)
+    let made = try std.sys.Net.connect_finish(io)
+    let _ = std.os.into_raw(move io)
+    if made is .Err(_) {
+        door.broke_off(number, false)
+        return
+    }
+    door.conns[place].dialing = false
+    if door.conns[place].proving.is_some() && door.live(number) is .Some(live) { door.expect(live, intra.PROOF_NS) }
+    door.flush(token)
 }
 
 /// What a program has sent so far, and whether it hung up.
