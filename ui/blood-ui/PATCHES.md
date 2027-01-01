@@ -111,3 +111,5 @@ PR: the new copy, then these commits again, minus what upstream took.
 | `Moves.shared` (`motion/pose.blood`, `slab/motion.blood`): a piece new in one place starts where one of the same name stood | a chosen row, a sent message and the message box go from place to place |
 | `InputKind.Wheel` says its phase, and two fingers that lift reach `View.on_wheel` (`view.blood`, `step.blood`) | a swipe that rests half way waits for the lift |
 | Linux: a base layer that an opaque fill over the whole window hides is not drawn (`linux/wgpu_linux.c`) | three hidden screenfuls under the welcome cost software Vulkan 10 ms a frame |
+| A step of a scroll in a list that shows the same rows only moves them (`Cmds.slide`, `Scene.slide`): painted, not drawn again | a long chat under a finger, on a phone |
+| A number `draw` needs only the two ends of (`View.lands`): `draw` runs when it lands, and `View.moves` paints what moves between | the screens of a phone that come over each other |
