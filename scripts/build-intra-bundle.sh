@@ -18,6 +18,7 @@
 #   scripts/build-intra-bundle.sh <out-dir>
 # part() below backgrounds every build part: without no_bg_nice zsh nices each one and
 # prints "part:3: nice(5) failed: operation not permitted" per part.
+{  # Read whole before it starts: zsh reads a script while it runs it, so one changed meanwhile skipped a line and lost a build.
 setopt no_bg_nice
 set -eu
 
@@ -152,3 +153,4 @@ done
 for dir in "$out"/plugins/*/; do
   printf '  %-36s %s\n' "plugins/$(basename "$dir")" "$(size "$dir")"
 done
+exit; }
