@@ -1,6 +1,6 @@
 #!/usr/bin/env zsh
 # build-branch-app.sh: ensures THIS checkout's Intra.app exists at scripts/branch-app-dir.sh, so ./dev qa and
-# ui/host/try/chromium.sh prove the branch in the real app. Called by ./dev app; run it through there.
+# Called by ./dev app; run it through there.
 #
 # Shared stores, each entry under the content it is made of (atomic rename, no locks), in $INTRA_WORK_ROOT or
 # /Volumes/IntraWork:
