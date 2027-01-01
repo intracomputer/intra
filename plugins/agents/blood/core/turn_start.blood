@@ -17,8 +17,12 @@ struct Starting {
 
 /// `provider-turn.start`: opens the session, loads the thread, marks the run running and sends the
 /// prompt. What the provider then does comes through the ingestor. A run stopped meanwhile is left.
-fn start_turn(thread_id: str, run_id: str, will_retry: bool) needs { contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, gitcli.Git, std.sys.Fs, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno, StartFailed } {
+fn start_turn(thread_id: str, run_id: str, will_retry: bool) needs { intra.Hub, contracts.Folders, contracts.Outbox, contracts.Threads, contracts.Events, contracts.Projects, contracts.Adapters, gitcli.Git, std.sys.Fs, LiveRuns, ThreadLocks, Lifetime, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno, StartFailed } {
     let .Some(at) = read_starting(thread_id, run_id)? else { return }
+    if restore_folder(at)? is .Some(missing) {
+        let words = "This thread's workspace folder no longer exists or is not a directory: $missing"
+        return fail_starting(at, "worktree-recreate-failure", "Couldn't recreate thread workspace", contracts.provider_failure(.Some(words), .None, .ValidationError, .None, .None))?
+    }
     let policy = runtime_policy(at.thread)?
     let session_id = at.provider_thread.provider_session_id ?? session_id_or_shared(at.run)
     LiveRuns.hold(session_id)
@@ -46,7 +50,7 @@ fn open_and_load(at: Starting, policy: contracts.AdapterRuntimePolicy, will_retr
             let needs_sign_in = fault is .OpenSession { requires_sign_in, .. } && requires_sign_in
             let error = contracts.AdapterError { driver, fault, cause }
             if Lifetime.is_stopping() || (will_retry && !needs_sign_in) { fail StartFailed { words: error.message() } }
-            fail_starting(at, "provider-session-open-failure", "Provider session failed to open", error)?
+            fail_starting(at, "provider-session-open-failure", "Provider session failed to open", core_failure(.ProviderError, error))?
             Option<contracts.AdapterSession>.None
         },
     }
@@ -73,7 +77,7 @@ fn open_and_load(at: Starting, policy: contracts.AdapterRuntimePolicy, will_retr
             let error = contracts.AdapterError { driver: driver.clone(), fault: fault.clone(), cause: cause.clone() }
             if is_lost(at, error) && start_over(at, session_id, policy)? is .Some(fresh) { return .Some(Loaded { at: fresh.at, session, thread: fresh.thread }) }
             if !is_starting(at)? { return .None }
-            fail_starting(at, "provider-thread-load-failure", "Provider thread failed to load", contracts.AdapterError { driver, fault, cause })?
+            fail_starting(at, "provider-thread-load-failure", "Provider thread failed to load", core_failure(.ProviderError, contracts.AdapterError { driver, fault, cause }))?
             Option<contracts.ProviderThread>.None
         },
         _ => ?,
@@ -81,6 +85,25 @@ fn open_and_load(at: Starting, policy: contracts.AdapterRuntimePolicy, will_retr
     let .Some(thread) = loaded else { return .None }
     .Some(Loaded { at: at.clone(), session, thread })
 }
+
+/// A process started in a folder that is gone fails with the words of a missing program, whoever the provider. A
+/// worktree Intra made is made again first, as T3 Code's `restoreMissingWorktree.ts`. Answers a folder still missing.
+fn restore_folder(at: Starting) -> Option<str> needs { intra.Hub, contracts.Folders, contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, contracts.CommandError, std.os.Errno } {
+    let folder = repo_folder(at.thread)?
+    if is_directory(folder) { return .None }
+    let .Some(tree) = at.thread.worktree_path else { return .Some(folder) }
+    if !gitcli.is_made_here(tree, contracts.Folders.data()) { return .Some(folder) }
+    let .Some(project) = contracts.Projects.project(at.thread.project_id, false)? else { return .Some(folder) }
+    try { gitcli.add_again(project.workspace_root, tree, at.thread.branch ?? "")? } catch {
+        refusal => std.sys.Stdio.eprintln("agents: the folder of thread ${at.thread.id} was not made again: ${refusal.message}"),
+    }
+    if !is_directory(folder) { return .Some(folder) }
+    // A process that still runs is in the folder that was removed, not in this one.
+    detach_session(at.thread.id, at.provider_thread.provider_session_id ?? session_id_or_shared(at.run), "Its folder was made again.")?
+    .None
+}
+
+fn is_directory(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == .Dir } catch { _ => false } }
 
 fn session_id_or_shared(run: contracts.Run) -> str { contracts.shared_provider_session_id(run.provider_instance_id) }
 
@@ -247,11 +270,11 @@ fn send_prompt(at: Starting, live: LiveRun, policy: contracts.AdapterRuntimePoli
 }
 
 /// Ends a run whose turn never reached the provider.
-fn fail_starting(at: Starting, signal: str, title: str, error: contracts.AdapterError) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
+fn fail_starting(at: Starting, signal: str, title: str, failure: contracts.ProviderFailure) needs { contracts.Threads, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, Lifetime, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { contracts.StoreError, std.os.Errno } {
     let now = contracts.now()
     let about = about_run(at.run)
     let plan = Plan.new()
-    let kind: contracts.TurnItemKind = .Error(contracts.ErrorItem { failure: core_failure(.ProviderError, error), retry: .None })
+    let kind: contracts.TurnItemKind = .Error(contracts.ErrorItem { failure: failure.clone(), retry: .None })
     plan.add(at.thread.id, about, now, .TurnItemUpdated(run_item(at.run, contracts.run_signal_turn_item_id(at.run.id, signal), at.last_item + 1, .Failed, .Some(title.clone()), now, kind)))?
     plan.add(at.thread.id, about, now, .RunUpdated(contracts.Run { status: .Failed, completed_at: .Some(now.clone()), ..at.run.clone() }))?
     plan.add(at.thread.id, about, now, .RunAttemptUpdated(contracts.RunAttempt { status: .Failed, completed_at: .Some(now.clone()), ..at.attempt.clone() }))?

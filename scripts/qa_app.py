@@ -143,6 +143,8 @@ def sources(ships=False):
     for script in ("build-branch-app", "build-app", "build-intra-bundle", "app-fonts"):
         one_file(f"scripts/{script}.sh", parts["app"])
     parts["app"][LIBRARY] = "ships" if ships else "quick"
+    if os.environ.get("INTRA_NAMES"):
+        parts["app"]["names"] = "kept"  # the window's functions by name, for `sample` (scripts/bench/frames.py)
     # The published browser: `current` points at one immutable build, so its name says which.
     current = f"{browsers()}/current"
     parts["app"][current] = os.path.basename(os.path.realpath(current))

@@ -15,6 +15,7 @@
 #   scripts/blood.sh build ui [<out>]               the library Chromium loads (ui/host), ui/librune_window.dylib or <out>
 #   scripts/blood.sh build ui <out> --quick         the same for a test app: less optimised, and in its load command it calls itself
 #                                                   quick_window.dylib, whatever <out> is, so that no update takes it (deploy.sh)
+#                                                   INTRA_NAMES=1 keeps the names of its functions, for `sample` (scripts/bench/frames.py)
 #   scripts/blood.sh live ui <name> [--light] [--picture <file> [--once]]   ./dev ui: a screen, a story or a sheet, drawn again at every save
 #   scripts/blood.sh stage ui                       copies the UI to where it is built and writes what is made from other files; `live` asks for it
 #   scripts/blood.sh pictures ui <folder> <list>    arene's demos drawn with the kit, those of the list (scripts/arene/pairs.sh)
@@ -42,6 +43,7 @@
 # in (scripts/lib/blood-kept.py), the programs up to INTRA_BLOOD_BUILT_MB. DEV_CACHE=0 makes it again.
 # All commands of all checkouts may use all the memory the Mac has: one that would leave it under 6 GB waits
 # (scripts/lib/blood-memory.py).
+{  # Read whole before it starts: zsh reads a script while it runs it, so one changed meanwhile skipped a line and lost a build.
 set -eu
 setopt extended_glob no_bg_nice
 zmodload zsh/system
@@ -314,6 +316,7 @@ if [[ $cmd == build && ${4:-} == --quick ]]; then
   [[ $plugin == $repo/ui ]] || { print -u2 "blood: --quick is for the window's library alone"; exit 2; }
   kind+=(--dev)
 elif [[ $cmd == build && -n ${4:-} ]]; then entry="$4.main"; fi
+[[ $cmd != build || $plugin != $repo/ui || -z ${INTRA_NAMES:-} ]] || kind+=(--symbols)
 named=""
 [[ $cmd == (check|test) && ${3:-} != -* ]] && named="${3:-}"
 package="${named:-$package}"
@@ -649,3 +652,4 @@ case $cmd in
     build $entry "$out" $kind
     ;;
 esac
+exit; }

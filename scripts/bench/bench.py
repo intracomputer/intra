@@ -30,15 +30,15 @@ SHA = subprocess.run(["git", "-C", REPO, "describe", "--always", "--dirty"], cap
 
 # ---- the app ----
 
-def hub(*words):
+def hub(*words, of="providers"):
     env = {k: v for k, v in os.environ.items() if not k.startswith("INTRA_")}
     for _ in range(50):
-        done = subprocess.run([f"{app.root}/plugins/current/intra", "providers", *words], env={**env, "INTRA_ROOT": app.root}, capture_output=True, text=True)
+        done = subprocess.run([f"{app.root}/plugins/current/intra", of, *words], env={**env, "INTRA_ROOT": app.root}, capture_output=True, text=True)
         if "no program serves it" not in done.stderr and "is not open" not in done.stderr:
             break
         time.sleep(0.2)  # the program, or the app, just started again
     if done.returncode:
-        raise SystemExit(f"providers {words[0]}: {done.stderr}")
+        raise SystemExit(f"{of} {words[0]}: {done.stderr}")
     return json.loads(done.stdout or "{}")
 
 
@@ -345,4 +345,5 @@ def main():
         globals()[name]()
 
 
-main()
+if __name__ == "__main__":
+    main()

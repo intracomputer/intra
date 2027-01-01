@@ -244,13 +244,8 @@ void     ui_gpu_destroy(UiGpu *g);
 // Pictures (picture_linux.c): the size in pixels of the picture `src` names (a file's path, a file:// URL or a
 // data:...;base64, one), as width << 32 | height; UI_PICTURE_FAILED when it is none this host knows. PNG, JPEG, GIF,
 // WebP and SVG say theirs in their first bytes, and that is all ui_picture_size_of reads. UI_PICTURE_DRAWN in the height: an
-// SVG. The other words and `fit` are ../mac/ui_abi.h's.
-#ifndef UI_PICTURE_FAILED
-#define UI_PICTURE_FAILED UINT64_MAX
-#define UI_PICTURE_DRAWN 0x80000000u
-#define UI_PICTURE_CLEAR 0x40000000u
-enum { UI_PICTURE_OVER, UI_PICTURE_WHOLE, UI_PICTURE_OWN, UI_PICTURE_PART };
-#endif
+// SVG. These words and `fit`'s are ../mac/ui_abi.h's.
+#include "../mac/ui_abi.h"
 uint64_t ui_picture_size_of(const uint8_t *src, uint64_t len);
 // Its pixels in a box of w by h, straight alpha, fitted as `fit` says (../mac/ui_abi.h); answers as the Mac's
 // ui_metal_picture_size does. `most`: pixels for a point, which a still that is its own size is not drawn over.

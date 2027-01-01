@@ -22,52 +22,165 @@ struct View {
     /// What the running commands printed so far, and up to where it was read.
     printed: std.SecureMap<str, str>,
     printed_mark: u64,
+    /// Where files picked in an older message are looked for (`old_picks`).
+    cwd: str,
+    /// The thread's own items before this place are still in the store, save the few something here needs. None: all are here.
+    from: Option<Place>,
+    /// Whether the thread's agents are here, for the messages sent to them.
+    has_agents: bool,
 }
 
-fn View.open(thread_id: str) -> View needs { contracts.Threads, contracts.Projects, contracts.CommandOutput, std.sys.Random, std.sys.Fs } fails { intra.Refusal } {
+/// How many items past a page are read with it: some draw no row.
+const SPARE: u64 = 40
+/// Past every item.
+const LAST: i64 = 9007199254740991
+
+fn View.bare(thread_id: str) -> View needs { std.sys.Random } fails { intra.Refusal } {
+    View { thread_id: thread_id.clone(), runs: by_id()?, items: by_id()?, inherited: by_id()?, requests: by_id()?, messages: by_id()?, tasks: .None, context: .None, left: by_id()?, printed: by_id()?, printed_mark: 0, cwd: "", from: .None, has_agents: false }
+}
+
+fn kept_items(thread_id: str, filter: contracts.RecordFilter) -> Vec<contracts.TurnItem> needs { contracts.Threads } fails { intra.Refusal } {
+    try { contracts.Threads.records(thread_id, [.TurnItems], filter)?.turn_items.clone() } catch { error => fail no_store(error) }
+}
+
+/// The thread without its rows: `page` reads those it draws, so a chat of any length costs the same. `before`: the page ends there.
+fn View.open(thread_id: str, before: Option<i64>) -> View needs { contracts.Threads, contracts.Projects, contracts.CommandOutput, std.sys.Random, std.sys.Fs } fails { intra.Refusal } {
     let kept = try {
-        contracts.Threads.records(thread_id, [.Runs, .TurnItems, .RuntimeRequests, .Messages, .Plans, .ProviderThreads, .ProviderTurns], contracts.RecordFilter { message_roles: .Some([.User]) })?
+        contracts.Threads.records(thread_id, [.Runs, .RuntimeRequests, .Plans, .ProviderThreads, .ProviderTurns], contracts.RecordFilter {})?
     } catch { error => fail no_store(error) }
-    let view = View { thread_id: thread_id.clone(), runs: by_id()?, items: by_id()?, inherited: by_id()?, requests: by_id()?, messages: by_id()?, tasks: .None, context: .None, left: by_id()?, printed: by_id()?, printed_mark: 0 }
+    let view = View.bare(thread_id)?
+    view.from = .Some(Place { ordinal: before ?? LAST, id: "" })
+    view.cwd = cwd_of(kept.thread)?
     for run in kept.runs { view.runs.insert(run.id.clone(), run.clone()) }
-    for item in kept.turn_items { view.items.insert(item.base.id.clone(), item.clone()) }
     for request in kept.runtime_requests { view.requests.insert(request.id.clone(), request.clone()) }
-    for message in kept.messages { view.keep_message(message) }
     for turn in kept.provider_turns { view.keep_turn(turn) }
     for thread in kept.provider_threads { view.keep_provider_thread(thread) }
     for plan in kept.plans { view.keep_plan(plan) }
+    view.read_messages([r.user_message_id.clone() for r in kept.runs if r.status is .Queued])?
     if kept.thread.forked_from.is_some() { view.inherit()? }
-    view.link_picks(kept.thread)?
+    // What goes on and what is asked shows however far up it stands.
+    let _ = view.bring(kept_items(thread_id, contracts.RecordFilter { turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?)?
+    let _ = view.bring(asked_in(thread_id, [r.id.clone() for r in kept.runtime_requests if r.status is .Pending])?)?
+    for thread in kept.provider_threads { let _ = view.bring_left(thread)? }
     view.hear(contracts.CommandOutput.since(thread_id, 0))
     view
+}
+
+/// The items that ask these requests.
+fn asked_in(thread_id: str, requests: Vec<str>) -> Vec<contracts.TurnItem> needs { contracts.Threads } fails { intra.Refusal } {
+    if requests.is_empty() { return [] }
+    kept_items(thread_id, contracts.RecordFilter { turn_item_types: .Some(["user_input_request", "approval_request"]), turn_item_request_ids: .Some(requests.clone()) })?
+}
+
+fn View.read_messages(mut view: View, ids: Vec<str>) needs { contracts.Threads } fails { intra.Refusal } {
+    if ids.is_empty() { return }
+    let kept = try { contracts.Threads.records(view.thread_id, [.Messages], contracts.RecordFilter { message_ids: .Some(ids.clone()), message_roles: .Some([.User]) })? } catch { error => fail no_store(error) }
+    for message in kept.messages { view.keep_message(message) }
+}
+
+/// Takes in items read from the store, with those their rows are drawn from. One that is here stays as it is. Answers the ids that came.
+fn View.bring(mut view: View, items: Vec<contracts.TurnItem>) -> Vec<str> needs { contracts.Threads, std.sys.Fs } fails { intra.Refusal } {
+    let came: Vec<str> = []
+    let next = items.clone()
+    while !next.is_empty() {
+        let more: Vec<contracts.TurnItem> = []
+        for item in next {
+            if view.items.get_view(item.base.id).is_some() { continue }
+            view.items.insert(item.base.id.clone(), view.linked(item))
+            came.push(item.base.id.clone())
+            for one in view.beside(item)? { more.push(one.clone()) }
+        }
+        next = more
+    }
+    came
+}
+
+/// The items the row of `item` is drawn from besides itself, as far as they are still in the store: the answer of a question, the
+/// question of an answer, and the agents a message may have gone to.
+fn View.beside(mut view: View, item: contracts.TurnItem) -> Vec<contracts.TurnItem> needs { contracts.Threads } fails { intra.Refusal } {
+    match item.kind {
+        .UserInputRequest(ask) => {
+            let id = contracts.user_turn_item_id("$ANSWER${ask.request_id}")
+            if view.items.get_view(id).is_some() { return [] }
+            let found = try { contracts.Threads.turn_item(view.thread_id, id)? } catch { error => fail no_store(error) }
+            if found is .Some(message) { [message.clone()] } else { [] }
+        },
+        .UserMessage(said) => {
+            if !said.message_id.starts_with(ANSWER) || view.answered(item).is_some() { return [] }
+            asked_in(view.thread_id, [said.message_id[ANSWER.len()..said.message_id.len()].clone()])?
+        },
+        .DynamicTool(used) => {
+            if view.has_agents || used.tool_name != Option<str>.Some("SendMessage") { return [] }
+            view.has_agents = true
+            kept_items(view.thread_id, contracts.RecordFilter { turn_item_types: .Some(["subagent"]) })?
+        },
+        _ => [],
+    }
+}
+
+/// The items of what a provider thread left running.
+fn View.bring_left(mut view: View, thread: contracts.ProviderThread) -> Vec<str> needs { contracts.Threads, std.sys.Fs } fails { intra.Refusal } {
+    let found: Vec<contracts.TurnItem> = []
+    for task in thread.pending_background_tasks {
+        let .Some(id) = task.item_id else { continue }
+        if !is_left(task) || view.items.get_view(id).is_some() { continue }
+        let kept = try { contracts.Threads.turn_item(view.thread_id, id)? } catch { error => fail no_store(error) }
+        if kept is .Some(item) { found.push(item.clone()) }
+    }
+    view.bring(found)?
+}
+
+/// Brings what the rows an event changes are drawn from, before it is applied. Answers the ids that came: whoever follows may
+/// have them as they were before.
+fn View.reach(mut view: View, event: contracts.DomainEventKind) -> Vec<str> needs { contracts.Threads, std.sys.Fs } fails { intra.Refusal } {
+    match event {
+        .TurnItemUpdated(item) => { let more = view.beside(item)?; view.bring(more)? },
+        .RunUpdated(run) => {
+            if run.status is .Queued && view.messages.get_view(run.user_message_id).is_none() { view.read_messages([run.user_message_id.clone()])? }
+            let was_out = view.runs.get_view(run.id) is .Some(was) && was.status is .Queued | .RolledBack
+            // Its rows come or go; else a run changes none that isn't here.
+            if view.from.is_none() || was_out == (run.status is .Queued | .RolledBack) { return [] }
+            view.bring(kept_items(view.thread_id, contracts.RecordFilter { turn_item_run_ids: .Some([.Some(run.id.clone())]) })?)?
+        },
+        .RuntimeRequestUpdated(request) => {
+            for item in view.items.values_view() { if request_id(item) == Option<str>.Some(request.id.clone()) { return [] } }
+            view.bring(asked_in(view.thread_id, [request.id.clone()])?)?
+        },
+        .ProviderThreadUpdated(thread) => view.bring_left(thread)?,
+        _ => [],
+    }
+}
+
+/// The next `count` items of its own up from those that are here.
+fn View.read_older(mut view: View, count: u64) needs { contracts.Threads, std.sys.Fs } fails { intra.Refusal } {
+    let .Some(from) = view.from else { return }
+    let older = kept_items(view.thread_id, contracts.RecordFilter { turn_items_before: .Some(contracts.ItemsBefore { ordinal: from.ordinal, id: from.id.clone(), limit: count }) })?
+    view.from = if older.len() < count { .None } else { .Some(Place { ordinal: older[0].base.ordinal.to_i64(), id: older[0].base.id.clone() }) }
+    let _ = view.bring(older)?
 }
 
 /// What a chat asks now, read by itself: the list of chats carries it, so that whoever shows a question reads it from one place.
 fn open_asks(thread_id: str) -> Option<Vec<Row>> needs { contracts.Threads, contracts.Attachments, contracts.Folders, contracts.Providers, std.sys.Random, contracts.ScheduledTasks } fails { intra.Refusal } {
     let kept = try { contracts.Threads.records(thread_id, [.TurnItems, .RuntimeRequests], contracts.RecordFilter { runtime_request_statuses: .Some([.Pending]), turn_item_types: .Some(["user_input_request", "approval_request"]) })? } catch { error => fail no_store(error) }
-    let view = View { thread_id: thread_id.clone(), runs: by_id()?, items: by_id()?, inherited: by_id()?, requests: by_id()?, messages: by_id()?, tasks: .None, context: .None, left: by_id()?, printed: by_id()?, printed_mark: 0 }
+    let view = View.bare(thread_id)?
     for item in kept.turn_items { view.items.insert(item.base.id.clone(), item.clone()) }
     for request in kept.runtime_requests { view.requests.insert(request.id.clone(), request.clone()) }
     view.asks()
 }
 
-/// The person's older messages, with the files picked in them as links again (`old_picks`).
-fn View.link_picks(mut view: View, shell: contracts.AppThread) needs { contracts.Projects, std.sys.Fs } fails { intra.Refusal } {
-    let cwd = if shell.worktree_path is .Some(path) { path.clone() } else {
-        let project = try { contracts.Projects.project(shell.project_id, true)? } catch { error => fail no_store(error) }
-        if project is .Some(one) { one.workspace_root.clone() } else { "" }
-    }
-    let older: Vec<contracts.TurnItem> = []
-    for item in view.items.values() {
-        let .UserMessage(said) = item.kind else { continue }
-        if item.base.updated_at >= PICKS_ARE_LINKS { continue }
-        let text = old_picks(said.text, cwd)
-        if text == said.text { continue }
-        let next = said.clone()
-        next.text = text
-        older.push(contracts.TurnItem { base: item.base.clone(), kind: .UserMessage(next) })
-    }
-    for item in older { view.items.insert(item.base.id.clone(), item.clone()) }
+fn cwd_of(shell: contracts.AppThread) -> str needs { contracts.Projects } fails { intra.Refusal } {
+    if shell.worktree_path is .Some(path) { return path.clone() }
+    let project = try { contracts.Projects.project(shell.project_id, true)? } catch { error => fail no_store(error) }
+    if project is .Some(one) { one.workspace_root.clone() } else { "" }
+}
+
+/// An older message of the person with the files picked in it as links again (`old_picks`); any other item as it is.
+fn View.linked(view: View, item: contracts.TurnItem) -> contracts.TurnItem needs { std.sys.Fs } {
+    let .UserMessage(said) = item.kind else { return item.clone() }
+    if item.base.updated_at >= PICKS_ARE_LINKS { return item.clone() }
+    let next = said.clone()
+    next.text = old_picks(said.text, view.cwd)
+    contracts.TurnItem { base: item.base.clone(), kind: .UserMessage(next) }
 }
 
 fn View.hear(mut view: View, printed: contracts.Printed) {
@@ -86,14 +199,14 @@ fn View.with_printed(view: View, item: contracts.TurnItem) -> contracts.TurnItem
 }
 
 /// The rows of the thread it was forked from, above its own.
-fn View.inherit(mut view: View) needs { contracts.Threads } fails { intra.Refusal } {
+fn View.inherit(mut view: View) needs { contracts.Threads, std.sys.Fs } fails { intra.Refusal } {
     let items = try { contracts.Threads.inherited(view.thread_id)? } catch { error => fail no_store(error) }
     let sources: Set<str> = Set.new()
     for at in 0..items.len() {
         let item = items[at]
         let _ = sources.insert(item.base.thread_id.clone())
         view.inherited.insert(item.base.id.clone(), at.to_i64() - items.len().to_i64())
-        view.items.insert(item.base.id.clone(), item.clone())
+        view.items.insert(item.base.id.clone(), view.linked(item))
     }
     for source in sources.items_view() {
         let kept = try { contracts.Threads.records(source, [.Runs, .RuntimeRequests], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
@@ -281,31 +394,45 @@ fn by_place(a: Place, b: Place) -> Ordering {
     std.text.cmp(a.id, b.id)
 }
 
-/// The newest rows, at most `limit`, of those before `before`. Only these are drawn, however long the
-/// thread is.
-fn View.page(view: View, before: Option<i64>, limit: u64) -> Page needs { contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers } {
+/// Where the items before `before` stand that are here with all that follows them, oldest first.
+fn View.places(view: View, before: Option<i64>) -> Vec<Place> {
     let places: Vec<Place> = []
     for item in view.items.values_view() {
-        let ordinal = view.place(item)
-        if before is .Some(end) { if ordinal >= end { continue } }
-        places.push(Place { ordinal, id: item.base.id.clone() })
+        let place = Place { ordinal: view.place(item), id: item.base.id.clone() }
+        if before is .Some(end) && place.ordinal >= end { continue }
+        if view.from is .Some(from) && by_place(place, from) is .Less { continue }
+        places.push(place)
     }
     places.sort_by(by_place)
-    let rows: Vec<Row> = []
-    let more = false
-    let at = places.len()
-    while at > 0 {
-        at -= 1
-        let .Some(row) = view.row(places[at].id) else { continue }
-        if rows.len() == limit {
-            more = true
-            break
+    places
+}
+
+/// The newest rows, at most `limit`, of those before `before`. Only these are read and drawn, however long the
+/// thread is.
+fn View.page(mut view: View, before: Option<i64>, limit: u64) -> Page needs { contracts.Threads, contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers, std.sys.Fs } fails { intra.Refusal } {
+    if view.places(before).len() <= limit { view.read_older(limit + SPARE)? }
+    loop {
+        let places = view.places(before)
+        let rows: Vec<Row> = []
+        let more = false
+        let at = places.len()
+        while at > 0 {
+            at -= 1
+            let .Some(row) = view.row(places[at].id) else { continue }
+            if rows.len() == limit {
+                more = true
+                break
+            }
+            rows.push(row.clone())
         }
-        rows.push(row.clone())
+        if !more && view.from.is_some() {
+            view.read_older(limit + SPARE)?
+            continue
+        }
+        rows.reverse()
+        let older: Option<i64> = if more && !rows.is_empty() { .Some(rows[0].ordinal) } else { .None }
+        return Page { rows, older }
     }
-    rows.reverse()
-    let older: Option<i64> = if more && !rows.is_empty() { .Some(rows[0].ordinal) } else { .None }
-    Page { rows, older }
 }
 
 fn queue_place(run: contracts.Run) -> u64 { if run.queue_position is .Some(.Some(at)) { at + 1 } else { 0 } }

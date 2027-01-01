@@ -13,4 +13,4 @@ mkdir -p "$out"
 "$repo/scripts/blood.sh" build ui "$out/librune_window.so"
 rm -rf "$out/fonts"
 "$repo/scripts/app-fonts.sh" "$out/fonts"
-clang -std=c23 -O2 -Wall -Wextra -I"$third" -o "$out/host" "$here/host.c" "$third/xdg-shell-protocol.c" -ldl -lwayland-client -lxcb -lxkbcommon
+"$(command -v clang || command -v clang-19)" -std=c23 -O2 -Wall -Wextra -I"$third" -o "$out/host" "$here/host.c" "$third/xdg-shell-protocol.c" -ldl -lwayland-client -lxcb -lxkbcommon

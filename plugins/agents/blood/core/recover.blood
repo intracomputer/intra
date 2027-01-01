@@ -8,9 +8,10 @@ priv const CUT: str = "Cancelled because the server restarted before the provide
 fn recover() needs { contracts.Threads, contracts.ScheduledTasks, contracts.WatchedPullRequests, contracts.Events, contracts.Outbox, contracts.Projects, contracts.Adapters, LiveRuns, ThreadLocks, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let threads = try { contracts.Threads.to_recover(.Runtime)? } catch { failure => { report("the open threads could not be read", failure); return } }
     let going: Vec<GoesOn> = []
+    let unsent: Vec<contracts.Run> = []
     for id in threads {
         // One thread that can't be settled doesn't keep the others from it.
-        try { if recover_thread(id)? is .Some(on) { going.push(on.clone()) }; settle_pick(id)? } catch {
+        try { if recover_thread(id, mut unsent)? is .Some(on) { going.push(on.clone()) }; settle_pick(id)? } catch {
             contracts.StoreError.Failed { operation, cause } => report("thread $id was not settled", contracts.StoreError.Failed { operation, cause }),
             contracts.StoreError.ThreadNotFound { thread_id } => report("thread $id was not settled", contracts.StoreError.ThreadNotFound { thread_id }),
             std.os.Errno { .. } => std.sys.Stdio.eprintln("agents: thread $id was not settled: no id could be made"),
@@ -19,6 +20,13 @@ fn recover() needs { contracts.Threads, contracts.ScheduledTasks, contracts.Watc
     try { let _ = contracts.Outbox.reconcile()? } catch { failure => report("the outbox was not reconciled", failure) }
     try { contracts.ScheduledTasks.rearm()? } catch { failure => report("what is scheduled was not looked at", failure) }
     try { wait_for_look()? } catch { failure => report("no look at the watched pull requests was set", failure) }
+    // Only now: the reconcile above cancels every start still waiting.
+    for run in unsent {
+        try { send_again(run)? } catch {
+            std.os.Errno { .. } => std.sys.Stdio.eprintln("agents: thread ${run.thread_id} was not sent again: no id could be made"),
+            failure => report("thread ${run.thread_id} was not sent again", failure),
+        }
+    }
     // First of all: a chat that goes on owes nobody a result yet, and what waits there waits behind it.
     for on in going {
         try { go_on_after_restart(on)? } catch {
@@ -63,9 +71,37 @@ struct Cut {
     delegated: Set<str>,
 }
 
+/// What a restart can end or go on with: the thread's runs, and of the rest only what is still open or belongs to the last of them. All that
+/// ended long ago stays in the store, however long the chat is.
+fn left_open(thread_id: str) -> contracts.ThreadProjection needs { contracts.Threads } fails { contracts.StoreError } {
+    let seen = contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes, .Messages], contracts.RecordFilter { recent_command_runs: .Some(contracts.RecentCommandRuns { keep_run_ids: [] }) })?
+    let with = contracts.Threads.records(thread_id, [.Subagents, .ProviderSessions, .ProviderThreads, .ProviderTurns, .RuntimeRequests], contracts.RecordFilter { omit_settled_subagents: true, runtime_request_statuses: .Some([.Pending]) })?
+    seen.subagents = with.subagents.clone()
+    seen.provider_sessions = with.provider_sessions.clone()
+    seen.provider_threads = with.provider_threads.clone()
+    seen.provider_turns = with.provider_turns.clone()
+    seen.runtime_requests = with.runtime_requests.clone()
+    let items = contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter { turn_item_statuses: .Some([.Pending, .Running, .Waiting]) })?.turn_items.clone()
+    let live: Vec<Option<str>> = []
+    for run in seen.runs { if is_active(run.status) { live.push(.Some(run.id.clone())) } }
+    if !live.is_empty() { add_missing(mut items, contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter { turn_item_run_ids: .Some(live), turn_item_types: .Some(["user_message", "subagent"]) })?.turn_items) }
+    let asked = [r.id.clone() for r in seen.runtime_requests]
+    if !asked.is_empty() { add_missing(mut items, contracts.Threads.records(thread_id, [.TurnItems], contracts.RecordFilter { turn_item_types: .Some(["user_input_request"]), turn_item_request_ids: .Some(asked) })?.turn_items) }
+    // Work that outlived its run has its node in a run of before.
+    let nodes: Vec<str> = []
+    for i in items { if i.base.node_id is .Some(id) && !nodes.contains(id) && !seen.nodes.any({ n => n.id == id }) { nodes.push(id.clone()) } }
+    if !nodes.is_empty() { for n in contracts.Threads.records(thread_id, [.Nodes], contracts.RecordFilter { node_ids: .Some(nodes) })?.nodes { seen.nodes.push(n.clone()) } }
+    seen.turn_items = items
+    seen
+}
+
+fn add_missing(mut items: Vec<contracts.TurnItem>, more: Vec<contracts.TurnItem>) {
+    for one in more { if !items.any({ i => i.base.id == one.base.id }) { items.push(one.clone()) } }
+}
+
 /// Answers the run that goes on by itself.
-fn recover_thread(thread_id: str) -> Option<GoesOn> needs { contracts.Threads, contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
-    let seen = contracts.Threads.records(thread_id, [.Runs, .Attempts, .Nodes, .Subagents, .ProviderSessions, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Messages, .TurnItems], contracts.RecordFilter {})?
+fn recover_thread(thread_id: str, mut unsent: Vec<contracts.Run>) -> Option<GoesOn> needs { contracts.Threads, contracts.Events, contracts.Outbox, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let seen = left_open(thread_id)?
     let now = contracts.now()
     let cut = Cut { seen, now: now.clone(), asking_nodes: Set.new(), asking_requests: Set.new(), delegated: Set.new() }
     cut.find_kept()
@@ -75,7 +111,9 @@ fn recover_thread(thread_id: str) -> Option<GoesOn> needs { contracts.Threads, c
     let kept: u64 = 0
     for run in cut.seen.runs {
         if !is_active(run.status) { continue }
-        if cut.can_keep(run) { kept += 1; cut.keep_unsent(run, kept, mut plan)? } else { cut.end_run(run, going is .Some(on) && on.run.id == run.id, mut plan)? }
+        if cut.can_keep(run) { kept += 1; cut.keep_unsent(run, kept, mut plan)? }
+        else if cut.can_send_again(run)? { cut.rewind(run, mut plan)?; unsent.push(run.clone()) }
+        else { cut.end_run(run, going is .Some(on) && on.run.id == run.id, mut plan)? }
     }
     // What waited behind a cut turn waits for the person too, after the messages put back.
     for run in queued_in_order(cut.seen.runs) {
@@ -119,6 +157,32 @@ fn Cut.can_keep(cut: Cut, run: contracts.Run) -> bool {
 
 fn Cut.was_accepted(cut: Cut, run: contracts.Run) -> bool {
     cut.seen.attempts.any({ a => a.run_id == run.id && cut.seen.provider_turns.any({ t => t.run_attempt_id is .Some(id) && id == a.id }) })
+}
+
+/// A prompt nobody reviews, an agent's or a schedule's, that no provider took: cut at its very start, it is sent
+/// again by itself. T3's `resendCandidates`.
+fn Cut.can_send_again(cut: Cut, run: contracts.Run) -> bool needs { contracts.Threads, contracts.Outbox } fails { contracts.StoreError } {
+    if !(run.status is .Starting | .Running) || cut.was_accepted(run) || cut.is_held(run)? { return false }
+    let from_another = cut.seen.messages.any({ m => m.id == run.user_message_id && m.notification is .None && m.delegated_completion is .None && (m.creation_source is .Mcp || m.scheduled_task_id is .Some(_)) })
+    // One whose start keeps ending the program would otherwise be sent for ever.
+    from_another && contracts.Outbox.of_command(resend_command(run))?.filter({ e => e.attempt_count > 0 }).len() < MOST_IN_A_ROW
+}
+
+/// As it was before it started, for the start that follows.
+fn Cut.rewind(cut: Cut, run: contracts.Run, mut plan: Plan) needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let id = run.thread_id
+    let about = about_run(run)
+    for a in cut.seen.attempts { if run.active_attempt_id is .Some(active) && active == a.id { plan.add(id, about, cut.now, .RunAttemptUpdated(contracts.RunAttempt { status: .Pending, started_at: .None, ..a.clone() }))? } }
+    for n in cut.seen.nodes { if run.root_node_id is .Some(root) && root == n.id { plan.add(id, about, cut.now, .NodeUpdated(contracts.ExecutionNode { status: .Pending, started_at: .None, ..n.clone() }))? } }
+    plan.add(id, about, cut.now, .RunUpdated(contracts.Run { status: .Starting, started_at: .None, ..run.clone() }))?
+}
+
+fn resend_command(run: contracts.Run) -> str { "command:restart-resend:${run.id}" }
+
+fn send_again(run: contracts.Run) needs { contracts.Events, std.sys.Random, std.sys.Clock } fails { contracts.StoreError, std.os.Errno } {
+    let plan = Plan.new()
+    plan.leave(resend_command(run), run.thread_id, ":${run.id}:${contracts.new_event_id()?}", .ProviderTurnStart(run.id.clone()))
+    let _ = contracts.Events.write(contracts.Write { events: plan.events, effects: plan.effects })?
 }
 
 /// It waits for the person, who may send it or take it back.
