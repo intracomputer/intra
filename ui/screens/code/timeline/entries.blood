@@ -1,9 +1,10 @@
 /// The rows of a chat as the timeline counts them: what each one is, whose turn it is in and whether it is over.
 namespace timeline
 
-/// The rows of a chat, oldest first: the older pages, the live one, and messages the hub does not have yet.
+/// The rows of a chat, oldest first: the older pages, the live one, and messages the hub does not have yet. `known` is what
+/// was read of the first of them, by `Known`.
 @derive(Copy)
-pub struct Rows { pub older: [hub.Row], pub live: [hub.Row], pub sent: [hub.Row], pub skip: u64 = 0 }
+pub struct Rows { pub older: [hub.Row], pub live: [hub.Row], pub sent: [hub.Row], pub skip: u64 = 0, pub known: [Fact] = [] }
 
 pub fn Rows.len(r: Rows) -> u64 { r.older.len + r.live.len + r.sent.len - r.skip }
 
@@ -43,6 +44,37 @@ struct Entry {
 }
 
 struct Read { entries: Vec<Entry> = [], runs: Vec<str> = [] }
+
+/// What was read of one row: its entry but for its run, and what of it bears on the rows after it.
+@derive(Copy)
+pub struct Fact {
+    entry: Option<Entry>
+    /// It had not ended, so what it is depends on whether the chat works.
+    open: bool
+    waits: bool
+    /// A form for a secret, and the answer to one.
+    form: bool
+    gives: bool
+}
+
+fn fact_of(r: hub.Row, working: bool) -> Fact {
+    Fact { entry: entry_of(r, working), open: unsettled(r.status), waits: code.waits_beside(r), form: r.kind == .Tool && r.secret is .Some(_), gives: r.kind == .UserMessage && r.secret is .Some(_) }
+}
+
+/// What the rows of the older pages are. Each is read once, when its page comes: such a row changes no more, and a big chat
+/// has thousands of them.
+pub struct Known { of: str = "", joins: u64 = 0, pub all: Vec<Fact> = [] }
+
+/// Reads the rows that came before those it knows. `of` is the chat, and `joins` how often its older rows were put together anew.
+pub fn Known.learn(mut k: Known, of: str, joins: u64, older: [hub.Row]) {
+    if k.of != of || k.joins != joins || k.all.len() > older.len { k.of = of.clone(); k.joins = joins; k.all = [] }
+    let fresh = older.len - k.all.len()
+    if fresh == 0 { return }
+    let all: Vec<Fact> = []
+    for i in 0..fresh { all.push(fact_of(older[i], false)) }
+    all.append_move(std.mem.replace(mut k.all, []))
+    k.all = move all
+}
 
 fn Read.run(mut r: Read, id: str) -> u64 {
     // The run asked for is nearly always the newest.
@@ -109,8 +141,27 @@ pub fn is_answer(r: hub.Row) -> bool {
 /// The forms for a secret whose answer came as a row of its own: that row is the one that shows.
 fn told_forms(rows: Rows) -> Set<str> {
     let out = Set.new<str>()
-    for i in 0..rows.len() { if rows.at(i).kind == .UserMessage && rows.at(i).secret is .Some(s) { let _ = out.insert(s.request_id.clone()) } }
+    for i in 0..rows.len() {
+        if i < rows.known.len && !rows.known[i].gives { continue }
+        if rows.at(i).kind == .UserMessage && rows.at(i).secret is .Some(s) { let _ = out.insert(s.request_id.clone()) }
+    }
     out
+}
+
+/// Row `r` by itself: its place and its run are its reader's to say.
+fn entry_of(r: hub.Row, working: bool) -> Option<Entry> {
+    let life = life_of(r, working)
+    let .Some(what) = what_of(r, life) else { return .None }
+    let updated = code.at_ms(r.updated_at) ?? code.at_ms(r.created_at) ?? 0
+    let streaming = r.streaming && what == .Reply && (working || !unsettled(r.status))
+    .Some(Entry {
+        row: 0, what, life, run: .None, updated, began: code.at_ms(r.created_at) ?? updated, streaming
+        named: what == .Tool && r.tool is .Some(t) && t.about is .Some(_)
+        answered: what == .Steer && is_answer(r)
+        blank: what == .Reply && !streaming && r.text.trim_view().is_empty()
+        says_failed: life != .Live && says_failed(r, what)
+        asks_failed: what == .Command && output_failed(detail_of(r)) || what == .Approval && r.request is .Some(q) && q.command is .Some(c) && output_failed(c)
+    })
 }
 
 fn read(rows: Rows, working: bool) -> Read {
@@ -122,21 +173,13 @@ fn read(rows: Rows, working: bool) -> Read {
         let r = rows.at(i)
         // What was said beside a question that waits is on its card: it shows here once the question is answered.
         if asked && code.said_beside(r, beside) { beside = true; continue }
-        if !asked { asked = code.waits_beside(r) }
-        if r.kind == .Tool && r.secret is .Some(s) && told.contains(s.request_id) { continue }
-        let life = life_of(r, working)
-        let .Some(what) = what_of(r, life) else { continue }
-        let run: Option<u64> = if r.run_id is .Some(id) { .Some(out.run(id)) } else { .None }
-        let updated = code.at_ms(r.updated_at) ?? code.at_ms(r.created_at) ?? 0
-        let streaming = r.streaming && what == .Reply && (working || !unsettled(r.status))
-        out.entries.push(Entry {
-            row: i, what, life, run, updated, began: code.at_ms(r.created_at) ?? updated, streaming
-            named: what == .Tool && r.tool is .Some(t) && t.about is .Some(_)
-            answered: what == .Steer && is_answer(r)
-            blank: what == .Reply && !streaming && r.text.trim_view().is_empty()
-            says_failed: life != .Live && says_failed(r, what)
-            asks_failed: what == .Command && output_failed(detail_of(r)) || what == .Approval && r.request is .Some(q) && q.command is .Some(c) && output_failed(c)
-        })
+        let fact = if i < rows.known.len && !rows.known[i].open { rows.known[i] } else { fact_of(r, working) }
+        if !asked { asked = fact.waits }
+        if fact.form && r.secret is .Some(s) && told.contains(s.request_id) { continue }
+        let .Some(e) = fact.entry else { continue }
+        e.row = i
+        if r.run_id is .Some(id) { e.run = .Some(out.run(id)) }
+        out.entries.push(e)
     }
     // A reply that says nothing is left out once its turn has one with words.
     let said = Vec.filled(out.runs.len(), false)
