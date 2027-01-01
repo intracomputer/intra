@@ -171,7 +171,7 @@ def key(kind, words):
     all_of = hashlib.sha256(f"{2 if kind == 'test' else 1} {kind}\n".encode())
     add = lambda *what: all_of.update("\0".join(what).encode() + b"\n")
     add(*words)
-    add(*sorted(f"{k}={v}" for k, v in os.environ.items() if k.startswith("BLOOD_") and k not in QUIET))
+    add(*sorted(f"{k}={v}" for k, v in os.environ.items() if k.startswith("BLOOD_") and k not in QUIET or k == "INTRA_NAMES"))
     blood = os.environ["INTRA_BLOOD"]
     add(blood.split("/")[-2], str(os.stat(blood).st_size), said("uname", "-m"), said("clang", "--version"), said("xcrun", "--show-sdk-build-version"))
     inputs = [(f, f) for f in every if counts(f)]
