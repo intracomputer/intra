@@ -225,6 +225,11 @@ func TestAnAgentAsksThePersonAndGoesOn(t *testing.T) {
 		t.Errorf("a GIF that moves was not led to an .mp4: %s", raw)
 	}
 	toolAnswer(t, bossOf(t, h, films).tool("ask_person", fmt.Sprintf(`{"question":"Good to post?","context":"It goes out today.","pictures":[{"path":%q}]}`, film)))
+	// What is wrong is told: some answers have a picture, one does not.
+	some := fmt.Sprintf(`{"question":"Which one?","context":"It is how the window moves.","options":[{"label":"A","picture":%q},{"label":"B","picture":%q},{"label":"Neither"}]}`, film, film)
+	if raw := b.tool("ask_person", some); !strings.Contains(raw, "1 of 3 answers has no") {
+		t.Errorf("the answer without a picture was not told: %s", raw)
+	}
 	contains(t, "the same ask again", toolAnswer(t, b.tool("ask_person", signIn)), ask.RequestID)
 	if raw := b.tool("threads_answer", fmt.Sprintf(`{"threadId":%q,"requestId":%q,"answers":{"answer":["Done"]}}`, chat, ask.RequestID)); !strings.Contains(raw, "Only the person") {
 		t.Errorf("an agent answered for the person: %s", raw)
