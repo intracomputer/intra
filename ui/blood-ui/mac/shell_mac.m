@@ -3317,8 +3317,25 @@ static void push_key_up(MacShell *dst, NSEvent *e, uint64_t ts) {
     [nc addObserver:self selector:@selector(keyWindowChanged:) name:NSWindowDidBecomeKeyNotification object:window];
     [nc addObserver:self selector:@selector(keyWindowChanged:) name:NSWindowDidResignKeyNotification object:window];
 }
+// A window put away hears no exit, and one shown again under a pointer that stands still hears no move: either way
+// it would keep the hover it had. Asked once the swap of windows that took or gave the keys is over.
+- (void)pointerStands {
+    MacShell *s __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell(self.shellHandle);
+    if (!s || ([NSEvent pressedMouseButtons] & 7u) != 0u) return;
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    bool in = self.window.isVisible && NSPointInRect(pt, self.bounds);
+    inbox_push(s, (HostEvent){
+        .kind = 3u, .a = in ? (int32_t)lround(pt.x * inv_ui * 16.0) : -16, .b = in ? (int32_t)lround(pt.y * inv_ui * 16.0) : -16,
+        .t_ns = shell_now_ns(s),
+    });
+    notify_embedder(&s);
+}
 - (void)keyWindowChanged:(NSNotification *)n {
     bool key = [n.name isEqualToString:NSWindowDidBecomeKeyNotification];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.window && (key || !self.window.isVisible)) [self pointerStands];
+    });
     if (key && self.window.firstResponder != self) return;
     [self push:(key ? UI_EV_FOCUS : UI_EV_BLUR) mods:0u key:0];
 }

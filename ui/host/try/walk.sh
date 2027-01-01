@@ -18,12 +18,12 @@
 # script's exit code. Timeouts and the process-group kill belong to the caller's supervisor
 # (scripts/dev-launch.py wait); this script only ends its own app and hub on exit.
 # ./dev replaces HOME with a throwaway profile, so anchors on the real home directory
-# (bg.sh, chromium and shot defaults, kills.log), never on $HOME.
+# (chromium and shot defaults, kills.log), never on $HOME.
 REAL_HOME=$(dscl . -read /Users/$USER NFSHomeDirectory 2>/dev/null | awk '{print $NF}')
 [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME" ] || REAL_HOME=$HOME
 KILLS_LOG=$REAL_HOME/Development/intra/ops/kills.log
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h:h:h:h}/scripts/bg.sh" "$0" "$@"
 set -eu
+setopt no_bg_nice
 WALK_OUT=${1:?usage: walk.sh <out dir>}
 mkdir -p "${WALK_OUT:h}"
 R=$(cd "$WALK_OUT" 2>/dev/null && pwd || echo "${WALK_OUT:A}")

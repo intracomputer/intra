@@ -6,7 +6,6 @@
 #
 #   scripts/sign-bundle.sh <bundle>          sign, then check
 #   scripts/sign-bundle.sh --check <bundle>  check only
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h}/bg.sh" "$0" "$@"
 set -eu
 
 check_only=0

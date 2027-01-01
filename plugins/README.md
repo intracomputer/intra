@@ -174,7 +174,7 @@ A plug-in with the `native` permission may ship a stdio MCP server
 - Agents see it as `plugin-<id>`. That prefix is the plug-ins' alone: a person's own server can't
   take it.
 - If it fails to start, the turn shows a failed `start` tool row for it.
-- macOS only.
+- macOS and Linux only. Windows is unsupported for now: untested, and no Windows build ships.
 
 ## Tests
 

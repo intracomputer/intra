@@ -90,6 +90,9 @@ for _, test, kind, text in sorted(over, key=lambda one: one[1]):
     for why in re.findall(r"^\s*\S+_test\.go:\d+: not proven here: (.*)", text, re.M):
         print(f"not proven here: {test}: {why}")
 over.sort(reverse=True)
+if times := os.environ.get("INTRA_TESTS_TIMES"):
+    with open(times, "a") as file:
+        file.write("".join(f"{own * 1000:.0f}\t{name} {test}\n" for own, test, *_ in over))
 if len(over) > 5:
     print("slowest: " + ", ".join(f"{test} {own:.1f}s" for own, test, *_ in over[:5]))
 if flaws := [f"{test} {own:.0f}s" for own, test, *_ in over if own > limit.SLOW]:

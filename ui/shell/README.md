@@ -40,6 +40,25 @@ impl shell.House<Msg> for Browser {
 
 Settings implements `shell.Settings`: its pages, for the sidebar's list and Cmd-K. Its page is its `kit.Screen.draw`.
 
+## Panes
+
+The window can show more than one thing: the page in front and panes beside it, each a card with its own bar over it (the
+title or the address, and ×). With none beside it the window is as it was. `split.blood` is the model; `panes.blood`
+draws it. A pane is `{of, id}`: a plug-in and the id it knows the thing by. The shell reads nothing into the id.
+
+- **Opening:** a row of the sidebar let go on the right half of the page. The sidebar draws the rows as before.
+- **Whose it is:** a split is remembered by the row it was made from (`Splits`, by `Tab.row_key`). That row in front
+  brings both back; any other shows alone. × ends the split and closes or settles nothing. A tab or thread closed in the
+  sidebar leaves every split that held it. The hub keeps them with the window, so they are back after a restart.
+- **What a plug-in gives:** its header for the bar (`House.bar`, `House.centre`) or its own head for the pane (`House.pane_head`), and what
+  stands in the card (`House.paned`, after `Heard.Pane(id)`). The browser's pane is its own page.
+- **Web pages:** the host is told the whole list each time, the tab and the slot of each (`Panes.tabs`), and reads the
+  places from the scene. Several panes may be the browser's. A plug-in that can draw one pane says so to `Panes.open`.
+- **Which is used:** the one pressed or written in last, with a ring.
+- **×:** on a pane's bar it takes that pane away; on the bar of the page in front, the pane's thing shows alone.
+- **Widths:** the divider left of a pane, as the right panel's. In a narrow window a pane that does not fit waits. A phone
+  has no panes.
+
 ## The box of New tab
 
 One box makes every kind of tab. A plug-in names its `kinds` and draws each one's inside; the window has the row of kinds, Tab and

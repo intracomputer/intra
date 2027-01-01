@@ -50,8 +50,9 @@ export function validCount(view, count, stride) {
 }
 
 export function sanitizeRadii(radii) {
-  const all = radii ? Array.from(radii, finiteNonNeg) : []
-  return all.some(r => r > 0) ? all : null
+  if (!radii) return null
+  const all = [finiteNonNeg(radii[0]), finiteNonNeg(radii[1]), finiteNonNeg(radii[2]), finiteNonNeg(radii[3])]
+  return all[0] > 0 || all[1] > 0 || all[2] > 0 || all[3] > 0 ? all : null
 }
 
 export function readClipSlot(clips, clipCount, slot) {
@@ -59,59 +60,102 @@ export function readClipSlot(clips, clipCount, slot) {
     return NOTHING()
   }
   const data = new DataView(clips.buffer, clips.byteOffset + slot * STRIDE.clip, STRIDE.clip)
-  const four = at => [0, 4, 8, 12].map(k => data.getFloat32(at + k, true))
-  const rect = four(CLIP.rect)
-  if (rect.every(v => v === 0)) return { rect, radii: null }
-  if (!rect.every(Number.isFinite) || !(rect[2] > 0 && rect[3] > 0)) return NOTHING()
+  const four = at => [data.getFloat32(at, true), data.getFloat32(at + 4, true), data.getFloat32(at + 8, true), data.getFloat32(at + 12, true)]
+  const rect = four(CLIP.rect), [x, y, w, h] = rect
+  if (x === 0 && y === 0 && w === 0 && h === 0) return { rect, radii: null }
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || !(w > 0 && h > 0)) return NOTHING()
   return { rect, radii: sanitizeRadii(four(CLIP.radii)) }
 }
 
-export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
-  if (!nr || !r) return []
-  const validClips = validCount(clips, clipCount, STRIDE.clip)
-  const data = new DataView(buffer)
-  const runs = []
-  for (let i = 0; i < nr; i++) {
-    const p = r + i * STRIDE.run
-    const f32 = at => data.getFloat32(p + at, true)
-    const [x, y, w, h] = new Float32Array(buffer, p + RUN.rect, 4)
-    const start = data.getUint32(p + RUN.byteOff, true), length = data.getUint32(p + RUN.byteLen, true)
-    if (start + length > nt) throw Error('Invalid text range')
-    const [red, green, blue, alpha] = new Uint8Array(buffer, p + RUN.rgba, 4)
-    const flags = data.getUint8(p + RUN.align)
-    const banded = (flags & (RUN_BANDED | RUN_CLIP_INDEX)) === (RUN_BANDED | RUN_CLIP_INDEX)
-    let bounds, radii = null, slot = NO_CLIP
-    if (flags & RUN_CLIP_INDEX) {
-      slot = data.getUint32(p + RUN.clip, true)
-      if (banded && slot === NO_CLIP) bounds = new Float32Array(4)
-      else ({ rect: bounds, radii } = readClipSlot(clips, validClips, slot))
-    } else {
-      bounds = new Float32Array(buffer, p + RUN.clip, 4).slice()
+// The runs of the frame before, as they were in memory and as they were read. A screen that moves has the same ones a few points further on,
+// one or two more at an edge: such a run is the same object again, put where it is now, with all that was made of it.
+const NEAR = 64
+export class Runs {
+  constructor() { Object.assign(this, { raw: new Uint32Array(0), text: new Uint8Array(0), all: [] }) }
+  read(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
+    if (!nr || !r) { this.all = []; return [] }
+    const validClips = validCount(clips, clipCount, STRIDE.clip), size = STRIDE.run / 4
+    const data = new DataView(buffer), bytes = new Uint8Array(buffer), raw = new Uint32Array(buffer, r, nr * size), words = new Uint8Array(buffer, text, nt)
+    const had = this.all, was = this.raw, said = this.text, runs = [], slots = new Map()
+    let next = 0
+    for (let i = 0; i < nr; i++) {
+      const p = r + i * STRIDE.run, at = i * size
+      if (raw[at + RUN.byteOff / 4] + raw[at + RUN.byteLen / 4] > nt) throw Error('Invalid text range')
+      const same = j => sameRun(raw, at, was, j * size) && sameWords(words, raw[at + RUN.byteOff / 4], said, was[j * size + RUN.byteOff / 4], raw[at + RUN.byteLen / 4])
+      // It is the one after the last, or a few on; or, past rows that are others now, as far from the end as it was.
+      let j = next
+      const most = Math.min(had.length, next + NEAR)
+      while (j < most && !same(j)) j++
+      if (j >= most) { j = had.length - nr + i; if (!(j >= most && same(j))) j = -1 }
+      if (j >= 0) next = j + 1
+      const run = j >= 0 ? had[j] : readRun(data, bytes, p, text)
+      // Many runs stand in one clip.
+      const flags = bytes[p + RUN.align], banded = (flags & (RUN_BANDED | RUN_CLIP_INDEX)) === (RUN_BANDED | RUN_CLIP_INDEX)
+      const slot = flags & RUN_CLIP_INDEX ? data.getUint32(p + RUN.clip, true) : NO_CLIP
+      let cut
+      if (!(flags & RUN_CLIP_INDEX)) cut = { rect: [0, 4, 8, 12].map(k => data.getFloat32(p + RUN.clip + k, true)), radii: null }
+      else if (banded && slot === NO_CLIP) cut = { rect: [0, 0, 0, 0], radii: null }
+      else {
+        cut = slots.get(slot)
+        if (!cut) slots.set(slot, cut = readClipSlot(clips, validClips, slot))
+      }
+      run.y = data.getFloat32(p + RUN.rect + 4, true)
+      run.bounds = cut.rect
+      run.radii = cut.radii
+      run.slot = slot
+      run.band = banded ? data.getUint32(p + RUN.clip + 4, true) & 0xff : 0
+      runs.push(run)
     }
-    const bend = [0, 4, 8, 12].map(k => f32(RUN.bend + k))
-    runs.push({
-      x, y, w, h, bounds, radii, slot,
-      shift: [finite(f32(RUN.shift)), finite(f32(RUN.shift + 4))],
-      loose: clamp01(finite(decodeHalf(data.getUint16(p + RUN.loose, true)))),
-      faint: clamp01(finite(decodeHalf(data.getUint16(p + RUN.faint, true)))),
-      band: banded ? (data.getUint32(p + RUN.clip + 4, true) & 0xff) : 0,
-      size: data.getUint16(p + RUN.sizeMilli, true) / 16,
-      face: data.getUint8(p + RUN.face),
-      align: flags & 3,
-      trim: (flags & RUN_TRIM_CAP) !== 0,
-      overlay: (flags & RUN_OVERLAY) !== 0,
-      linePt: f32(RUN.linePt),
-      rgba: [red, green, blue, alpha],
-      lit: [...new Uint8Array(buffer, p + RUN.lit, 4)],
-      sheenAt: f32(RUN.sheenAt),
-      sheenTail: f32(RUN.sheenTail),
-      meltAt: f32(RUN.meltAt),
-      bend: bend.every(Number.isFinite) && bend.some(v => v !== 0) ? bend : null,
-      ink: `rgba(${red},${green},${blue},${alpha / 255})`,
-      text: decoder.decode(new Uint8Array(buffer, text + start, length)),
-    })
+    this.all = runs
+    if (was.length < raw.length) this.raw = new Uint32Array(raw.length * 2)
+    this.raw.set(raw)
+    if (said.length < nt) this.text = new Uint8Array(nt * 2)
+    this.text.set(words)
+    return runs
   }
-  return runs
+}
+
+/** The runs at `r`, each read anew. */
+export const readRuns = (...at) => new Runs().read(...at)
+
+// Two runs that differ in no more than where they stand from the top, their clip and where their words are kept.
+function sameRun(a, i, b, j) {
+  for (let k = 0; k < STRIDE.run / 4; k++) {
+    if (a[i + k] !== b[j + k] && k !== RUN.rect / 4 + 1 && k !== RUN.byteOff / 4 && !(k >= RUN.clip / 4 && k < RUN.clip / 4 + 4)) return false
+  }
+  return true
+}
+function sameWords(a, i, b, j, length) {
+  for (let k = 0; k < length; k++) if (a[i + k] !== b[j + k]) return false
+  return true
+}
+
+function readRun(data, bytes, p, text) {
+  const f32 = at => data.getFloat32(p + at, true), start = text + data.getUint32(p + RUN.byteOff, true)
+  const red = bytes[p + RUN.rgba], green = bytes[p + RUN.rgba + 1], blue = bytes[p + RUN.rgba + 2], alpha = bytes[p + RUN.rgba + 3], flags = bytes[p + RUN.align]
+  const bend = [f32(RUN.bend), f32(RUN.bend + 4), f32(RUN.bend + 8), f32(RUN.bend + 12)]
+  return {
+    x: f32(RUN.rect), y: 0, w: f32(RUN.rect + 8), h: f32(RUN.rect + 12), bounds: null, radii: null, slot: NO_CLIP, band: 0,
+    shift: [finite(f32(RUN.shift)), finite(f32(RUN.shift + 4))],
+    loose: clamp01(finite(decodeHalf(data.getUint16(p + RUN.loose, true)))),
+    faint: clamp01(finite(decodeHalf(data.getUint16(p + RUN.faint, true)))),
+    size: data.getUint16(p + RUN.sizeMilli, true) / 16,
+    face: bytes[p + RUN.face],
+    align: flags & 3,
+    trim: (flags & RUN_TRIM_CAP) !== 0,
+    overlay: (flags & RUN_OVERLAY) !== 0,
+    linePt: f32(RUN.linePt),
+    rgba: [red, green, blue, alpha],
+    lit: [bytes[p + RUN.lit], bytes[p + RUN.lit + 1], bytes[p + RUN.lit + 2], bytes[p + RUN.lit + 3]],
+    sheenAt: f32(RUN.sheenAt),
+    sheenTail: f32(RUN.sheenTail),
+    meltAt: f32(RUN.meltAt),
+    bend: bend.every(Number.isFinite) && bend.some(v => v !== 0) ? bend : null,
+    ink: `rgba(${red},${green},${blue},${alpha / 255})`,
+    text: decoder.decode(bytes.subarray(start, start + data.getUint32(p + RUN.byteLen, true))),
+    // What `placed` and `Glyphs` made of it.
+    set: null, made: null,
+  }
 }
 
 // How round a corner still is once its clip is cut `dx` and `dy` into it (`ui_clip_corner_eff` in ui_clips.h).
@@ -124,7 +168,7 @@ function cornerLeft(r, dx, dy) {
 export function runClip(run) {
   let { w, h, bend } = run
   let x = run.x + run.shift[0], y = run.y + run.shift[1]
-  if (![x, y, w, h].every(Number.isFinite) || !(w > 1 && h > 1) || !(run.size > 0) || !run.text || run.rgba[3] === 0) return null
+  if (!Number.isFinite(x + y + w + h) || !(w > 1 && h > 1) || !(run.size > 0) || !run.text || run.rgba[3] === 0) return null
   if (bend) {
     const [a, b, c, d] = [1 + bend[0], bend[1], bend[2], 1 + bend[3]]
     const cx = x + (a * w + b * h) / 2, cy = y + (c * w + d * h) / 2
@@ -132,13 +176,13 @@ export function runClip(run) {
     x = cx - w / 2
     y = cy - h / 2
   }
-  const [bx, by, bw, bh] = run.bounds
+  const { bounds } = run, bx = bounds[0], by = bounds[1], bw = bounds[2], bh = bounds[3]
   const open = bx === 0 && by === 0 && bw === 0 && bh === 0
   // A field's line that scrolled in its own clip is drawn whole, and never cut short with an ellipsis.
   const scrolled = !open && run.shift[0] < 0 && bw > 0 && bh > 0 && bx >= run.x - 0.5 && bx + bw <= run.x + run.w + 0.5
   let radii = null
   if (!open) {
-    if (![bx, by, bw, bh].every(Number.isFinite)) return null
+    if (!Number.isFinite(bx + by + bw + bh)) return null
     if (scrolled && !bend) w -= run.shift[0]
     const right = Math.min(x + w, bx + bw), bottom = Math.min(y + h, by + bh)
     x = Math.max(x, bx)
@@ -291,6 +335,32 @@ export function place(run, scale, scrolled) {
   return lines
 }
 
+// The lines that are seen, kept for as long as they stand in one frame after another.
+class Seen {
+  constructor() { this.clear() }
+  clear() { this.now = new Map(); this.last = new Map() }
+  next() { this.last = this.now; this.now = new Map() }
+  get(key) {
+    let it = this.now.get(key)
+    if (it === undefined && (it = this.last.get(key)) !== undefined) this.now.set(key, it)
+    return it
+  }
+  set(key, it) { this.now.set(key, it); return it }
+}
+
+// All that says how a run's words are set, but for where: a list that moves sets none of its words again.
+const setAs = (run, scale, scrolled) => `${run.face}|${run.size}|${run.w}|${run.h}|${run.align}|${run.trim}|${run.linePt}|${scale}|${scrolled}|${run.text}`
+const lines = new Seen()
+/** A frame begins: what the one before the last had set and the last had not is let go. */
+export const nextWords = () => lines.next()
+/** `place` from the run's own corner, set once: a run that is the same one still (`Runs`) has its lines, and the like of it finds them. */
+export function placed(run, scale, scrolled) {
+  if (run.set?.scale === scale && run.set.scrolled === scrolled) return run.set.lines
+  const key = setAs(run, scale, scrolled)
+  run.set = { scale, scrolled, lines: lines.get(key) ?? lines.set(key, place({ ...run, x: 0, y: 0 }, scale, scrolled)) }
+  return run.set.lines
+}
+
 // How lit a letter is whose middle is at `mid`, and how much of one that ends at `end` has not melted: `light_glyphs` and
 // `melt_glyphs`. In points from the run's left edge.
 export function lightAt(run, mid) {
@@ -328,6 +398,8 @@ export class Glyphs {
     this.colours = new Shelves(COLOURS, 4)
     this.known = new Map()
     this.full = false
+    // Which atlases they are: what was made with the ones before names other texels.
+    this.turn = 0
     const sheet = document.createElement('canvas')
     sheet.width = sheet.height = SHEET
     this.pen = sheet.getContext('2d', { willReadFrequently: true })
@@ -335,7 +407,9 @@ export class Glyphs {
 
   // A glyph that did not fit starts both atlases over, but only between frames: what this one placed names their texels.
   begin() {
+    nextWords()
     if (!this.full) return
+    this.turn++
     this.letters.clear()
     this.colours.clear()
     this.known.clear()
@@ -386,34 +460,57 @@ export class Glyphs {
     return glyph
   }
 
-  // Adds a run's glyphs to `out` (`{ data, count, room() }`), cut by clip `slot`.
+  // Adds a run's glyphs to `out` (`{ bytes, data, floats, ints, count, room(more) }`), cut by clip `slot`. What moved is only put elsewhere:
+  // its glyphs are those of the last frame, but for where they stand and their clip.
   add(run, scale, scrolled, slot, out) {
-    const px = Math.max(run.size, 6) * scale, alpha = run.rgba[3] / 255
+    let { made } = run
+    if (made?.of !== this || made.turn !== this.turn || made.scale !== scale || made.scrolled !== scrolled) {
+      made = this.make(run, scale, placed(run, scale, scrolled))
+      run.made = this.full ? null : Object.assign(made, { of: this, turn: this.turn, scale, scrolled })
+    }
+    const { count, bytes, at } = made
+    if (!count) return
+    out.room(count)
+    out.bytes.set(bytes, out.count * STRIDE.glyph)
+    const { floats, ints } = out, [sx, sy] = [run.shift[0] * scale, run.shift[1] * scale], loose = run.bend ? 0 : run.loose, top = run.y * scale
+    const ox = run.x * scale + sx, oy = top + sy
+    for (let i = 0, p = out.count * STRIDE.glyph / 4; i < count; i++, p += STRIDE.glyph / 4) {
+      const y = top + at[4 * i + 2], level = Math.round(y)
+      let gx = at[4 * i] + sx + loose * at[4 * i + 1], gy = level + at[4 * i + 3] + sy + loose * (y - level)
+      if (run.bend) {
+        const [dx, dy] = [gx - ox, gy - oy]
+        gx += run.bend[0] * dx + run.bend[1] * dy
+        gy += run.bend[2] * dx + run.bend[3] * dy
+      }
+      floats[p + GLYPH.pos / 4] = gx
+      floats[p + GLYPH.pos / 4 + 1] = gy
+      ints[p + GLYPH.clipIx / 4] = slot
+    }
+    out.count += count
+  }
+
+  // The glyphs of a run. `at` has four numbers of each: its left edge, what rounding took from it, its line's baseline from the run's top, and
+  // its top edge from there.
+  make(run, scale, lines) {
+    const px = Math.max(run.size, 6) * scale, alpha = run.rgba[3] / 255, left = run.x * scale
     const ink = [0, 1, 2].map(c => srgbToLinear(run.rgba[c] / 255) * alpha), lit = [0, 1, 2].map(c => srgbToLinear(run.lit[c] / 255) * alpha)
-    const [sx, sy] = [run.shift[0] * scale, run.shift[1] * scale], loose = run.bend ? 0 : run.loose
-    const ox = run.x * scale + sx, oy = run.y * scale + sy
-    for (const { pieces, at, y } of place(run, scale, scrolled)) {
-      const level = Math.round(y)
+    const room = lines.reduce((n, line) => n + line.pieces.length, 0)
+    const bytes = new Uint8Array(room * STRIDE.glyph), data = new DataView(bytes.buffer), at = new Float64Array(4 * room)
+    let count = 0
+    for (const { pieces, at: along, y } of lines) {
       for (let i = 0; i < pieces.length; i++) {
         if (pieces[i] === ' ') continue
-        const whole = Math.floor(at[i]), bin = Math.floor((at[i] - whole) * BINS) & (BINS - 1)
+        const x = left + along[i], whole = Math.floor(x), bin = Math.floor((x - whole) * BINS) & (BINS - 1)
         const g = this.raster(run.face, px, pieces[i], bin)
         if (!g || !g.w) continue
-        let gx = whole + g.left + sx + loose * (at[i] - whole - bin / BINS), gy = level + g.top + sy + loose * (y - level)
-        const lightness = g.coloured ? 0 : lightAt(run, (gx + g.w / 2 - ox) / scale), left = leftAt(run, (gx + g.w - ox) / scale)
-        if (run.bend) {
-          const [dx, dy] = [gx - ox, gy - oy]
-          gx += run.bend[0] * dx + run.bend[1] * dy
-          gy += run.bend[2] * dx + run.bend[3] * dy
-        }
-        out.room()
-        const { data } = out, p = out.count++ * STRIDE.glyph
+        const gx = whole + g.left
+        const lightness = g.coloured ? 0 : lightAt(run, (gx + g.w / 2 - left) / scale), kept = leftAt(run, (gx + g.w - left) / scale)
+        at.set([gx, x - whole - bin / BINS, y, g.top], 4 * count)
+        const p = count++ * STRIDE.glyph
         const half = (to, v) => data.setUint16(p + to, encodeHalf(v), true)
-        data.setFloat32(p + GLYPH.pos, gx, true)
-        data.setFloat32(p + GLYPH.pos + 4, gy, true)
         // An alpha below 0 asks for the texel's own colour.
-        for (let c = 0; c < 3; c++) half(GLYPH.color + 2 * c, g.coloured ? 0 : (ink[c] + (lit[c] - ink[c]) * lightness) * left)
-        half(GLYPH.color + 6, g.coloured ? -alpha * (1 - run.faint) * left : alpha * left)
+        for (let c = 0; c < 3; c++) half(GLYPH.color + 2 * c, g.coloured ? 0 : (ink[c] + (lit[c] - ink[c]) * lightness) * kept)
+        half(GLYPH.color + 6, g.coloured ? -alpha * (1 - run.faint) * kept : alpha * kept)
         const side = g.coloured ? COLOURS : LETTERS
         half(GLYPH.size, g.w)
         half(GLYPH.size + 2, g.h)
@@ -421,9 +518,9 @@ export class Glyphs {
         half(GLYPH.uvPos + 2, g.y / side)
         half(GLYPH.uvSize, g.w / side)
         half(GLYPH.uvSize + 2, g.h / side)
-        data.setUint32(p + GLYPH.clipIx, slot, true)
         for (let c = 0; c < 4; c++) half(GLYPH.bend + 2 * c, run.bend ? run.bend[c] : 0)
       }
     }
+    return { count, bytes: bytes.subarray(0, count * STRIDE.glyph), at }
   }
 }

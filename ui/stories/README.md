@@ -25,7 +25,7 @@ does not pass, with why; then it exits with 1. The program is `ui/judge`.
 - `parts`: what a person can act on, read from what each screen declares: nobody keeps the list. `pressed` presses this Mac's own keys
   (`keyboard`, `mac/keys.m`: AppKit's events, through the input method) in each kind of part once: letters,
   Space, an accent, a key held down, the arrows and the editing chords, after each way of getting the keyboard. What a part must hear is what
-  it says in `ui.Hears.keys`. What needs the Mac's
+  it says in `ui.Hears.keys`. On Linux (`linux/keys.c`) the same events begin in the queue of a headless window; what needs the Mac's
   input method or its pasteboard is named at the end of the run, as not pressed. A part that fails fails that story; a board's is named `kit/keys-<piece>`.
   They go in when the story has ended, in the screen drawn again as it stood when that kind first showed; where that is not the same to the
   last piece, the story is played again. Which story presses which kind is dealt before a run from what the last green one showed
@@ -34,6 +34,9 @@ does not pass, with why; then it exits with 1. The program is `ui/judge`.
 Every check and rule is tested on a right screen and a wrong one. A check the runner does not know fails.
 
 ## What is around a screen
+
+`ui/judge/MAC_ONLY` names each story that a Linux machine can't pass, with its reason. A run there says them as "Mac only", never as
+passed, and fails when a story that is not on the list fails, or when one on it passes. A Mac does not read the list.
 
 `ui/judge/frame.blood` puts one plug-in in the app's own window (`shell.Window`), so a story can't pass on a part the app's window
 lacks; the viewer stands alone. The right panel is open from the start and as wide as the story says (`"rightPanel": 340`, a new one's width);

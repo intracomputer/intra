@@ -56,6 +56,30 @@ static id<IntraScripted> ScriptedOf(NSWindow* w) {
   return nil;
 }
 
+// A tile of black and white dots, the same every time: a space's grain.
+static CGColorRef Speckle(void) {
+  static CGColorRef speckle;
+  if (speckle) return speckle;
+  enum { SIDE = 128 };
+  static uint8_t dots[SIDE * SIDE * 4];
+  uint32_t seed = 2463534242u;
+  for (int i = 0; i < SIDE * SIDE; i++) {
+    seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+    uint8_t white = seed & 1 ? 255 : 0, cover = (seed >> 8) & 255;
+    uint8_t* at = dots + i * 4;
+    at[0] = at[1] = at[2] = white ? cover : 0;
+    at[3] = cover;
+  }
+  NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:SIDE pixelsHigh:SIDE bitsPerSample:8
+      samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:SIDE * 4 bitsPerPixel:32];
+  memcpy(rep.bitmapData, dots, sizeof dots);
+  NSImage* tile = [[NSImage alloc] initWithSize:NSMakeSize(SIDE / 2, SIDE / 2)];
+  rep.size = tile.size;
+  [tile addRepresentation:rep];
+  speckle = CGColorRetain([NSColor colorWithPatternImage:tile].CGColor);
+  return speckle;
+}
+
 // Which way the keys come to a view while they are given to it.
 static NSSelectionDirection gComing = NSDirectSelection;
 
@@ -64,9 +88,16 @@ static NSSelectionDirection gComing = NSDirectSelection;
   NSVisualEffectView* _glass;
   CALayer* _tint;        // the frame's tone over the glass, in the same mask
   float _tone[4];
-  NSRect _hole;          // where the page shows, in this view's points
-  CGFloat _round;        // its corners
-  CGFloat _wide;         // how wide Chromium has the page
+  CAGradientLayer* _blend;  // a space's further colours, over the tone
+  CALayer* _grain;          // and its grain
+  float _ground[8];
+  float _blended[4];
+  IntraPlace _places[SHELL_PAGES_MOST];  // the pages that show, from the left
+  size_t _shown;         // how many
+  size_t _used;          // which one is in use: the last one that was, while something of ours is
+  IntraPlace _before[SHELL_PAGES_MOST * 4];  // where pages stood in the last lists, the newest last
+  double _since[SHELL_PAGES_MOST * 4];       // and until when
+  size_t _past;
   unsigned _timer;       // bumped by every step, so an older timer is dropped
   dispatch_source_t _bell;  // the hub has something for us
   BOOL _quiet;              // and it is heard at the next beat (`rung`)
@@ -122,6 +153,14 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   _tint.frame = _glass.bounds;
   _tint.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
   [_glass.layer addSublayer:_tint];
+  _blend = [CAGradientLayer layer];
+  _grain = [CALayer layer];
+  for (CALayer* one in @[ _blend, _grain ]) {
+    one.frame = _tint.bounds;
+    one.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    one.hidden = YES;
+    [_tint addSublayer:one];
+  }
   [parent addSubview:_glass];
   [parent addSubview:self];
   if (!gViews) gViews = [NSMapTable weakToWeakObjectsMapTable];
@@ -345,18 +384,19 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   if (_ticks) blood_ui_post_event(_surface, UI_INBOX_EV_TICK, 0, 0, 0);
   _ticks = NO;
   [self tellName];
-  shell_tools(_shell, NSIsEmptyRect(_hole) ? 0 : [self toolsIn:self.superview]);
-  float page[SHELL_PAGE] = {0};
-  double wait = shell_step(_shell, page, SHELL_PAGE);
+  shell_tools(_shell, [self placeIn:SHELL_SLOT_PAGE] ? [self toolsIn:self.superview] : 0);
+  ShellLook look = {0};
+  double wait = shell_step(_shell, &look, SHELL_LOOK);
   // What a screen asked of the Mac and was told at once shows in this same frame.
-  while (![self stopped] && [self serveFiles]) wait = shell_step(_shell, page, SHELL_PAGE);
+  while (![self stopped] && [self serveFiles]) wait = shell_step(_shell, &look, SHELL_LOOK);
   if ([self stopped]) { [self heal]; return; }
   float tone[4];
   memcpy(tone, _tone, sizeof tone);
   NSAppearance* was = _glass.appearance;
-  NSAppearanceName look = page[5] ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight;
-  if (![_glass.appearance.name isEqualToString:look]) _glass.appearance = [NSAppearance appearanceNamed:look];
-  [self tone:page + 6];
+  NSAppearanceName wears = look.dark ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight;
+  if (![_glass.appearance.name isEqualToString:wears]) _glass.appearance = [NSAppearance appearanceNamed:wears];
+  [self tone:look.tint];
+  [self ground:look.ground];
   [self rise];
   double webs[SHELL_WEB_ROW * 32];
   size_t count = shell_webs(_shell, webs, sizeof webs / sizeof *webs);
@@ -366,7 +406,9 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   count = shell_apps(_shell, webs, sizeof webs / sizeof *webs);
   if ([_apps place:webs count:count from:_shell]) cut = YES;
   [_apps tellFrom:_shell];
-  [self setHole:NSMakeRect(page[0], page[1], page[2], page[3]) round:page[4] wide:page[10] again:cut];
+  ShellPage pages[SHELL_PAGES_MOST];
+  count = shell_web_pages(_shell, pages, SHELL_PAGES_MOST * SHELL_PAGE_ROW);
+  [self setPlaces:pages count:count again:cut];
   // The glass and our side change in one screen update: while the Mac has no picture for the frame, neither does.
   if (shell_present(_shell)) {
     [self tone:tone];
@@ -376,7 +418,7 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   if ([self stopped]) { [self heal]; return; }
   [self placeEdge];
   [self settleKeys];
-  [self fit:NSMakeSize(page[11], page[12])];
+  [self fit:NSMakeSize(look.fits_w, look.fits_h)];
   unsigned mine = ++_timer;
   if (wait < 0) return;
   __weak IntraView* weak = self;
@@ -394,14 +436,42 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   if (_surface && shell_moving(_shell)) blood_ui_post_event(_surface, UI_INBOX_EV_TICK, 0, 0, 0);
 }
 
+// A space's further colours over the tone, and its grain: how many colours, the second, the third, how strong the grain is.
+- (void)ground:(const float*)ground {
+  if (!memcmp(ground, _ground, sizeof _ground) && !memcmp(_tone, _blended, sizeof _tone)) return;
+  memcpy(_ground, ground, sizeof _ground);
+  memcpy(_blended, _tone, sizeof _tone);
+  int n = (int)ground[0];
+  CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+  NSMutableArray* colors = [NSMutableArray array];
+  const float* three[] = { _tone, ground + 1, ground + 4 };
+  for (int i = 0; i < n && n > 1; i++)
+    [colors addObject:CFBridgingRelease(CGColorCreate(linear, (CGFloat[]){three[i][0], three[i][1], three[i][2], _tone[3]}))];
+  CGColorSpaceRelease(linear);
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  // From the top, and with a third across to the right side too. The gradient takes the tone's place, not more of the desktop's.
+  _blend.colors = colors;
+  _blend.startPoint = CGPointMake(n > 2 ? 0 : 0.5, 1);
+  _blend.endPoint = CGPointMake(n > 2 ? 1 : 0.5, 0);
+  _blend.hidden = n < 2;
+  if (n > 1) _tint.backgroundColor = NULL;
+  if (ground[7] > 0 && !_grain.contents) {
+    _grain.backgroundColor = Speckle();
+  }
+  _grain.opacity = ground[7] * 0.14;
+  _grain.hidden = ground[7] <= 0;
+  [CATransaction commit];
+}
+
 - (void)tone:(const float*)tone {
-  if (_tint.backgroundColor && !memcmp(tone, _tone, sizeof _tone)) return;
+  if ((_tint.backgroundColor || !_blend.hidden) && !memcmp(tone, _tone, sizeof _tone)) return;
   memcpy(_tone, tone, sizeof _tone);
   CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
   CGColorRef color = CGColorCreate(linear, (CGFloat[]){tone[0], tone[1], tone[2], tone[3]});
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  _tint.backgroundColor = color;
+  _tint.backgroundColor = _blend.hidden ? color : NULL;
   _tint.zPosition = 1;
   [CATransaction commit];
   CGColorRelease(color);
@@ -410,24 +480,86 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
 
 // `wide`: while the sidebar slides the page keeps the width it had and only moves, for each new width waits for the site to draw. Where it
 // is narrower than the hole, Chromium shows its background.
-- (void)setHole:(NSRect)r round:(CGFloat)round wide:(CGFloat)wide again:(BOOL)cut {
-  r = NSIntersectionRect(NSIntegralRect(r), self.bounds);
-  wide = NSIsEmptyRect(r) ? 0 : wide > 0 ? ceil(wide) : r.size.width;
-  BOOL moved = !NSEqualRects(r, _hole) || wide != _wide || round != _round || !_glass.layer.mask;
+- (void)setPlaces:(const ShellPage*)rows count:(size_t)count again:(BOOL)cut {
+  IntraPlace places[SHELL_PAGES_MOST];
+  memset(places, 0, sizeof places);
+  size_t n = 0, used = SIZE_MAX, last = SIZE_MAX;
+  for (size_t i = 0; i < count; i++) {
+    const ShellPage* row = rows + i;
+    NSRect r = NSIntersectionRect(NSIntegralRect(NSMakeRect(row->x, row->y, row->w, row->h)), self.bounds);
+    if (NSIsEmptyRect(r)) continue;
+    IntraPlace* p = &places[n];
+    p->slot = (uint32_t)row->slot, p->tab = (int)row->tab, p->rect = r, p->round = row->round;
+    p->wide = row->wide > 0 ? ceil(row->wide) : r.size.width;
+    p->born = NSProcessInfo.processInfo.systemUptime;
+    for (size_t j = 0; j < _shown; j++)
+      if (_places[j].slot == p->slot) p->born = _places[j].born;
+    if (row->used) used = n;
+    if (_used < _shown && _places[_used].tab == p->tab) last = n;
+    n++;
+  }
+  if (used == SIZE_MAX) used = last == SIZE_MAX ? 0 : last;
+  BOOL moved = n != _shown || used != _used || memcmp(places, _places, sizeof places) || !_glass.layer.mask;
   // A window that grew with no page in it has new glass to show.
   if (!moved && !cut && NSEqualSizes(_glass.layer.mask.frame.size, _glass.bounds.size)) return;
-  _hole = r;
-  _wide = wide;
-  _round = round;
-  // The glass shows everywhere but the pages, and rounds their corners.
+  if (moved && n > 1 && _shown > 1) [self rememberPlaces];
+  else if (n < 2) _past = 0;
+  memcpy(_places, places, sizeof places);
+  _shown = n;
+  _used = used;
+  [self cutGlass];
+  if (n > 1)
+    for (size_t i = 0; i < n; i++) if (places[i].born + kNew > NSProcessInfo.processInfo.systemUptime) { [self cutGlassIn:kNew]; break; }
+  if (!moved || !self.tell) return;
+  [self tellPages];
+  [self settlePrompts];
+}
+
+// Chromium shows a page where we told it a frame or two late, and by then the glass is open there: beside another page, what showed
+// through was that one. So of several pages that move the glass is open only where the page stood all the while, and wholly once
+// they rest. One that is new beside another stays shut longer, until Chromium has had the time to lay it: open at once, it showed
+// the page that stood there.
+static const double kLate = 0.025, kNew = 0.05;
+- (void)cutGlassIn:(double)secs {
+  __weak IntraView* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((secs + 0.005) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weak cutGlass]; });
+}
+- (void)rememberPlaces {
+  double now = NSProcessInfo.processInfo.systemUptime;
+  size_t most = sizeof _before / sizeof *_before, kept = 0;
+  for (size_t i = 0; i < _past; i++)
+    if (now - _since[i] < kLate && _past - i + _shown <= most) _before[kept] = _before[i], _since[kept++] = _since[i];
+  for (size_t i = 0; i < _shown; i++) _before[kept] = _places[i], _since[kept++] = now;
+  _past = kept;
+  [self cutGlassIn:kLate];
+}
+- (NSRect)openAt:(size_t)at {
+  NSRect r = _places[at].rect;
+  double now = NSProcessInfo.processInfo.systemUptime;
+  if (_shown > 1 && now - _places[at].born < kNew) return NSZeroRect;
+  for (size_t i = 0; i < _past; i++) {
+    if (_before[i].slot != _places[at].slot || now - _since[i] >= kLate) continue;
+    // A page that only moved, laid as wide as before, has nothing to hide: narrowing the glass to where it was would
+    // leave a dark band behind an edge that moves fast.
+    if (_before[i].tab == _places[at].tab && _before[i].wide == _places[at].wide) continue;
+    r = NSIntersectionRect(r, _before[i].rect);
+  }
+  return r;
+}
+
+// The glass shows everywhere but the pages, and rounds their corners.
+- (void)cutGlass {
   CAShapeLayer* mask = [CAShapeLayer layer];
   mask.fillRule = kCAFillRuleEvenOdd;
   mask.frame = _glass.bounds;
   CGMutablePathRef path = CGPathCreateMutable();
   CGPathAddRect(path, NULL, _glass.bounds);
-  round = MIN(round, MIN(r.size.width, r.size.height) / 2);
-  if (!NSIsEmptyRect(r))
+  for (size_t i = 0; i < _shown; i++) {
+    NSRect r = [self openAt:i];
+    if (NSIsEmptyRect(r)) continue;
+    CGFloat round = MIN(_places[i].round, MIN(r.size.width, r.size.height) / 2);
     CGPathAddRoundedRect(path, NULL, CGRectMake(r.origin.x, _glass.bounds.size.height - NSMaxY(r), r.size.width, r.size.height), round, round);
+  }
   [_webs cut:path height:_glass.bounds.size.height];
   [_sites cut:path height:_glass.bounds.size.height];
   [_apps cut:path height:_glass.bounds.size.height];
@@ -437,14 +569,30 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   [CATransaction setDisableActions:YES];
   _glass.layer.mask = mask;
   [CATransaction commit];
-  if (!moved || !self.tell) return;
-  char json[128];
-  snprintf(json, sizeof json, "{\"type\":\"page_rect\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", (int)r.origin.x, (int)r.origin.y,
-           (int)wide, (int)r.size.height);
-  self.tell(self.tellCtx, json);
-  [self settlePrompts];
 }
-- (NSRect)hole { return _hole; }
+- (void)tellPages {
+  if (!self.tell) return;
+  NSMutableString* json = [NSMutableString stringWithFormat:@"{\"type\":\"pages\",\"used\":%zu,\"pages\":[", _used];
+  for (size_t i = 0; i < _shown; i++) {
+    NSRect r = _places[i].rect;
+    [json appendFormat:@"%s{\"tab\":\"%d\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", i ? "," : "", _places[i].tab, (int)r.origin.x, (int)r.origin.y, (int)_places[i].wide, (int)r.size.height];
+  }
+  [json appendString:@"]}"];
+  self.tell(self.tellCtx, json.UTF8String);
+}
+- (NSRect)hole { return _used < _shown ? _places[_used].rect : NSZeroRect; }
+- (NSRect)holeOf:(int)tab {
+  for (size_t i = 0; i < _shown; i++) if (_places[i].tab == tab) return _places[i].rect;
+  return self.hole;
+}
+- (const IntraPlace*)placeIn:(uint32_t)slot {
+  for (size_t i = 0; i < _shown; i++) if (_places[i].slot == slot) return &_places[i];
+  return NULL;
+}
+- (const IntraPlace*)placeWith:(NSRect)r {
+  for (size_t i = 0; i < _shown; i++) if (NSContainsRect(NSInsetRect(_places[i].rect, -2, -2), r)) return &_places[i];
+  return NULL;
+}
 - (NSView*)glass { return _glass; }
 
 - (void)setFrameSize:(NSSize)size {
@@ -494,8 +642,9 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
 // has them then, and ours for all else. Read after every step, at every change of first responder and before every key, so
 // nothing else moves the keys.
 
-// Whether `v` lies whole in the hole.
-- (BOOL)inHole:(NSView*)v { return !NSIsEmptyRect(_hole) && NSContainsRect(NSInsetRect(_hole, -2, -2), [self convertRect:v.bounds fromView:v]); }
+// The page's place that `v` lies in whole, or NULL.
+- (const IntraPlace*)placeOf:(NSView*)v { return [self placeWith:[self convertRect:v.bounds fromView:v]]; }
+static BOOL IsPage(uint32_t slot) { return slot == SHELL_SLOT_PAGE || (slot >= SHELL_SLOT_PAGES && slot < SHELL_SLOT_PAGES_END); }
 
 // The page that lies on `v`, smaller, when there is one.
 static NSView* Held(NSView* root, NSView* v, NSRect all) {
@@ -514,28 +663,29 @@ static NSView* Held(NSView* root, NSView* v, NSRect all) {
 - (NSView*)pageOn:(NSResponder*)r {
   if (![r isKindOfClass:NSView.class] || r == _ours || r == self.window.contentView) return nil;
   NSView* v = (NSView*)r;
-  if (v.window != self.window || v.isHiddenOrHasHiddenAncestor || !v.acceptsFirstResponder || ![self inHole:v]) return nil;
+  if (v.window != self.window || v.isHiddenOrHasHiddenAncestor || !v.acceptsFirstResponder || ![self placeOf:v]) return nil;
   return Held(self.superview, v, [v convertRect:v.bounds toView:nil]);
 }
 - (BOOL)isTools:(NSResponder*)r { return [self pageOn:r] != nil; }
 
-// How much of the page's right side they take: what stands in its corner stands beside them.
+// How much of the right side of the page in front they take: what stands in its corner stands beside them.
 - (CGFloat)toolsIn:(NSView*)root {
   for (NSView* one in root.subviews) {
     if (one == self || one == _glass || one.hidden) continue;
-    NSView* page = [self pageOn:one];
+    const IntraPlace* at = [self placeOf:one];
+    NSView* page = at && at->slot == SHELL_SLOT_PAGE ? [self pageOn:one] : nil;
     CGFloat w = page ? NSMaxX([one convertRect:one.bounds toView:nil]) - NSMaxX([page convertRect:page.bounds toView:nil]) : [self toolsIn:one];
     if (w > 0) return w;
   }
   return 0;
 }
 
-- (NSView*)pageForKeys {
-  if (NSIsEmptyRect(_hole)) return nil;
+- (NSView*)pageForKeys:(const IntraPlace*)place {
+  if (!place) return nil;
   NSView* last = _page;
-  if (last && last.window == self.window && !last.isHiddenOrHasHiddenAncestor && last.acceptsFirstResponder && (self.offScreen || [self inHole:last]))
+  if (last && last.window == self.window && !last.isHiddenOrHasHiddenAncestor && last.acceptsFirstResponder && (self.offScreen || [self placeOf:last] == place))
     return last;
-  NSPoint middle = [self convertPoint:NSMakePoint(NSMidX(_hole), NSMidY(_hole)) toView:self.superview];
+  NSPoint middle = [self convertPoint:NSMakePoint(NSMidX(place->rect), NSMidY(place->rect)) toView:self.superview];
   for (NSView* below in self.superview.subviews.reverseObjectEnumerator) {
     if (below == self || below == _glass) continue;
     NSView* hit = [below hitTest:middle];
@@ -552,7 +702,7 @@ static NSView* Held(NSView* root, NSView* v, NSRect all) {
 // The view that stands for `slot`. With none on screen the keys are ours: Chromium's empty view would swallow them.
 - (NSView*)viewIn:(uint32_t)slot {
   if (!slot) return _ours;
-  if (slot == SHELL_SLOT_PAGE) return [self pageForKeys] ?: _ours;
+  if (IsPage(slot)) return [self pageForKeys:[self placeIn:slot]] ?: _ours;
   return [_webs webAt:slot] ?: [_sites webAt:slot] ?: [_apps webAt:slot] ?: _ours;
 }
 
@@ -561,7 +711,7 @@ static NSView* Held(NSView* root, NSView* v, NSRect all) {
   NSResponder* has = self.window.firstResponder;
   if (self.offScreen) {
     // A page in full screen hides us, and has them.
-    NSView* page = has == _ours || has == self.window || has == self.window.contentView ? [self pageForKeys] : nil;
+    NSView* page = has == _ours || has == self.window || has == self.window.contentView ? [self pageForKeys:_used < _shown ? &_places[_used] : NULL] : nil;
     if (page) [self give:page];
     return;
   }
@@ -598,15 +748,22 @@ static NSView* Held(NSView* root, NSView* v, NSRect all) {
 // Tab went out of the page: what comes after it in our own parts has the keys. A page in full screen has nothing beside it, and
 // there Tab begins again at its other end. NO: it was not the page that has them.
 - (BOOL)tabOut:(BOOL)back {
-  if (!_shell || (!self.offScreen && shell_keys(_shell) != SHELL_SLOT_PAGE)) return NO;
+  if (!_shell || (!self.offScreen && !IsPage(shell_keys(_shell)))) return NO;
   if (!self.offScreen && shell_tab(_shell, back)) [self step];
   return YES;
 }
 
 - (void)tookKeys:(NSResponder*)r {
-  if (r != _ours && [r isKindOfClass:NSView.class] && r != self.window.contentView && !NSIsEmptyRect(_hole) &&
-      (self.offScreen || [self inHole:(NSView*)r]) && ![self isTools:r])
+  if (r != _ours && [r isKindOfClass:NSView.class] && r != self.window.contentView && _shown &&
+      (self.offScreen || [self placeOf:(NSView*)r]) && ![self isTools:r]) {
     _page = (NSView*)r;
+    // The browser itself went to another page that shows: what we hold in focus follows, or the keys would go back to the one before.
+    const IntraPlace* place = self.offScreen || self.moving ? NULL : [self placeOf:_page];
+    if (place && shell_page_took(_shell, place->slot)) {
+      __weak IntraView* weak = self;
+      dispatch_async(dispatch_get_main_queue(), ^{ [weak step]; });
+    }
+  }
   [self settleKeys];
 }
 

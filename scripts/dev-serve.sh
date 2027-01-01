@@ -18,6 +18,7 @@
 #                     set, then stops; exits with CMD's code.
 # Without --check or a CMD it serves until stopped (Ctrl-C) or ./dev serve's timeout.
 set -u
+setopt no_bg_nice
 zmodload zsh/datetime
 ENGINE=${0:A:h:h}
 T0=$EPOCHREALTIME

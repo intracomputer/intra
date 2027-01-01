@@ -30,10 +30,6 @@ func TestMain(m *testing.M) {
 		standAsHub(at)
 		return
 	}
-	// Behind the person's own apps, as ./dev does it (scripts/bg.sh), when go test is run by itself.
-	if os.Getenv("INTRA_BG") == "" {
-		_ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19)
-	}
 	// No test reaches an account: Agents serves its scripted provider unless a test names another.
 	os.Setenv("INTRA_AGENTS_MOCK", "1")
 	// Nor the person's own Claude, OpenCode, Codex, Antigravity, Kiro, Cursor, fx, Muse or Pi, or any other agent: a test that serves it names a stand-in.

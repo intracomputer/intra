@@ -165,7 +165,6 @@ func TestAScriptWorksThePersonsTabs(t *testing.T) {
 		{"puts one to sleep", `await browser.tabs.sleep("4")`, "", "Put 1 tab to sleep", "Mail,My bank,Lemon tart,Rye bread~,Family letter,Song,Tides"},
 		{"tidies the rest it may see", `await browser.tabs.tidy()`, "", "Put 2 tabs to sleep", "Mail~,My bank,Lemon tart,Rye bread~,Family letter,Song,Tides~"},
 		{"shows one", `await browser.tabs.show("4")`, "", "Showed “Rye bread”", ""},
-		{"splits", `await browser.tabs.split("3", "4")`, "", "Put two tabs side by side", ""},
 		{"opens one for the person", `await browser.tabs.open("https://pear.example/a"); (await tabs()).find((t) => t.url === "https://pear.example/a").yours ?? "theirs"`, "theirs", "Opened pear.example/a for you", ""},
 	} {
 		text, failed := runScript(t, run, agent, one.script)
@@ -290,7 +289,7 @@ func TestAScriptWorksThePersonsTabsWithThePrivateWindowInFront(t *testing.T) {
 	stub.closedTabs = []stubTab{{ID: "71", Window: "1", URL: "https://pear.example/", Title: "Pears"}}
 	agent := run.book.IssueThreadAgent("chat-1")
 	stub.show("private")
-	for _, call := range []string{`show("3")`, `split("3", "4")`, `unsplit()`, `reopen("c71")`} {
+	for _, call := range []string{`show("3")`, `reopen("c71")`} {
 		if text, failed := runScript(t, run, agent, `JSON.stringify(await browser.tabs.`+call+`)`); failed || strings.Contains(text, "Family") || strings.Contains(text, "rivate") {
 			t.Errorf("%s: %s", call, text)
 		}
@@ -406,7 +405,7 @@ func TestAScriptWaitsForATabThePersonTook(t *testing.T) {
 	}
 }
 
-// An Undo goes on when the private window comes to the front meanwhile, and a split ends in the window it was made in.
+// An Undo goes on when the private window comes to the front meanwhile, and stays in the window it began in.
 func TestAnUndoOfTabsStaysInThePersonsWindow(t *testing.T) {
 	t.Parallel()
 	run, stub := startBrowserPackageStub(t)
@@ -414,7 +413,7 @@ func TestAnUndoOfTabsStaysInThePersonsWindow(t *testing.T) {
 	stub.closedTabs = []stubTab{{ID: "71", Window: "1", Index: 7, URL: "https://pear.example/", Title: "Pears"}}
 	before := stub.strip()
 	if text, failed := runScript(t, run, run.book.IssueThreadAgent("chat-1"), `
-		await browser.tabs.split("3", "4"); await browser.tabs.pin("8"); await browser.tabs.reopen("c71")`); failed {
+		await browser.tabs.pin("8"); await browser.tabs.reopen("c71")`); failed {
 		t.Fatal(text)
 	}
 	if !strings.Contains(stub.strip(), "Pears") {
@@ -427,7 +426,7 @@ func TestAnUndoOfTabsStaysInThePersonsWindow(t *testing.T) {
 		}
 	}
 	stub.mu.Unlock()
-	if rerr := undo(t, run, "chat:chat-1"); rerr != "" || stub.strip() != before || !stub.saw(`browser.split {"tabs":[],"window":"1"}`) {
+	if rerr := undo(t, run, "chat:chat-1"); rerr != "" || stub.strip() != before {
 		t.Errorf("%q, %s, %v", rerr, stub.strip(), stub.calls)
 	}
 }
@@ -438,25 +437,27 @@ func TestAnUndoOfTabsGoesOnPastAClosedTab(t *testing.T) {
 	run, stub := startBrowserPackageStub(t)
 	stub.personTabs()
 	if text, failed := runScript(t, run, run.book.IssueThreadAgent("chat-1"), `
-		await browser.tabs.split("3", "4"); await browser.tabs.pin("4"); await browser.tabs.pin("8")`); failed {
+		await browser.tabs.pin("3"); await browser.tabs.pin("4"); await browser.tabs.pin("8")`); failed {
 		t.Fatal(text)
 	}
 	stub.mu.Lock()
 	stub.opened = slices.DeleteFunc(stub.opened, func(tab stubTab) bool { return tab.ID == "8" })
-	split := false
+	unpins := 0
 	stub.silent = func(method string) bool {
-		split = split || method == "browser.split"
-		return split
+		if method == "browser.unpin" {
+			unpins++
+		}
+		return unpins > 2
 	}
 	stub.mu.Unlock()
-	if rerr := undo(t, run, "chat:chat-1"); !strings.Contains(rerr, "did not answer") || stub.strip() != "Mail*,My bank,Lemon tart,Rye bread,Family letter,Song" {
+	if rerr := undo(t, run, "chat:chat-1"); !strings.Contains(rerr, "did not answer") || stub.strip() != "Mail*,My bank,Lemon tart*,Rye bread,Family letter,Song" {
 		t.Errorf("past the closed tab, up to where the browser did not answer: %q, %s", rerr, stub.strip())
 	}
 	stub.mu.Lock()
 	stub.silent, stub.calls = nil, nil
 	stub.mu.Unlock()
-	if rerr := undo(t, run, "chat:chat-1"); rerr != "" || !stub.saw("browser.split") {
-		t.Errorf("the split view, by the next press: %q", rerr)
+	if rerr := undo(t, run, "chat:chat-1"); rerr != "" || !stub.saw("browser.unpin") {
+		t.Errorf("the first tab, by the next press: %q", rerr)
 	}
 }
 
@@ -498,8 +499,6 @@ func TestATabIsJudgedAgainAfterTheWaitForIt(t *testing.T) {
 		{"unpin", `await browser.tabs.unpin("1")`, "https://chase.com/card", "no tab", "browser.unpin"},
 		{"sleep", `await browser.tabs.sleep("4")`, "https://chase.com/card", "no tab", "browser.freeze"},
 		{"move", `await browser.tabs.move("4")`, "https://chase.com/card", "no tab", "browser.move"},
-		{"split", `await browser.tabs.split("3", "4")`, "https://chase.com/card", "no tab", "browser.split"},
-		{"split, the first of the two", `await browser.tabs.split("3", "4")`, "https://chase.com/card", "no tab", "browser.split"},
 	} {
 		t.Run(one.does, func(t *testing.T) {
 			t.Parallel()

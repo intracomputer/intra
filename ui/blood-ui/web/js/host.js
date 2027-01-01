@@ -918,6 +918,47 @@ export async function start(opts = {}) {
     lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })
   }
 
+  // What moves with the screen (a finger, and the way a list still goes once it is let go) is told between two frames and seen in the next
+  // one: a frame is worked out and painted once, however much moved it.
+  let turns = [], moved = null, turning = false
+  function turn(now) {
+    raf = 0
+    const all = turns
+    turns = []
+    for (const one of all) one(now)
+    turning = true
+    try { if (!tellMoved()) send() } finally { turning = false }
+  }
+  function tellMoved() {
+    if (!moved) return false
+    const [x, y] = moved
+    moved = null
+    send(ev.move, 0, x, y)
+    return true
+  }
+  function atNextFrame(one = null) {
+    if (tornDown) return
+    if (one) turns.push(one)
+    if (timer) { clearTimeout(timer); timer = 0 }
+    raf ||= requestAnimationFrame(turn)
+  }
+
+  // The hidden controls are there for a keyboard and a screen reader. While the screen only moves they follow it five times a second, and once
+  // it rests: to move each of them every frame cost as much as the picture.
+  const FOLLOWS_MS = 200
+  let told = { at: -FOLLOWS_MS, focus: 0n, modal: false }, late = 0
+  function tell(frame, now, down) {
+    const moves = turning && (frame.wakeup.kind === 'now' || turns.length > 0 || moved !== null || !!touch?.busy)
+    if (moves && frame.focus === told.focus && frame.modal === told.modal && now - told.at < FOLLOWS_MS) {
+      late ||= setTimeout(() => { late = 0; atNextFrame() }, FOLLOWS_MS)
+      return
+    }
+    clearTimeout(late)
+    late = 0
+    told = { at: now, focus: frame.focus, modal: frame.modal }
+    sync(frame, down, !!tapped?.typing)
+  }
+
   function releasePointer() {
     if (detachWindowPointer) {
       const detach = detachWindowPointer
@@ -945,6 +986,7 @@ export async function start(opts = {}) {
     releasePointer()
     observer?.disconnect()
     clearSchedule()
+    clearTimeout(late)
     sync?.destroy()
     while (cleanups.length) cleanups.pop()()
     destroyRenderer()
@@ -981,7 +1023,7 @@ export async function start(opts = {}) {
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
-      sync(frame, type === ev.down, !!tapped?.typing)
+      tell(frame, now, type === ev.down)
       if (!tapped?.pressing) followWritten(frame)
       app?.after?.(frame)
     } catch (err) {
@@ -992,10 +1034,10 @@ export async function start(opts = {}) {
     if (sendSeq !== mySeq) return lastFrame
     const state = frame.wakeup.kind === 'now' ? 'moving' : frame.wakeup.kind === 'at' ? 'waiting' : 'at rest'
     setText('counter', `${++serial} · ${state}`)
-    setText('stats', `${frame.count} shapes · ${frame.runs.length} labels · ${frame.controls.length} HTML controls`)
+    if (el('stats')) setText('stats', `${frame.count} shapes · ${frame.runs.length} labels · ${frame.controls.length} HTML controls`)
     clearSchedule()
-    if (frame.wakeup.kind === 'now') {
-      raf = requestAnimationFrame(() => { raf = 0; send() })
+    if (frame.wakeup.kind === 'now' || turns.length || moved) {
+      raf = requestAnimationFrame(turn)
     } else if (frame.wakeup.kind === 'at') {
       const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
       timer = setTimeout(() => { timer = 0; send() }, waitMs)
@@ -1158,12 +1200,12 @@ export async function start(opts = {}) {
       }, () => send(ev.key, 0, EDIT_KEYS.Enter))
       written = { area, field }
       cleanups.push(() => field.destroy())
-      const press = (kind, mods = 0) => (x, y) => send(kind, mods, pt(x), pt(y))
+      const press = (kind, mods = 0) => (x, y) => { tellMoved(); send(kind, mods, pt(x), pt(y)) }
       const right = 1 << 16
       touch = bindTouch({
         // The focus is followed once the finger let go: a button that gives it back to the field does not shut the keyboard between.
         down: (x, y) => { tapped = { x, y, pressing: true, free: !app.written(), typing: document.activeElement === area }; press(ev.down)(x, y) },
-        move: press(ev.move),
+        move: (x, y) => { moved = [pt(x), pt(y)]; atNextFrame() },
         up: (x, y) => {
           press(ev.up)(x, y)
           // What has the focus now has it a frame after the finger let go: a screen that opened, or the field a button gave it back to.
@@ -1173,11 +1215,12 @@ export async function start(opts = {}) {
           if (lastFrame && !tornDown) followWritten(lastFrame)
           tapped = null
         },
-        cancel: () => { tapped = null; send(ev.cancel) },
+        cancel: () => { tapped = null; moved = null; send(ev.cancel) },
         held: (x, y) => { press(ev.down, right)(x, y); press(ev.up, right)(x, y) },
         words: app.words,
         grip: app.grip,
-        drag: (x, y, dx, dy, pulls) => { const moved = app.drag(x, y, dx, dy, pulls); if (moved) send(); return moved },
+        drag: (x, y, dx, dy, pulls) => { const goes = app.drag(x, y, dx, dy, pulls); if (goes) atNextFrame(); return goes },
+        next: atNextFrame,
       })
       cleanups.push(() => touch.stop())
       for (const [kind, does] of [['pointerdown', 'down'], ['pointermove', 'move'], ['pointerup', 'up'], ['pointercancel', 'cancel']]) {
@@ -1354,8 +1397,8 @@ export async function start(opts = {}) {
       accessOverlay.classList.toggle('inspect', e.target.checked)
     })
     teardown.announce = announcer.announce
-    // For what the page itself does to its application: draws what came of it.
-    teardown.step = () => send()
+    // For what the page itself does to its application: what came of it is in the next frame, however much came. A page nobody sees has none.
+    teardown.step = () => { if (document.hidden) send(); else atNextFrame() }
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()
     resize()

@@ -1,5 +1,6 @@
-/// What differs in an install from one system to the next, in this one place. A system adds its own part here and in `is_offered`;
-/// until then, as on Windows, nothing is offered.
+/// What differs in an install from one system to the next, in this one place. A system adds its own part here and in `is_offered`.
+/// Windows has no links a person may make without a special right: where the Mac and Linux have one, it has a junction,
+/// which leads to a folder (`intra.windows_junction`).
 namespace installs
 
 struct System {
@@ -9,27 +10,32 @@ struct System {
     registry: str,
     /// Whether Apple's seal is asked for too. Without it the maker's SHA-256 is all that vouches, so nothing goes in without one.
     sealed: bool,
-    /// What tells a file's SHA-256, and what it is given before the file's path.
-    sum_program: str,
-    sum_args: Vec<str>,
+    /// What tells a file's SHA-256, and what it is given before the file's path. Windows is asked itself.
+    sum_program: str = "",
+    sum_args: Vec<str> = [],
     /// What `tar` is given to list an archive and to unpack it, before the archive's path, and where its list says size and name.
     list: Vec<str>,
     unpack: Vec<str>,
     columns: Columns,
     /// How a program's file begins, in hex. A script (`2321`) runs as it is and can't be signed, so one is never let in unsealed.
     heads: Vec<str>,
-    /// What tells which files are open.
-    lsof: str,
+    /// What tells which files are open. Windows is asked of each file.
+    lsof: str = "",
 }
 
-/// The place of a line's size and of the first word of its name.
+/// The place of a line's size and of the first word of its name. `posix`: a line's mode and links are the system's own;
+/// without it (Windows) a mode says nothing, no link is let in, and a name must be one Windows reads as it is written.
 @derive(Copy)
-struct Columns { size: u64, name: u64 }
+struct Columns { size: u64, name: u64, posix: bool = true }
 
 /// bsdtar's: "-rwxr-xr-x  0 501 20 302923248 Dec 22 22:26 bin/codex".
 const BSD_LIST: Columns = Columns { size: 4, name: 8 }
 /// GNU tar's: "-rwxr-xr-x 501/20 302923248 2026-12-22 22:26 bin/codex".
 const GNU_LIST: Columns = Columns { size: 2, name: 5 }
+/// Windows' `tar` is bsdtar.
+const WINDOWS_LIST: Columns = Columns { size: 4, name: 8, posix: false }
+
+fn is_windows() -> bool { std.os.target() is .Windows }
 
 fn system() -> System {
     let arm = std.os.host_cpu() == .Aarch64
@@ -40,13 +46,24 @@ fn system() -> System {
             registry: if arm { "linux-aarch64" } else { "linux-x86_64" },
             sealed: false,
             sum_program: "/usr/bin/sha256sum",
-            sum_args: [],
             // `-P` in the list alone: without it GNU tar cuts `../` and a leading `/` off the names it shows.
             list: ["-P", "--numeric-owner", "-tvf"],
             unpack: ["--no-same-owner", "--no-xattrs", "--no-acls", "--no-selinux", "-xf"],
             columns: GNU_LIST,
             heads: ["7f454c46", "2321"],
             lsof: "/usr/bin/lsof",
+        }
+    }
+    if is_windows() {
+        return System {
+            claude: if arm { "win32-arm64" } else { "win32-x64" },
+            codex: if arm { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" },
+            registry: if arm { "windows-aarch64" } else { "windows-x86_64" },
+            sealed: false,
+            list: ["--numeric-owner", "-tvf"],
+            unpack: ["--no-same-owner", "--no-xattrs", "--no-acls", "-xf"],
+            columns: WINDOWS_LIST,
+            heads: ["4d5a", "2321"],
         }
     }
     System {
@@ -65,11 +82,106 @@ fn system() -> System {
     }
 }
 
+/// A program's file name.
+fn program_name(name: str) -> str { if is_windows() { "$name.exe" } else { name.clone() } }
+
+/// A folder the system told of, written as every path here is: with `/`.
+fn slashed(path: str) -> str { if is_windows() { path.replace("\\", "/") } else { path.clone() } }
+
+fn tar() -> str needs { intra.Spawn } { if is_windows() { intra.windows_system("tar.exe") } else { "/usr/bin/tar" } }
+
+/// A file's SHA-256 as the system tells it, followed by a space; "" when it can't be told.
+fn told_sum(file: str) -> str needs { contracts.Environment, std.sys.Process, intra.Spawn } {
+    if is_windows() { return match intra.windows_sha256(file) { .Some(sum) => "$sum ", .None => "" } }
+    let system = system()
+    let args = system.sum_args.clone()
+    args.push(file.clone())
+    let .Some(out) = ran(system.sum_program, args, "/", 60) else { return "" }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Windows has no mode that says a file may run: its name does.
+fn make_runnable(file: str, mode: str) -> bool needs { contracts.Environment, std.sys.Process } {
+    is_windows() || ran("/bin/chmod", [mode.clone(), file.clone()], "/", 5).is_some()
+}
+
+/// Whether anything is at a place, a link that leads nowhere too.
+fn is_taken(path: str) -> bool needs { std.sys.Fs, intra.Spawn } {
+    if is_windows() { return !(intra.windows_there(path) is .Nothing) }
+    (try std.sys.Fs.lstat(path)).is_ok()
+}
+
+/// What is at a place, in words; none when it is free.
+fn what_is_at(path: str) -> Option<str> needs { std.sys.Fs, intra.Spawn } {
+    if is_windows() {
+        return match intra.windows_there(path) {
+            .Nothing => .None,
+            .Junction => .Some(match link_to(path) {
+                .Some(to) => if is_taken(to) { "a link to $to" } else { "a link that leads nowhere" },
+                .None => "a link",
+            }),
+            .Folder => .Some("a folder"),
+            _ => .Some("a file"),
+        }
+    }
+    let there = std.sys.Fs.lstat(path) catch { _ => return .None }
+    .Some(match there.kind {
+        .Symlink => if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() { "a link to ${std.sys.Fs.read_link(path) ?? "another place"}" } else { "a link that leads nowhere" },
+        .Dir => "a folder",
+        _ => "a file",
+    })
+}
+
+/// Where a link leads; none for what is none.
+fn link_to(link: str) -> Option<str> needs { std.sys.Fs, intra.Spawn } {
+    if is_windows() { return intra.windows_junction_target(link) }
+    (try std.sys.Fs.read_link(link)).ok()
+}
+
+/// Never over something. On Windows `target` is a folder.
+fn make_link(target: str, link: str) -> bool needs { std.sys.Fs, intra.Spawn } {
+    if is_windows() { return intra.windows_junction(target, link, true) }
+    (try std.sys.Fs.symlink(target, link)).is_ok()
+}
+
+fn remove_link(link: str) needs { std.sys.Fs, intra.Spawn } {
+    if is_windows() { let _ = intra.windows_remove_junction(link) } else { let _ = try std.sys.Fs.remove(link) }
+}
+
+/// Turns a link to another place in one step, so that it is never missing.
+fn turn_link(link: str, target: str) -> bool needs { std.sys.Fs, intra.Spawn } {
+    if is_windows() { return intra.windows_junction(target, link, false) }
+    let fresh = "$link.intra-new"
+    let _ = try std.sys.Fs.remove(fresh)
+    let done = try { std.sys.Fs.symlink(target, fresh)?; std.sys.Fs.rename(fresh, link)?; true } catch { _ => false }
+    if !done { let _ = try std.sys.Fs.remove(fresh) }
+    done
+}
+
+/// Whether nothing on this machine has a file in the folder open. False when that can't be told.
+fn is_unused(folder: str) -> bool needs { contracts.Environment, std.sys.Fs, std.sys.Process, intra.Spawn } {
+    if is_windows() {
+        let entries = std.sys.Fs.list(folder) catch { _ => return false }
+        return entries.all({ entry =>
+            let path = "$folder/${entry.name}"
+            match entry.kind { .Dir => is_unused(path), .File => intra.windows_is_free(path), _ => false }
+        })
+    }
+    let command = std.sys.command(system().lsof)
+    command.args = ["-w", "-t", "+D", folder.clone()]
+    command.cwd = "/"
+    command.env = .Some(bare_environment())
+    command.timeout_ns = 30 * SECOND
+    let out = std.sys.run_bytes(command, TEXT_BYTES) catch { _ => return false }
+    // It ends with 1 for "none", and for a fault too, which it says in words.
+    !out.timed_out && !out.truncated && out.spawn is .None && out.status is .Code { code } && code <= 1 && out.stdout.is_empty() && out.stderr.is_empty()
+}
+
 fn is_offered(id: str) -> bool {
     match std.os.target() {
         .MacOs => id == "claude-code" || id == "codex" || offers().any({ offer => offer.id == id }),
         // The ones installed for real there. Any other is got from its maker.
-        .Linux => id == "claude-code" || id == "codex" || id == "opencode",
+        .Linux | .Windows => id == "claude-code" || id == "codex" || id == "opencode",
         _ => false,
     }
 }

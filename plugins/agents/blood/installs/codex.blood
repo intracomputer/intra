@@ -9,19 +9,20 @@ const UNPACKED_FILES: u64 = 2_000
 
 fn codex() -> Maker { Maker { name: "Codex", team: "2DC432GLL2", program: "codex" } }
 
-fn install_codex() needs { Fetch, Seal, contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Process } fails { contracts.ProviderError } {
+fn install_codex() needs { Fetch, Seal, contracts.Environment, contracts.Folders, std.sys.Fs, std.sys.Process, intra.Spawn } fails { contracts.ProviderError } {
     let maker = codex()
     let home = home()?
     let root = "$home/.codex/packages/standalone"
     let current = "$root/current"
-    let commands: Vec<str> = ["codex", "codex-code-mode-host"]
+    let commands = codex_commands(home)?
     must_be_free(home, current)?
-    for name in commands { must_be_free(home, "$home/.local/bin/$name")? }
+    for (link, _) in commands { must_be_free(home, link)? }
     let version = codex_version(Fetch.text("$CODEX_AT/channels/latest") ?? "")
     if !is_version(version) { fail unreachable_maker(maker) }
     let system = system()
     let release = "$root/releases/$version-${system.codex}"
-    must_be_free(home, release)?
+    // On Windows an install cut short may have left one there: it gives way once the new one has arrived (`put_codex`).
+    if !is_windows() { must_be_free(home, release)? }
     let archive_name = "codex-package-${system.codex}.tar.gz"
     let sums = Fetch.text("$CODEX_AT/releases/$version/codex-package_SHA256SUMS") ?? ""
     let sum = sum_of(sums, archive_name)
@@ -35,30 +36,39 @@ fn install_codex() needs { Fetch, Seal, contracts.Environment, contracts.Folders
     unpack(archive, package, maker)?
     let programs: Vec<str> = []
     find_programs(package, mut programs, maker)?
-    if !programs.contains("$package/bin/codex") || !programs.contains("$package/bin/codex-code-mode-host") { fail broken_download(maker) }
-    if system.sealed && (!Seal.holds("$package/bin/codex", maker) || !Seal.all_hold(programs, maker)) { fail wrong_seal(maker) }
+    let main = "$package/bin/${program_name("codex")}"
+    if !programs.contains(main) || !programs.contains("$package/bin/${program_name("codex-code-mode-host")}") { fail broken_download(maker) }
+    if system.sealed && (!Seal.holds(main, maker) || !Seal.all_hold(programs, maker)) { fail wrong_seal(maker) }
     put_codex(home, package, release, commands, maker)?
+}
+
+/// What the person's terminal finds, each with where it leads, which is into `current`: on Windows the folder Codex's own
+/// installer uses, on the Mac and Linux a command for each program.
+fn codex_commands(home: str) -> Vec<(str, str)> needs { contracts.Environment } fails { contracts.ProviderError } {
+    let current = "$home/.codex/packages/standalone/current"
+    if is_windows() { return [("${local_data()?}/Programs/OpenAI/Codex/bin", "$current/bin")] }
+    [("$home/.local/bin/$name", "$current/bin/$name") for name in ["codex", "codex-code-mode-host"]]
 }
 
 /// The folder whole at once, then the links to it. A link is never made over something. When one can't be made, what was
 /// put before it goes again.
-fn put_codex(home: str, package: str, release: str, commands: Vec<str>, maker: Maker) needs { std.sys.Fs } fails { contracts.ProviderError } {
+fn put_codex(home: str, package: str, release: str, commands: Vec<(str, str)>, maker: Maker) needs { contracts.Environment, std.sys.Fs, std.sys.Process, intra.Spawn } fails { contracts.ProviderError } {
     let root = "$home/.codex/packages/standalone"
-    let bin = "$home/.local/bin"
-    let made: Vec<str> = []
+    let links: Vec<(str, str)> = [("$root/current", release.clone())]
+    for one in commands { links.push(one.clone()) }
     try {
         std.sys.Fs.make_dir_all("$root/releases")?
-        std.sys.Fs.make_dir_all(bin)?
-        std.sys.Fs.symlink("bin/codex", "$package/codex")?
+        for (link, _) in links { std.sys.Fs.make_dir_all(std.path.parent(link) ?? "")? }
+        if !is_windows() { std.sys.Fs.symlink("bin/codex", "$package/codex")? }
     } catch { _ => fail not_placed(maker) }
+    // Windows: one that an install cut short left, which no link leads to and nothing runs from, gives way.
+    if is_windows() && is_taken(release) && is_unused(release) { clear(release) }
     must_be_free(home, release)?
     try { std.sys.Fs.rename(package, release)? } catch { _ => fail not_placed(maker) }
-    let links: Vec<(str, str)> = [("$root/current", release.clone())]
-    for name in commands { links.push(("$bin/$name", "$root/current/bin/$name")) }
-    for pair in links {
-        let (link, target) = pair
-        if (try std.sys.Fs.symlink(target, link)).is_ok() { made.push(link.clone()); continue }
-        for one in made { let _ = try std.sys.Fs.remove(one) }
+    let made: Vec<str> = []
+    for (link, to) in links {
+        if make_link(to, link) { made.push(link.clone()); continue }
+        for one in made { remove_link(one) }
         clear(release)
         fail not_placed(maker)
     }
@@ -80,47 +90,64 @@ fn sum_of(sums: str, name: str) -> str {
 }
 
 /// Unpacks it, once its list says that it holds plain files and folders alone, or links between them, in its own folder and of a size to expect.
-fn unpack(archive: str, into: str, maker: Maker) needs { contracts.Environment, std.sys.Fs, std.sys.Process } fails { contracts.ProviderError } {
+fn unpack(archive: str, into: str, maker: Maker) needs { contracts.Environment, std.sys.Fs, std.sys.Process, intra.Spawn } fails { contracts.ProviderError } {
     let system = system()
     let listing = system.list.clone()
     listing.push(archive.clone())
-    let .Some(listed) = ran("/usr/bin/tar", listing, "/", 60) else { fail broken_download(maker) }
+    let .Some(listed) = ran(tar(), listing, "/", 60) else { fail broken_download(maker) }
     if !is_plain_list(std.text.from_utf8(listed) ?? "", system.columns) { fail broken_download(maker) }
     try { std.sys.Fs.create_dir_mode(into, 493)? } catch { _ => fail not_placed(maker) }
     // What its list doesn't show isn't unpacked either.
     let unpacking = system.unpack.clone()
     for one in [archive.clone(), "-C", into.clone()] { unpacking.push(one.clone()) }
-    if ran("/usr/bin/tar", unpacking, "/", 120).is_none() { fail broken_download(maker) }
+    if ran(tar(), unpacking, "/", 120).is_none() { fail broken_download(maker) }
 }
 
 const PLAIN: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-/@ "
 
 /// One line for each, as this system's `tar` writes it. Nothing may run as another user or be written by all; a link's own
-/// mode says nothing.
+/// mode says nothing, and neither does any mode on Windows.
 fn is_plain_list(list: str, columns: Columns) -> bool {
-    let lines = list.trim().lines()
+    // Windows' `tar` ends its lines with a carriage return too, and a space at a name's end must be seen there.
+    let lines = if columns.posix { list.trim().lines() } else { list.replace("\r", "").lines().filter { line => !line.is_empty() } }
     if lines.is_empty() || lines.len() > UNPACKED_FILES { return false }
     let bytes: u64 = 0
     for line in lines {
         let words = line.split(" ").filter { word => !word.is_empty() }
-        if words.len() <= columns.name || !(line.starts_with("-") || line.starts_with("d") || line.starts_with("l")) { return false }
+        if words.len() <= columns.name || !(line.starts_with("-") || line.starts_with("d") || (columns.posix && line.starts_with("l"))) { return false }
         let mode = words[0]
-        if !line.starts_with("l") && (mode.len() < 10 || mode[8..9] == "w" || ["s", "S", "t", "T"].any({ bit => mode[1..10].contains(bit) })) { return false }
+        if columns.posix && !line.starts_with("l") && (mode.len() < 10 || mode[8..9] == "w" || ["s", "S", "t", "T"].any({ bit => mode[1..10].contains(bit) })) { return false }
         let size = std.num.parse_u64(words[columns.size]) catch { _ => return false }
         if size > UNPACKED_BYTES { return false }
         bytes += size
         if bytes > UNPACKED_BYTES { return false }
-        let ends = std.text.join(words.slice(columns.name, words.len()), " ").split(" -> ")
+        let named = if columns.posix { std.text.join(words.slice(columns.name, words.len()), " ") } else { after_words(line, columns.name) }
+        let ends = named.split(" -> ")
         if ends.len() != (if line.starts_with("l") { 2 } else { 1 }) { return false }
-        for name in ends { if !is_plain_name(name) { return false } }
+        for name in ends { if !is_plain_name(name) || (!columns.posix && !is_windows_name(name)) { return false } }
     }
     true
+}
+
+/// What a line holds after its first words and the space that follows them.
+fn after_words(line: str, words: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..words {
+        while at < line.len() && line.byte(at) == ' ' { at += 1 }
+        while at < line.len() && line.byte(at) != ' ' { at += 1 }
+    }
+    if at < line.len() { line[at + 1..line.len()].clone() } else { "" }
 }
 
 fn is_plain_name(name: str) -> bool {
     if name.is_empty() || name.starts_with("/") || "/$name/".contains("/../") { return false }
     for i in 0..name.len() { if name.byte(i) >= 128 || !PLAIN.contains(name[i..i + 1]) { return false } }
     true
+}
+
+/// A name Windows takes as it is written: no device (`NUL`), and no part ending in a dot or a space, which it drops.
+fn is_windows_name(name: str) -> bool {
+    intra.is_drive_path("C:/$name") && name.split("/").all({ part => part == "." || !(part.ends_with(".") || part.ends_with(" ")) })
 }
 
 /// Every program and library in a folder, by what the file is and not by its name or its bits.

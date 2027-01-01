@@ -610,8 +610,6 @@ func (s *stubShell) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tab":%s}}`, env.ID, s.tabJSON())
 	case "browser.tidy":
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"frozen":["7"]}}`, env.ID)
-	case "browser.split":
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tabs":[%s,%s]}}`, env.ID, s.tabJSON(), s.tabJSON())
 	case "browser.extension-list":
 		var in struct {
 			Watch  bool
@@ -1347,13 +1345,10 @@ func TestBrowserErgonomicsRoutes(t *testing.T) {
 	if result, rerr := browserCall(t, run, run.Person, "browser.tidy", `{}`); !strings.Contains(result, `"frozen":["7"]`) {
 		t.Fatalf("person browser.tidy: %s %s", result, rerr)
 	}
-	if result, rerr := browserCall(t, run, run.Person, "browser.split", `{"tabs":["7","8"]}`); !strings.Contains(result, `"tabs"`) {
-		t.Fatalf("person browser.split: %s %s", result, rerr)
-	}
 	if result, rerr := browserCall(t, run, run.Person, "browser.pip", `{"tab":"7"}`); !strings.Contains(result, `"pip":true`) {
 		t.Fatalf("person browser.pip: %s %s", result, rerr)
 	}
-	for _, m := range []string{"browser.freeze", "browser.tidy", "browser.split", "browser.pip"} {
+	for _, m := range []string{"browser.freeze", "browser.tidy", "browser.pip"} {
 		if !stub.saw(m) {
 			t.Fatalf("stub shell did not receive %s: %v", m, stub.calls)
 		}
@@ -1362,7 +1357,6 @@ func TestBrowserErgonomicsRoutes(t *testing.T) {
 	params := map[string]string{
 		"browser.freeze": `{"tab":"7"}`,
 		"browser.tidy":   `{}`,
-		"browser.split":  `{"tabs":["7","8"]}`,
 		"browser.pip":    `{"tab":"7"}`,
 	}
 	for route, p := range params {

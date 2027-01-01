@@ -17,17 +17,17 @@ checkout() {
   plutil -insert CFBundleExecutable -string Chromium $at/builds/one/Chromium.app/Contents/Info.plist
   touch $at/work/intra-apps-v2/0ld/.stable-pool
   print "#!/bin/sh\necho $at/builds" > $s/browser-builds.sh
-  print '#!/bin/sh\ncase $1 in bundle) echo b0b0;; *) echo a0a0;; esac' > $s/app-key.sh
+  print '#!/bin/sh\ncase $1 in bundle) echo b0b0-quick;; *) echo a0a0;; esac' > $s/app-key.sh
   print "#!/bin/sh\necho made >> $at/bundles-made; mkdir -p \"\$1\"; echo made > \"\$1/hub\"; chmod +x \"\$1/hub\"" > $s/build-intra-bundle.sh
   # The window's build: its turn comes once the bundle is there, and with `taken` the others have pruned that by then.
-  print "#!/bin/sh\nif [ -e $at/taken ]; then n=0; until [ -x $at/work/intra-bundles-v2/b0b0/hub ] || [ \$n = 100 ]; do sleep 0.1; n=\$((n + 1)); done
-mv $at/work/intra-bundles-v2/b0b0 $at/pruned; fi\necho window > \"\$3\"" > $s/blood.sh
+  print "#!/bin/sh\nif [ -e $at/taken ]; then n=0; until [ -x $at/work/intra-bundles-v2/b0b0-quick/hub ] || [ \$n = 100 ]; do sleep 0.1; n=\$((n + 1)); done
+mv $at/work/intra-bundles-v2/b0b0-quick $at/pruned; fi\necho window > \"\$3\"" > $s/blood.sh
   print '#!/bin/sh\n[ -x "$2/hub" ] || { echo "build-app: no bundle at $2" >&2; exit 1; }
 mkdir -p "${3%/*}"; cp -R "$1" "$3"; mkdir -p "$3/Contents/Resources" "$3/Contents/Frameworks"; cp -R "$2" "$3/Contents/Resources/intra"; cp "$4" "$3/Contents/Frameworks/librune_window.dylib"' > $s/build-app.sh
   chmod +x $s/*.sh
   git -C $at/repo init -q; git -C $at/repo -c user.name=t -c user.email=t@t.test commit -q --allow-empty -m one
 }
-cached() { mkdir -p $T/$1/work/intra-bundles-v2/b0b0; print cached > $T/$1/work/intra-bundles-v2/b0b0/hub; chmod +x $T/$1/work/intra-bundles-v2/b0b0/hub; }
+cached() { mkdir -p $T/$1/work/intra-bundles-v2/b0b0-quick; print cached > $T/$1/work/intra-bundles-v2/b0b0-quick/hub; chmod +x $T/$1/work/intra-bundles-v2/b0b0-quick/hub; }
 gets() {  # gets <case> <what its hub says> <what this proves>: the app is made with that hub, and the caches hold folders alone
   local rc=0 out hub; local -a left
   out=$(INTRA_WORK_ROOT=$T/$1/work INTRA_TRASH_ROOT=$T/$1 $T/$1/repo/scripts/build-branch-app.sh 2>&1) || rc=$?
@@ -43,7 +43,7 @@ gets() {  # gets <case> <what its hub says> <what this proves>: the app is made 
   rm -f $T/pruned/taken $T/pruned/branch-app-repo/.app-stamp $T/pruned/work/intra-apps-v2/stable-*/.synced-app-key; rm -rf $T/pruned/work/intra-apps-v2/[0-9a-f]*; gets pruned made "the next build with the key of one that was pruned"; } > $T/r.2 2>&1 &
 { checkout own; touch $T/own/taken; gets own made "a bundle made here and pruned while its checkout waits"; } > $T/r.3 2>&1 &
 # An older checkout's script may still leave one.
-{ checkout stray; touch $T/stray/work/intra-bundles-v2/b0b0; gets stray made "a file in the bundle's place"; } > $T/r.4 2>&1 &
+{ checkout stray; touch $T/stray/work/intra-bundles-v2/b0b0-quick; gets stray made "a file in the bundle's place"; } > $T/r.4 2>&1 &
 # The app folder that has waited longest runs a program, though its own time is old: the next one is taken. What nobody uses and
 # is old goes from the caches, and what runs stays there too.
 { checkout busy; print '#include <unistd.h>\nint main(void) { return sleep(600); }' | clang -x c - -o $T/program  # macOS ends a copy of its own programs

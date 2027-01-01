@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tests-started: every test is started by a command. In a second; ./dev check runs it always.
 
-It goes from ./dev and the hooks to each file that a line of code there names, and on from those. A test, a proof or a walk of
+It goes from ./dev to each file that a line of code there names, and on from those. A test, a proof or a walk of
 the app that this does not reach is one that nobody runs: twelve of the hub's had not run for weeks behind a build tag,
 and ten walks of the app were only ever started by hand (2026-12-24). What a command finds by its place needs no name (FOUND).
 """
@@ -11,10 +11,10 @@ import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-# Where commands begin. `deploy` and `qa` are what ./dev hands over to.
-ROOTS = re.compile(r"^(dev|\.vite-hooks/[^/]+|scripts/(deploy|qa)\.(sh|py))$")
+# Where commands begin. `qa` is what ./dev hands over to.
+ROOTS = re.compile(r"^(dev|scripts/qa\.py)$")
 TEST = re.compile(r"([._-]tests?\.(sh|zsh|py|mjs|js|ts|tsx|c|m|mm|go|blood)|(^|/)(test|try)[^/]*\.(sh|zsh|py)|^ui/host/try/[^/]+\.(sh|py))$")
-CODE = re.compile(r"(^dev|^\.vite-hooks/[^/]+|\.(sh|zsh|py|mjs|js|ts|c|m|h|go|blood))$")
+CODE = re.compile(r"(^dev|\.(sh|zsh|py|mjs|js|ts|c|m|h|go|blood))$")
 WALK = re.compile(r"^ui/host/try/\w+\.py$")
 # Started by where they lie, by the command named.
 FOUND = {
@@ -22,6 +22,9 @@ FOUND = {
     r"^scripts/.*\.test\.ts$": "./dev check, scripts-tests",
     r"_tests\.blood$": "./dev check, the package's own tests; it has to lie in a package",
     r"^plugins/[^/]+/test/": "the hub's tests start a program's stand-ins by its folder",
+    r"^(accounts|count|relay)/test/": "npm test in that folder",
+    r"^ui/webline/test/": "scripts/line-road.sh",
+    r"^web/test/": "scripts/web-road.sh",
 }
 # What no command may or need start, and why.
 BY_HAND = {

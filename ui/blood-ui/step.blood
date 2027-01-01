@@ -1690,9 +1690,11 @@ priv fn drain_sink<Msg: std.Storable>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Ef
 /// Internal to `pkg/ui`: marks a rebuild and takes the reusable `Cmds` sink before calling `on`.
 fn dispatch_prepare<Msg: std.Storable>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
     w.hover_only_paint = false
+    let owed = w.pending
     w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
     let sink = move w.cmd_buf
     w.cmd_buf = ui.Cmds.new<Msg>()
+    sink.owed = owed
     w.draft.unread = w.typed is .Some(_)
     sink.typed = std.mem.replace(mut w.typed, .None)
     sink
@@ -1705,6 +1707,8 @@ fn dispatch_commit<Msg: std.Storable>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<M
     let from = w.cmd_pending.len()
     drain_sink(mut sink, mut w.cmd_pending)
     sink.typed = .None
+    // Only a turn of the wheel: after any other message a draft is drawn, and that is what shows next.
+    if std.mem.replace(mut sink.slid, .None) is .Some(s) && w.draft.unread && w.cmd_pending.len() == from && w.slide(s.0, s.1) { w.pending = sink.owed.join(.Paint) }
     w.cmd_buf = move sink
     for i in from..w.cmd_pending.len() { if !(w.cmd_pending[i] is .Send { .. } | .After { .. }) { w.draft.unread = false } }
     if w.draft.unread {
@@ -1796,9 +1800,10 @@ fn turns_take(key: ui.KeyIn, e: ui.InputEvent) -> bool {
     let zooms = e.mods.cmd || e.mods.ctrl
     match e.kind {
         .Pinch { .. } => ch == 3u32 || ch == 4u32
-        .Wheel { dx, dy, .. } => match ch {
+        .Wheel { dx, dy, phase, .. } => match ch {
             1u32 => true
-            2u32 => std.f32.abs(dx) > std.f32.abs(dy)
+            // The lift too, which turns nothing.
+            2u32 => std.f32.abs(dx) > std.f32.abs(dy) || dx == 0.0 && dy == 0.0 && (phase is .Ended | .Cancelled)
             3u32 => zooms
             4u32 => true
             _ => ch >= TURNS_ROOM && ch < TURNS_ROOM * 2u32 && ((dy < 0.0 && (ch & 1u32) != 0u32) || (dy > 0.0 && (ch & 2u32) != 0u32) || (dx < 0.0 && (ch & 4u32) != 0u32) || (dx > 0.0 && (ch & 8u32) != 0u32))
@@ -2174,8 +2179,8 @@ priv fn start_probe<Msg: std.Storable>(mut d: InputDriver, mut w: ui.Scene<Msg>,
         d.turned = ui.turned_slot(w, key, event)
         d.unasked = true
         d.checked = .None
-        // Two fingers that rest or lift turn nothing, and nothing is drawn for them.
-        d.still = event.kind is .Wheel { dx, dy, .. } && dx == 0.0 && dy == 0.0
+        // Two fingers that rest turn nothing, and nothing is drawn for them. Their lift is heard: what follows them lands then.
+        d.still = event.kind is .Wheel { dx, dy, phase, .. } && dx == 0.0 && dy == 0.0 && !(phase is .Ended | .Cancelled)
         if d.turned is .Some(_) && !d.still { w.typed = .Some(move event) }
         return .Draw
     }
@@ -2210,7 +2215,7 @@ priv fn past_unasked<Msg: std.Clone + std.Storable>(mut d: InputDriver, mut w: u
 /// none takes it, a wheel scrolls and a pinch does nothing.
 priv fn offer_wheel<Msg: std.Clone + std.Storable>(mut d: InputDriver, mut w: ui.Scene<Msg>, ev: ui.Input, before: u64) -> Pump<Msg> {
     let turn: Option<(ui.InputKind, f32, f32)> = match ev {
-        ui.Input.Wheel { x, y, dy, dx, precise, .. } => .Some((.Wheel { dx, dy, precise }, x, y))
+        ui.Input.Wheel { x, y, dy, dx, precise, momentum_phase, phase } => .Some((.Wheel { dx, dy, precise, momentum: !(momentum_phase is .None), phase }, x, y))
         ui.Input.Pan { x, y, dy } => .Some((.Wheel { dx: 0.0, dy, precise: true }, x, y))
         ui.Input.Pinch { x, y, by, phase } => .Some((.Pinch { by, phase }, x, y))
         _ => .None
@@ -4206,6 +4211,33 @@ priv fn sync_hover_state(decl: ui.engine.Decl, mut shown: ui.engine.Shown, mut o
             }
         }
     }
+}
+
+/// Moves the rows of list `id` as they were laid to where `at` has them. False when it shows other rows than it was drawn with.
+@budget(max_heap_allocs: 0)
+priv fn Scene.slide<Msg: std.Storable>(mut w: Scene<Msg>, id: ui.Id, at: ui.ListAt) -> bool {
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let i = node.to_u64()
+    let .List { at: ix } = w.slab.v.decl.kind[i] else { return false }
+    let was = w.slab.v.decl.lists[ix.to_u64()]
+    if was.first != at.first || was.end != at.end || was.count != at.count || was.sticky is .Some(_) || at.sticky is .Some(_) { return false }
+    if w.slab.laid.target.len() < w.slab.v.decl.len() { return false }
+    let end = w.slab.v.decl.end[i].to_u64()
+    let (from, to): (Option<f32>, Option<f32>) = (.None, .None)
+    let row = was.first
+    let j = i + 1
+    while j < end {
+        if row == was.anchor { from = .Some(w.slab.laid.target[j].y) }
+        if row == at.anchor { to = .Some(w.slab.laid.target[j].y) }
+        row += 1
+        j = w.slab.v.decl.end[j].to_u64()
+    }
+    let (.Some(a), .Some(b)) = (from, to) else { return false }
+    let by = a - was.top + at.top - b
+    for k in i + 1..end { w.slab.laid.target[k].y += by }
+    w.slab.v.decl.lists[ix.to_u64()] = at
+    w.eph.scroll_clock = w.eph.scroll_clock.wrapping_add(1u64)
+    true
 }
 
 @budget(max_heap_allocs: 0)

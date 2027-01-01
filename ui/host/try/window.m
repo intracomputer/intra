@@ -107,8 +107,9 @@ static NSRect gHole;  // from the top left, as the library reports it
 static int gMoves;
 
 static void OnTell(void* ctx, const char* json) {
-  int x, y, w, h;
-  if (sscanf(json, "{\"type\":\"page_rect\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", &x, &y, &w, &h) != 4) return;
+  int used, tab, x = 0, y = 0, w = 0, h = 0;
+  // One page, or none: `]` where it would be.
+  if (sscanf(json, "{\"type\":\"pages\",\"used\":%d,\"pages\":[{\"tab\":\"%d\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", &used, &tab, &x, &y, &w, &h) < 1) return;
   gHole = NSMakeRect(x, y, w, h);
   gMoves++;
   gPage.frame = NSMakeRect(x, gWindow.contentView.bounds.size.height - y - h, w, h);

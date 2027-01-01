@@ -8,6 +8,64 @@ pub const MADE_PICTURE: str = "image_gen.imagegen"
 /// by the browser's rules (whose profile, for how long), and its answer says where that is.
 pub fn is_browser_script(tool: str) -> bool { tool == "mcp__intra__browser_run" || tool == "intra.browser_run" }
 
+/// How many pictures of one answer are put in files.
+const MOST_PICTURES: u64 = 8
+
+/// What is done with the bytes an answer carries: each picture is put in a file and named, they are left out, or
+/// it is history being read, where what has none stays as it was stored.
+pub enum PictureBytes { Filed, LeftOut, Stored }
+
+/// The item with no bytes in what its tool answered, however deep they lie: every kind of item that holds a
+/// picture gets it from here.
+pub fn without_picture_bytes(item: TurnItem, how: PictureBytes) -> TurnItem needs { Attachments, std.sys.Stdio } {
+    let .DynamicTool(tool) = item.kind else { return item.clone() }
+    let .Some(output) = tool.output else { return item.clone() }
+    if !output.text.contains("\"image\"") && !output.text.contains("\"base64\"") && !output.text.contains("\"image_data\"") { return item.clone() }
+    let answer = std.json.Value.parse(output.text) catch { _ => return item.clone() }
+    let kept: u64 = 0
+    let text = answer_kept(answer, item.base.thread_id, how, tool.app.is_some(), mut kept)
+    let kind = TurnItemKind.DynamicTool(DynamicToolItem { output: .Some(Any { text }), ..tool.clone() })
+    TurnItem { base: item.base.clone(), kind }
+}
+
+priv fn answer_kept(value: std.json.Value, thread_id: str, how: PictureBytes, app: bool, mut kept: u64) -> str needs { Attachments, std.sys.Stdio } {
+    if value.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..value.len() { if value.at_view(i) is .Some(one) { parts.push(answer_kept(one.to_owned(), thread_id, how, app, mut kept)) } }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    let .Object { keys, values } = value else { return value.encode() }
+    if picture_block(value) is .Some(picture) { return block_kept(value, picture, thread_id, how, mut kept) }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        // A provider's own record of a file it read holds it beside the blocks: `{"file": {"base64": …}}`.
+        if (keys[i] == "base64" || keys[i] == "image_data") && values[i].as_str() is .Some(_) { continue }
+        // What an app's page is given is its own.
+        let one = if app && keys[i] == "structuredContent" { values[i].encode() } else { answer_kept(values[i], thread_id, how, app, mut kept) }
+        parts.push("${std.json.encode(keys[i])}:$one")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn block_kept(block: std.json.Value, picture: PictureBlock, thread_id: str, how: PictureBytes, mut kept: u64) -> str needs { Attachments, std.sys.Stdio } {
+    let bare = "{\"type\":\"image\",\"mimeType\":${std.json.encode(picture.mime)}"
+    let .Some(data) = picture.data else { return if how is .Stored { block.encode() } else { "$bare}" } }
+    if !(how is .Filed) || kept == MOST_PICTURES || data.len() / 4 * 3 > MOST_IMAGE_BYTES + 2 { return "$bare}" }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { _ => return "$bare}" }
+    // It is what its bytes say, whatever the tool calls it.
+    let .Some(mime) = shown_type(picture.mime, bytes.view_of()) else { return "$bare}" }
+    let file = Attachments.keep(thread_id, "picture", mime, bytes) catch {
+        StoreError.Failed { operation, cause } => {
+            std.sys.Stdio.eprintln("agents: a tool's picture could not be kept: $operation: $cause")
+            return "$bare}"
+        },
+        _ => return "$bare}",
+    }
+    let .Some(path) = Attachments.path(file) else { return "$bare}" }
+    kept += 1
+    "$bare,\"path\":${std.json.encode(path)}}"
+}
+
 /// A picture block of a tool's answer: its bytes as base64, or the file they were put in. Only pictures the
 /// app draws are one, so nothing an agent sends is shown as a page.
 pub struct PictureBlock { pub mime: str, pub data: Option<str>, pub path: Option<str> }

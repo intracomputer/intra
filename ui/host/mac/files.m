@@ -94,7 +94,6 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
   BOOL gave = NO;
   for (unsigned what; self.shell && (what = shell_wants(self.shell)) != SHELL_FILES_NONE;) {
     if (what == SHELL_FILES_PICK) [self pick];
-    else if (what == SHELL_FILES_FOLDERS) [self pickFolders];
     else if (what == SHELL_FILES_LINK) [self openLink];
     else if (what == SHELL_FILES_SHOW) [self pickPage];
     else if (what == SHELL_FILES_CARRY) [self lift];
@@ -115,26 +114,6 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
       [weak give:SHELL_FILES_PICK json:@{@"files" : files}];
       [weak step];
     });
-  }];
-}
-
-// Their paths, and as they are said from home; nothing in them is read.
-- (void)pickFolders {
-  NSOpenPanel* panel = [NSOpenPanel openPanel];
-  panel.canChooseDirectories = panel.canCreateDirectories = YES;
-  panel.canChooseFiles = NO;
-  panel.allowsMultipleSelection = YES;
-  panel.prompt = @"Choose";
-  __weak IntraView* weak = self;
-  [self show:panel then:^(NSArray<NSURL*>* urls) {
-    NSMutableArray* folders = [NSMutableArray array];
-    NSString* home = [NSHomeDirectory() stringByAppendingString:@"/"];
-    for (NSURL* url in urls) {
-      NSString* path = url.path;
-      [folders addObject:@{@"path" : path, @"relative" : [path hasPrefix:home] ? [path substringFromIndex:home.length] : path}];
-    }
-    [weak give:SHELL_FILES_FOLDERS json:@{@"folders" : folders}];
-    [weak step];
   }];
 }
 
@@ -318,7 +297,7 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
   if (!ours) return NO;
   __weak IntraView* weak = self;
   Read(urls, ^(NSArray* files) {
-    [weak give:SHELL_FILES_DROP json:@{@"x" : @(p.x), @"y" : @(p.y), @"files" : files}];
+    [weak give:SHELL_FILES_DROP json:@{@"x" : @(p.x), @"y" : @(p.y), @"w" : @(weak.bounds.size.width), @"files" : files}];
     [weak step];
   });
   return YES;

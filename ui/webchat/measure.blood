@@ -1,0 +1,246 @@
+/// How wide text is in the page: the browser's own advances. The common letters come in a table before the first frame (web/boot.js);
+/// anything else, a letter of another script, a whole word of one whose letters join, an emoji, is asked of the page when it is first met.
+/// Kerning is off on both sides.
+namespace webchat
+
+/// What the page lends (web/boot.js): `text` in `face` at one point, set as the painter sets it.
+pub extern service Page { fn width(face: u32, text: [u8]) -> f32 = "page_width" }
+
+/// A face's table: for one point, the reach above and below the baseline, then the advance of each
+/// code point below `LOW_END`, 0 for one the face lacks. web/boot.js writes it in this order.
+const LOW_END: u32 = 0x80
+const HEAD: u64 = 2
+const FACE_LEN: u64 = 130
+/// Faces 0 to 31; one the page sent nothing for is 0 throughout.
+const FACES: u64 = 32
+/// How many bytes of what one frame lacked are kept for the page, and how many pieces are remembered.
+const LACKS_MOST: u64 = 65_536
+const PIECES_MOST: u64 = 60_000
+
+struct Known {
+    letters: Vec<f32>
+    /// By face and bytes.
+    pieces: Map<u64, f32>
+    /// What the layout met and did not know, which may ask nobody itself: face, length in two bytes, then the bytes.
+    lacks: Vec<u8>
+}
+
+/// Where all of it lies: a box the layout and the screen's own shaping both borrow.
+@derive(Copy)
+pub struct Widths { priv at: u64 = 0 }
+
+/// The tables as they come, before the first frame.
+pub fn tables() -> Vec<f32> {
+    let at: Vec<f32> = Vec.with_capacity(FACES * FACE_LEN)
+    for _ in 0..FACES * FACE_LEN { at.push(0.0) }
+    at
+}
+
+pub fn put_table(mut all: Vec<f32>, face: u32, table: [f32]) -> bool {
+    if face.to_u64() >= FACES || table.len() != FACE_LEN || all.len() != FACES * FACE_LEN { return false }
+    let from = face.to_u64() * FACE_LEN
+    for i in 0..FACE_LEN { all[from + i] = table[i] }
+    true
+}
+
+pub fn Widths.of(move all: Vec<f32>) -> Widths { Widths { at: std.hot.box_new<Known>(Known { letters: move all, pieces: Map.new<u64, f32>(), lacks: Vec.with_capacity(LACKS_MOST) }) } }
+pub fn Widths.close(w: Widths) { if w.at != 0 { let _ = std.hot.try_box_drop<Known>(w.at) } }
+
+/// One scalar from `at`, and how many bytes it took.
+priv fn scalar(bytes: [u8], at: u64) -> (u32, u64) {
+    let b0 = bytes[at].to_u32()
+    let n: u64 = if b0 < 0x80 { 1 } else if b0 < 0xE0 { 2 } else if b0 < 0xF0 { 3 } else { 4 }
+    if n == 1 || at + n > bytes.len() { return (b0, 1) }
+    let c = b0 & (0x7Fu32 >> n.to_u32())
+    for i in 1..n { c = (c << 6u32) | (bytes[at + i].to_u32() & 0x3F) }
+    (c, n)
+}
+
+/// Letters that join, so a word of them is one piece (`JOINED` of web/js/text.js).
+priv fn joins(c: u32) -> bool { (c >= 0x590 && c <= 0x8FF) || (c >= 0x900 && c <= 0xDFF) || (c >= 0xE00 && c <= 0x109F) || (c >= 0x1780 && c <= 0x18AF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFE) }
+
+/// What changes the sign before it instead of being one.
+priv fn marks(c: u32) -> bool { (c >= 0x300 && c <= 0x36F) || (c >= 0x1160 && c <= 0x11FF) || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) || c == 0x200D || (c >= 0x20D0 && c <= 0x20FF) || c == 0x3099 || c == 0x309A || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0xE0020 && c <= 0xE007F) }
+priv fn is_flag(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+/// Where the piece that begins at `i` ends, and its scalar when it is one of the table's.
+priv fn piece_at(bytes: [u8], i: u64, hi: u64) -> (u64, u32) {
+    let (first, n) = scalar(bytes, i)
+    let end = i + n
+    if joins(first) {
+        while end < hi {
+            let (c, more) = scalar(bytes, end)
+            if !joins(c) { break }
+            end += more
+        }
+        return (end, LOW_END)
+    }
+    let last = first
+    while end < hi && bytes[end] >= 0xCC {
+        let (c, more) = scalar(bytes, end)
+        if !(marks(c) || last == 0x200D || (is_flag(first) && is_flag(c) && end == i + n)) { break }
+        last = c
+        end += more
+    }
+    (std.num.min<u64>(end, hi), if first < LOW_END && end == i + n { first } else { LOW_END })
+}
+
+/// Two faces or two pieces with the same number would be one in four milliards of milliards.
+priv fn number_of(face: u8, bytes: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037 ^ face.to_u64()
+    for i in from..to { h = (h ^ bytes[i].to_u64()).wrapping_mul(1_099_511_628_211) }
+    h
+}
+
+priv fn first_of(face: u8) -> u64 { (if face.to_u64() < FACES { face.to_u64() } else { 0 }) * FACE_LEN }
+
+priv fn Known.of(k: Known, face: u8, bytes: [u8], from: u64, to: u64, letter: u32) -> Option<f32> {
+    if letter < 0x20 { return .Some(0.0) }
+    if letter < LOW_END { let w = k.letters[first_of(face) + HEAD + letter.to_u64()]; if w > 0.0 { return .Some(w) } }
+    k.pieces.get_cloned(number_of(face, bytes, from, to))
+}
+
+/// Keeps it for `Widths.learn_lacks`, where there is room: nothing may be allocated here.
+priv fn Known.lack(mut k: Known, face: u8, bytes: [u8], from: u64, to: u64) {
+    let n = to - from
+    if n > 65_535 || k.lacks.len() + n + 3 > LACKS_MOST { return }
+    k.lacks.push(face)
+    k.lacks.push((n >> 8).to_u8())
+    k.lacks.push((n & 255).to_u8())
+    for i in from..to { k.lacks.push(bytes[i]) }
+}
+
+fn Widths.span(w: Widths, font: ui.Font, bytes: [u8], lo: u64, hi: u64) -> f32 {
+    if w.at == 0 { return 0.0 }
+    let .Some(k) = std.hot.try_box_take<Known>(w.at) else { return 0.0 }
+    defer { std.hot.box_put<Known>(w.at, move k) }
+    let sum: f32 = 0.0
+    let i = lo
+    while i < hi {
+        let (end, letter) = piece_at(bytes, i, hi)
+        if k.of(font.face, bytes, i, end, letter) is .Some(wide) { sum += wide } else {
+            k.lack(font.face, bytes, i, end)
+            sum += 0.6
+        }
+        i = end
+    }
+    sum * font.effective_pt()
+}
+
+priv fn Known.learn(mut k: Known, face: u8, bytes: [u8], from: u64, to: u64) needs { Page } {
+    if k.pieces.len() >= PIECES_MOST { k.pieces = Map.new<u64, f32>() }
+    k.pieces.insert(number_of(face, bytes, from, to), Page.width(face.to_u32(), bytes[from..to]))
+}
+
+/// Asks the page for what of this text is not known yet.
+fn Widths.learn(w: Widths, font: ui.Font, bytes: [u8], lo: u64, hi: u64) needs { Page } {
+    if w.at == 0 { return }
+    let .Some(k) = std.hot.try_box_take<Known>(w.at) else { return }
+    defer { std.hot.box_put<Known>(w.at, move k) }
+    let i = lo
+    while i < hi {
+        let (end, letter) = piece_at(bytes, i, hi)
+        if k.of(font.face, bytes, i, end, letter) is .None { k.learn(font.face, bytes, i, end) }
+        i = end
+    }
+}
+
+/// Asks the page for what the layout lacked. True when there was any: the frame is laid out again.
+pub fn Widths.learn_lacks(w: Widths) -> bool needs { Page } {
+    if w.at == 0 { return false }
+    let .Some(k) = std.hot.try_box_take<Known>(w.at) else { return false }
+    defer { std.hot.box_put<Known>(w.at, move k) }
+    if k.lacks.is_empty() { return false }
+    let lacks = std.mem.replace(mut k.lacks, Vec.with_capacity(LACKS_MOST))
+    let i: u64 = 0
+    while i + 3 <= lacks.len() {
+        let end = i + 3 + (lacks[i + 1].to_u64() << 8) + lacks[i + 2].to_u64()
+        if k.pieces.get_cloned(number_of(lacks[i], lacks.view_of(), i + 3, end)) is .None { k.learn(lacks[i], lacks.view_of(), i + 3, end) }
+        i = end
+    }
+    true
+}
+
+priv fn Widths.reach_at(w: Widths, from: u64) -> (f32, f32) {
+    if w.at == 0 { return (0.0, 0.0) }
+    let .Some(k) = std.hot.try_box_take<Known>(w.at) else { return (0.0, 0.0) }
+    defer { std.hot.box_put<Known>(w.at, move k) }
+    (k.letters[from], k.letters[from + 1])
+}
+
+fn Widths.reach_of(w: Widths, font: ui.Font) -> (f32, f32) {
+    let (up, down) = w.reach_at(first_of(font.face))
+    let pt = font.effective_pt()
+    if up <= 0.0 { return (pt, pt * 0.25) }
+    (up * pt, down * pt)
+}
+
+/// For the text a screen shapes itself (`text.Lines`).
+pub layer PageMeasure(w: Widths): text.Measure needs { Page } {
+    fn width(text: [u8], font: ui.Font) -> f32 {
+        w.learn(font, text, 0, text.len())
+        w.span(font, text, 0, text.len())
+    }
+    fn stops(text: [u8], font: ui.Font, bytes: Vec<u64>, mut out: Vec<f32>) -> bool {
+        let at: u64 = 0
+        let x: f32 = 0.0
+        // Within a word whose letters join, a caret stands where the word so far ends.
+        let (word, before): (u64, f32) = (0, 0.0)
+        for b in bytes {
+            if b > text.len() || b < at { return false }
+            if b > at {
+                let goes_on = at > word && joins(scalar(text, at).0) && joins(scalar(text, word).0)
+                if !goes_on { word = at; before = x }
+                w.learn(font, text, word, b)
+                x = before + w.span(font, text, word, b)
+                at = b
+            }
+            out.push(x)
+        }
+        true
+    }
+    fn reach(font: ui.Font) -> (f32, f32) { w.reach_of(font) }
+}
+
+/// For the text the layout sets: a line, and words broken into lines.
+impl ui.engine.TextSystem for Widths {
+    fn line(t: Widths, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let (from, to) = span_of(bytes.len(), at, len)
+        t.ink(font, t.span(font, bytes.view_of(), from, to), 1)
+    }
+    fn wrap(t: Widths, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let (lo, hi) = span_of(bytes.len(), at, len)
+        // Not `of_str`, which allocates: the layout measures where that is a trap.
+        let blank: [u8; 1] = [' ']
+        let space = t.span(font, blank, 0, 1)
+        let lines: u64 = 1
+        let widest: f32 = 0.0
+        let x: f32 = 0.0
+        let from = lo
+        for i in lo..hi + 1 {
+            let ends = i == hi
+            if !ends && bytes[i] != ' ' && bytes[i] != '\n' { continue }
+            let word = t.span(font, bytes.view_of(), from, i)
+            if x > 0.0 && x + space + word > width { lines += 1; x = word } else if x > 0.0 { x += space + word } else { x = word }
+            // A word longer than a line breaks inside itself.
+            while x > width && width > 0.0 { lines += 1; x -= width; widest = width }
+            widest = std.num.max<f32>(widest, x)
+            if !ends && bytes[i] == '\n' { lines += 1; x = 0.0 }
+            from = i + 1
+        }
+        t.ink(font, widest, lines)
+    }
+    fn empty(t: Widths, font: ui.Font) -> ui.engine.GlyphMetrics { t.ink(font, 0.0, 1) }
+}
+
+priv fn span_of(n: u64, at: u32, len: u32) -> (u64, u64) {
+    let from = std.num.min<u64>(at.to_u64(), n)
+    (from, from + std.num.min<u64>(len.to_u64(), n - from))
+}
+
+/// Lines as `ui.OutlineText` has them, 16 to 13 points, or as tall as the font says.
+priv fn Widths.ink(w: Widths, font: ui.Font, wide: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let sc = font.effective_scale()
+    let m = ui.FontMetrics.fallback(sc).on_lines(font.line_pt)
+    m.ink(wide, lines)
+}

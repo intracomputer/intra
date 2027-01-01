@@ -17,6 +17,7 @@
                              it lets go, as a hand does to put a row in another)
                              WHAT may be a link's address, as from another app: --rest lets it go there
   scroll WHAT DY [--mods cmd]   DY in lines: negative goes down the page
+  swipe WHAT DX [--rest MS]  two fingers across the trackpad, DX points: negative is to the left; --rest: still there so long, then lifted
   pinch WHAT SCALE           two fingers on the trackpad: 2 makes it twice as large, 0.5 half
   resize W H                 the window's size (1440 900 at the start)
   window                     Intra's other window (`menu New Window` makes one)
@@ -315,6 +316,10 @@ def act(app, args, verb):
         mods = flag(args, "--mods")
         x, y, _ = find(before, " ".join(args[:-1]))
         app.ask(f"wheel {x} {y} {float(args[-1]):g}" + (f" {mods}" if mods else ""))
+    elif verb == "swipe":
+        still = flag(args, "--rest")
+        x, y, _ = find(before, " ".join(args[:-1]))
+        app.ask(f"swipe {x} {y} {float(args[-1]):g}" + (f" {int(still)}" if still else ""))
     elif verb == "pinch":
         x, y, _ = find(before, " ".join(args[:-1]))
         for part in ("begin", *["on"] * 10, "end"):
@@ -348,7 +353,7 @@ def do_wait(app, args):
         time.sleep(0.03)
 
 
-ACTS = ("click", "hover", "type", "paste", "key", "window", "drag", "scroll", "pinch", "resize", "link", "menu", "panel")
+ACTS = ("click", "hover", "type", "paste", "key", "window", "drag", "scroll", "swipe", "pinch", "resize", "link", "menu", "panel")
 
 
 def main(argv):

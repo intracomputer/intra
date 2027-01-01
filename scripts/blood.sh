@@ -6,6 +6,7 @@
 #   scripts/blood.sh fetch                          downloads the packages the two package.lock files pin
 #   scripts/blood.sh build <plug-in> [<out>]        <plug-in>/<id>-program (or <out>), release, ad-hoc signed
 #   scripts/blood.sh build <plug-in> <out> <package>   another program of the workspace, by its package's name
+#                                                   INTRA_PROGRAMS=quick makes it for a test app: less optimised
 #   scripts/blood.sh check <plug-in> [<package>]    types, ownership and lints, of all or of one package
 #   scripts/blood.sh test <plug-in> [<package>] -k <words>   the tests named so, of all packages or of one
 #   scripts/blood.sh check|test ui [<package>]      the same for the UI
@@ -41,9 +42,8 @@
 # in (scripts/lib/blood-kept.py), the programs up to INTRA_BLOOD_BUILT_MB. DEV_CACHE=0 makes it again.
 # All commands of all checkouts may use all the memory the Mac has: one that would leave it under 6 GB waits
 # (scripts/lib/blood-memory.py).
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h}/bg.sh" "$0" "$@"
 set -eu
-setopt extended_glob
+setopt extended_glob no_bg_nice
 zmodload zsh/system
 zmodload -F zsh/stat b:zstat
 repo="${0:A:h:h}"
@@ -83,7 +83,7 @@ stage() {
   python3 -I "$repo/scripts/lib/blood-stage.py" "$repo" "${plugin:-}" "$program" "$dir" ${(M)cmd:#fetch}
   if [[ $program == $repo/hub/blood && $OSTYPE == darwin* && ( ! -f $dir/line/mac/libintra_line.a || $program/line/mac.swift -nt $dir/line/mac/libintra_line.a || $repo/scripts/blood.sh -nt $dir/line/mac/libintra_line.a ) ]]; then
     mkdir -p "$dir/line/mac"
-    xcrun swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library -emit-library -static -module-name intra_line -o "$dir/line/mac/lib.$$" "$program/line/mac.swift"
+    nice -n 15 xcrun swiftc -O -target "$(uname -m)-apple-macos15.0" -parse-as-library -emit-library -static -module-name intra_line -o "$dir/line/mac/lib.$$" "$program/line/mac.swift"
     mv -f "$dir/line/mac/lib.$$" "$dir/line/mac/libintra_line.a"
   fi
 }
@@ -281,7 +281,10 @@ if [[ $cmd == fetch ]]; then
   exit
 fi
 [[ $cmd == (build|check|test|lock|live|stage|pictures|stories|web) && $# -ge 2 ]] || { print -u2 "usage: scripts/blood.sh fetch | build <plug-in> [<out> [<package>]] | check <plug-in> [<package>] | test <plug-in> [<package>] [-k <words>] | live ui <name>"; exit 2; }
-# Before a copy is made, so that a refusal takes no time.
+# Tests are no part of making a change (the owner, 1 January 2027). All run once, by `./dev check --full`, which sets
+# INTRA_TESTS_WHOLE; a chat runs only those of scripts/tests-that-stay.txt. Before a copy is made, so that a refusal takes no time.
+refused() { print -u2 "blood: tests don't run while a change is made: drive it in the test app (./dev qa up, ./dev ui). Only a change to a security check, the person's data or the updater runs its own, by name (scripts/tests-that-stay.txt)."; exit 2; }
+[[ $cmd != stories || ${INTRA_TESTS_WHOLE:-} == 1 ]] || refused
 if [[ $cmd == (test|stories) && ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
   named_by=() whole=""
   for (( n = 3; n <= $#; n++ )); do
@@ -328,6 +331,8 @@ case $cmd in
   build) [[ ${4:-} == --quick ]] || own="${4:-}" ;;
 esac
 dir="$(copy_of "$plugin" $own)"
+[[ $cmd != test && ${INTRA_TESTS_WHOLE:-} != 1 ]] || export INTRA_STAGE_TESTS=1
+[[ $cmd != test && ${INTRA_TESTS_WHOLE:-} != 1 ]] || export INTRA_STAGE_TESTS=1
 stage "$dir" "$program"
 cd "$dir"
 [[ $cmd == build || -z $package || -d $package ]] || { print -u2 "blood: $package is not a package of $plugin"; exit 1; }
@@ -373,7 +378,12 @@ make() {
   else
     # A few tests by name made only a part.
     [[ -n ${(M)@:#-k} ]] || kept went "$1 $of" "$@" || true
-    [[ $1 != test ]] || print -r -- "${log##*$'\n'}"
+    if [[ $1 == test && -n ${INTRA_TESTS_TIMES:-} ]]; then
+      print -r -- "$log" | sed -nE $'s/^ +([0-9]+) ms +(.*)$/\\1\t\\2/p' >> "$INTRA_TESTS_TIMES"
+      print -r -- "${${(M)${(f)log}:#*listed=*}[-1]}"
+    else
+      [[ $1 != test ]] || print -r -- "${log##*$'\n'}"
+    fi
   fi
   return $rc
 }
@@ -454,6 +464,19 @@ run_tests() {
     files_of[$at]+="$file"$'\n'
   done
   (( ${#files_of} )) || { [[ -z $named ]] && exit 0; print -u2 "blood: $named has no tests"; exit 1; }
+  if [[ ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
+    local -a stay=(${(f)"$(grep -v -e '^#' -e '^$' "$repo/scripts/tests-that-stay.txt")"}) kept_files=()
+    local root=$program one
+    [[ ${program:t} != program ]] || root=$plugin
+    for at in "${(k)files_of[@]}"; do
+      kept_files=()
+      for file in ${(f)files_of[$at]}; do
+        for one in $stay; do [[ ${root#$repo/}/$file != $one* ]] || { kept_files+=$file; break; }; done
+      done
+      if (( $#kept_files )); then files_of[$at]="${(F)kept_files}"; else unset "files_of[$at]"; fi
+    done
+    (( ${#files_of} )) || refused
+  fi
   parts=("${(@ok)files_of}")
   local said="$dir/.blood/said.$$"
   export INTRA_BLOOD_RUN=$$
@@ -587,6 +610,7 @@ case $cmd in
         { rc=1; print -u2 "blood: a part of the stories broke off"; }
       [[ ! -f $at/judge.$$.again ]] || grep -v $'^=\t[^\t]*\tpass\t' "$at/judge.$$.again" > "$at/judge.$$.$parts" || true
     fi
+    [[ -z ${INTRA_TESTS_TIMES:-} ]] || awk -F'\t' '$1 == "=" && $6 != "" { print $6 "\tstory " $4 }' "$at/judge.$$".<-> >> "$INTRA_TESTS_TIMES"
     whole=$(( ! rc && ! $#words ))
     awk -v whole=$whole -v alone="$alone" -f "$repo/scripts/lib/stories-count.awk" "$at/judge.$$".<-> || rc=1
     if (( ! rc && whole )); then
@@ -605,7 +629,7 @@ case $cmd in
     export BLOOD_DEV_BACKEND="${BLOOD_DEV_BACKEND:-llvm}"
     # Its worker outlives a run. It leaves by itself: ending it here ended other runs of the same program.
     export BLOOD_WORKER_IDLE_MS=5000
-    run_tests "${@:$(( ${#named} ? 4 : 3 ))}"
+    run_tests "${@:$(( ${#named} ? 4 : 3 ))}" ${INTRA_TESTS_TIMES:+--slowest} ${INTRA_TESTS_TIMES:+1000}
     ;;
   build)
     # What draws a screen again at every save (ui/reload) is for development alone. The library does not tell: its names are stripped.
@@ -614,6 +638,12 @@ case $cmd in
       for one in ${(f)used}; do
         [[ $one != (reload|stories|gallery) ]] || { print -u2 "blood: the app's library would be built with $one, which is for development alone"; exit 1; }
       done
+    fi
+    # A test app's programs (INTRA_PROGRAMS=quick: ./dev app and qa): the release one where it is made already, else a
+    # development one, which after a changed line takes a third of the work (agents: 12 s of processor, not 29, 1 January 2027).
+    if [[ ${INTRA_PROGRAMS:-} == quick && $plugin != $repo/ui ]]; then
+      [[ ${DEV_CACHE:-1} == 0 ]] || ! kept take "$(export BLOOD_DEV_STATS=1; kept key build $entry "${out:t}")" "$out" || exit 0
+      kind+=(--dev)
     fi
     build $entry "$out" $kind
     ;;

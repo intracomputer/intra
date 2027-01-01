@@ -33,9 +33,11 @@ def whole(path, text):
 
 def stage(repo, plugin, program, copy, fetch=False):
     os.makedirs(copy, exist_ok=True)
+    # The test files are 4 of 10 lines of the UI, and `check` reads all it finds: outside a run of tests they stand empty.
+    bare = () if os.environ.get("INTRA_STAGE_TESTS") else ("--empty=*_tests.blood",)
     whole(f"{copy}/.from", (plugin or repo if program != f"{repo}/ui" else program) + "\n")
     if program == f"{repo}/ui":
-        sync(program, copy, "--delete", *(f"--exclude={one}" for one in (
+        sync(program, copy, "--delete", *bare, *(f"--exclude={one}" for one in (
             ".blood", "/.from*", "/workspace.blood", "/.members*", "/.pictures", "/kit/defaults.blood", "/kit/icons.blood",
             "/kit/file_icons.blood", "/kit/Icons.ttf", "/kit/Keys.ttf", "/kit/Heads.ttf", "/lexers/gen_*", "/hub/routes", "/host/try")))
         # The walks of the real app: no part of the library, which a change of one made again (3 minutes).
@@ -56,9 +58,9 @@ def stage(repo, plugin, program, copy, fetch=False):
     os.makedirs(f"{copy}/sdk", exist_ok=True)
     os.makedirs(f"{copy}/git", exist_ok=True)
     sdk = f"{repo}/plugins/blood-sdk"
-    sources = ("--include=*/", "--include=*.blood", "--include=*.c", "--exclude=*")
+    sources = (*bare, "--include=*/", "--include=*.blood", "--include=*.c", "--exclude=*")
     if program and os.path.isfile(f"{program}/workspace.blood"):
-        sync(program, copy, "--delete", "--exclude=/sdk", "--exclude=/git", "--exclude=/package.lock", "--exclude=/state/defaults.blood",
+        sync(program, copy, "--delete", *bare, "--exclude=/sdk", "--exclude=/git", "--exclude=/package.lock", "--exclude=/state/defaults.blood",
              "--exclude=/main/purple.blood", "--exclude=/line/mac", "--exclude=.blood", "--include=*/", "--include=*.blood",
              "--include=*.sql", "--include=*.m", "--include=*.c", "--include=*.h", "--exclude=*")
         if program == f"{repo}/hub/blood":
@@ -71,7 +73,7 @@ def stage(repo, plugin, program, copy, fetch=False):
         if program:
             sync(program, f"{copy}/program", "--delete", *sources)
     sync(sdk, f"{copy}/sdk", "--delete", "--exclude=/workspace.blood", "--exclude=/served.blood", *sources)
-    sync(f"{repo}/plugins/blood-git", f"{copy}/git", "--delete", "--include=*/", "--include=*.blood", "--exclude=*")
+    sync(f"{repo}/plugins/blood-git", f"{copy}/git", "--delete", *bare, "--include=*/", "--include=*.blood", "--exclude=*")
     done(helper("served", repo, plugin, f"{copy}/sdk/served.blood"))
     done(helper("lock", f"{sdk}/package.lock", copy, *(["fetch"] if fetch else [])))
 

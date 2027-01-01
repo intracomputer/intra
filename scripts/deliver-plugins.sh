@@ -4,11 +4,10 @@
 # serves the new plug-ins within a tenth of a second, and hands over to a new hub or contract once no thread runs.
 # Every Mach-O is signed with the Developer ID (scripts/sign-bundle.sh): the hub admits nothing else. The new version
 # shares every file and folder the served one holds unchanged, so it costs only what changed; the hub keeps the newest
-# five versions besides current. Run it from a checkout whose HEAD is <sha>, and only through scripts/deploy.sh: the
+# five versions besides current. Run it from a checkout whose HEAD is <sha>, and only through ./dev deploy: the
 # window he runs must speak this bundle's routes.
 #
 #   scripts/deliver-plugins.sh <engine sha> <home>
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h}/bg.sh" "$0" "$@"
 set -eu
 
 [[ $# -eq 2 ]] || { echo "usage: scripts/deliver-plugins.sh <engine sha> <home>" >&2; exit 2; }

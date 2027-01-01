@@ -8,7 +8,7 @@
 #   intra-apps-v2/<key>/Intra.app       assembled apps (build-app.sh)
 #   $(browser-builds.sh)/current/Chromium.app  the published browser (chromium/build-release.sh)
 # The window's library and the programs in the bundle are made once for all checkouts by scripts/blood.sh itself.
-# The library is the quick one: less optimised, and after a changed line made with a seventeenth of the work. INTRA_WINDOW=ships takes
+# The library and the programs are the quick ones: less optimised, and after a changed line made with a seventeenth of the work. INTRA_WINDOW=ships takes
 # the one an update takes, for whatever measures speed. The two are never one app here.
 #
 # The launched app is never the cache clone itself: it is ONE stable real directory per checkout
@@ -64,7 +64,7 @@ for cand in "$REAL_HOME/Development/intra/ops/bin/with-timeout" "$HOME/Developme
 done
 [ -n "$with_timeout" ] || die "no with-timeout under ~/Development/intra/ops/bin; refusing steps without a budget"
 window=${INTRA_WINDOW:-quick}
-case $window in quick) quick=(--quick) ;; ships) quick=() ;; *) die "INTRA_WINDOW is quick or ships, not $window" ;; esac
+case $window in quick) quick=(--quick); export INTRA_PROGRAMS=quick ;; ships) quick=() ;; *) die "INTRA_WINDOW is quick or ships, not $window" ;; esac
 begin() { echo "dev app: $1 (budget ${2}s; $(( $(date +%s) - started ))s so far)"; }
 
 tmp_stage=""; tmpb=""
@@ -273,6 +273,7 @@ base_stamp=$( {
 self_key=$(cat "$repo"/scripts/{build-branch-app,build-app,agents-app}.sh "$repo"/hub/blood/agents/**/*(.) | shasum -a 256 | cut -c1-16)
 app_key=$(printf '%s:%s:%s:%s:%s' "$window_key" "$window" "$bundle_key" "$base_stamp" "$self_key" | shasum -a 256 | cut -c1-16)
 dylib=Contents/Frameworks/librune_window.dylib
+dylib_in=Intra.app/$dylib
 
 # This checkout's app is already the one, or another checkout made the same.
 if [ -f "$branch_app/.app-stamp" ] && [ "$(cat "$branch_app/.app-stamp")" = "$app_key" ] \
@@ -284,13 +285,22 @@ shared_app_dir="$apps_cache/$app_key" shared_app="$apps_cache/$app_key/Intra.app
 # What is used now is not pruned (prune_cache). `touch -c`: what is gone meanwhile stays gone, or a file would lie in its place.
 touch -c "$shared_app_dir"
 if [ ! -x "$shared_app/Contents/Resources/intra/hub" ]; then
-  cached_bundle="$bundles_cache/$bundle_key"
+  cached_bundle="$bundles_cache/$bundle_key-$window"
   tmp_stage=$(mktemp -d "$apps_cache/.tmp-${app_key}.XXXXXX") library="$tmp_stage/window.dylib"
-  begin "types first" 600
-  "$repo/scripts/types-first.sh" || die "types do not check (above)"
   # The bundle and the window have nothing in common: they are made at once. The window can wait minutes for its turn, and the
   # others prune the cache meanwhile: this app is made from a copy of its own (a clone, so it takes no room).
   touch -c "$cached_bundle"
+  # All of an app but its window's library: an app that has the same needs only the new library, not 7 s of putting one together.
+  rest="rest-$(printf '%s:%s:%s:%s' "$window" "$bundle_key" "$base_stamp" "$self_key" | shasum -a 256 | cut -c1-16)"
+  like=("$apps_cache"/[0-9a-f]*/"$rest"(Nom))
+  if (( $#like )) && cp -cRp "${like[1]:h}/Intra.app" "$tmp_stage/like.app" 2>/dev/null && [ -x "$tmp_stage/like.app/Contents/Resources/intra/hub" ]; then
+    begin "the window ($window_key, $window): reused or built, into an app that has the rest" 600
+    "$with_timeout" --step "dev app: window" --next "the window's build is stuck: read its output above" 600 "$repo/scripts/blood.sh" build "$repo/ui" "$library" $quick || die "the window's build failed (above)"
+    mkdir "$tmp_stage/app" && mv "$tmp_stage/like.app" "$tmp_stage/app/Intra.app"
+    cp -c "$library" "$tmp_stage/app/$dylib_in" && python3 -I "$repo/scripts/lib/linked.py" "$tmp_stage/app/$dylib_in" &&
+      codesign --force --sign - "$tmp_stage/app/$dylib_in" 2>/dev/null || die "the window does not go into the app (above)"
+  else
+  rm -rf "$tmp_stage/like.app"
   begin "the bundle ($bundle_key) and the window ($window_key, $window): reused or built" 600
   bundle="$tmp_stage/bundle"
   ( { cp -cRp "$cached_bundle" "$bundle" 2>/dev/null && [ -x "$bundle/hub" ]; } || {
@@ -311,6 +321,8 @@ if [ ! -x "$shared_app/Contents/Resources/intra/hub" ]; then
   # The Mac picks the highest build among apps of one name to open a link: never a test copy.
   plutil -replace CFBundleVersion -string 0 "$tmp_stage/app/Intra.app/Contents/Info.plist"
   [ "$(plutil -extract LSBackgroundOnly raw "$tmp_stage/app/Intra.app/Contents/Info.plist")" = true ] || die "the test app is not marked as a background app"
+  fi
+  : > "$tmp_stage/app/$rest"
   perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "$tmp_stage/app" "$shared_app_dir" 2>/dev/null || "$repo/scripts/app-exe.sh" "$shared_app" > /dev/null || die "cannot publish the app to $shared_app_dir"
   prune_cache "$bundles_cache" 4
   prune_cache "$apps_cache" 4

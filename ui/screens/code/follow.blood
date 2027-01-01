@@ -20,15 +20,23 @@ pub struct Follow {
     told: Vec<str> = []
     /// It was open before, and is read on from where it was left.
     pub back: bool = false
-    /// Its agents and what it has scheduled, while another chat has its place.
+    /// What is the chat's own beside its rows: its agents, what it has scheduled and watches, and the secrets it asks
+    /// for. Every place that shows a chat asks by its id.
     priv crew: hub.SubAgentsSnapshot
+    /// Of a lead: the answered questions of the threads under it, each as its own chat draws it.
+    answered: hub.AnsweredSnapshot
     priv planned: Vec<hub.ScheduledTask> = []
+    priv watching: Vec<hub.WatchedPullRequest> = []
+    priv secrets: Vec<hub.SecretRequest> = []
+    /// What `calls` said last of the tools that change the secrets, and what is scheduled.
+    priv secret_seen: str = ""
+    priv planned_seen: str = ""
 }
 
 /// How many chats stay here after another took their place. One of them shows at once, however late the hub answers.
 const PAST_MOST: u64 = 48
 
-pub fn Follow.new(id: str) -> Follow { Follow { id: id.clone(), crew: std.Default.default() } }
+pub fn Follow.new(id: str) -> Follow { Follow { id: id.clone(), crew: std.Default.default(), answered: std.Default.default() } }
 
 /// The rows of chat `id`, as they were left when it was open before.
 fn Shared.recall(mut s: Shared, id: str) -> Follow {
@@ -41,6 +49,7 @@ fn Shared.retain_past(mut s: Shared, move f: Follow) {
     if f.live.value is .None { return }
     f.back = true
     f.asking = false
+    f.secrets = []
     s.past.retain(|x: Follow| -> bool { x.id != f.id })
     s.past.push(move f)
     if s.past.len() > PAST_MOST { let _ = s.past.remove(0) ?? Follow.new("") }
@@ -53,6 +62,21 @@ pub fn Shared.stand_beside(mut s: Shared, id: str) {
     if s.beside.take() is .Some(f) { s.retain_past(move f) }
     if !id.is_empty() { s.beside = .Some(s.recall(id)) }
 }
+
+/// Shows chat `id` in the window's pane from now on; "" is none.
+pub fn Shared.stand_paned(mut s: Shared, id: str) {
+    let now = if s.paned is .Some(f) { f.id.clone() } else { "" }
+    if now == id { return }
+    if s.paned.take() is .Some(f) { s.retain_past(move f) }
+    if !id.is_empty() { s.paned = .Some(s.recall(id)) }
+}
+
+/// The chat beside the open one, or the one in the window's pane.
+pub fn Shared.lane_id(s: Shared, paned: bool) -> Option<str> { if (if paned { s.paned } else { s.beside }) is .Some(f) { .Some(f.id.clone()) } else { .None } }
+
+pub fn Shared.take_lane(mut s: Shared, paned: bool) -> Option<Follow> { if paned { s.paned.take() } else { s.beside.take() } }
+
+pub fn Shared.put_lane(mut s: Shared, paned: bool, move f: Follow) { if paned { s.paned = .Some(move f) } else { s.beside = .Some(move f) } }
 
 /// The stream to follow.
 pub fn Follow.route(f: Follow) -> kit.Route { hub.threads_follow(.{ thread_id: f.id.clone(), limit: .Some(PAGE) }) }
@@ -143,20 +167,61 @@ fn Follow.put(mut f: Follow, was: hub.Row, now: hub.Row) -> bool {
     asks
 }
 
-/// Where in the chat's own list of what it asks is the first the person has not answered here, in `tab` when one is named. The
-/// list is the hub's, never the rows that are loaded.
-fn Follow.asks_at(f: Follow, tab: Option<str>) -> Option<u64> {
-    let .Some(s) = f.live.value else { return .None }
-    s.thread.asks.find_index(|r: hub.Row| -> bool {
-        let .Some(q) = r.request else { return false }
-        !f.told.contains(q.request_id) && (tab is .None || q.tab == tab)
-    })
+/// The row chat `id` waits on, open or in the pane: a question, or an approval.
+pub fn Shared.waiting_of(s: Shared, id: str) -> Option<hub.Row> {
+    if s.follow is .Some(f) && f.id == id { return s.waiting() }
+    if s.paned is .Some(f) && f.id == id { return s.paned_waiting() }
+    .None
 }
 
-/// The question of the open chat that handed the person this tab.
-pub fn Shared.asks_in(s: Shared, tab: str) -> Option<hub.Row> {
-    let .Some(f) = s.follow else { return .None }
-    let .Some(i) = f.asks_at(.Some(tab.clone())) else { return .None }
-    let .Some(live) = f.live.value else { return .None }
-    .Some(live.thread.asks[i].clone())
+/// This turn's calls that have to do with `word`, and where each stands: when that changes, what it is of may have too.
+fn Follow.calls(f: Follow, word: str) -> str {
+    let out = ""
+    let .Some(all) = f.live.value else { return out }
+    for i in 0..all.rows.len() {
+        let r = all.rows[all.rows.len() - 1 - i]
+        if r.kind == .UserMessage { break }
+        let .Some(t) = r.tool else { continue }
+        if std.text.lower("${t.name} ${t.detail ?? ""} ${t.server ?? ""}").contains(word) { out.push("${r.id} ${r.status} ") }
+    }
+    out
+}
+
+/// New rows came: a secret may be asked for now, or something scheduled.
+pub fn Follow.look_for_more<M: std.Storable>(mut f: Follow, mut out: kit.Out<M>) {
+    let calls = f.calls("secret")
+    if calls != f.secret_seen { f.secret_seen = calls; out.refresh("code.secret-pending") }
+    let plans = "${f.calls("schedule")}${f.calls("pull")}"
+    if plans != f.planned_seen { f.planned_seen = plans; out.refresh("list.scheduled.tasks") }
+}
+
+pub fn Shared.agents_of(s: Shared, id: str) -> Vec<hub.SubAgent> {
+    if s.follow is .Some(f) && f.id == id { return f.crew.subagents.clone() }
+    if s.paned is .Some(f) && f.id == id { return f.crew.subagents.clone() }
+    []
+}
+
+/// An agent of a chat on screen, by its id.
+pub fn Shared.agent(s: Shared, id: str) -> Option<hub.SubAgent> {
+    if s.follow is .Some(f) { for a in f.crew.subagents { if a.id == id { return .Some(a.clone()) } } }
+    if s.paned is .Some(f) { for a in f.crew.subagents { if a.id == id { return .Some(a.clone()) } } }
+    .None
+}
+
+pub fn Shared.secrets_of(s: Shared, id: str) -> Vec<hub.SecretRequest> {
+    if s.follow is .Some(f) && f.id == id { return f.secrets.clone() }
+    if s.paned is .Some(f) && f.id == id { return f.secrets.clone() }
+    []
+}
+
+pub fn Shared.drop_secret(mut s: Shared, request: str) {
+    if s.follow.take() is .Some(f) { f.secrets.retain(|r: hub.SecretRequest| -> bool { r.request_id != request }); s.follow = .Some(move f) }
+    if s.paned.take() is .Some(f) { f.secrets.retain(|r: hub.SecretRequest| -> bool { r.request_id != request }); s.paned = .Some(move f) }
+}
+
+/// The question of chat `id` that handed the person this tab.
+pub fn Shared.asks_in(s: Shared, id: str, tab: str) -> Option<hub.Row> {
+    let .Some(t) = s.thread(id) else { return .None }
+    for r in s.asks_of(t.to_owned()) { if r.request is .Some(q) && q.tab == .Some(tab.clone()) { return .Some(r.clone()) } }
+    .None
 }

@@ -372,14 +372,16 @@ class App:
         shutil.rmtree(made, ignore_errors=True)
         os.makedirs(made)
         sums = json.loads(read(os.path.join(served, "digests.json")))
+        # A test app's programs are the quick ones, as the app's library is (scripts/blood.sh).
+        blood = ([] if os.path.exists(self.at("ships")) else ["env", "INTRA_PROGRAMS=quick"]) + [os.path.join(REPO, "scripts/blood.sh"), "build"]
         files = {}
         if "hub" in parts:
-            build([os.path.join(REPO, "scripts/blood.sh"), "build", os.path.join(REPO, "hub"), f"{made}/hub"], "the hub")
+            build([*blood, os.path.join(REPO, "hub"), f"{made}/hub"], "the hub")
             files["hub"] = f"{made}/hub"
             sums["engine"] = version
         programs = [p.split(":")[1] for p in parts if p.startswith("program:")]
         for p in programs:
-            build([os.path.join(REPO, "scripts/blood.sh"), "build", os.path.join(REPO, "plugins", p), f"{made}/{p}-program"], p)
+            build([*blood, os.path.join(REPO, "plugins", p), f"{made}/{p}-program"], p)
             if os.path.isdir(os.path.join(REPO, "plugins", p, "app")):
                 app = subprocess.run([os.path.join(REPO, "scripts/plugin-app.sh"), os.path.join(REPO, "plugins", p), f"{made}/{p}-program", made], check=True, capture_output=True, text=True).stdout.strip()
                 files[f"plugins/{p}/{os.path.basename(app)}"] = app

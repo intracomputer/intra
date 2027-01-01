@@ -227,11 +227,6 @@ z = by(names["one of two with one address"]); call("browser-native.activate", {"
 c = copy_of(z); copied(f"asleep ({z.get('frozen')})", z, c); print(f"     its tab sleeps still: {by(z['kept']).get('frozen')}")
 broken = opens("http://broken.test/"); c = copy_of(broken); copied("a page that failed", broken, c); shot("copy-failed")
 words = opens("http://words.test/"); ask("move 800 230"); ask("click 800 230"); time.sleep(0.3); ask("type low water"); time.sleep(0.6); c = copy_of(words); copied("a page with words typed", words, c); shot("copy-words")
-right_of, left_of = opens("http://east.test/"), opens("http://west.test/"); call("browser-native.split", {"tabs": [right_of["id"], left_of["id"]]}); time.sleep(1); n = len(all_tabs())
-c = copy_of(by_id(left_of["id"])); now = all_tabs(); pairs = {}
-for t in now:
-    if t.get("split"): pairs.setdefault(t["split"], []).append(t["url"])
-say(len(now) == n + 2 and sorted(map(tuple, pairs.values())) == [("http://east.test/", "http://west.test/")] * 2, f"of a split both halves, as a split of their own: {pairs}, {len(now) - n} new"); shot("copy-split")
 m = by(names["a bookmark's tab"]); call("browser-native.activate", {"tab": m["id"]}); time.sleep(0.6); ask("wheel 100 500 3000"); time.sleep(0.6); row = f"bookmark-{book['id']}" if at(f"bookmark-{book['id']}") else None
 if not row: say(False, f"the bookmark has no row: {[(e['key'], e['role'], e['at']) for e in els() if e['part'] == 'sidebar'][:14]}"); shot("no-bookmark-row")
 else:

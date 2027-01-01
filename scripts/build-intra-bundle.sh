@@ -19,7 +19,6 @@
 # part() below backgrounds every build part: without no_bg_nice zsh nices each one and
 # prints "part:3: nice(5) failed: operation not permitted" per part.
 setopt no_bg_nice
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h}/bg.sh" "$0" "$@"
 set -eu
 
 out="${1-}"

@@ -15,12 +15,7 @@ void shell_abi_listen(Shell* s, TellFn fn, void* ctx) {
   IntraView* v = (__bridge IntraView*)s->view;
   v.tell = fn;
   v.tellCtx = ctx;
-  NSRect r = v.hole;
-  if (!fn) return;
-  char json[128];
-  snprintf(json, sizeof json, "{\"type\":\"page_rect\",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", (int)r.origin.x, (int)r.origin.y,
-           (int)r.size.width, (int)r.size.height);
-  fn(ctx, json);
+  [v tellPages];
 }
 
 int32_t shell_abi_aim(Shell* s, const char* url, const char* token, const char* app) {

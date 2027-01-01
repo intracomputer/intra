@@ -157,7 +157,7 @@ A computer joins another's line with its own credential (`far_road.blood`), and 
   hoc, and doesn't flag it ad hoc. So only on that answer (ENOENT) is its file read: opened once, it must be the running
   code by its hash, flagged ad hoc and with no team in it (`peer_tests.blood`). Any other answer lets nothing in.
 - **Crypto is the system's**: on the Mac, Security for random numbers, keys, signatures and certificates, Network for TLS, CryptoKit for the
-  line. Never
+  line; on Linux, OpenSSL for the line and its TLS; on Windows, CNG for the line, Schannel for its TLS, DPAPI for its secrets. Never
   `std.crypto`, `pkg/tls`. SHA-256 of a file or a token is a plain hash.
 - **No random number means no token.** A failed draw fails the call.
 - **One write**: `contracts.Kept.replace`. **One comparison of secrets**: `Mac.same`.

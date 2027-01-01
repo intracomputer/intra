@@ -8,26 +8,30 @@ const SLOWEST = 0.03      // points a millisecond: slower is still
 const LOOKS_BACK_MS = 100 // how much of the way before it let go tells the speed
 
 // `down`, `move`, `up`, `cancel` press the surface; `held` is the right button there. `drag(x, y, dx, dy, pulls)` scrolls and says whether
-// anything moved. `words(x, y)`: whether words that can be picked are there; `grip(x, y)`: whether what is there is drawn along.
-export function bindTouch({ down, move, up, cancel, held, drag, words, grip }) {
-  let finger = null, coast = 0, holding = 0
+// anything moved. `next(step)` calls it before the next frame is drawn. `words(x, y)`: whether words that can be picked are there; `grip(x, y)`: whether what is there is drawn along.
+export function bindTouch({ down, move, up, cancel, held, drag, next, words, grip }) {
+  let finger = null, coast = null, holding = 0
 
   const still = () => {
-    const was = coast !== 0
-    if (coast) cancelAnimationFrame(coast)
-    coast = 0
+    const was = coast !== null
+    coast = null
     return was
   }
   const release = () => { clearTimeout(holding); finger = null }
 
   function fling(f, now) {
-    const from = f.trail.find(p => now - p.t <= LOOKS_BACK_MS) ?? f.trail[f.trail.length - 1]
-    const ms = now - from.t
+    const to = f.trail[f.trail.length - 1]
+    // It rested before it let go.
+    if (now - to.t > LOOKS_BACK_MS) return
+    // Between two places it was told at, never the last against itself: a slow phone tells them further apart than this looks back.
+    const from = f.trail.find((p, i) => to.t - p.t <= LOOKS_BACK_MS || i === f.trail.length - 2)
+    const ms = to.t - from.t
     if (ms <= 0) return
-    let vx = f.across ? (f.x - from.x) / ms : 0, vy = f.across ? 0 : (f.y - from.y) / ms
+    let vx = f.across ? (to.x - from.x) / ms : 0, vy = f.across ? 0 : (to.y - from.y) / ms
     let last = now
     const step = at => {
-      coast = 0
+      if (coast !== step) return
+      coast = null
       const dt = Math.min(Math.max(at - last, 1), 64)
       last = at
       const kept = KEEPS ** dt
@@ -40,9 +44,9 @@ export function bindTouch({ down, move, up, cancel, held, drag, words, grip }) {
         if (vy) drag(f.x0, f.y0, 0, -vy * 30, true)
         return
       }
-      if (Math.hypot(vx, vy) > SLOWEST) coast = requestAnimationFrame(step)
+      if (Math.hypot(vx, vy) > SLOWEST) next(coast = step)
     }
-    if (Math.hypot(vx, vy) > SLOWEST) coast = requestAnimationFrame(step)
+    if (Math.hypot(vx, vy) > SLOWEST) next(coast = step)
   }
 
   function rests() {

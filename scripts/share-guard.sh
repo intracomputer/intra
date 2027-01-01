@@ -6,7 +6,6 @@
 # first, and a changed one is unlinked and cloned back (never written through a hard-link, which
 # would corrupt the served file).
 #   scripts/share-guard.sh <served bundle> <building bundle>
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h}/bg.sh" "$0" "$@"
 set -eu
 served="${1:?usage: scripts/share-guard.sh <served> <building>}"
 served="${served:A}"

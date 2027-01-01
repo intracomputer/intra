@@ -12,7 +12,8 @@ again later, with what it needs. A process over 16 GB says so, as a sign to look
 Its files say who waits, for the budget of a step (ops/bin/with-timeout), in which that time does not count: <pid> with "pid": 0
 waits for memory, and takes-<pid> has the "key" of what another one makes for it.
 
-What the Mac has left is what is free, what is purgeable and what nobody has touched for a while, which it drops or compresses at once. What a command takes is what `footprint` says
+What the Mac has left is what macOS itself says is free (`memory_pressure`): what it drops or compresses at once counts. (Our own sum of
+free, purgeable and inactive pages said 21 GB while macOS said 41, and a build of 8 waited 198 s, 2027-01-01.) What a command takes is what `footprint` says
 (compressed pages too), not RSS, which hid 27 GB.
 """
 
@@ -92,9 +93,15 @@ def mac():
     pages, words = Pages(), ctypes.c_uint32(ctypes.sizeof(Pages) // 4)
     if libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(pages), ctypes.byref(words)):
         sys.exit("blood-memory.py: macOS does not say what memory is left")
-    size = os.sysconf("SC_PAGE_SIZE")
-    # Files and what is inactive overlap, and macOS does not say by how much: the greater of the two.
-    return (pages.free - pages.speculative + max(pages.files, pages.inactive) + pages.purgeable) * size, pages.swapouts * size
+    return sysctl("kern.memorystatus_level") * sysctl("hw.memsize") // 100, pages.swapouts * os.sysconf("SC_PAGE_SIZE")
+
+
+def sysctl(name):
+    """A number macOS keeps under this name."""
+    value, size = ctypes.c_uint64(), ctypes.c_size_t(8)
+    if libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)):
+        sys.exit(f"blood-memory.py: macOS does not say {name}")
+    return value.value
 
 
 def footprint(pid):
@@ -290,6 +297,9 @@ def main():
         while os.getppid() == int(command[1]):
             time.sleep(2)
         return
+    # Every compile, check and link gives way to the person's own apps (the owner, 1 January 2027: "your agents compiling is not even letting
+    # me use the mac"). All this starts inherits it; with the Mac free it still takes all of it.
+    os.setpriority(os.PRIO_PROCESS, 0, max(15, os.getpriority(os.PRIO_PROCESS, 0)))
     since = time.time()
     needs, run = last_time(name), os.environ.get("INTRA_BLOOD_RUN") or str(os.getpid())
     try:

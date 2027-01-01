@@ -2,12 +2,12 @@
 # The hub's and the `intra` command's black-box tests (hub/*_test.go, hub/command), on the programs built from this
 # checkout. They are written in Go and hold none of the hub: they start its programs and speak to them.
 #
-#   scripts/hub-tests.sh <pattern>           those the pattern names (go test -run)
+#   scripts/hub-tests.sh <pattern>           those the pattern names (go test -run) in a file of scripts/tests-that-stay.txt: a chat
+#                                            runs no other (./dev check --full runs all)
 #   scripts/hub-tests.sh speed [<folder>...]   how fast this hub is, beside others (`test-hub` and `intra` in a folder), in
 #                                            about a minute. On a busy Mac it says nothing: it refuses over a load of 20
 #
 # Each test is a process of its own under a limit (scripts/hub-run.py). HUB_TEST_PARTS (default 16) is how many run at once.
-[ -z "${INTRA_BG-}" ] && exec "${0:A:h}/bg.sh" "$0" "$@"
 set -eu
 setopt extended_glob no_bg_nice
 repo="${0:A:h:h}"
@@ -66,10 +66,14 @@ for package in . ./command; do
   name="hub${package#.}" program="$work/${${package:t}/#./hub}.test"
   ( cd hub && go vet $overlay "$package" && go test $overlay -c -o "$program" "$package" ) || exit 1
   tests=(${(f)"$(cd "hub/$package" && "$program" -test.list "${1:-.}" | grep '^Test' || true)"})
+  if [[ ${INTRA_TESTS_WHOLE:-} != 1 ]]; then
+    stays=(${(f)"$(cd "$repo" && grep -h '^func Test' $(grep '^hub/.*_test\.go$' scripts/tests-that-stay.txt) | sed -E 's/^func (Test[A-Za-z0-9_]*).*/\1/')"})
+    tests=(${tests:*stays})
+  fi
   (( ${#tests} )) || continue
   (( found += ${#tests} ))
   mkdir "$program.said"
   ( cd "hub/$package" && exec "$repo/scripts/hub-run.py" "$name" "$program" "$program.said" "${HUB_TEST_PARTS:-16}" "${tests[@]}" ) || rc=1
 done
-(( found )) || { print -u2 "hub-tests: no test is named so"; exit 1; }
+(( found )) || { print -u2 "hub-tests: no test that a chat may run is named so: drive it in the test app (./dev qa up). Only the tests of security checks, the person's data and the updater run while a change is made (scripts/tests-that-stay.txt)."; exit 2; }
 exit $rc

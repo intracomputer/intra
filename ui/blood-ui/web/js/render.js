@@ -4,7 +4,7 @@ import {
   STRIDE, QUAD, QUAD_KIND, TRI, STROKE, IMAGE, BINDING, ROLE,
   CTRL_OVERLAY, QUAD_OVERLAY, QUAD_FROST, QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, QUAD_OVERLAY_BAND_MASK, NO_CLIP,
 } from './abi.js'
-import { FACES, Glyphs, decodeHalf, lightAt, leftAt, place, readClipSlot, runClip, sanitizeRadii, validCount } from './text.js'
+import { FACES, Glyphs, decodeHalf, lightAt, leftAt, nextWords, placed, readClipSlot, runClip, sanitizeRadii, validCount } from './text.js'
 import { isShade, shades } from './shade.js'
 
 export const load = async path => {
@@ -59,15 +59,10 @@ function approxEq(a, b) {
 }
 
 function suppressionTargets(frame) {
-  if (!frame || !frame.focus || !frame.controls) return [null, null]
-  for (let i = 0; i < frame.controls.length; i++) {
-    const c = frame.controls[i]
-    if (c.id === frame.focus) {
-      const target = { rect: c.rect, overlay: !!(c.overlay || (c.flags & CTRL_OVERLAY)) }
-      return [c.role === ROLE.textField ? target : null, frame.pointerFocus ? target : null]
-    }
-  }
-  return [null, null]
+  const c = frame?.focused
+  if (!c) return [null, null]
+  const target = { rect: c.rect, overlay: !!(c.overlay || (c.flags & CTRL_OVERLAY)) }
+  return [c.role === ROLE.textField ? target : null, frame.pointerFocus ? target : null]
 }
 
 // Suppress Blood's internal caret/selection/preedit marks for the focused single-line textField
@@ -129,22 +124,38 @@ function clip(ctx, [x, y, w, h], radii = null) {
 // what stands where among `count` things: its place from 0 to 511, or -1 for one that is not drawn.
 const OVER = 256
 const PLACES = 512
+// `used` names the places something stands in, from the lowest up: a handful of them, and no other is looked at.
+const NONE = { first: new Uint32Array(PLACES + 1), items: new Uint32Array(0), direct: true, used: [] }
 function ordered(count, orderOf) {
+  if (!count) return NONE
   const first = new Uint32Array(PLACES + 1)
-  const places = new Int16Array(count)
+  const places = new Int16Array(count), used = []
   let last = 0, direct = true
   for (let i = 0; i < count; i++) {
     const at = places[i] = orderOf(i)
     if (at < last) direct = false
     else last = at
-    if (at >= 0) first[at + 1]++
+    if (at >= 0 && first[at]++ === 0) used.push(at)
   }
-  for (let at = 0; at < PLACES; at++) first[at + 1] += first[at]
-  const next = first.slice(), items = new Uint32Array(first[PLACES])
+  used.sort((a, b) => a - b)
+  // From how many stand in a place to where it begins, and how far each has come.
+  const next = new Uint32Array(PLACES)
+  let before = 0, done = 0
+  for (const at of used) {
+    const here = first[at]
+    first.fill(before, done, at + 1)
+    next[at] = before
+    before += here
+    done = at + 1
+  }
+  first.fill(before, done)
+  const items = new Uint32Array(before)
   for (let i = 0; i < count; i++) if (places[i] >= 0) items[next[places[i]]++] = i
-  return { first, items, direct }
+  return { first, items, direct, used }
 }
 const span = (kind, at) => [kind.first[at], kind.first[at + 1] - kind.first[at]]
+/** The places any of `kinds` stands in, from `from` up to `to`. */
+const placesOf = (kinds, from, to) => [...new Set(kinds.flatMap(kind => kind.used))].filter(at => at >= from && at < to).sort((a, b) => a - b)
 const placeOf = flags => (flags & QUAD_OVERLAY ? OVER : 0) + ((flags & QUAD_OVERLAY_BAND_MASK) >>> QUAD_OVERLAY_BAND_SHIFT)
 const viewOf = (bytes, count, stride) => count ? new DataView(bytes.buffer, bytes.byteOffset, count * stride) : null
 
@@ -342,12 +353,17 @@ async function painter(device, code, format, back, overlay, shaded) {
   const pictures = new Map()
   const blurred = [null, null]
   let frameIx = 0, overlayDirty = false
-  const words = { data: new DataView(new ArrayBuffer(2048 * STRIDE.glyph)), count: 0, room() {
-    if ((this.count + 1) * STRIDE.glyph <= this.data.byteLength) return
-    const next = new Uint8Array(this.data.byteLength * 2)
-    next.set(new Uint8Array(this.data.buffer))
-    this.data = new DataView(next.buffer)
+  const words = { bytes: null, data: null, floats: null, ints: null, count: 0, room(more) {
+    const size = (this.count + more) * STRIDE.glyph, had = this.bytes
+    if (had && size <= had.length) return
+    let next = had?.length ?? 2048 * STRIDE.glyph
+    while (next < size) next *= 2
+    this.bytes = new Uint8Array(next)
+    if (had) this.bytes.set(had)
+    const { buffer } = this.bytes
+    Object.assign(this, { data: new DataView(buffer), floats: new Float32Array(buffer), ints: new Uint32Array(buffer) })
   } }
+  words.room(0)
 
   // Shapes the runs in the order they are drawn, each with its clip after the frame's own. Answers where each place's glyphs are.
   const shape = (frame, clipCount, scale) => {
@@ -359,8 +375,10 @@ async function painter(device, code, format, back, overlay, shaded) {
     if (clipCount) all.staging.set(frame.clips.subarray(0, clipCount * STRIDE.clip))
     const floats = new Float32Array(all.staging.buffer), ints = new Uint32Array(all.staging.buffer)
     words.count = 0
-    let slot = clipCount
-    for (let at = 0; at < PLACES; at++) {
+    let slot = clipCount, done = 0
+    for (const at of order.used) {
+      first.fill(words.count, done, at + 1)
+      done = at + 1
       const [from, count] = span(order, at)
       for (let i = from; i < from + count; i++) {
         const run = frame.runs[order.items[i]], cut = runClip(run)
@@ -373,14 +391,14 @@ async function painter(device, code, format, back, overlay, shaded) {
         for (let k = 0; k < 4; k++) ints[p + 8 + k] = run.slot < clipCount ? ints[parent + k] : 0
         glyphs.add(run, scale, cut.scrolled, slot++, words)
       }
-      first[at + 1] = words.count
     }
+    first.fill(words.count, done)
     upload(all, all.staging, slot * STRIDE.clip)
     stores.glyphs.fit(words.count)
-    upload(stores.glyphs, new Uint8Array(words.data.buffer), words.count * STRIDE.glyph)
+    upload(stores.glyphs, words.bytes, words.count * STRIDE.glyph)
     send(glyphs.letters, lettersAtlas)
     send(glyphs.colours, coloursAtlas)
-    return { first }
+    return { first, used: order.used }
   }
 
   // Calls `draw(kind, first, count)` for each stretch of `count` things from `first` on that are of one kind.
@@ -476,7 +494,7 @@ async function painter(device, code, format, back, overlay, shaded) {
     const layer = (pass, from) => {
       const draw = (pipe, first, count) => { pass.setPipeline(pipe); pass.draw(6, count, 0, first) }
       pass.setBindGroup(0, bound())
-      for (let at = from; at < from + OVER; at++) {
+      for (const at of placesOf(Object.values(order), from, from + OVER)) {
         stretches(span(order.quads, at), i => {
           const kind = drawn.quads.getUint32(i * STRIDE.quad + QUAD.kind, true)
           return isShade(kind) ? 'shade' : kind === QUAD_KIND.vibrancy
@@ -558,6 +576,7 @@ function frosts(data, p) {
 // no soft edge, no triangle.
 export function paint2d(base, over, frame, width, height, scale, pictures = new Map(), shaded = () => null) {
   const clipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
+  nextWords()
   const quads = orderedQuads(frame, clipCount), runs = orderedRuns(frame)
   const data = viewOf(frame.quads, validCount(frame.quads, frame.count, STRIDE.quad), STRIDE.quad)
   const cells = data && shaded(data, data.byteLength / STRIDE.quad, scale)
@@ -572,7 +591,7 @@ export function paint2d(base, over, frame, width, height, scale, pictures = new 
     ctx.setTransform(scale, 0, 0, scale, 0, 0)
     ctx.clearRect(0, 0, width, height)
   }
-  for (let at = 0; at < PLACES; at++) {
+  for (const at of placesOf([quads, runs, images, strokes], 0, PLACES)) {
     const ctx = at >= OVER && over ? over : base
     const [quad, quadCount] = span(quads, at), [run, runCount] = span(runs, at), [shot, shotCount] = span(images, at), [pen, penCount] = span(strokes, at)
     for (let i = quad; i < quad + quadCount; i++) paintQuad(ctx, frame, data, quads.items[i] * STRIDE.quad, clipCount, scale, cells?.where.get(quads.items[i]), cells?.canvas)
@@ -783,8 +802,9 @@ function paintRun(ctx, run, scale) {
     ctx.textAlign = 'left'
     ctx.textBaseline = 'alphabetic'
     ctx.fillStyle = run.ink
-    for (const { pieces, at, y } of place(run, scale, cut.scrolled)) {
-      const level = Math.round(y) / scale
+    const left = run.x * scale, top = run.y * scale
+    for (const line of placed(run, scale, cut.scrolled)) {
+      const { pieces } = line, at = line.at.map(x => left + x), level = Math.round(top + line.y) / scale
       if (!lit[3] && !(run.meltAt > 0)) {
         // Only letters of our own fonts may be set by the browser in one go. It would turn words that read from the right round again, and
         // an emoji is wider at some sizes than it was measured: those go where they were placed.

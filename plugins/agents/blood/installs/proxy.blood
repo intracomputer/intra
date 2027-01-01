@@ -1,0 +1,130 @@
+/// The proxy this person set, for the maker's curl and for Claude's own installer: the session's own variables, and with none GNOME's or KDE's setting,
+/// where Chromium reads them. A proxy may hold a password: it goes to curl in its environment, never in its arguments,
+/// and is said nowhere. A script that picks the proxy (PAC) is not run: curl runs none. Linux alone.
+namespace installs
+
+/// `NAME=value`, for the environment of what fetches.
+fn proxy_environment() -> Vec<str> needs { contracts.Environment, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux {
+        let session = session_proxies()
+        return if names_a_proxy(session) { session } else { desktop_proxies() }
+    }
+    []
+}
+
+/// curl's own names for what an HTTPS address goes through.
+fn session_proxies() -> Vec<str> needs { contracts.Environment } {
+    let all: Vec<str> = []
+    for name in ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+        if contracts.Environment.var(name) is .Some(value) && !value.is_empty() { all.push("$name=$value") }
+    }
+    all
+}
+
+/// Whether there is more than the list of what goes without one.
+fn names_a_proxy(set: Vec<str>) -> bool { set.any({ one => !one.starts_with("no_proxy=") && !one.starts_with("NO_PROXY=") }) }
+
+fn desktop_proxies() -> Vec<str> needs { contracts.Environment, std.sys.Fs, std.sys.Process } {
+    let desktops = (contracts.Environment.var("XDG_CURRENT_DESKTOP") ?? "").split(":")
+    if desktops.any({ one => one == "KDE" }) { return kde_proxies(kde_settings()) }
+    if desktops.any({ one => ["GNOME", "Unity", "X-Cinnamon", "Pantheon", "Deepin", "UKUI", "COSMIC"].any({ it => it == one }) }) { return gnome_proxies(gnome_settings()) }
+    []
+}
+
+/// GNOME's proxy keys, each line "<schema> <key> <value>"; "" when it can't be asked.
+fn gnome_settings() -> str needs { contracts.Environment, std.sys.Process } {
+    let more: Vec<str> = []
+    for name in ["XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "XDG_DATA_DIRS", "DCONF_PROFILE"] {
+        if contracts.Environment.var(name) is .Some(value) { more.push("$name=$value") }
+    }
+    let .Some(out) = ran_with("/usr/bin/gsettings", ["list-recursively", "org.gnome.system.proxy"], "/", 5, more) else { return "" }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// The value of one key, a text without its quotes; "" when it isn't there.
+fn gnome_value(listed: str, key: str) -> str {
+    let start = "org.gnome.system.proxy$key "
+    for line in listed.split("\n") {
+        if !line.starts_with(start) { continue }
+        let said = line[start.len()..line.len()].trim()
+        if said.len() < 2 || !(said.starts_with("'") || said.starts_with("\"")) { return said.clone() }
+        let inner = said[1..said.len() - 1].clone()
+        return inner.replace("\\'", "'").replace("\\\"", "\"").replace("\\\\", "\\").clone()
+    }
+    ""
+}
+
+/// For an HTTPS address, as Chromium picks it: the one for everything, else the one for HTTPS, else SOCKS.
+fn gnome_proxies(listed: str) -> Vec<str> {
+    if gnome_value(listed, " mode") != "manual" { return [] }
+    let kind = if gnome_value(listed, " use-same-proxy") == "true" { "http" } else { "https" }
+    if gnome_value(listed, ".$kind host").is_empty() { kind = "socks" }
+    let host = gnome_value(listed, ".$kind host")
+    if host.is_empty() { return [] }
+    let port = gnome_value(listed, ".$kind port")
+    // GNOME keeps a name and password for the HTTP proxy alone.
+    let login = ""
+    if gnome_value(listed, ".http use-authentication") == "true" && host == gnome_value(listed, ".http host") && port == gnome_value(listed, ".http port") {
+        std.enc.push_percent(mut login, gnome_value(listed, ".http authentication-user"), .Component)
+        login.push(":")
+        std.enc.push_percent(mut login, gnome_value(listed, ".http authentication-password"), .Component)
+        login.push("@")
+    }
+    let scheme = if kind == "socks" { "socks5h" } else { "http" }
+    // Some write it as an address, "http://host/": the host alone counts, as in Chromium.
+    let parts = host.split("://")
+    let bare = parts[parts.len() - 1].replace("/", "")
+    let name = if bare.contains(":") && !bare.contains("@") && !bare.starts_with("[") { "[$bare]" } else { bare.clone() }
+    let at = if port == "0" || port.is_empty() { "" } else { ":$port" }
+    let all: Vec<str> = ["https_proxy=$scheme://$login$name$at"]
+    // "['localhost', '*.corp', '10.0.0.0/8']": every other piece between quotes is a host.
+    let listed_hosts = gnome_value(listed, " ignore-hosts").split("'")
+    without(all, [listed_hosts[i].clone() for i in 0..listed_hosts.len() if i % 2 == 1])
+}
+
+/// The system's file, then the person's: the last of a key counts.
+fn kde_settings() -> str needs { contracts.Environment, std.sys.Fs } {
+    let own = contracts.Environment.var("XDG_CONFIG_HOME") ?? "${contracts.Environment.var("HOME") ?? ""}/.config"
+    let all = ""
+    for path in ["/etc/xdg/kioslaverc", "$own/kioslaverc"] {
+        all.push(std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(path, 65_536) ?? std.bytes.Bytes.new()).view_of()))
+        all.push("\n")
+    }
+    all
+}
+
+/// What kioslaverc says for an HTTPS address, when it names the proxy itself (ProxyType 1). A list of the only hosts that
+/// go through it (ReversedException) is not followed.
+fn kde_proxies(config: str) -> Vec<str> {
+    let (kind, https, socks, none, only, ours) = ("", "", "", "", "", false)
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") { ours = line.starts_with("[Proxy Settings]"); continue }
+        if !ours { continue }
+        let at = line.find("=") catch { _ => continue }
+        // "ProxyType[$$i]" is a key that the person may not change.
+        let named = line[0..at].clone()
+        let key = named[0..named.find("[") ?? named.len()].trim().clone()
+        let value = line[at + 1..line.len()].trim().clone()
+        if key == "ProxyType" { kind = value.clone() }
+        if key == "httpsProxy" { https = value.clone() }
+        if key == "socksProxy" { socks = value.clone() }
+        if key == "NoProxyFor" { none = value.clone() }
+        if key == "ReversedException" { only = value.clone() }
+    }
+    if kind != "1" || only == "true" { return [] }
+    let said = if https.is_empty() { socks.clone() } else { https.clone() }
+    if said.is_empty() { return [] }
+    // "http://host 8080" is how KDE writes a port.
+    let address = said.trim().replace(" ", ":").replace("socks://", "socks5h://")
+    let proxy = if address.contains("://") { address.clone() } else if https.is_empty() { "socks5h://$address" } else { "http://$address" }
+    without(["https_proxy=$proxy"], none.split(","))
+}
+
+/// `set` and the hosts that go without the proxy, as curl reads them: "*.corp" is ".corp".
+fn without(set: Vec<str>, hosts: Vec<str>) -> Vec<str> {
+    let names = [(if one.trim().starts_with("*.") { one.trim()[1..one.trim().len()].clone() } else { one.trim().clone() }) for one in hosts if !one.trim().is_empty()]
+    let all = set.clone()
+    if !names.is_empty() { all.push("no_proxy=${std.text.join(names, ",")}") }
+    all
+}

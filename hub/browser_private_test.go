@@ -22,7 +22,7 @@ import (
 var tabVerbs = []string{
 	"browser.activate", "browser.act", "browser.ask", "browser.close", "browser.find",
 	"browser.freeze", "browser.keep-site", "browser.move", "browser.navigate", "browser.pin",
-	"browser.pip", "browser.selection", "browser.snapshot", "browser.split", "browser.unpin",
+	"browser.pip", "browser.selection", "browser.snapshot", "browser.unpin",
 	"browser.native", "browser.context-menu",
 }
 
@@ -73,7 +73,6 @@ func TestNobodyReachesAPrivateWindowByItsNumber(t *testing.T) {
 		"native":         `"action":"extensions"`,
 		"extension-list": `"watch":false`,
 		"extension":      `"id":"abcdefghijklmnopabcdefghijklmnop","action":"open-popup"`,
-		"split":          `"tabs":[]`,
 		"context-menu":   `"command":"reload"`,
 	}
 	callers := []struct{ name, token string }{
@@ -406,7 +405,7 @@ func TestACallIsAnsweredForTheWindowItNames(t *testing.T) {
 	stub.mu.Lock()
 	stub.calls = nil
 	stub.mu.Unlock()
-	for route, params := range map[string]string{"browser.extension-list": `{"window":"2"}`, "browser.extension": `{"id":"two","action":"open-popup","window":"2"}`, "browser.split": `{"tabs":[],"window":"2"}`, "browser.native": `{"action":"downloads","window":"2"}`, "browser.context-menu": `{"window":"2"}`} {
+	for route, params := range map[string]string{"browser.extension-list": `{"window":"2"}`, "browser.extension": `{"id":"two","action":"open-popup","window":"2"}`, "browser.native": `{"action":"downloads","window":"2"}`, "browser.context-menu": `{"window":"2"}`} {
 		for name, token := range map[string]string{"another plug-in": other, "the person without private": run.Person} {
 			if got, rerr := browserCall(t, run, token, route, params); rerr == "" || strings.Contains(got+rerr, "rivate window") && !strings.Contains(rerr, "-32003") {
 				t.Errorf("%s on %s of the private window: %s %s", name, route, got, rerr)

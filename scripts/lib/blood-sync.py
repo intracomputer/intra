@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Makes a folder the same as another, and touches only what differs.
 
-    blood-sync.py <from> <to> [--delete] [--exclude=<pattern> | --include=<pattern>]...
+    blood-sync.py <from> <to> [--delete] [--exclude=<pattern> | --include=<pattern>]... [--empty=<pattern>]
 
-The patterns are rsync's, the first that fits decides, and what is excluded is not deleted either. The Mac's own rsync sets the
+The patterns are rsync's, the first that fits decides, and what is excluded is not deleted either. A file that
+--empty names is there with nothing in it. The Mac's own rsync sets the
 owner and mode of every file at every run, the same ones again: 2,000 file events for a command with nothing to do, which held
 fseventsd at a whole core (30 December 2026). A file is the same when its size and time are.
 """
@@ -19,7 +20,9 @@ def rule(word):
 
 
 def main(source, to, *words):
-    rules = [rule(w) for w in words if w != "--delete"]
+    rules = [rule(w) for w in words if w != "--delete" and not w.startswith("--empty=")]
+    empty = [rule(w)[2] for w in words if w.startswith("--empty=")]
+    emptied = lambda path: any(pattern.match(path) for pattern in empty)
 
     def wanted(path, folder):
         for keep, only_folders, pattern in rules:
@@ -44,6 +47,10 @@ def main(source, to, *words):
                     found[path] = e.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue
+                if top == source and not folder and emptied(path):
+                    said = list(found[path])
+                    said[stat.ST_SIZE] = 0
+                    found[path] = os.stat_result(said, {"st_mtime_ns": found[path].st_mtime_ns})
                 if folder:
                     left.append(path + "/")
         return found
@@ -56,7 +63,10 @@ def main(source, to, *words):
             if stat.S_ISLNK(s.st_mode):
                 os.symlink(os.readlink(a), new)
             else:
-                shutil.copyfile(a, new)
+                if emptied(path):
+                    open(new, "w").close()
+                else:
+                    shutil.copyfile(a, new)
                 os.chmod(new, stat.S_IMODE(s.st_mode))
                 os.utime(new, ns=(s.st_mtime_ns, s.st_mtime_ns))
             os.replace(new, b)

@@ -3,7 +3,7 @@ import {
   FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY, WIRE_OVERLAY,
   HEADER, STRIDE, A11Y, SURFACE, decodeWakeup,
 } from './abi.js'
-import { readRuns } from './text.js'
+import { Runs } from './text.js'
 import { formatTrap } from './trap.js'
 
 export { ABI_VERSION, HEADER_WORDS, MAX_EDIT_BYTES }
@@ -142,6 +142,7 @@ export async function openWindow(bytes, width, height, reduced, boot = null, len
     }
     throw err
   }
+  const read = new Runs()
   const planes = {
     quads: makePlane(STRIDE.quad, e.read_surface_quads),
     tris: makePlane(STRIDE.tri, e.read_surface_tris),
@@ -166,9 +167,10 @@ export async function openWindow(bytes, width, height, reduced, boot = null, len
     return new Uint8Array(e.memory.buffer, plane.ptr, count * plane.stride)
   }
 
-  function readControls(buffer, count, nameBytes) {
-    const controls = []
-    for (let i = 0; i < count; i++) {
+  // The controls, and the words of each, are read when they are asked for, before the next `step()`: most frames ask for none.
+  function readControls(buffer, from, to, nameBytes) {
+    const controls = [], words = (at, len) => len ? decoder.decode(new Uint8Array(e.memory.buffer, planes.names.ptr + at, len)) : ''
+    for (let i = from; i < to; i++) {
       const p = planes.controls.ptr + i * STRIDE.control
       const d = new DataView(buffer, p, STRIDE.control)
       const at = d.getUint32(A11Y.labelAt, true), len = d.getUint32(A11Y.labelLen, true)
@@ -182,8 +184,8 @@ export async function openWindow(bytes, width, height, reduced, boot = null, len
         overlay: !!(flags & CTRL_OVERLAY),
         posInSet: d.getUint32(A11Y.posInSet, true),
         setSize: d.getUint32(A11Y.setSize, true),
-        value: decoder.decode(new Uint8Array(buffer, planes.names.ptr + vat, vlen)),
-        name: decoder.decode(new Uint8Array(buffer, planes.names.ptr + at, len)),
+        get value() { return words(vat, vlen) },
+        get name() { return words(at, len) },
         rect: new Float32Array(buffer, p + A11Y.x, 4).slice(),
       })
     }
@@ -289,9 +291,8 @@ export async function openWindow(bytes, width, height, reduced, boot = null, len
         // Refresh memory.buffer after any blood_alloc that may have called memory.grow.
         const buffer = e.memory.buffer
         const clips = viewBytes(planes.clips, nc)
-        const controls = readControls(buffer, nctrl, nnames)
         const surfaces = readSurfaces(buffer, nsurf)
-        const runs = readRuns(buffer, planes.runs.ptr, nr, planes.text.ptr, ntext, clips, nc)
+        const runs = read.read(buffer, planes.runs.ptr, nr, planes.text.ptr, ntext, clips, nc)
         let focusValue = null
         if (hasFocusValue) {
           if (focusValueAt + focusValueLen > ntext) throw Error('Invalid focus value range')
@@ -301,11 +302,19 @@ export async function openWindow(bytes, width, height, reduced, boot = null, len
         }
         lastFocus = focus
         lastFocusRev = focusRev
+        let controls = null
         return {
           abi,
           quit: !!(flags & FLAG_QUIT),
           selection: [anchor, caret],
-          controls,
+          get controls() { return controls ??= readControls(e.memory.buffer, 0, nctrl, nnames) },
+          /** The control with the focus, without the others. */
+          get focused() {
+            if (!focus) return null
+            const ids = new DataView(e.memory.buffer, planes.controls.ptr, nctrl * STRIDE.control)
+            for (let i = 0; i < nctrl; i++) if (ids.getBigUint64(i * STRIDE.control + A11Y.id, true) === focus) return readControls(e.memory.buffer, i, i + 1, nnames)[0]
+            return null
+          },
           surfaces,
           ring: !!(flags & FLAG_RING),
           modal: !(flags & FLAG_QUIT) && !!(flags & FLAG_MODAL),

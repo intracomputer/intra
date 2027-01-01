@@ -49,7 +49,6 @@ const fakeDelivery = () => {
 const runGuard = (served: string, building: string) =>
   NodeChildProcess.spawnSync(HELPER, [served, building], {
     encoding: "utf8",
-    env: { ...process.env, INTRA_BG: "1" },
   });
 
 describe("share-guard: a delivery keeps the runnable files it built", () => {

@@ -1,0 +1,125 @@
+/// `threads.answered`: the questions of the threads under a lead that have their answer, for the lead's chat. Each is the
+/// row its own chat draws, so the two never differ.
+namespace routes
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct AnsweredInput { lead_id: Option<str>, watch: Option<bool> }
+
+@derive(std.Json)
+struct AnsweredThreads { sequence: u64, rows: Vec<Row> }
+
+/// Whether thread `id` is under the chat `lead`: put under it, or started by its agent, at any depth.
+fn under_lead(id: str, lead: str) -> bool needs { contracts.Threads } fails { intra.Refusal } {
+    let at = id.clone()
+    let seen: Vec<str> = []
+    while !seen.contains(at) {
+        seen.push(at.clone())
+        let .Some(shell) = find_shell(at)? else { return false }
+        let over = if shell.lead is .Some(by) { by.clone() } else if child_kind(shell) == Option<str>.Some("fork") { "" } else { parent_of(shell)? ?? "" }
+        if over.is_empty() { return false }
+        if over == lead { return true }
+        at = over
+    }
+    false
+}
+
+/// The answered questions of thread `id` as its chat draws them.
+fn answered_in(id: str) -> Vec<Row> needs { contracts.Threads, contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers, std.sys.Random } fails { intra.Refusal } {
+    let asked = try { contracts.Threads.records(id, [.RuntimeRequests], contracts.RecordFilter { runtime_request_statuses: .Some([.Resolved]) })? } catch { error => fail no_store(error) }
+    let wanted = [r.clone() for r in asked.runtime_requests if r.kind is .UserInput]
+    let out: Vec<Row> = []
+    if wanted.is_empty() { return out }
+    let kept = try { contracts.Threads.records(id, [.TurnItems], contracts.RecordFilter { turn_item_types: .Some(["user_input_request"]), turn_item_request_ids: .Some([r.id.clone() for r in wanted]) })? } catch { error => fail no_store(error) }
+    let view = View { thread_id: id.clone(), runs: by_id()?, items: by_id()?, inherited: by_id()?, requests: by_id()?, messages: by_id()?, tasks: .None, context: .None, left: by_id()?, printed: by_id()?, printed_mark: 0 }
+    for request in wanted { view.requests.insert(request.id.clone(), request.clone()) }
+    let ids: Vec<str> = []
+    for item in kept.turn_items {
+        let .UserInputRequest(ask) = item.kind else { continue }
+        view.items.insert(item.base.id.clone(), item.clone())
+        let shown = item.base.id.clone()
+        let said = try { contracts.Threads.turn_item(id, contracts.user_turn_item_id("$ANSWER${ask.request_id}"))? } catch { error => fail no_store(error) }
+        if said is .Some(message) {
+            view.items.insert(message.base.id.clone(), message.clone())
+            if message.base.run_id is .Some(run_id) {
+                let run = try { contracts.Threads.run(id, run_id)? } catch { error => fail no_store(error) }
+                if run is .Some(one) { view.runs.insert(one.id.clone(), one.clone()) }
+            }
+            // The message is the row, unless it still waits its turn.
+            if view.message_shows(message) { shown = message.base.id.clone() }
+        }
+        ids.push(shown)
+    }
+    for item_id in ids {
+        let .Some(row) = view.row(item_id) else { continue }
+        // What another agent answered is not the person's.
+        if row.sender is .Some(_) { continue }
+        let .Some(card) = row.request else { continue }
+        let decision = card.decision ?? ""
+        if decision == "answered" || decision == "skipped" { out.push(row.clone()) }
+    }
+    out
+}
+
+fn by_answer(a: Row, b: Row) -> Ordering {
+    let when = std.text.cmp(a.updated_at, b.updated_at)
+    if when == .Equal { std.text.cmp(a.id, b.id) } else { when }
+}
+
+fn all_of(held: std.SecureMap<str, Vec<Row>>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for some in held.values_view() { for row in some { rows.push(row.clone()) } }
+    rows.sort_by(by_answer)
+    rows
+}
+
+/// Whether an event may change what is answered in its thread, or where the thread stands.
+fn may_answer(event: contracts.DomainEventKind) -> bool {
+    match event {
+        .RuntimeRequestUpdated(_) | .RunUpdated(_) => true,
+        .TurnItemUpdated(item) => match item.kind {
+            .UserInputRequest(_) => true,
+            .UserMessage(said) => said.message_id.starts_with(ANSWER),
+            _ => false,
+        },
+        _ => event.changes_a_thread(),
+    }
+}
+
+fn answered_rows(call: intra.Call, mut out: intra.Stream) -> str needs { Reading } fails { intra.Refusal } {
+    let input = read<AnsweredInput>(call)?
+    let lead = need(input.lead_id, "leadId")?
+    let sequence = latest(.None)?
+    let held: std.SecureMap<str, Vec<Row>> = by_id()?
+    let shells = try { contracts.Threads.shells()? } catch { error => fail no_store(error) }
+    for shell in shells {
+        if shell.id != lead && under_lead(shell.id, lead)? {
+            let rows = answered_in(shell.id)?
+            if !rows.is_empty() { held.insert(shell.id.clone(), rows) }
+        }
+    }
+    let shown = all_of(held)
+    let snapshot = std.json.encode(AnsweredThreads { sequence, rows: shown.clone() })
+    if !(input.watch ?? false) { return snapshot }
+    if !out.tell("snapshot", snapshot) { return "null" }
+    loop {
+        let .Some(events) = next_events(sequence, out)? else { return "null" }
+        sequence = end_of(events, sequence)
+        let touched: Vec<str> = []
+        for stored in events {
+            let id = stored.event.base.thread_id.clone()
+            if id != lead && may_answer(stored.event.event) && !touched.contains(id) { touched.push(id) }
+        }
+        if touched.is_empty() { continue }
+        for id in touched {
+            let _ = held.remove(id)
+            if !under_lead(id, lead)? { continue }
+            let rows = answered_in(id)?
+            if !rows.is_empty() { held.insert(id.clone(), rows) }
+        }
+        let now = all_of(held)
+        if now == shown { continue }
+        shown = now
+        if !out.tell("snapshot", std.json.encode(AnsweredThreads { sequence, rows: shown.clone() })) { return "null" }
+    }
+}

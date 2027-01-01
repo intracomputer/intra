@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from app import ask, at, call, done, part, press, ready, say, shot, until
 SIZE, KINDS = os.environ.get("TRY_SIZE") or "normal", (os.environ.get("TRY_KIND") or "location notifications password others").split()
 SIZES = {"normal": "1440 900", "narrow": "760 640", "full": ""}
-PARTS = ("asked and answered", "two that wait", "side by side")  # chromium.sh fails a walk of which one was never played
+PARTS = ("asked and answered", "two that wait")  # chromium.sh fails a walk of which one was never played
 
 PAGE = """<!doctype html><title>%s</title><body style="font:20px system-ui;margin:40px"><h1>%s</h1>
 <form action="/in" method=post><input name=user autocomplete=username style="width:300px;height:40px"><br><input name=word type=password autocomplete=current-password style="width:300px;height:40px"></form><script>
@@ -103,7 +103,7 @@ def cell(what, when, size, yes):
     call("browser.close", {"tabs": [tabs[name]]}, soft=True)
 
 def others():
-    """Two pages that wait, two pages side by side, and a window made smaller under a question."""
+    """Two pages that wait, and a window made smaller under a question."""
     for name in ("one", "two"): opens(name)
     code(); asks("two", "location"); say(bool(until(40, lambda: "two-asked" in heard)), "two asks behind a chat"); time.sleep(1)
     say(not prompts(), f"it waits: {prompts()}")
@@ -117,10 +117,6 @@ def others():
         ask(f"resize {size}"); time.sleep(1.2); back = prompts(); say(len(back) == 1 and whole(back[0]), f"the window at {size} under it: {back}, window {frame()}"); shot("resized-" + size[:3])
     time.sleep(0.6); ask("float-press Allow while visiting the site"); say(until(5, lambda: answered("two")) == ["two-yes"], f"and is answered: {answered('two')}")
     part("two that wait")
-    for name in ("left", "right"): opens(name)
-    call("browser-native.split", {"tabs": [tabs["left"], tabs["right"]], "private": True}); time.sleep(1.5); asks("left", "location"); was = up(12)
-    say(len(was) == 1 and whole(was[0]), f"the half of two that the person is in asks: {was}"); shot("half")
-    code(); say(not until(2, prompts), f"a chat over both: {prompts()}"); browser(); back = up(); say(back == was, f"back, it hangs from its own half as before: {back}"); shot("half-back"); part("side by side")
 
 work = f"{sys.argv[1]}/home/tides"; os.makedirs(work, exist_ok=True)
 call("threads.start", {"provider": "mock", "cwd": work, "title": "Read the gauge", "text": "/say low water at six"}); code(); press("Read the gauge"); time.sleep(1); browser()

@@ -1,0 +1,451 @@
+/// The exports `ui/blood-ui/web/js/window.js` calls, as upstream's `tools/ui-preview/frame.blood` has them, and ours:
+/// `webchat_widths` and `webchat_open` before the first frame, then `webchat_asks` and `webchat_answer`, by which the
+/// screen reaches the hub (ui/hub/road.blood). What only a page has to be told or
+/// asked is under "The page's own".
+namespace webchat
+
+
+struct State {
+    stage: kit.Stage<shell.Window<house.Code, house.Msg, shell.Empty, shell.Never, settings.Settings, settings.Msg>, shell.Msg<house.Msg, shell.Never, settings.Msg>>
+    surface: ui.web.Surface<kit.Ev<shell.Msg<house.Msg, shell.Never, settings.Msg>>>
+    /// What the screen asked and the page hasn't taken yet.
+    asked: Vec<hub.Asked> = []
+    widths: Widths
+    /// The advances of each face, until `webchat_open` takes them.
+    loading: Vec<f32>
+    /// What the page is to put on its clipboard, and who waits for what is on it.
+    clip: Option<str> = .None
+    pastes: Option<u64> = .None
+    /// The pictures the page reads and paints for it.
+    far: kit.Afar = kit.Afar.new()
+}
+
+/// The app's own window with Code in front, its sidebar as it opens.
+priv fn stage(w: f32, h: f32, reduced: bool) -> kit.Stage<shell.Window<house.Code, house.Msg, shell.Empty, shell.Never, settings.Settings, settings.Msg>, shell.Msg<house.Msg, shell.Never, settings.Msg>> {
+    let screen = shell.Window.new(house.Code.new(), shell.Empty {}, settings.Settings.new(), shell.Model { front: .Code, painted: true })
+    let s = kit.Stage.new(move screen, kit.Theme.new(true), kit.Frame { w, h })
+    s.still = reduced
+    s
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<Box<State>>(Box.new(State {
+        stage: stage(width, height, reduced)
+        surface: ui.web.Surface.open<kit.Ev<shell.Msg<house.Msg, shell.Never, settings.Msg>>>(width, height, reduced)
+        widths: Widths {}
+        loading: tables()
+    }))
+}
+
+/// What an export does with the state, where it lies: it is 131 KB, and a page calls about 17 of them a frame, so none takes it out and puts it
+/// back (1 January 2027: that was 5 to 9 MB a frame). `none` is for a handle that is none.
+priv fn inside<R>(handle: u64, move none: R, f: |mut State| -> R) -> R {
+    let .Some(held) = std.hot.try_box_take<Box<State>>(handle) else { return none }
+    defer { std.hot.box_put<Box<State>>(handle, move held) }
+    let one = held.view_of_mut()
+    f(mut one[0])
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {
+    inside(handle, ()) { s => s.widths.close() }
+    std.hot.try_box_drop<Box<State>>(handle)
+}
+
+/// The advances of one face, as `web/boot.js` measured them.
+@export("webchat_widths")
+pub fn webchat_widths(handle: u64, face: u32, table: [f32]) -> bool {
+    inside(handle, false) { s =>
+        put_table(mut s.loading, face, table)
+    }
+}
+
+/// Tells the window it is in front: its first asks are there to be taken.
+@export("webchat_open")
+pub fn webchat_open(handle: u64) -> bool {
+    inside(handle, false) { s =>
+        s.widths = Widths.of(std.mem.take(mut s.loading))
+        if shell.House.hears(s.stage.slot.screen.code.screen, .Front(true)) is .Some(m) {
+            ui.dispatch(mut s.surface.win, mut s.stage, .Say(.Code(.Say(m.clone()))))
+        }
+        settle(mut s)
+        true
+    }
+}
+
+/// Takes what the screen asks: what the page does itself is done here, the rest waits for the page.
+priv fn settle(mut s: State) {
+    for _ in 0..200 {
+        let asks = s.stage.take_asks()
+        if asks.len() == 0 { break }
+        for a in asks {
+            match a.what {
+                .Do { name: "clipboard.write", input } => { let all = json_of(input); s.clip = if all.get_view("text") is .Some(t) { t.as_str() } else { .None }; tell(mut s, a.id, .Ok { json: "{}" }) }
+                .Do { name: "clipboard.read", .. } => { s.pastes = .Some(a.id) }
+                _ => s.asked.push(hub.asked(a))
+            }
+        }
+    }
+}
+
+priv fn json_of(words: str) -> std.json.Value {
+    std.json.Value.parse(words) catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn tell(mut s: State, id: u64, move answer: kit.Answer) {
+    ui.dispatch(mut s.surface.win, mut s.stage, .Back { id, answer: move answer })
+}
+
+/// What waits for the page, as a JSON list; given once, when `out` has the room. Answers how long it is.
+@export("webchat_asks")
+pub fn webchat_asks(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        if s.asked.is_empty() { return 0u32 }
+        let words = std.json.encode(s.asked)
+        if out.len() >= words.len() { s.asked.clear() }
+        copied(words, mut out)
+    }
+}
+
+/// What came for the ask `id` (`hub.answered`).
+@export("webchat_answer")
+pub fn webchat_answer(handle: u64, id: u64, kind: u32, data: [u8]) -> bool {
+    inside(handle, false) { s =>
+        let words = try { std.text.from_utf8_slice(data)? } catch { std.Malformed => return false }
+        let .Some(answer) = hub.answered(kind, words) else { return false }
+        tell(mut s, id, move answer)
+        settle(mut s)
+        s.surface.win.invalidate()
+        true
+    }
+}
+
+/// The pictures it wants from the page and those it is done with, as JSON; given once, when `out` has the room. Answers how long it is.
+@export("webchat_pictures")
+pub fn webchat_pictures(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        if s.far.open.is_empty() && s.far.gone.is_empty() { return 0u32 }
+        let words = "{\"open\":${std.json.encode(s.far.open)},\"gone\":${std.json.encode(s.far.gone)}}"
+        if out.len() >= words.len() { s.far.open.clear(); s.far.gone.clear() }
+        copied(words, mut out)
+    }
+}
+
+/// What the page read for picture `image`: its own size, or 0 by 0 when it can't be shown.
+@export("webchat_picture")
+pub fn webchat_picture(handle: u64, image: u32, w: u32, h: u32) -> bool {
+    inside(handle, false) { s =>
+        s.far.say(image, if w == 0 || h == 0 { .Failed } else { .Here { w, h } })
+        if s.stage.hang_afar(s.surface.win, mut s.far) { s.surface.win.invalidate() }
+        true
+    }
+}
+
+/// The chat on the screen, by which the computer says what may be shown of its files.
+@export("webchat_chat")
+pub fn webchat_chat(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        copied(s.stage.slot.screen.code.screen.shared.screen.shown_id(), mut out)
+    }
+}
+
+/// Whether Phone was opened in Settings. In the hand that is this page's own (web/src): which computer it is paired with, and how to
+/// forget it. So the screen goes back.
+@export("webchat_settings")
+pub fn webchat_settings(handle: u64) -> bool {
+    inside(handle, false) { s =>
+        let there = s.stage.slot.screen.settings.screen.page == .Phone
+        if !there || !s.stage.slot.screen.frame.settings { return false }
+        s.stage.slot.screen.settings.screen.page = .Appearance
+        ui.dispatch(mut s.surface.win, mut s.stage, .Say(.Do(.Back)))
+        settle(mut s)
+        true
+    }
+}
+
+@export("step_surface")
+pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 needs { Page } {
+    // As `inside`, which can't give what it runs the page.
+    let .Some(held) = std.hot.try_box_take<Box<State>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Box<State>>(handle, move held) }
+    let one = held.view_of_mut()
+    step(mut one[0], now_ns, kind, mods, a, b, mut header)
+}
+
+priv fn step(mut s: State, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 needs { Page } {
+    let size = s.surface.win.vp()
+    s.stage.frame.w = size.w
+    s.stage.frame.h = size.h
+    let routed = s.surface.route(mut s.stage, now_ns, kind, mods, a, b)
+    if routed is .Some(_) {
+        settle(mut s)
+        let size = s.surface.win.vp()
+        s.stage.frame.w = size.w
+        s.stage.frame.h = size.h
+        let _ = s.stage.hang_afar(s.surface.win, mut s.far)
+        draw(mut s)
+        // A frame may itself ask: what it wants is there before anyone looks.
+        settle(mut s)
+        if s.stage.hang_afar(s.surface.win, mut s.far) { s.surface.win.invalidate() }
+        if s.surface.win.wants_frame_now() { draw(mut s) }
+    }
+    let h = s.surface.finish(routed)
+    ui.web.write_header(h, mut header)
+}
+
+priv fn draw(mut s: State) needs { Page } {
+    let widths = s.widths
+    provide { PageMeasure(widths) } {
+        let _ = s.stage.frame_apart(mut s.surface.win, mut s.surface.shell, widths)
+        // Letters nobody drew before were guessed at: with their widths the frame is right before anyone sees it.
+        for _ in 0..4 {
+            if !widths.learn_lacks() { break }
+            s.surface.win.invalidate()
+            let _ = s.stage.frame_apart(mut s.surface.win, mut s.surface.shell, widths)
+        }
+    }
+}
+
+@export("edit_surface")
+pub fn edit_surface(handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
+    inside(handle, false) { s =>
+        s.surface.edit(mut s.stage, id, time_ns, basis, command, anchor, caret, data)
+    }
+}
+
+// Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`.
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_text(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_quads(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_tris(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_icons(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_runs(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_glyphs(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_strokes(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_images(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_clips(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_controls(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_names(mut out[0u64..len])
+    }
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let len = out.len()
+        s.surface.copy_surfaces(mut out[0u64..len])
+    }
+}
+
+// ---- The page's own ----
+
+/// How much of the screen lies under the clock and under the home bar, in points.
+@export("webchat_insets")
+pub fn webchat_insets(handle: u64, top: f32, foot: f32) -> bool {
+    inside(handle, false) { s =>
+        s.stage.frame.top = top
+        s.stage.frame.foot = foot
+        s.surface.win.invalidate()
+        true
+    }
+}
+
+@export("webchat_dark")
+pub fn webchat_dark(handle: u64, dark: bool) -> bool {
+    inside(handle, false) { s =>
+        s.stage.turn(mut s.surface.win, kit.Theme.new(dark))
+        true
+    }
+}
+
+/// A finger drags what scrolls at `x`, `y`. `pulls`: it holds it, so past an end it hangs and springs back; else it coasts, and stops
+/// there. False when nothing moved.
+@export("webchat_drag")
+pub fn webchat_drag(handle: u64, x: f32, y: f32, dx: f32, dy: f32, pulls: bool) -> bool {
+    inside(handle, false) { s =>
+        let was = s.surface.win.eph.scroll_clock
+        if dy != 0.0 && pulls { s.surface.win.input(mut s.stage, .Pan { x, y, dy }) } else { s.surface.win.input(mut s.stage, .Wheel { x, y, dx, dy, precise: true }) }
+        was != s.surface.win.eph.scroll_clock || s.surface.win.wants_frame_now()
+    }
+}
+
+/// What a finger comes down on: 1 is words that can be picked, 2 what it draws away, as the handle of a sheet.
+@export("webchat_under")
+pub fn webchat_under(handle: u64, x: f32, y: f32) -> u32 {
+    inside(handle, 0u32) { s =>
+        let w = s.surface.win
+        let .Some(p) = w.pick(.Control, x, y) else { return 0u32 }
+        let .Some(node) = w.slab.v.decl.find(ui.Id { bits: p.target.owner.key }) else { return 0u32 }
+        match w.cursor_over(node) { .Text => 1u32, .Grab => 2u32, _ => 0u32 }
+    }
+}
+
+/// How many times Back has something to take away: what floats, and on a phone each screen over the list.
+@export("webchat_depth")
+pub fn webchat_depth(handle: u64) -> u32 {
+    inside(handle, 0u32) { s =>
+        if !s.stage.frame.phone() { return 0u32 }
+        let over = if s.stage.covered(s.surface.win) { 1u64 } else { 0u64 }
+        (over + s.stage.slot.screen.screens()).to_u32()
+    }
+}
+
+@export("webchat_back")
+pub fn webchat_back(handle: u64) -> bool {
+    inside(handle, false) { s =>
+        // The browser moves its own pages as they go: ours is there at once.
+        s.stage.by_key()
+        if s.stage.shuts(mut s.surface.win) { return true }
+        ui.dispatch(mut s.surface.win, mut s.stage, .Say(.Do(.Back)))
+        true
+    }
+}
+
+/// The field with the keyboard, `out`: its id, where it is in 1/16 of a point, what is selected, how long its words are, and whether they are
+/// private. False: none is written in.
+@export("webchat_written")
+pub fn webchat_written(handle: u64, mut out: [u32]) -> bool {
+    inside(handle, false) { s =>
+        let .Some(h) = s.stage.written(s.surface.win) else { return false }
+        if out.len() < 10 { return false }
+        out[0u64] = h.id.to_u32()
+        out[1u64] = (h.id >> 32).to_u32()
+        let at = [h.at.x, h.at.y, h.at.w, h.at.h]
+        for i in 0u64..4 { out[2 + i] = (std.f32.max(at[i], 0.0) * 16.0).to_u32() }
+        out[6u64] = h.anchor.to_u32()
+        out[7u64] = h.caret.to_u32()
+        out[8u64] = h.text.len().to_u32()
+        out[9u64] = if h.raw { 2u32 } else if h.private { 1u32 } else { 0u32 }
+        true
+    }
+}
+
+/// Copies the words of that field.
+@export("webchat_written_text")
+pub fn webchat_written_text(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let .Some(h) = s.stage.written(s.surface.win) else { return 0u32 }
+        copied(h.text, mut out)
+    }
+}
+
+/// `does`: `EDIT_OP` of web/js/abi.js, on bytes `anchor` to `caret`.
+@export("webchat_write")
+pub fn webchat_write(handle: u64, does: u32, anchor: u32, caret: u32, data: [u8]) -> bool {
+    inside(handle, false) { s =>
+        let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed => return false }
+        let what: kit.Writes = match does { 0u32 => .Selects, 3u32 => .Erases, 4u32 => .ErasesOn, 6u32 => .Undoes, 7u32 => .Redoes, _ => .Types }
+        s.stage.write(mut s.surface.win, what, anchor.to_u64(), caret.to_u64(), text)
+        settle(mut s)
+        true
+    }
+}
+
+/// How many bytes wait for the page's clipboard, and those bytes, which are given once.
+@export("webchat_clip")
+pub fn webchat_clip(handle: u64, mut out: [u8]) -> u32 {
+    inside(handle, 0u32) { s =>
+        let .Some(words) = s.clip.clone() else { return 0u32 }
+        if out.len() >= words.len() { s.clip = .None }
+        copied(words, mut out)
+    }
+}
+
+@export("webchat_pastes")
+pub fn webchat_pastes(handle: u64) -> bool {
+    inside(handle, false) { s =>
+        s.pastes is .Some(_)
+    }
+}
+
+/// What the page's clipboard held.
+@export("webchat_paste")
+pub fn webchat_paste(handle: u64, data: [u8]) -> bool {
+    inside(handle, false) { s =>
+        let .Some(id) = s.pastes.take() else { return false }
+        let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed => return false }
+        tell(mut s, id, .Ok { json: "{\"text\":${std.json.encode(text)}}" })
+        settle(mut s)
+        true
+    }
+}
+
+/// How long `words` is; copied when `out` has the room.
+priv fn copied(words: str, mut out: [u8]) -> u32 {
+    if out.len() >= words.len() { for i in 0..words.len() { out[i] = words.byte(i) } }
+    words.len().to_u32()
+}

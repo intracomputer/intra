@@ -118,7 +118,8 @@ static NSView* Rune(void) {
   // window with a Rune view is the shown one. A hidden window's view is the last resort.
   NSView* c = gRuneView;
   for (NSWindow* w in NSApp.orderedWindows) {
-    if (!w.isVisible) continue;
+    // Not one held see-through until it has drawn: a person sees the window under it.
+    if (!w.isVisible || w.alphaValue == 0) continue;
     if (c && c.window == w) return c;
     NSView* r = FindRune(w.contentView.superview ?: w.contentView);
     if (r) { gRuneView = r; return r; }
@@ -512,6 +513,17 @@ static NSEvent* WheelEvent(NSPoint at, double dy, NSEventModifierFlags mods, BOO
   CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, precise ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 1, (int32_t)dy);
   CGEventSetLocation(cg, CGPointMake(at.x, NSScreen.screens.firstObject.frame.size.height - at.y));
   if (mods) CGEventSetFlags(cg, (CGEventFlags)(mods & NSEventModifierFlagDeviceIndependentFlagsMask));
+  NSEvent* e = [NSEvent eventWithCGEvent:cg];
+  CFRelease(cg);
+  return e;
+}
+
+// One step of two fingers across the trackpad, `dx` points: negative is to the left.
+// `phase` as a trackpad says it: 1 the fingers land, 2 they move, 4 they lift.
+static NSEvent* SwipeEvent(NSPoint at, double dx, int64_t phase) {
+  CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, 0, (int32_t)dx);
+  CGEventSetIntegerValueField(cg, kCGScrollWheelEventScrollPhase, phase);
+  CGEventSetLocation(cg, CGPointMake(at.x, NSScreen.screens.firstObject.frame.size.height - at.y));
   NSEvent* e = [NSEvent eventWithCGEvent:cg];
   CFRelease(cg);
   return e;
@@ -954,7 +966,7 @@ static double gFramesT0;
 static double gLastInputAt;
 static BOOL IsInputCmd(NSString* cmd) {
   static NSSet* s;
-  if (!s) s = [NSSet setWithArray:@[ @"move", @"click", @"press", @"down", @"up", @"rclick", @"mclick", @"key", @"burst", @"floatkey", @"type", @"compose", @"paste", @"carry", @"let-go", @"erase", @"wheel", @"pinch", @"drag" ]];
+  if (!s) s = [NSSet setWithArray:@[ @"move", @"click", @"press", @"down", @"up", @"rclick", @"mclick", @"key", @"burst", @"floatkey", @"type", @"compose", @"paste", @"carry", @"let-go", @"erase", @"wheel", @"swipe", @"pinch", @"drag" ]];
   return [s containsObject:cmd];
 }
 // Writes the pictures of one recording while it goes on, a few at a time. All of them in memory until the end was 5 MB each: a
@@ -997,7 +1009,8 @@ static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix, BOOL 
     dispatch_group_wait(gOpenFrames, DISPATCH_TIME_FOREVER);
   }
   NSWindow* w = v.window;
-  uint32_t wid = (uint32_t)w.windowNumber;
+  // The shown window's, looked up on the main thread for each picture: a space or Private switch swaps another in.
+  __block uint32_t wid = (uint32_t)w.windowNumber;
   gFramesStop = 0;
   gLastInputAt = 0;
   gFramesT0 = CACurrentMediaTime();
@@ -1012,6 +1025,13 @@ static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix, BOOL 
       double now = CACurrentMediaTime();
       if (due > now) usleep((useconds_t)((due - now) * 1e6));
       if (gFramesStop) break;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        NSView* shown = Rune();
+        if (!shown.window) return;
+        // A swap hands the keys over, as on a screen: the window shown again asks where the pointer stands.
+        if (wid != (uint32_t)shown.window.windowNumber) InProcessKey(shown.window);
+        wid = (uint32_t)shown.window.windowNumber;
+      });
       CGImageRef img = WithPointer(gCapture ? gCapture(CGRectNull, 1 << 3, wid, (1 << 0) | (sharp ? 1 << 3 : 1 << 4)) : NULL, 0, 0, sharp ? w.backingScaleFactor : 1);
       if (!img) {
         i++;
@@ -1380,6 +1400,27 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
     if (mods) flags(0);
     gPointer = NSMakePoint(x, y);
     return [NSString stringWithFormat:@"%.1f %.1f dy=%.1f %@:{%@}", x, y, dy, mods ? a[3] : @"-", NSStringFromClass(hitv.class)];
+  }
+  // swipe <x> <y> <dx> [ms]: two fingers move <dx> points across at the point, in 24 steps 16 ms apart, rest there <ms> and lift.
+  if ([cmd isEqualToString:@"swipe"]) {
+    double x = a[0].doubleValue, y = a[1].doubleValue, dx = a[2].doubleValue;
+    NSPoint wp = WinPt(v, x, y);
+    NSView* hitv = [v.window.contentView.superview hitTest:[v.window.contentView.superview convertPoint:wp fromView:nil]];
+    if (!hitv) hitv = v;
+    Mouse(v, NSEventTypeMouseMoved, x, y, 0);
+    // As long as a hand takes, each step presented: a recording made meanwhile shows the way.
+    for (int i = 0; i < 24; i++) {
+      [hitv scrollWheel:SwipeEvent(wp, dx / 24, i == 0 ? 1 : 2)];
+      Frame(v);
+      [CATransaction flush];
+      usleep(16000);
+    }
+    // The fingers rest where they are, as long as asked, and lift.
+    if (a.count > 3) usleep(a[3].intValue * 1000);
+    [hitv scrollWheel:SwipeEvent(wp, 0, 4)];
+    Frame(v);
+    gPointer = NSMakePoint(x, y);
+    return [NSString stringWithFormat:@"%.1f %.1f dx=%.1f", x, y, dx];
   }
   // pinch <x> <y> <scale> [steps] [ms] [begin|on|end]: two fingers at the point make it <scale> times as large, in 10 steps
   // 8 ms apart unless given, and lift. The events are the trackpad's own kind, handed to the view under it. A page of the web

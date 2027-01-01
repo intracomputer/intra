@@ -10,6 +10,7 @@
 
 // How far its upper edge is from the page's, for a bubble that hangs from a page.
 static char kDrop;
+static char kTab;  // whose page that is
 static const CGFloat kNear = 24;
 static IMP gAddChild;
 
@@ -21,15 +22,16 @@ static IMP gAddChild;
 - (NSRect)onScreen:(NSRect)part;
 @end
 
-// Whether it hangs from the middle of a page that shows: there are two of them side by side in a split.
-static BOOL Under(NSView* root, IntraView* v, NSRect at) {
+// The page it hangs from the middle of, of those that show, or NULL.
+static const IntraPlace* Under(NSView* root, IntraView* v, NSRect at) {
   for (NSView* one in root.subviews) {
     if (one == v || one == v.glass || one.hidden) continue;
     NSRect page = [v convertRect:one.bounds fromView:one], there = [v onScreen:page];
-    if (NSContainsRect(NSInsetRect(v.hole, -2, -2), page) && !NSIsEmptyRect(page) && fabs(NSMidX(at) - NSMidX(there)) <= 1.5 && fabs(NSMaxY(at) - NSMaxY(there)) <= kNear) return YES;
-    if (Under(one, v, at)) return YES;
+    const IntraPlace* place = NSIsEmptyRect(page) ? NULL : [v placeWith:page];
+    if (place && fabs(NSMidX(at) - NSMidX(there)) <= 1.5 && fabs(NSMaxY(at) - NSMaxY(there)) <= kNear) return place;
+    if ((place = Under(one, v, at))) return place;
   }
-  return NO;
+  return NULL;
 }
 
 @implementation IntraView (Prompts)
@@ -41,8 +43,11 @@ static BOOL Under(NSView* root, IntraView* v, NSRect at) {
   if (objc_getAssociatedObject(bubble, &kDrop)) return YES;
   if (self.offScreen || bubble.sheetParent) return NO;
   BOOL none = NSIsEmptyRect(self.hole);
-  NSRect page = [self onScreen:none ? self.bounds : self.hole], at = bubble.frame;
-  if (none ? fabs(NSMaxY(at) - NSMaxY(page)) > kNear : !Under(self.superview, self, at)) return NO;
+  NSRect at = bubble.frame;
+  const IntraPlace* place = none ? NULL : Under(self.superview, self, at);
+  NSRect page = [self onScreen:place ? place->rect : self.bounds];
+  if (none ? fabs(NSMaxY(at) - NSMaxY(page)) > kNear : !place) return NO;
+  if (place) objc_setAssociatedObject(bubble, &kTab, @(place->tab), OBJC_ASSOCIATION_RETAIN);
   objc_setAssociatedObject(bubble, &kDrop, @(NSMaxY(at) - NSMaxY(page)), OBJC_ASSOCIATION_RETAIN);
   return YES;
 }
@@ -51,7 +56,8 @@ static BOOL Under(NSView* root, IntraView* v, NSRect at) {
 // page's edge already stays under the half of it that asks.
 - (void)hang:(NSWindow*)bubble {
   if (self.offScreen) return;
-  NSRect page = [self onScreen:self.hole], all = self.window.frame, at = bubble.frame;
+  NSNumber* tab = objc_getAssociatedObject(bubble, &kTab);
+  NSRect page = [self onScreen:tab ? [self holeOf:tab.intValue] : self.hole], all = self.window.frame, at = bubble.frame;
   CGFloat y = NSMaxY(page) + [objc_getAssociatedObject(bubble, &kDrop) doubleValue] - at.size.height;
   BOOL there = fabs(at.origin.y - y) < 1 && NSMidX(at) > NSMinX(page) && NSMidX(at) < NSMaxX(page);
   CGFloat x = MAX(NSMinX(all), MIN(there ? NSMinX(at) : NSMidX(page) - at.size.width / 2, NSMaxX(all) - at.size.width));

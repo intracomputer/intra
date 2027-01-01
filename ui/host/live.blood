@@ -16,6 +16,8 @@ pub struct Live {
     link: link.Link
     /// The person's Appearance choices, as the hub last said them.
     look: kit.Look
+    /// The theme of the space this window is, as it keeps it.
+    wash: str = ""
     /// The computer is in dark mode.
     night: bool
     files: Files = Files {}
@@ -129,8 +131,24 @@ pub fn Live.dark(l: Live) -> bool { l.stage.theme.dark }
 /// The window's ground, laid over the glass: solid unless the window is glass, and then the desktop shows through it.
 pub fn Live.tint(l: Live) -> ui.Color { l.stage.theme.color(.SurfaceContainerLow) }
 
+/// What lies over the tint under a space with more than one dot of colour, or with grain: how many colours, the second and
+/// the third (linear r, g, b), and how strong the grain is, to 1.
+pub fn Live.ground(l: Live) -> [f32; 8] {
+    let out: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let .Some(wash) = kit.Wash.read(l.wash) else { return out }
+    out[0] = wash.n.to_f32()
+    for i in 1..wash.n {
+        let c = l.stage.theme.ground_of(wash.dots[i].hue.to_f64(), wash.chroma(i))
+        out[i * 3 - 2] = c.r
+        out[i * 3 - 1] = c.g
+        out[i * 3] = c.b
+    }
+    out[7] = wash.grain / 100.0
+    out
+}
+
 priv fn Live.paint(mut l: Live) needs { ui.WindowHost } {
-    let theme = l.look.theme(l.night)
+    let theme = l.look.theme(l.night, kit.Wash.read(l.wash))
     if theme.rev == l.stage.theme.rev { return }
     let _ = l.window.set_theme(if theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
     l.stage.turn(mut l.scene, move theme)
@@ -161,7 +179,16 @@ pub fn Live.step(mut l: Live) needs { ui.WindowHost, std.sys.Net, std.sys.Clock,
     let size = l.scene.vp()
     l.stage.frame.w = size.w
     l.stage.frame.h = size.h
+    for p in l.stage.slot.screen.web_pages() { if p.used { l.stage.page = p.slot } }
     l.kind = l.kind.join(l.stage.frame(mut l.scene, mut l.window))
+    // A window takes its new size while its frame is made: what was laid by the old one is made again.
+    let now = l.scene.vp()
+    if now.w != l.stage.frame.w || now.h != l.stage.frame.h {
+        l.stage.frame.w = now.w
+        l.stage.frame.h = now.h
+        l.scene.invalidate()
+        l.kind = l.kind.join(l.stage.frame(mut l.scene, mut l.window))
+    }
     for ask in l.stage.take_asks() {
         if ask.what is .Do { name, input } {
             if l.files.take(ask.id, name, input) { continue }
@@ -207,10 +234,18 @@ pub fn Live.wait(l: Live) -> Option<u64> needs { ui.WindowHost, std.sys.Clock } 
 }
 
 @derive(std.Json)
+struct Washed { theme: str }
+
+@derive(std.Json)
 struct Copied { text: str, html: str = "" }
 
 /// What the screens want of the Mac, by name.
-priv fn Live.outside(l: Live, name: str, input: str) -> kit.Answer needs { ui.WindowHost } {
+priv fn Live.outside(mut l: Live, name: str, input: str) -> kit.Answer needs { ui.WindowHost } {
+    if name == "window.wash" {
+        l.wash = (std.json.decode<Washed>(input) catch { std.json.Bad { .. } => Washed { theme: "" } }).theme.clone()
+        l.paint()
+        return .Ok { json: "null" }
+    }
     if name == "clipboard.write" {
         let copied = std.json.decode<Copied>(input) catch { std.json.Bad { .. } => Copied { text: "" } }
         if l.window.clipboard_write(copied.text, copied.html) { return .Ok { json: "null" } }
@@ -231,11 +266,40 @@ pub fn Live.present(mut l: Live) -> bool needs { ui.WindowHost } {
     l.window.has_pending_submit()
 }
 
-/// Where the page shows, or an empty rect, how round its corners are, and how wide it is laid out, 0 when just as wide.
-pub fn Live.page(l: Live) -> (ui.Rect, f32, f32) {
-    let .Some(p) = l.scene.surface(kit.SLOT_PAGE) else { return (ui.Rect.zero(), 0.0, 0.0) }
-    let at = seen(p)
-    (at, p.radii.tl, if l.scene.surface(kit.SLOT_LAID) is .Some(laid) { laid.rect.w } else { 0.0 })
+/// How many numbers `web_pages` tells of each page.
+pub const PAGE_ROW: u64 = 9
+
+/// The tabs' pages that show, from the left: its slot, the tab's number, -1 for the active one, where it shows (x, y, w, h), how round
+/// its corners are, how wide it is laid out, 0 when just as wide, and 1 for the one in use. Answers how many; those past the end of
+/// `out` are left out.
+pub fn Live.web_pages(l: Live, mut out: [f64]) -> u64 {
+    let n: u64 = 0
+    // The slot and tab of a page that has no room yet, or none any more.
+    let unseen: Option<(f64, f64)> = .None
+    let all = l.stage.slot.screen.web_pages()
+    for w in all {
+        let .Some(p) = l.scene.surface(w.slot) else { unseen = .Some((w.slot.to_f64(), (std.num.parse_i64(w.tab) ?? -1).to_f64())); continue }
+        let at = seen(p)
+        let tab = std.num.parse_i64(w.tab) ?? -1
+        if at.w <= 0.0 || at.h <= 0.0 { unseen = .Some((w.slot.to_f64(), tab.to_f64())); continue }
+        if (n + 1) * PAGE_ROW > out.len() { break }
+        let at_width = if w.slot == kit.SLOT_PAGE { kit.SLOT_LAID } else { kit.SLOT_LAID_PANE }
+        let wide: f32 = if l.scene.surface(at_width) is .Some(laid) { laid.rect.w } else { 0.0 }
+        let row: [f64; 9] = [w.slot.to_f64(), tab.to_f64(), at.x.to_f64(), at.y.to_f64(), at.w.to_f64(), at.h.to_f64(), p.radii.tl.to_f64(), wide.to_f64(), if w.used { 1.0 } else { 0.0 }]
+        for i in 0..row.len() { out[n * PAGE_ROW + i] = row[i] }
+        n += 1
+    }
+    // Of two pages, the one without room is told all the same, a point wide under the edge of the other on its own side:
+    // left out, Chromium puts its active tab in the other's place, whichever that is.
+    if unseen is .Some(gone) && n == 1 && 2 * PAGE_ROW <= out.len() {
+        let first = gone.0 == kit.SLOT_PAGE.to_f64()
+        let edge = if first { out[2] } else { out[2] + out[4] - 1.0 }
+        let row: [f64; 9] = [gone.0, gone.1, edge, out[3], 1.0, out[5], 0.0, out[4], 0.0]
+        if first { for i in 0..PAGE_ROW { out[PAGE_ROW + i] = out[i] } }
+        for i in 0..row.len() { out[if first { i } else { PAGE_ROW + i }] = row[i] }
+        n = 2
+    }
+    n
 }
 
 /// How many numbers `webs` tells of each page.
@@ -293,7 +357,7 @@ priv fn Live.slot_at(l: Live, x: f32, y: f32) -> Option<u32> {
         for hit in l.scene.slab.out.hits {
             if hit.node > s.node && holds(hit.at, x, y) { return .None }
         }
-        if s.slot_id == kit.SLOT_PAGE || s.slot_id == kit.SLOT_STRIP || kit.is_web(s.slot_id) { return .Some(s.slot_id) }
+        if kit.is_page(s.slot_id) || s.slot_id == kit.SLOT_STRIP || kit.is_web(s.slot_id) { return .Some(s.slot_id) }
     }
     .None
 }
@@ -321,10 +385,11 @@ pub fn Live.page_used(mut l: Live) needs { ui.WindowHost } {
 /// Tab went past the page's last field, or with `back` before its first: the focus goes on to our own parts from there. False when the
 /// page has it still, which is all there is.
 pub fn Live.tab(mut l: Live, back: bool) -> bool needs { ui.WindowHost } {
-    if l.keys() != kit.SLOT_PAGE { return false }
+    let page = l.keys()
+    if !kit.is_page(page) { return false }
     l.comes_now()
     l.scene.input(mut l.stage, .Key { key: .Tab, mods: ui.Mods { shift: back } })
-    l.keys() != kit.SLOT_PAGE
+    l.keys() != page
 }
 
 /// A press went to the page at this point: it has the focus now. False when it had it, or no page is there.
@@ -334,6 +399,14 @@ pub fn Live.page_pressed(mut l: Live, x: f32, y: f32) -> bool needs { ui.WindowH
     l.page_used()
     if l.scene.focused_surface() == .Some(slot) && !l.stage.picking() { return false }
     if l.stage.picking() { l.stage.unpick(); l.scene.invalidate() }
+    l.scene.input(mut l.stage, .Focus { id: l.scene.surface_id(slot) })
+    true
+}
+
+/// The browser gave the keys to another page that shows, as when a file is let go over it: that page has the focus now. False when
+/// it had it, or when they are not a page's.
+pub fn Live.page_took(mut l: Live, slot: u32) -> bool needs { ui.WindowHost } {
+    if l.keys() == slot || !kit.is_page(l.keys()) || l.scene.surface(slot) is .None { return false }
     l.scene.input(mut l.stage, .Focus { id: l.scene.surface_id(slot) })
     true
 }

@@ -198,9 +198,10 @@ func TestAnAgentAsksThePersonAndGoesOn(t *testing.T) {
 		return &engineHub{t: t, run: run}
 	}
 	h := start()
-	chat, skips := mockChat(t, h, "hello"), mockChat(t, h, "hello")
+	chat, skips, films := mockChat(t, h, "hello"), mockChat(t, h, "hello"), mockChat(t, h, "hello")
 	followUntilIdle(t, h, chat)
 	followUntilIdle(t, h, skips)
+	followUntilIdle(t, h, films)
 	const signIn = `{"question":"Sign in to Harbour with your passkey","context":"The release waits on it.","tab":"7"}`
 	var ask struct{ RequestID, Next string }
 	b := bossOf(t, h, chat)
@@ -211,6 +212,19 @@ func TestAnAgentAsksThePersonAndGoesOn(t *testing.T) {
 	if raw := b.tool("ask_person", unseen); !strings.Contains(raw, "Not asked") {
 		t.Errorf("a question with nothing to look at was asked: %s", raw)
 	}
+	// A card plays a film, and would show only the first frame of a GIF that moves.
+	gif := filepath.Join(t.TempDir(), "two.gif")
+	frame := "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00"
+	film := filepath.Join(t.TempDir(), "film.mp4")
+	for path, bytes := range map[string]string{gif: "GIF89a\x01\x00\x01\x00\x00\x00\x00" + frame + frame + "\x3b", film: "\x00\x00\x00\x18ftypisom"} {
+		if err := os.WriteFile(path, []byte(bytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if raw := b.tool("ask_person", fmt.Sprintf(`{"question":"Good to post?","context":"It goes out today.","pictures":[{"path":%q}]}`, gif)); !strings.Contains(raw, ".mp4") {
+		t.Errorf("a GIF that moves was not led to an .mp4: %s", raw)
+	}
+	toolAnswer(t, bossOf(t, h, films).tool("ask_person", fmt.Sprintf(`{"question":"Good to post?","context":"It goes out today.","pictures":[{"path":%q}]}`, film)))
 	contains(t, "the same ask again", toolAnswer(t, b.tool("ask_person", signIn)), ask.RequestID)
 	if raw := b.tool("threads_answer", fmt.Sprintf(`{"threadId":%q,"requestId":%q,"answers":{"answer":["Done"]}}`, chat, ask.RequestID)); !strings.Contains(raw, "Only the person") {
 		t.Errorf("an agent answered for the person: %s", raw)

@@ -42,6 +42,15 @@ fn View.open(thread_id: str) -> View needs { contracts.Threads, contracts.Projec
     view
 }
 
+/// What a chat asks now, read by itself: the list of chats carries it, so that whoever shows a question reads it from one place.
+fn open_asks(thread_id: str) -> Option<Vec<Row>> needs { contracts.Threads, contracts.Attachments, contracts.Folders, contracts.Providers, std.sys.Random, contracts.ScheduledTasks } fails { intra.Refusal } {
+    let kept = try { contracts.Threads.records(thread_id, [.TurnItems, .RuntimeRequests], contracts.RecordFilter { runtime_request_statuses: .Some([.Pending]), turn_item_types: .Some(["user_input_request", "approval_request"]) })? } catch { error => fail no_store(error) }
+    let view = View { thread_id: thread_id.clone(), runs: by_id()?, items: by_id()?, inherited: by_id()?, requests: by_id()?, messages: by_id()?, tasks: .None, context: .None, left: by_id()?, printed: by_id()?, printed_mark: 0 }
+    for item in kept.turn_items { view.items.insert(item.base.id.clone(), item.clone()) }
+    for request in kept.runtime_requests { view.requests.insert(request.id.clone(), request.clone()) }
+    view.asks()
+}
+
 /// The person's older messages, with the files picked in them as links again (`old_picks`).
 fn View.link_picks(mut view: View, shell: contracts.AppThread) needs { contracts.Projects, std.sys.Fs } fails { intra.Refusal } {
     let cwd = if shell.worktree_path is .Some(path) { path.clone() } else {
@@ -162,7 +171,7 @@ fn View.apply(mut view: View, event: contracts.DomainEventKind) {
 
 /// The row an item draws now. A message still in the queue draws none, and neither does a turn that
 /// was rolled back.
-fn View.row(view: View, item_id: str) -> Option<Row> needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+fn View.row(view: View, item_id: str) -> Option<Row> needs { contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers } {
     let .Some(item) = view.items.get_view(item_id) else { return .None }
     let reply: Option<str> = .None
     if item.base.run_id is .Some(id) {
@@ -182,7 +191,28 @@ fn View.row(view: View, item_id: str) -> Option<Row> needs { contracts.Attachmen
         named.about = .Some(about)
         placed.tool = .Some(named)
     }
+    if view.own_schedule(item) is .Some(task) { placed = scheduled_line(task, item, placed) }
     .Some(placed)
+}
+
+/// The schedule that sent `item` into the chat that made it: its agent's own words to itself. A schedule that starts a chat
+/// sends that chat's first message, which stays one.
+fn View.own_schedule(view: View, item: contracts.TurnItem) -> Option<str> {
+    let .UserMessage(said) = item.kind else { return .None }
+    let .Some(task) = said.scheduled_task_id else { return .None }
+    if item.base.thread_id.starts_with("${contracts.join_id("thread", [task.clone()])}:") { return .None }
+    .Some(task.clone())
+}
+
+/// One quiet line with the schedule's title, as a command that ended has, in place of the words, which the agent has whole.
+/// Of a schedule that is gone, the first of the words.
+fn scheduled_line(task: str, item: contracts.TurnItem, row: Row) -> Row needs { contracts.ScheduledTasks } {
+    let line = row.clone()
+    line.kind = "notice"
+    line.attachments = .None
+    let found = try contracts.ScheduledTasks.task(task)
+    line.text = if move found is .Ok(.Some(kept)) { kept.title.clone() } else if item.kind is .UserMessage(said) { contracts.first_line(said.text) } else { "" }
+    line
 }
 
 /// The question's item and its answer's message, from either of them: an answered question is one row.
@@ -198,11 +228,10 @@ fn View.answered(view: View, item: contracts.TurnItem) -> Option<(contracts.Turn
     .None
 }
 
-/// Whether the message is the row: it began a reply of its own, or brought files. Else the question is.
-fn View.message_shows(view: View, question: contracts.TurnItem, message: contracts.TurnItem) -> bool {
-    if message.base.run_id is .Some(id) && view.runs.get_view(id) is .Some(run) && run.status is .Queued | .RolledBack { return false }
-    let has_files = if message.kind is .UserMessage(said) { !said.attachments.is_empty() } else { false }
-    has_files || question.base.run_id != message.base.run_id
+/// Whether the message is the row, so that the line stands where the answer was given. While it waits its turn, the
+/// question is.
+fn View.message_shows(view: View, message: contracts.TurnItem) -> bool {
+    !(message.base.run_id is .Some(id) && view.runs.get_view(id) is .Some(run) && run.status is .Queued | .RolledBack)
 }
 
 /// The row of an answered question, or of the message that answered it. None for the one the other stands for.
@@ -214,7 +243,7 @@ fn View.answered_row(view: View, item: contracts.TurnItem, row: Row) -> Option<R
     // Not answered yet.
     if card.decision.is_none() { return .Some(next) }
     let is_message = item.kind is .UserMessage(_)
-    if view.message_shows(question, message) != is_message { return .None }
+    if view.message_shows(message) != is_message { return .None }
     if is_message { next.request = .Some(card) }
     else if row_of(message, .None, .None) is .Some(said) { next.sender = said.sender.clone() }
     .Some(next)
@@ -254,7 +283,7 @@ fn by_place(a: Place, b: Place) -> Ordering {
 
 /// The newest rows, at most `limit`, of those before `before`. Only these are drawn, however long the
 /// thread is.
-fn View.page(view: View, before: Option<i64>, limit: u64) -> Page needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+fn View.page(view: View, before: Option<i64>, limit: u64) -> Page needs { contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers } {
     let places: Vec<Place> = []
     for item in view.items.values_view() {
         let ordinal = view.place(item)
@@ -308,7 +337,7 @@ fn View.queued(view: View, run: contracts.Run) -> Queued needs { contracts.Attac
 
 /// The rows of the thread's own open requests, however far up they stand: an approval before a question, then the newest, as the
 /// list's own word for it (the store's `asked`).
-fn View.asks(view: View) -> Option<Vec<Row>> needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+fn View.asks(view: View) -> Option<Vec<Row>> needs { contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers } {
     let open: Vec<(contracts.RuntimeRequest, str)> = []
     for item in view.items.values_view() {
         let .Some(id) = request_id(item) else { continue }
@@ -329,7 +358,7 @@ fn by_need(a: (contracts.RuntimeRequest, str), b: (contracts.RuntimeRequest, str
 }
 
 /// The thread with what only a chat shows of it.
-fn View.dress(view: View, thread: Thread) -> Thread needs { contracts.Attachments, contracts.Folders, contracts.Providers } {
+fn View.dress(view: View, thread: Thread) -> Thread needs { contracts.ScheduledTasks, contracts.Attachments, contracts.Folders, contracts.Providers } {
     let dressed = thread.clone()
     dressed.asks = view.asks()
     dressed.tasks = view.tasks.clone()
@@ -339,7 +368,8 @@ fn View.dress(view: View, thread: Thread) -> Thread needs { contracts.Attachment
     for run in waiting_in(view.runs.values_view()) {
         if run.thread_id != view.thread_id { continue }
         if run.queue_held ?? false { dressed.queue_held = .Some(true) }
-        if view.messages.get_view(run.user_message_id) is .Some(m) && m.is_automatic() { continue }
+        // What a schedule sends into this chat waits unseen too, but one a Stop held back can be let go or taken out.
+        if view.messages.get_view(run.user_message_id) is .Some(m) && (m.is_automatic() || m.scheduled_task_id is .Some(_) && !(run.queue_held ?? false)) { continue }
         queue.push(view.queued(run))
     }
     if !queue.is_empty() { dressed.queue = .Some(queue) }

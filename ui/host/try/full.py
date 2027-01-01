@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """full.py <run> <pid>: a walk for chromium.sh (TRY=full.py). A page in full screen has the keys, Escape too (#2105): at once, after a
-press, over the find bar, in a split, and while the window is on its way in or out. The site is this file's own server, which the
+press, over the find bar, and while the window is on its way in or out. The site is this file's own server, which the
 browser has as its proxy."""
 import http.server, os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -59,8 +59,5 @@ heard.clear(); key("- esc")
 for c in sent: key(f"- {c}"); time.sleep(0.08)
 time.sleep(0.6); got = "".join(h[4:] for h in heard if h.startswith("key-") and len(h) == 5)
 say("out" in heard and got == sent, f"and on the way out: {got}, {heard}")
-other = call("browser.open", {"url": "http://beside.test/", "newTab": True})["tab"]["id"]
-call("browser-native.split", {"tabs": [film, other], "private": True}); time.sleep(1.5)
-press(); full("in a split"); leaves("in a split")
 part("played")
 done()
