@@ -2070,7 +2070,64 @@ static void Hand(NSArray<NSString*>* a, void (^reply)(NSString*)) {
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1e9 / 60.0)), dispatch_get_main_queue(), keep);
 }
 
+// beats N KIND [X Y A]     what each of N frames costs, one every 8.33 ms as a 120 Hz display asks for them, with one thing a person does
+//                          in each: `wheel` A points, `move` A points to the right and back, `type` a letter every 8th, `click` once, `none`. Answers, for each
+//                          frame that was drawn, the processor time of the main thread since the one before it, in microseconds (all that the
+//                          event, Chromium and the window took), then after `|` how long the window's own step was on the clock.
+static IMP gStepWas;
+static NSMutableArray<NSNumber*>* gSteps;
+static uint64_t ThreadNow(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+static void DStep(id self, SEL sel) {
+  double from = CACurrentMediaTime();
+  ((void (*)(id, SEL))gStepWas)(self, sel);
+  if (gSteps) [gSteps addObject:@((CACurrentMediaTime() - from) * 1e6)];
+}
+static void Beats(NSArray<NSString*>* a, void (^reply)(NSString*)) {
+  NSView* v = Rune();
+  if (!v || a.count < 2) { reply(@"err usage: beats N wheel|move|type|click|none [X Y A]"); return; }
+  Class ours = NSClassFromString(@"IntraView");
+  if (!gStepWas) gStepWas = method_setImplementation(class_getInstanceMethod(ours, sel_registerName("step")), (IMP)DStep);
+  long n = a[0].integerValue;
+  NSString* kind = a[1];
+  double x = a.count > 2 ? a[2].doubleValue : 0, y = a.count > 3 ? a[3].doubleValue : 0, by = a.count > 4 ? a[4].doubleValue : 0;
+  NSMutableArray<NSNumber*>* costs = [NSMutableArray array];
+  gSteps = [NSMutableArray array];
+  __block long i = 0;
+  __block uint64_t was = ThreadNow();
+  __block NSUInteger drawn = 0;
+  dispatch_source_t beat = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  dispatch_source_set_timer(beat, DISPATCH_TIME_NOW, NSEC_PER_SEC / 120, NSEC_PER_MSEC / 4);
+  dispatch_source_set_event_handler(beat, ^{
+    uint64_t now = ThreadNow();
+    if (i > 0 && gSteps.count > drawn) [costs addObject:@((now - was) / 1000)];
+    drawn = gSteps.count;
+    was = now;
+    if (i++ >= n) {
+      dispatch_source_cancel(beat);
+      NSString* said = [NSString stringWithFormat:@"ok %@ | %@", [costs componentsJoinedByString:@" "], [gSteps componentsJoinedByString:@" "]];
+      gSteps = nil;
+      gLastInputAt = CACurrentMediaTime();
+      reply(said);
+      return;
+    }
+    if ([kind isEqualToString:@"wheel"]) {
+      NSEvent* e = WheelEvent(WinPt(v, x, y), by, 0, YES);
+      NSView* to = [v.window.contentView.superview hitTest:[v.window.contentView.superview convertPoint:WinPt(v, x, y) fromView:nil]] ?: v;
+      if (i == 1) Mouse(v, NSEventTypeMouseMoved, x, y, 0);
+      [to scrollWheel:e];
+    } else if ([kind isEqualToString:@"move"]) {
+      long at = i % 120;
+      Mouse(v, NSEventTypeMouseMoved, x + by * (at < 60 ? at : 120 - at) / 60.0, y + 2 * (at < 60 ? at : 120 - at), 0);
+    } else if ([kind isEqualToString:@"click"]) {
+      if (i == 2) Mouse(v, NSEventTypeLeftMouseDown, x, y, 0);
+      if (i == 4) Mouse(v, NSEventTypeLeftMouseUp, x, y, 0);
+    } else if ([kind isEqualToString:@"type"] && i % 8 == 1) TypeOne(v, i % 48 == 41 ? @" " : @"a");
+  });
+  dispatch_resume(beat);
+}
+
 static void Exec(NSString* cmd, NSArray<NSString*>* args, void (^reply)(NSString*)) {
+  if ([cmd isEqualToString:@"beats"]) { Beats(args, reply); return; }
   if ([cmd isEqualToString:@"hand"]) {
     Hand(args, reply);
     return;
