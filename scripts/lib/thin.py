@@ -8,7 +8,7 @@ All of it stays while something in it is younger than a day or a process is in i
 remote or main folder is elsewhere: that one is named.
 
 With --unless-since nothing happens when the last time was fewer hours ago; <stamp> is that time. Prints what it took and how much
-that was. Proof: scripts/thin-test.sh.
+that was.
 """
 
 import os

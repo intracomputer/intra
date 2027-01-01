@@ -1,6 +1,4 @@
-// Package lists holds the tests that go through every route, screen or manifest and only read files: they start no
-// program, so `./dev check` and every push run them in about a second (scripts/hub-lists.sh). Each says how it is mended.
-// What they and the hub's own tests read of the contract is here once.
+// Package lists is what the hub's tests read of the contract.
 package lists
 
 import (

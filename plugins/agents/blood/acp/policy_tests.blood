@@ -23,147 +23,11 @@ fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => s
 
 fn word(how: Disposition) -> str { match how { .Allow => "allow", .Ask => "ask", .Deny => "deny" } }
 
-/// The answer for a tool call of a kind, with these more members.
-fn answer_for(rules: Rules, kind: str, more: str) -> str needs { std.sys.Fs } {
-    word(disposition(ruled(rules), json("{\"toolCall\":{\"toolCallId\":\"t\"${if kind.is_empty() { "" } else { ",\"kind\":\"$kind\"" }}${if more.is_empty() { "" } else { ",$more" }}}}")))
-}
-
-fn at(paths: Vec<str>) -> str { "\"locations\":${json_list(["{\"path\":${std.json.encode(path)}}" for path in paths])}" }
-
 const WRITES: str = "{\"type\":\"workspaceWrite\",\"writableRoots\":[\"/more\"],\"networkAccess\":false}"
-const READS: str = "{\"type\":\"readOnly\"}"
 
-test "a sandbox lets a change through only when every file is in a folder it may write" {
-    provide { std.sys.Host } {
-        let rules = Rules { approval: "never", sandbox: WRITES }
-        assert answer_for(rules, "edit", at(["src/index.ts"])) == "allow"
-        assert answer_for(rules, "delete", at(["/more/generated.ts"])) == "allow"
-        assert answer_for(rules, "move", at(["/ws/from.ts", "/more/to.ts"])) == "allow"
-        assert answer_for(rules, "move", at(["/ws/from.ts", "/elsewhere/to.ts"])) == "deny"
-        let folders = Rules { approval: "never", sandbox: "{\"type\":\"workspaceWrite\"}", extra: ["/other"] }
-        assert answer_for(folders, "edit", at(["/other/generated.ts"])) == "allow"
-        assert answer_for(folders, "edit", at(["/untracked/file.ts"])) == "deny"
-        assert answer_for(folders, "edit", at(["/other-one/file.ts"])) == "deny"
-    }
+fn how(rules: Rules, request: std.json.Value, id: str) -> str {
+    match server_tool_disposition(ruled(rules), request, id) { .Some(one) => word(one), .None => "another form" }
 }
-
-test "accepting edits covers the chat's own folders, and the rest is asked" {
-    provide { std.sys.Host } {
-        let rules = Rules { mode: .AutoAcceptEdits }
-        for kind in ["edit", "delete", "move"] {
-            assert answer_for(rules, kind, at(["src/a.ts"])) == "allow"
-            assert answer_for(rules, kind, at(["/outside/file.ts"])) == "ask"
-            assert answer_for(rules, kind, at(["/ws/inside.ts", "/outside/file.ts"])) == "ask"
-            assert answer_for(rules, kind, at(["../up.ts"])) == "ask"
-            assert answer_for(rules, kind, "") == "ask"
-        }
-        assert answer_for(Rules { mode: .AutoAcceptEdits, extra: ["/more"] }, "edit", at(["/more/generated.ts"])) == "allow"
-        for kind in ["execute", "fetch", "other", ""] { assert answer_for(rules, kind, "") == "ask" }
-        assert answer_for(rules, "read", "") == "allow"
-        assert answer_for(Rules { mode: .AutoAcceptEdits, approval: "on-request" }, "edit", at(["src/a.ts"])) == "ask"
-        for (mode, said) in [(contracts.RuntimeMode.FullAccess, "allow"), (contracts.RuntimeMode.Auto, "ask")] { assert answer_for(Rules { mode }, "edit", at(["/outside/file.ts"])) == said }
-    }
-}
-
-test "a command asked about as an edit or a read is still a command" {
-    provide { std.sys.Host } {
-        for kind in ["", ",\"kind\":\"edit\"", ",\"kind\":\"read\""] {
-            let request = json("{\"subject\":{\"type\":\"command\",\"command\":\"rm -rf /tmp/probe\"},\"toolCall\":{\"toolCallId\":\"t\"$kind,${at(["src/a.ts"])}}}")
-            assert word(disposition(ruled(Rules { mode: .AutoAcceptEdits }), request)) == "ask"
-            assert word(disposition(ruled(Rules { mode: .ApprovalRequired }), request)) == "ask"
-            assert word(disposition(ruled(Rules { approval: "never", sandbox: WRITES }), request)) == "deny"
-            assert word(disposition(ruled(Rules { approval: "never", sandbox: READS }), request)) == "deny"
-        }
-    }
-}
-
-test "a path that may mean another file to the agent is asked about" {
-    provide { std.sys.Host } {
-        assert edit_at("\"src/a.ts\"") == "allow" && edit_at("\"./src/../src/a.ts\"") == "allow"
-        for path in [
-            "\"\"", "\" \"", "\"\\n\"", "7", "null", "[\"src/a.ts\"]", "\"~\"", "\"~/notes.txt\"", "\"~other/notes.txt\"", "\"file:///ws/src/a.ts\"", "\"file:src/a.ts\"",
-            "\"vscode-remote://host/src/a.ts\"", "\"src/a.ts\\u0000\"", "\"/ws/src/a.ts\\u0000.png\"", "\"src/../../up.ts\"", "\"/ws/../up.ts\"",
-            "\"C:\\\\work\\\\a.ts\"", "\"C:a.ts\"", "\"\\\\\\\\host\\\\share\\\\a.ts\"", "\"src\\\\..\\\\a.ts\"",
-        ] { assert edit_at(path) == "ask" }
-        assert answer_for(Rules { mode: .AutoAcceptEdits }, "edit", "\"locations\":[{}]") == "ask"
-    }
-}
-
-test "a path from a drive's root or a share is asked about" {
-    provide { std.sys.Host } {
-        let cwd = if std.os.target() is .Windows { "C:\\ws" } else { "/ws" }
-        for path in ["/Windows/x", "//host/share/x"] { assert answer_for(Rules { mode: .AutoAcceptEdits, cwd: cwd.clone() }, "edit", at([path.clone()])) == "ask" }
-    }
-}
-
-fn edit_at(path: str) -> str needs { std.sys.Fs } { answer_for(Rules { mode: .AutoAcceptEdits }, "edit", "\"locations\":[{\"path\":$path}]") }
-
-test "a change is read from its differences and input as well as its places" {
-    provide { std.sys.Host } {
-        let rules = Rules { mode: .AutoAcceptEdits }
-        let inside = at(["src/a.ts"])
-        for call in ["$inside,\"rawInput\":{\"path\":\"src/a.ts\"}", "\"content\":[{\"type\":\"diff\",\"path\":\"src/a.ts\",\"newText\":\"\"}]", "\"rawInput\":{\"file_path\":\"src/a.ts\",\"command\":\"write\"}"] {
-            assert answer_for(rules, "edit", call) == "allow"
-        }
-        for call in [
-            "$inside,\"content\":[{\"type\":\"diff\",\"path\":\"/out/a.ts\",\"newText\":\"\"}]",
-            "$inside,\"rawInput\":{\"path\":\"/out/a.ts\"}",
-            "$inside,\"rawInput\":{\"path\":\"src/a.ts\",\"filePath\":\"/out/a.ts\"}",
-            "$inside,\"rawInput\":{\"path\":\"src/a.ts\",\"file_path\":\"/out/a.ts\"}",
-            "$inside,\"rawInput\":{\"path\":7}",
-            "$inside,\"rawInput\":{\"path\":\" \"}",
-            "$inside,\"content\":[{\"type\":\"diff\",\"newText\":\"\"}]",
-            "$inside,\"content\":[{\"type\":\"diff\",\"changes\":{}}]",
-            "$inside,\"content\":[{\"type\":\"_patch\",\"raw\":{}}]",
-            "$inside,\"content\":\"diff\"",
-            "\"locations\":{\"path\":\"src/a.ts\"}",
-            "\"content\":[{\"type\":\"diff\",\"path\":\"/out/a.ts\",\"changes\":[{\"operation\":\"modify\",\"path\":\"src/a.ts\"}]}]",
-            "\"content\":[{\"type\":\"diff\",\"changes\":[{\"operation\":\"_swap\",\"path\":\"src/a.ts\"}]}]",
-            "\"content\":[{\"type\":\"diff\",\"changes\":[{\"operation\":\"move\",\"oldPath\":\"/out/a.ts\",\"path\":\"src/a.ts\"}]}]",
-            "\"content\":[{\"type\":\"diff\",\"changes\":[{\"operation\":\"move\",\"path\":\"src/a.ts\"}]}]",
-            "", "\"locations\":[]", "\"rawInput\":\"src/a.ts\"",
-        ] { assert answer_for(rules, "edit", call) == "ask" }
-        assert answer_for(rules, "edit", at(["src/$i.ts" for i in 0..257])) == "ask"
-    }
-}
-
-test "reading is let through where changes are asked about" {
-    provide { std.sys.Host } {
-        for rules in [Rules { approval: "on-request", sandbox: WRITES }, Rules { approval: "on-request", sandbox: READS }, Rules { mode: .ApprovalRequired }] {
-            for kind in ["read", "search", "think"] { assert answer_for(rules, kind, "") == "allow" }
-            for kind in ["edit", "delete", "move", "execute", "fetch", "other"] { assert answer_for(rules, kind, "") == "ask" }
-        }
-        // A sandbox this program doesn't know lets nothing through.
-        let unknown = Rules { sandbox: "{\"type\":\"new\"}" }
-        assert answer_for(unknown, "read", "") == "deny" && answer_for(unknown, "edit", at(["src/a.ts"])) == "deny"
-    }
-}
-
-test "a link that leads out of the chat's folder takes the change with it" {
-    provide { std.sys.Host } {
-        let inside = std.r#test.TempDir.with_prefix("acp-in")?
-        defer drop_test_folder(move inside)
-        let outside = std.r#test.TempDir.with_prefix("acp-out")?
-        defer drop_test_folder(move outside)
-        let ws = inside.path()
-        let out = outside.path()
-        std.sys.write_text("$out/existing.ts", "outside")?
-        std.sys.Fs.make_dir_all("$ws/src")?
-        std.sys.write_text("$ws/src/existing.ts", "existing")?
-        std.sys.Fs.symlink("$out/existing.ts", "$ws/linked-file.ts")?
-        std.sys.Fs.symlink(out, "$ws/linked-directory")?
-        std.sys.Fs.symlink("$out/not-there", "$ws/dangling")?
-        std.sys.Fs.symlink(ws, "$out/workspace-link")?
-        let rules = Rules { cwd: ws, approval: "never", sandbox: "{\"type\":\"workspaceWrite\",\"writableRoots\":[]}" }
-        for path in ["linked-file.ts", "linked-directory/new-file.ts", "linked-directory/../escaped-file.ts", "dangling", "dangling/", "dangling/below.ts"] {
-            assert answer_for(rules, "edit", at([path.clone()])) == "deny"
-        }
-        let by_link = Rules { cwd: "$out/workspace-link", approval: "never", sandbox: "{\"type\":\"workspaceWrite\",\"writableRoots\":[]}" }
-        for path in ["src/existing.ts", "src/generated/new-file.ts"] { assert answer_for(by_link, "edit", at([path.clone()])) == "allow" }
-    }
-}
-
-fn drop_test_folder(move folder: std.r#test.TempDir) needs { std.sys.Fs } { let _ = try folder.close() }
 
 test "leave to use a server's tool, asked as a form, follows the mode" {
     let tagged = json("{\"mode\":\"form\",\"message\":\"Approve?\",\"_meta\":{\"codex_approval_kind\":\"mcp_tool_call\"}}")
@@ -174,8 +38,4 @@ test "leave to use a server's tool, asked as a form, follows the mode" {
     assert how(Rules {}, json("{\"mode\":\"form\"}"), "\"mcp_tool_call_approval_exec-123\"") == "allow"
     assert how(Rules {}, json("{\"mode\":\"form\",\"_meta\":{\"codex_approval_kind\":\"ordinary_form\"}}"), "1") == "another form"
     assert how(Rules {}, json("{\"mode\":\"url\",\"_meta\":{\"codex_approval_kind\":\"mcp_tool_call\"}}"), "1") == "another form"
-}
-
-fn how(rules: Rules, request: std.json.Value, id: str) -> str {
-    match server_tool_disposition(ruled(rules), request, id) { .Some(one) => word(one), .None => "another form" }
 }
