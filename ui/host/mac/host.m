@@ -418,7 +418,6 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   if ([self stopped]) { [self heal]; return; }
   [self placeEdge];
   [self settleKeys];
-  [self fit:NSMakeSize(look.fits_w, look.fits_h)];
   unsigned mine = ++_timer;
   if (wait < 0) return;
   __weak IntraView* weak = self;

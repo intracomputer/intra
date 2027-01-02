@@ -80,8 +80,6 @@ BOOL IntraIsHere(NSURL* url);
 @property(nonatomic) BOOL near, asking;
 @property(nonatomic) NSView* side;  // edge.m
 @property(nonatomic) double until;
-@property(nonatomic) NSSize fitted;  // size.m: what the window was last made to be
-@property(nonatomic) NSRect own;     // and where it was before
 @property(nonatomic) BOOL sealed;  // seal.m: this window holds the claim
 @end
 
@@ -108,11 +106,6 @@ BOOL IntraIsHere(NSURL* url);
 
 @interface IntraView (Full)
 - (void)watchFull;
-@end
-
-// size.m: a small window while the first minutes ask, and the person's own again after them
-@interface IntraView (Size)
-- (void)fit:(NSSize)size;  // zero: as the person has it
 @end
 
 // prompts.m: what a page asks waits until the page shows

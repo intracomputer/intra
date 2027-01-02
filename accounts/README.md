@@ -19,15 +19,15 @@ Remote control is free for everyone. It stores who you are, your devices and you
 
 **With `Authorization: Bearer <credential>`**
 
-| Route                          | Answer                                                                                                                                                   |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /v1/devices`              | every device of the account with its `publicKey`; `self`                                                                                                 |
-| `DELETE /v1/devices/<id>`      | a device removes only itself (the person removes any, in the browser)                                                                                    |
-| `POST /v1/sessions`            | a new session's `id` (128 random bits)                                                                                                                   |
-| `GET /v1/sessions`             | `id`, `epoch`, `host` (the device that leased last)                                                                                                      |
-| `DELETE /v1/sessions/<id>`     |                                                                                                                                                          |
-| `POST /v1/sessions/<id>/lease` | the next `epoch`, a host's `token`, `exp`, `grants`: the secret by which it knows this service's grants, and `provider`: whose sign-in opens the account |
-| `POST /v1/sessions/<id>/renew` | `{"epoch":n}` → the same for the lease this device holds; `stale_lease` if not                                                                           |
+| Route                          | Answer                                                                                                                                                                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /v1/devices`              | every device of the account with its `publicKey`; `self`                                                                                                                                                                   |
+| `DELETE /v1/devices/<id>`      | a device removes only itself (the person removes any, in the browser)                                                                                                                                                      |
+| `POST /v1/sessions`            | a new session's `id` (128 random bits)                                                                                                                                                                                     |
+| `GET /v1/sessions`             | `id`, `epoch`, `host` (the device that leased last)                                                                                                                                                                        |
+| `DELETE /v1/sessions/<id>`     |                                                                                                                                                                                                                            |
+| `POST /v1/sessions/<id>/lease` | `{"name":…}`, what the computer is called now (may be left out) → the next `epoch`, a host's `token`, `exp`, `grants`: the secret by which it knows this service's grants, and `provider`: whose sign-in opens the account |
+| `POST /v1/sessions/<id>/renew` | `{"epoch":n}` → the same for the lease this device holds; `stale_lease` if not                                                                                                                                             |
 
 Only the device that made a session leases or removes it. A host leases once, then renews: a lease per refresh would tell every client that the host changed.
 
