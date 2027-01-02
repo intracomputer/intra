@@ -277,13 +277,26 @@ def act(app, args, verb):
     if verb in ("click", "hover"):
         right, twice = flag(args, "--right", False), flag(args, "--twice", False)
         mods = flag(args, "--mods")
-        x, y, e = find(before, " ".join(args))
+        want = " ".join(args)
+        x, y, e = find(before, want)
         if e and "disabled" in e.get("state", ()):
             print(f"note: {line(e)} is disabled")
+        # An element the driver can find by its own key is looked up again as the press lands,
+        # so one that moves while it opens (a split's ×) is pressed where it is then.
+        key = ""
+        if e and e.get("key") and not any(c.isspace() for c in e["key"]):
+            if sum(1 for one in before["screen"]["els"] if one.get("key") == e["key"]) == 1:
+                key = e["key"]
+        if not key and e is not None:
+            x, y, e = find(look(app), want)
         if verb == "hover":
-            app.ask(f"move {x} {y}")
+            app.ask(f"move {key}" if key else f"move {x} {y}")
         elif right:
-            app.ask(f"rclick {x} {y}")
+            app.ask(f"rclick {key}" if key and not mods else f"rclick {x} {y}")
+        elif key:
+            app.ask(f"move {key}")
+            for _ in range(2 if twice else 1):
+                app.ask(f"click {key}" + (f" {mods}" if mods else ""))
         else:
             press(app, x, y, mods, twice)
     elif verb == "type":
