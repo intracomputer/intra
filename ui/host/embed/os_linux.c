@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <xcb/xcb.h>
 
 double os_now(void) {
     struct timespec t;
@@ -108,6 +109,53 @@ static Errand *run(char *const argv[], double soon) {
 static Errand *hand(const char *what) { return run((char *[]){ "xdg-open", (char *)what, NULL }, 1); }
 
 Errand *os_open(const char *url) { return !strncmp(url, "https://", 8) ? hand(url) : NULL; }
+
+static xcb_atom_t atom(xcb_connection_t *x, const char *name) {
+    xcb_intern_atom_reply_t *got = xcb_intern_atom_reply(x, xcb_intern_atom(x, 0, (uint16_t)strlen(name), name), NULL);
+    xcb_atom_t is = got ? got->atom : XCB_ATOM_NONE;
+    free(got);
+    return is;
+}
+
+// The numbers of `name` on a window, yours to free; `n` says how many.
+static uint32_t *numbers(xcb_connection_t *x, xcb_window_t at, const char *name, xcb_atom_t type, size_t *n) {
+    *n = 0;
+    xcb_get_property_reply_t *got = xcb_get_property_reply(x, xcb_get_property(x, 0, at, atom(x, name), type, 0, 1024), NULL);
+    if (!got) return NULL;
+    size_t bytes = got->format == 32 ? (size_t)xcb_get_property_value_length(got) : 0;
+    uint32_t *all = bytes ? malloc(bytes) : NULL;
+    if (all) {
+        memcpy(all, xcb_get_property_value(got), bytes);
+        *n = bytes / sizeof *all;
+    }
+    free(got);
+    return all;
+}
+
+// X11 alone: Wayland gives the front only for a press in the app that has it.
+void os_front(const char *parent) {
+    xcb_connection_t *x = xcb_connect(NULL, NULL);
+    if (!xcb_connection_has_error(x)) {
+        xcb_window_t root = xcb_setup_roots_iterator(xcb_get_setup(x)).data->root;
+        xcb_window_t ours = !strncmp(parent, "x11:", 4) ? (xcb_window_t)strtoul(parent + 4, NULL, 16) : XCB_WINDOW_NONE;
+        size_t n = 0;
+        uint32_t *all = ours ? NULL : numbers(x, root, "_NET_CLIENT_LIST_STACKING", XCB_ATOM_WINDOW, &n);
+        while (!ours && n > 0) {
+            size_t one = 0;
+            uint32_t *program = numbers(x, all[--n], "_NET_WM_PID", XCB_ATOM_CARDINAL, &one);
+            if (one && program[0] == (uint32_t)getpid()) ours = all[n];
+            free(program);
+        }
+        free(all);
+        if (ours) {
+            // 2: the person wants it. A desktop may hold back an app that asks by itself.
+            xcb_client_message_event_t ask = { .response_type = XCB_CLIENT_MESSAGE, .format = 32, .window = ours, .type = atom(x, "_NET_ACTIVE_WINDOW"), .data.data32 = { 2 } };
+            xcb_send_event(x, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, (const char *)&ask);
+            xcb_flush(x);
+        }
+    }
+    xcb_disconnect(x);
+}
 
 Errand *os_show(const char *folder) {
     struct stat s;

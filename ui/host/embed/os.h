@@ -36,6 +36,8 @@ bool os_fresh(const char *root);
 typedef struct Errand Errand;
 // Opens an https address in the person's own browser.
 Errand *os_open(const char *url);
+// Our window over the other apps, as far as the desktop lets it: `parent` as os_choose has it, else the one of this program in use last.
+void os_front(const char *parent);
 // Puts a file or a folder in the desktop's Trash. Never a delete: what can't go there stays.
 Errand *os_trash(const char *path);
 // 0 while it is not known yet, 1 done, 2 it was not; after 1 and 2 the errand is gone. `at` is where a trashed file is

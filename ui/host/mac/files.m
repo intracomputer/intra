@@ -95,6 +95,7 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
   for (unsigned what; self.shell && (what = shell_wants(self.shell)) != SHELL_FILES_NONE;) {
     if (what == SHELL_FILES_PICK) [self pick];
     else if (what == SHELL_FILES_LINK) [self openLink];
+    else if (what == SHELL_FILES_FRONT) [self comeFront];
     else if (what == SHELL_FILES_SHOW) [self pickPage];
     else if (what == SHELL_FILES_CARRY) [self lift];
     else if (what == SHELL_FILES_TRASH || what == SHELL_FILES_BACK || what == SHELL_FILES_FOLDER) [self move:what];
@@ -162,6 +163,13 @@ static NSString* Keep(NSURL* from, NSData* data, NSString* name, NSURL* folder) 
     });
     told(!e);
   }];
+}
+
+// The person is done in the browser we sent them to (openLink).
+- (void)comeFront {
+  if (self.window.miniaturized) [self.window deminiaturize:nil];
+  [self.window makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
 }
 
 // Keeps a file in the Downloads of whose home the app runs in, which a walk has its own of, or puts it on the clipboard.

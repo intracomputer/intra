@@ -199,7 +199,12 @@ fn field_shade(at: vec2<f32>, size: vec2<f32>, scale: f32, time: f32, v: Lanes) 
     let px = 1.0 / scale;
     let y = at.y / size.y;
     let grain = chance(floor(at * scale)) - 0.5;
-    var c = mix(v.v0.rgb, hex(0x6f6cf6u), 0.10 * rise(0.0, 0.6, y) + 0.09 * rise(0.6, 1.0, y));
+    var c = mix(v.v0.rgb, v.v1.rgb, rise(0.0, 1.0, y));
+    // Stars, fewer the nearer the ground.
+    let sky = floor(at / 24.0);
+    let star = chance(sky + 300.0);
+    let lit = length(at - (sky + 0.2 + 0.6 * vec2<f32>(chance(sky + 71.3), chance(sky + 13.7))) * 24.0);
+    c = c + v.v1.w * step(0.72, star) * (1.0 - rise(0.3, 1.2, lit)) * (1.0 - y) * (0.35 + 0.25 * sin(time * (0.5 + star) + star * 90.0));
     let top = crest(at.x, size);
     let under = at.y - top;
     if (under > -40.0) {
