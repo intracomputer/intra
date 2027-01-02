@@ -809,6 +809,33 @@ static BOOL WritePng(CGImageRef img, NSString* path) {
   return [out writeToFile:path atomically:NO];
 }
 
+// What the window server returns when it has no picture of a window, or one taken before it drew: nothing, or one
+// flat colour (all clear, all black, all white). Such a frame is no picture, and must not be saved as one.
+static BOOL ImageIsBlank(CGImageRef img) {
+  if (!img) return YES;
+  size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+  if (!w || !h) return YES;
+  size_t bpr = CGImageGetBytesPerRow(img);
+  if (CGImageGetBitsPerPixel(img) != 32 || bpr < w * 4) return NO;
+  CFDataRef d = CGDataProviderCopyData(CGImageGetDataProvider(img));
+  if (!d) return YES;
+  const uint8_t* p = CFDataGetBytePtr(d);
+  BOOL blank = YES;
+  if (!p || CFDataGetLength(d) < (CFIndex)(h * bpr)) {
+    blank = YES;
+  } else {
+    const uint8_t* first = p;
+    for (size_t y = 0; y < h && blank; y++) {
+      const uint8_t* row = p + y * bpr;
+      for (size_t x = 0; x < w * 4; x++) {
+        if (row[x] != first[x & 3]) { blank = NO; break; }
+      }
+    }
+  }
+  CFRelease(d);
+  return blank;
+}
+
 // Vision over one crop; hits normalized to the crop ("text@nx,ny,nw,nh", origin top-left).
 static NSString* OcrCrop(CGImageRef crop) {
   // Small glyphs read better scaled up on a plain background, but scale by size, not always up:
@@ -935,6 +962,25 @@ static NSString* OcrFile(NSString* path, CGRect r) {
 // Captures the window every `ms` for `n` frames on a background queue (the app keeps drawing),
 // writing <dir>/<prefix>-NNN.png and <dir>/<prefix>.times (ms since start per frame).
 static dispatch_group_t gFrames;
+// Why a recording stopped with no good picture, as frames-wait and frames-stop say it.
+static NSString* gFramesError;
+static void FramesFailed(NSString* why) {
+  @synchronized([NSNull null]) { if (!gFramesError.length) gFramesError = [why copy]; }
+}
+static NSString* FramesError(void) { @synchronized([NSNull null]) { return gFramesError; } }
+static void FramesBegan(void) { @synchronized([NSNull null]) { gFramesError = nil; } }
+// A frame that is really the window, retried a few looks before the capture is called failed.
+static CGImageRef GoodCapture(uint32_t wid, uint32_t flags, double pointerScale) {
+  CGImageRef shot = NULL;
+  for (int tries = 0; tries < 6; tries++) {
+    shot = gCapture ? gCapture(CGRectNull, 1 << 3, wid, flags) : NULL;
+    if (!ImageIsBlank(shot)) break;
+    if (shot) { CGImageRelease(shot); shot = NULL; }
+    usleep(2000);
+  }
+  if (!shot) return NULL;
+  return WithPointer(shot, 0, 0, pointerScale);
+}
 // Open-ended capture (frames-open/frames-stop): runs until stopped, however long the action
 // takes. gLastInputAt is the last input command's time (CACurrentMediaTime, 0 = none since
 // frames-open), so frames-stop can report the recording's tail after its last input: a fixed
@@ -975,13 +1021,20 @@ static void WriteFrame(CGImageRef img, dispatch_group_t all, dispatch_semaphore_
   id held = (__bridge_transfer id)img;
   dispatch_semaphore_wait(room, DISPATCH_TIME_FOREVER);
   dispatch_group_async(all, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    @autoreleasepool { WritePng((__bridge CGImageRef)held, [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%03lu.png", prefix, (unsigned long)i]]); }
+    @autoreleasepool {
+      NSString* path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%03lu.png", prefix, (unsigned long)i]];
+      if (!WritePng((__bridge CGImageRef)held, path)) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+        FramesFailed([NSString stringWithFormat:@"frame %lu could not be written to %@", (unsigned long)i, path]);
+      }
+    }
     dispatch_semaphore_signal(room);
   });
 }
 static void Frames(NSView* v, int n, int ms, NSString* dir, NSString* prefix) {
   NSWindow* w = v.window;
   uint32_t wid = (uint32_t)w.windowNumber;
+  FramesBegan();
   dispatch_group_t all = gFrames = dispatch_group_create();
   dispatch_group_async(all, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     dispatch_semaphore_t room = dispatch_semaphore_create(6);
@@ -991,8 +1044,11 @@ static void Frames(NSView* v, int n, int ms, NSString* dir, NSString* prefix) {
       double due = t0 + i * ms / 1000.0;
       double now = CACurrentMediaTime();
       if (due > now) usleep((useconds_t)((due - now) * 1e6));
-      CGImageRef img = WithPointer(gCapture ? gCapture(CGRectNull, 1 << 3, wid, (1 << 0) | (1 << 4)) : NULL, 0, 0, 1);
-      if (!img) continue;
+      CGImageRef img = GoodCapture(wid, (1 << 0) | (1 << 4), 1);
+      if (!img) {
+        FramesFailed(gCapture ? @"the window capture stayed blank (the window has not drawn)" : @"the window cannot be captured");
+        break;
+      }
       [times addObject:@((CACurrentMediaTime() - t0) * 1000)];
       WriteFrame(img, all, room, dir, prefix, times.count - 1);
     }
@@ -1013,6 +1069,7 @@ static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix, BOOL 
   __block uint32_t wid = (uint32_t)w.windowNumber;
   gFramesStop = 0;
   gLastInputAt = 0;
+  FramesBegan();
   gFramesT0 = CACurrentMediaTime();
   double t0 = gFramesT0;
   dispatch_group_t all = gOpenFrames = dispatch_group_create();
@@ -1032,10 +1089,10 @@ static void FramesOpen(NSView* v, int ms, NSString* dir, NSString* prefix, BOOL 
         if (wid != (uint32_t)shown.window.windowNumber) InProcessKey(shown.window);
         wid = (uint32_t)shown.window.windowNumber;
       });
-      CGImageRef img = WithPointer(gCapture ? gCapture(CGRectNull, 1 << 3, wid, (1 << 0) | (sharp ? 1 << 3 : 1 << 4)) : NULL, 0, 0, sharp ? w.backingScaleFactor : 1);
+      CGImageRef img = GoodCapture(wid, (1 << 0) | (sharp ? 1 << 3 : 1 << 4), sharp ? w.backingScaleFactor : 1);
       if (!img) {
-        i++;
-        continue;
+        FramesFailed(gCapture ? @"the window capture stayed blank (the window has not drawn)" : @"the window cannot be captured");
+        break;
       }
       [times addObject:@((CACurrentMediaTime() - t0) * 1000)];
       WriteFrame(img, all, room, dir, prefix, times.count - 1);
@@ -1702,11 +1759,28 @@ static NSString* Run(NSString* cmd, NSArray<NSString*>* a, NSString** err) {
       [CATransaction flush];
       usleep(17 * 1000);
     }
-    CGImageRef img = CaptureAt(v.window, a.count > 1 && [a[1] isEqualToString:@"2x"]);
+    BOOL sharp = a.count > 1 && [a[1] isEqualToString:@"2x"];
+    double until = CACurrentMediaTime() + 2.0;
+    CGImageRef img = NULL;
+    NSString* why = @"the window capture stayed blank (the window has not drawn)";
+    for (;;) {
+      img = CaptureAt(v.window, sharp);
+      if (img && !ImageIsBlank(img)) break;
+      if (img) { CGImageRelease(img); img = NULL; }
+      else { why = @"the window server returned no image for the window"; }
+      if (CACurrentMediaTime() >= until) { *err = why; return nil; }
+      Frame(v);
+      [CATransaction flush];
+      usleep(17 * 1000);
+    }
     img = WithPointer(img, gCapMinX, gCapMinY, gCapSx);
     BOOL ok = WritePng(img, a[0]);
     if (img) CGImageRelease(img);
-    if (!ok) { *err = @"capture failed"; return nil; }
+    if (!ok) {
+      [[NSFileManager defaultManager] removeItemAtPath:a[0] error:NULL];
+      *err = [@"could not write the picture " stringByAppendingString:a[0]];
+      return nil;
+    }
     return a[0];
   }
   if ([cmd isEqualToString:@"frames"]) {
@@ -2142,7 +2216,8 @@ static void Exec(NSString* cmd, NSArray<NSString*>* args, void (^reply)(NSString
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       if (g) dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
       if (og) dispatch_group_wait(og, DISPATCH_TIME_FOREVER);
-      dispatch_async(dispatch_get_main_queue(), ^{ reply(@"ok done"); });
+      NSString* why = FramesError();
+      dispatch_async(dispatch_get_main_queue(), ^{ reply(why.length ? [@"err " stringByAppendingString:why] : @"ok done"); });
     });
     return;
   }
@@ -2154,8 +2229,10 @@ static void Exec(NSString* cmd, NSArray<NSString*>* args, void (^reply)(NSString
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
       if (g) dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
       double ms = inp > 0 ? (inp - t0) * 1000.0 : -1;
+      NSString* why = FramesError();
       dispatch_async(dispatch_get_main_queue(), ^{
-        reply([NSString stringWithFormat:@"ok stopped last-input %.1f", ms]);
+        reply(why.length ? [@"err " stringByAppendingString:why]
+                        : [NSString stringWithFormat:@"ok stopped last-input %.1f", ms]);
       });
     });
     return;

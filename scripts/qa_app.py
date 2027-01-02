@@ -430,7 +430,7 @@ class App:
         keep = os.path.join(VOLUME, "runs/keep") if os.path.isdir(VOLUME) else self.dir
         os.makedirs(keep, exist_ok=True)
         path = os.path.join(keep, f"qa-{os.path.basename(self.dir)}-{time.strftime('%H%M%S')}-{time.time_ns() // 1000000 % 1000:03d}.png")
-        self.ask(f"shot {path}", wait=False)  # written while the text is read
+        self.ask(f"shot {path}")
         return path
 
     def set_chat(self, name):
