@@ -1,6 +1,8 @@
 """./dev qa: this checkout's real app, off screen, used like a person from the command line.
+Each chat drives its own copy of it, with its own data: no other chat restarts it or ends it.
 
-  up [--new] [--ships]       start it (once: a second call answers at once); applies what you edited
+  up [--new] [--ships]       start it (once: a second call answers at once); applies what you edited,
+                             which no other command does
                              (--new: as on a Mac that never had Intra, with no agent installed but
                              Claude, signed out, and made-up profiles of other browsers to bring over;
                              --ships: with the window an update takes. Without it the window is made
@@ -369,7 +371,7 @@ def main(argv):
     if verb == "log" and not app.running():
         print("no app is up: ./dev qa up starts one" + (f" (the last one ended: {why})" if (why := app.ended()) else ""))
         return 0
-    # Two at once in one checkout made its folder twice (INT-53): the second waits, then finds the app up.
+    # Two at once in one chat made its folder twice (INT-53): the second waits, then finds the app up.
     with app.starting():
         if verb == "up":
             app.up("--new" in args, "--ships" in args)

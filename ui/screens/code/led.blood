@@ -3,9 +3,10 @@ namespace code
 
 pub const LEADS: str = "lead/"
 pub const TASKS: str = "task/"
+const ARTIFACTS: str = "artifact/"
 
 fn reads_tasks(mut r: kit.Reads<Msg>) {
-    for prefix in [LEADS, TASKS] { r.follow_for(prefix, hub.data_list(.{ plugin: .Some("tasks"), prefix: .Some(prefix.clone()) }), Msg.Tasked) }
+    for prefix in [LEADS, TASKS, ARTIFACTS] { r.follow_for(prefix, hub.data_list(.{ plugin: .Some("tasks"), prefix: .Some(prefix.clone()) }), Msg.Tasked) }
 }
 
 /// Every task as the hub has it, by its id, with what was just done to one laid over it: the list, a chat's panel, its message box and its
@@ -16,6 +17,8 @@ pub struct TaskBook {
     /// They came, or why they did not.
     pub ready: bool = false
     pub refused: str = ""
+    /// What came of the work on them: log lines, decisions and results, the oldest first.
+    pub made: Vec<hub.Artifact> = []
     priv read: Map<str, TaskRead>
     priv laid: Vec<Laid> = []
     priv ops: u64 = 0
@@ -42,6 +45,8 @@ fn Shared.heard_tasked(mut s: Shared, prefix: str, a: kit.Answer) {
         if change != .None || !s.tasks.ready { s.show_tasks() }
         s.tasks.ready = true
         s.tasks.refused = ""
+    } else if prefix == ARTIFACTS {
+        if change != .None { s.tasks.take_made(data) }
     } else if change != .None {
         s.leads = Map.new<str, hub.Lead>()
         for e in data.entries {
@@ -64,6 +69,23 @@ fn TaskBook.take(mut b: TaskBook, data: hub.DataSnapshot) {
         let task = std.json.decode<hub.Task>(e.value) catch { std.json.Bad { .. } => { continue } }
         b.read.insert(id, TaskRead { sum, task: move task })
     }
+}
+
+fn TaskBook.take_made(mut b: TaskBook, data: hub.DataSnapshot) {
+    let made: Vec<hub.Artifact> = []
+    for e in data.entries {
+        if !e.key.starts_with(ARTIFACTS) { continue }
+        made.push(std.json.decode<hub.Artifact>(e.value) catch { std.json.Bad { .. } => { continue } })
+    }
+    made.sort_by({ a, b => a.at.cmp(b.at) })
+    b.made = move made
+    b.rev += 1
+}
+
+/// What came of this task, once somebody wrote it.
+pub fn Shared.result_of(s: Shared, task: str) -> Option<hub.Artifact> {
+    for one in s.tasks.made { if one.task == task && one.kind == .Result { return .Some(one.clone()) } }
+    .None
 }
 
 /// Whether it waits for the person: a thread linked to it asks, or stopped on a task that is not done. Read from the thread, as
@@ -163,28 +185,101 @@ pub fn Shared.tasks_asking(s: Shared, lead: str) -> u64 {
     n
 }
 
-/// The tasks chat `id` leads that ask or are at work, those that ask first and then the last to move. None for a chat that leads nothing.
-pub fn Shared.live_tasks(s: Shared, id: str) -> Vec<str> {
+/// One thread at work for a lead, as the lists say it: by the task it is on, else by its own title.
+pub struct Running {
+    pub thread: str
+    pub task: Option<str>
+    pub title: str
+    /// When its current reply began.
+    pub since: str
+}
+
+/// Whether a thread is at work now, as its row in the sidebar says.
+fn Shared.runs(s: Shared, t: hub.Thread) -> bool { !t.archived && if s.state_of(t) is .Some(now) { now.0 == .Working || now.0 == .Waiting } else { false } }
+
+/// The threads of lead `id`: those under it, however deep, and not those of a lead under it.
+fn Shared.threads_under(s: Shared, id: str) -> Set<str> {
+    let ids: Vec<str> = [id.clone()]
+    let had: Set<str> = Set.new<str>()
+    let i: u64 = 0
+    while i < ids.len() {
+        if i == 0 || !s.leads.contains(ids[i]) {
+            for at in s.led_by(ids[i]) {
+                let t = s.threads()[at]
+                if t.id != id && had.insert(t.id.clone()) { ids.push(t.id.clone()) }
+            }
+        }
+        i += 1
+    }
+    had
+}
+
+/// What runs now for lead `id`, each thread once, the last to begin first. Read from the threads: a task's own state, set by
+/// hand, says only which of a thread's tasks it is on: one In progress, and of those the last to change.
+pub fn Shared.lead_jobs(s: Shared, id: str) -> Vec<Running> {
     if !s.leads.contains(id) { return [] }
+    let on: Map<str, str> = Map.new<str, str>()
+    let under = s.threads_under(id)
+    let threads: Set<str> = under.clone()
+    for x in s.task_states.keys_view() {
+        let .Some(t) = s.task_states.get_view(x) else { continue }
+        if t.lead != id || t.state == .Done || t.state == .Dismissed { continue }
+        for thread in t.threads {
+            let _ = threads.insert(thread.clone())
+            let better = if on.get_cloned(thread) is .Some(had) && s.task_states.get_view(had) is .Some(h) {
+                if (t.state == .Working) != (h.state == .Working) { t.state == .Working } else { t.changed_at > h.changed_at || t.changed_at == h.changed_at && t.id < h.id }
+            } else { true }
+            if better { on.insert(thread.clone(), t.id.clone()) }
+        }
+    }
+    let out: Vec<Running> = []
+    for thread in threads.items_view() {
+        let .Some(x) = s.thread(thread) else { continue }
+        if !s.runs(x) { continue }
+        let since = x.running_since.clone() ?? ""
+        if on.get_cloned(thread) is .Some(task) && s.task_states.get_view(task) is .Some(t) { out.push(Running { thread: thread.clone(), task: .Some(task.clone()), title: t.title.clone(), since }) }
+        else if under.contains(thread) { out.push(Running { thread: thread.clone(), task: .None, title: x.title.clone(), since }) }
+    }
+    out.sort_by({ a, b => if a.since != b.since { b.since.cmp(a.since) } else { a.thread.cmp(b.thread) } })
+    out
+}
+
+/// What lead `id`, the chats under it and the threads of its tasks ask the person now, each with its chat. What was answered
+/// here is gone at once.
+pub fn Shared.lead_asks(s: Shared, id: str) -> Vec<(str, hub.Request)> {
+    if !s.leads.contains(id) { return [] }
+    let threads = s.threads_under(id)
+    let _ = threads.insert(id.clone())
+    for x in s.task_states.keys_view() {
+        if s.task_states.get_view(x) is .Some(t) && t.lead == id && t.state != .Dismissed { for thread in t.threads { if !s.leads.contains(thread) { let _ = threads.insert(thread.clone()) } } }
+    }
+    let out: Vec<(str, hub.Request)> = []
+    for t in s.threads() {
+        // A lead under it asks in its own chat.
+        if t.archived || !threads.contains(t.id) || t.id != id && s.leads.contains(t.id) { continue }
+        for r in s.asks_of(t) { if r.request is .Some(q) { out.push((t.id.clone(), q.clone())) } }
+    }
+    out
+}
+
+/// The tasks chat `id` leads that ask or have a thread at work, those that ask first and then the last to move. None for a
+/// chat that leads nothing.
+pub fn Shared.live_tasks(s: Shared, id: str) -> Vec<str> { s.live_among(id, s.lead_jobs(id)) }
+
+/// The same, by the `jobs` of that lead.
+pub fn Shared.live_among(s: Shared, id: str, jobs: Vec<Running>) -> Vec<str> {
+    if !s.leads.contains(id) { return [] }
+    let worked: Set<str> = Set.new<str>()
+    for r in jobs { if r.task is .Some(task) { let _ = worked.insert(task.clone()) } }
     let all: Vec<(bool, str, str)> = []
     for x in s.task_states.keys_view() {
         let .Some(t) = s.task_states.get_view(x) else { continue }
         if t.lead != id { continue }
         let asks = s.task_asks(t)
-        if asks || t.state == .Working { all.push((!asks, t.changed_at.clone(), x.clone())) }
+        if asks || worked.contains(x) { all.push((!asks, t.changed_at.clone(), x.clone())) }
     }
     all.sort_by({ a, b => if a.0 != b.0 { if b.0 { .Less } else { .Greater } } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } })
     [t.2.clone() for t in all]
-}
-
-/// The tasks of lead `id` that are at work and ask nothing, each once: one whose sub-issue is at work or asks shows as that sub-issue.
-pub fn Shared.lead_jobs(s: Shared, id: str) -> Vec<hub.Task> {
-    let live = s.live_tasks(id)
-    let over: Set<str> = Set.new()
-    for x in live { if s.task_states.get_view(x) is .Some(t) && t.parent is .Some(p) { let _ = over.insert(p.clone()) } }
-    let out: Vec<hub.Task> = []
-    for x in live { if !over.contains(x) && s.task_states.get_view(x) is .Some(t) && !s.task_asks(t) { out.push(t.to_owned()) } }
-    out
 }
 
 /// The task a thread that asks is named by: of those of lead `id` it is linked to, the sub-issue rather than what it is part of.

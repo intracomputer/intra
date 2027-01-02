@@ -271,7 +271,7 @@ base_stamp=$( {
     "$base_app/Contents/Frameworks/${base_exe##*/} Framework.framework/Versions/Current/${base_exe##*/} Framework" 2>/dev/null || true
 } | shasum -a 256 | cut -c1-16)
 self_key=$(cat "$repo"/scripts/{build-branch-app,build-app,agents-app}.sh "$repo"/hub/blood/agents/**/*(.) | shasum -a 256 | cut -c1-16)
-app_key=$(printf '%s:%s:%s:%s:%s' "$window_key" "$window" "$bundle_key" "$base_stamp" "$self_key" | shasum -a 256 | cut -c1-16)
+app_key=$(printf '%s:%s:%s:%s:%s' "$window_key" "$window${INTRA_NAMES:+ named}" "$bundle_key" "$base_stamp" "$self_key" | shasum -a 256 | cut -c1-16)
 dylib=Contents/Frameworks/librune_window.dylib
 dylib_in=Intra.app/$dylib
 
