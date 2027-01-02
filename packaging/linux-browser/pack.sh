@@ -85,12 +85,20 @@ cp "$(dirname "$0")/../../VERSION" "$into/intra-bundle/app-version"
 # The window draws with wgpu, which no distribution ships: it travels beside it.
 cp "$wgpu" "$into/libwgpu_native.so"
 
-for size in 24 48 64 128 256; do
-  icon="$src/intra-$size.png"
-  [ -f "$icon" ] || icon="$src/chrome/app/theme/chromium/linux/product_logo_$size.png"
-  [ -f "$icon" ] || icon="$src/chrome/app/theme/chromium/product_logo_$size.png"
-  [ ! -f "$icon" ] || cp "$icon" "$into/intra-$size.png"
-done
+# Intra's icon, never the Chromium tree's: the sizes Windows' icon file already holds as PNG.
+python3 -I - "$(dirname "$0")/../../scripts/windows/intra.ico" "$into" <<'PY'
+import struct, sys
+ico = open(sys.argv[1], "rb").read()
+found = {}
+for at in range(6, 6 + 16 * struct.unpack_from("<H", ico, 4)[0], 16):
+    size, length, start = ico[at] or 256, *struct.unpack_from("<II", ico, at + 8)
+    found[size] = ico[start:start + length]
+for size in (24, 48, 64, 128, 256):
+    if not found.get(size, b"").startswith(b"\x89PNG"):
+        sys.exit(f"pack: {sys.argv[1]} has no PNG of {size}")
+    with open(f"{sys.argv[2]}/intra-{size}.png", "wb") as file:
+        file.write(found[size])
+PY
 # X11's class is the desktop file's name with a capital; Wayland's app_id is the name itself.
 cat > "$into/intra.desktop" <<'DESKTOP'
 [Desktop Entry]
