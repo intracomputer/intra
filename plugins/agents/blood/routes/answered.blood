@@ -41,7 +41,12 @@ fn answered_in(id: str) -> Vec<Row> needs { contracts.Threads, contracts.Schedul
         // Whether the thread has it yet, as the row's status: its own chat draws no such thing.
         let failed = try { contracts.Threads.turn_item(id, contracts.undelivered_item_id(ask.request_id))? } catch { error => fail no_store(error) }
         let how: contracts.TurnItemStatus = if failed is .Some(_) { .Failed } else { .Completed }
-        let said = try { contracts.Threads.turn_item(id, contracts.user_turn_item_id("$ANSWER${ask.request_id}"))? } catch { error => fail no_store(error) }
+        // An answer that did not arrive goes on as a second message, which then says where it stands.
+        let again = try { contracts.Threads.turn_item(id, contracts.user_turn_item_id("$ANSWER${ask.request_id}:again"))? } catch { error => fail no_store(error) }
+        let said = if again is .Some(_) { again.clone() } else { try { contracts.Threads.turn_item(id, contracts.user_turn_item_id("$ANSWER${ask.request_id}"))? } catch { error => fail no_store(error) } }
+        // A question of a running agent is sent once the call that asked it has finished. One answered as a message has no such call.
+        let live = wanted.any({ r => r.id == ask.request_id && r.response_capability is .Live })
+        if live && again.is_none() && how == .Completed && item.base.node_id is .Some(node_id) && !try { has_taken(id, node_id)? } catch { error => fail no_store(error) } { how = .Pending }
         if said is .Some(message) {
             view.items.insert(message.base.id.clone(), message.clone())
             if message.base.run_id is .Some(run_id) {
@@ -49,7 +54,10 @@ fn answered_in(id: str) -> Vec<Row> needs { contracts.Threads, contracts.Schedul
                 if run is .Some(one) { view.runs.insert(one.id.clone(), one.clone()) }
             }
             // The message is the row, unless it still waits its turn.
-            if view.message_shows(message) { shown = message.base.id.clone() } else { how = .Pending }
+            if view.message_shows(message) {
+                shown = message.base.id.clone()
+                if again is .Some(_) { how = .Completed }
+            } else { how = .Pending }
         }
         ids.push((shown, how))
     }
@@ -67,6 +75,16 @@ fn answered_in(id: str) -> Vec<Row> needs { contracts.Threads, contracts.Schedul
     out
 }
 
+/// False while the call that asked, the parent of the question's node `id`, has not finished.
+fn has_taken(thread_id: str, id: str) -> bool needs { contracts.Threads } fails { contracts.StoreError } {
+    let asked = contracts.Threads.records(thread_id, [.Nodes], contracts.RecordFilter { node_ids: .Some([id.clone()]) })?
+    let .Some(node) = asked.nodes.find({ n => n.id == id }) else { return true }
+    let .Some(parent) = node.parent_node_id else { return true }
+    let calls = contracts.Threads.records(thread_id, [.Nodes], contracts.RecordFilter { node_ids: .Some([parent.clone()]) })?
+    let .Some(call) = calls.nodes.find({ n => n.id == parent }) else { return true }
+    !(call.kind is .ToolCall) || call.status is .Completed
+}
+
 fn by_answer(a: Row, b: Row) -> Ordering {
     let when = std.text.cmp(a.updated_at, b.updated_at)
     if when == .Equal { std.text.cmp(a.id, b.id) } else { when }
@@ -78,6 +96,8 @@ fn all_of(held: std.SecureMap<str, Vec<Row>>) -> Vec<Row> {
     rows.sort_by(by_answer)
     rows
 }
+
+const AGAIN_MS: u64 = 500
 
 /// Whether an event may change what is answered in its thread, or where the thread stands.
 fn may_answer(event: contracts.DomainEventKind) -> bool {
@@ -110,9 +130,19 @@ fn answered_rows(call: intra.Call, mut out: intra.Stream) -> str needs { Reading
     if !(input.watch ?? false) { return snapshot }
     if !out.tell("snapshot", snapshot) { return "null" }
     loop {
-        let .Some(events) = next_events(sequence, out)? else { return "null" }
+        // The stream of all threads does not say that a call finished, so what still waits is looked at again.
+        let waiting: Vec<str> = []
+        for row in shown { if row.status == .Pending && !waiting.contains(row.thread_id) { waiting.push(row.thread_id.clone()) } }
+        let events: Vec<contracts.StoredEvent> = if waiting.is_empty() {
+            let .Some(came) = next_events(sequence, out)? else { return "null" }
+            came
+        } else {
+            std.time.sleep(std.time.millis(AGAIN_MS.to_i64()))
+            if !out.alive() { return "null" }
+            try { contracts.Events.after(.None, sequence, TAKEN)? } catch { error => fail no_store(error) }
+        }
         sequence = end_of(events, sequence)
-        let touched: Vec<str> = []
+        let touched = waiting
         for stored in events {
             let id = stored.event.base.thread_id.clone()
             if id != lead && may_answer(stored.event.event) && !touched.contains(id) { touched.push(id) }

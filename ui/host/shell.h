@@ -20,9 +20,9 @@ void shell_close(uint64_t shell);
 bool shell_aim(uint64_t shell, const uint8_t* url, size_t url_n, const uint8_t* token, size_t token_n, const uint8_t* app, size_t app_n);
 int32_t shell_bell(uint64_t shell);
 // What `shell_step` fills: 1 for a dark theme, what tints the ground under ours (linear r, g, b and how much of it covers), and
-// how large the window is to be, 0 when as the person has it, and a space's further ground (live.blood `ground`). `n` is
+// a space's further ground (live.blood `ground`). `n` is
 // how many floats there are.
-typedef struct { float dark, tint[4], fits_w, fits_h, ground[8]; } ShellLook;
+typedef struct { float dark, tint[4], ground[8]; } ShellLook;
 #define SHELL_LOOK (sizeof(ShellLook) / sizeof(float))
 double shell_step(uint64_t shell, ShellLook* look, size_t n);
 // A tab's page as `shell_web_pages` tells it (live.blood `web_pages`): its slot, the tab's number, -1 for the active one, where
@@ -78,4 +78,4 @@ size_t shell_link(uint64_t shell, uint8_t* out, size_t n);
 void shell_gives(uint64_t shell, uint32_t what, const uint8_t* json, size_t n);
 
 enum { SHELL_AT_PAGE, SHELL_AT_OURS, SHELL_AT_STRIP };      // live.blood AT_*
-enum { SHELL_FILES_NONE, SHELL_FILES_PICK, SHELL_FILES_PASTE, SHELL_FILES_OVER, SHELL_FILES_OUT, SHELL_FILES_DROP, SHELL_FILES_LINK, SHELL_FILES_SHOW, SHELL_FILES_SAVE, SHELL_FILES_COPY_PICTURE, SHELL_FILES_COPY_FILE, SHELL_FILES_CARRY, SHELL_FILES_TRASH, SHELL_FILES_BACK, SHELL_FILES_FOLDER, SHELL_FILES_MINIMIZE, SHELL_FILES_MAXIMIZE, SHELL_FILES_CLOSE };  // files.blood
+enum { SHELL_FILES_NONE, SHELL_FILES_PICK, SHELL_FILES_PASTE, SHELL_FILES_OVER, SHELL_FILES_OUT, SHELL_FILES_DROP, SHELL_FILES_LINK, SHELL_FILES_SHOW, SHELL_FILES_SAVE, SHELL_FILES_COPY_PICTURE, SHELL_FILES_COPY_FILE, SHELL_FILES_CARRY, SHELL_FILES_TRASH, SHELL_FILES_BACK, SHELL_FILES_FOLDER, SHELL_FILES_MINIMIZE, SHELL_FILES_MAXIMIZE, SHELL_FILES_CLOSE, SHELL_FILES_FRONT };  // files.blood

@@ -524,6 +524,10 @@ static void serve(Shell *s) {
             s->window = what - SHELL_FILES_MINIMIZE + 1;
             continue;
         }
+        if (what == SHELL_FILES_FRONT) {
+            os_front(s->parent);
+            continue;
+        }
         if (what == SHELL_FILES_PICK || what == SHELL_FILES_SHOW) {
             size_t i = 0;
             while (i < sizeof s->choosing / sizeof *s->choosing && s->choosing[i].dialog) i++;

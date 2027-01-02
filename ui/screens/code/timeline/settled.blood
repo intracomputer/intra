@@ -8,24 +8,38 @@ pub struct Settled {
     of: str = ""
     joins: u64 = 0
     older: u64 = 0
-    /// The row they end before; 0 while there are none.
+    /// The first such place, and the last one: the row that stands after it; 0 while there is none. An older page changes
+    /// nothing between the two.
+    pub first: u64 = 0
     pub to: u64 = 0
-    /// The runs before it, and the forms for a secret: a row that comes later and is of one of these brings it back.
+    /// The runs before the last place, those of them before the first one, and the forms for a secret: a row that comes later and is
+    /// of one of these brings it back.
     runs: Set<str>
+    opening: Set<str>
     forms: Set<str>
 }
 
-pub fn Settled.new() -> Settled { Settled { runs: Set.new<str>(), forms: Set.new<str>() } }
+/// What `learn` found. `Grown`: `by` rows came before the others, and only the lines of the rows up to `upto` are other ones.
+@derive(Copy, Eq)
+pub enum Learnt { Same, Grown { by: u64, upto: u64 }, Anew }
 
-/// Finds that place again when the older rows are others, or a new row is of a turn before it. Says whether it did. `of` is the
-/// chat, and `joins` how often its older rows were put together anew.
-pub fn Settled.learn(mut s: Settled, of: str, joins: u64, rows: Rows) -> bool {
-    if s.of == of && s.joins == joins && s.older == rows.older.len && !s.reached(rows) { return false }
+pub fn Settled.new() -> Settled { Settled { runs: Set.new<str>(), opening: Set.new<str>(), forms: Set.new<str>() } }
+
+/// Finds those places again when the older rows are others, or a new row is of a turn before the last one. `of` is the chat, and
+/// `joins` how often its older rows were put together anew.
+pub fn Settled.learn(mut s: Settled, of: str, joins: u64, rows: Rows) -> Learnt {
+    if s.of == of && s.joins == joins {
+        if s.older == rows.older.len && !s.reached(rows) { return .Same }
+        if s.first > 0 && rows.older.len > s.older {
+            let (by, upto) = (rows.older.len - s.older, rows.older.len - s.older + s.first)
+            if s.grow(rows, by, upto) { return .Grown { by, upto } }
+        }
+    }
     s.of = of.clone()
     s.joins = joins
     s.older = rows.older.len
     s.find(rows)
-    true
+    .Anew
 }
 
 fn same_run(rows: Rows, i: u64) -> bool { i > 0 && rows.at(i).run_id == rows.at(i - 1).run_id }
@@ -40,33 +54,86 @@ fn Settled.reached(s: Settled, rows: Rows) -> bool {
     false
 }
 
+/// The last row of each run, and of each form the one that answers.
+struct Far { ends: Map<str, u64>, given: Map<str, u64> }
+
+/// Those of the rows before `to`.
+fn far_of(rows: Rows, to: u64) -> Far {
+    let far = Far { ends: Map.new<str, u64>(), given: Map.new<str, u64>() }
+    for k in 0..to {
+        let i = to - 1 - k
+        if rows.at(i).run_id is .Some(id) && !(i + 1 < to && same_run(rows, i + 1)) && !far.ends.contains(id) { far.ends.insert(id.clone(), i) }
+    }
+    for i in 0..to { if rows.at(i).kind == .UserMessage && rows.at(i).secret is .Some(x) { far.given.insert(x.request_id.clone(), i) } }
+    far
+}
+
+/// The last row that row `i` has to do with.
+fn Far.last_of(f: Far, rows: Rows, i: u64) -> u64 {
+    let r = rows.at(i)
+    let last = i
+    if r.run_id is .Some(id) && !same_run(rows, i) { last = std.num.max(last, f.ends.get_cloned(id) ?? i) }
+    if rows.known[i].form && r.secret is .Some(x) { last = std.num.max(last, f.given.get_cloned(x.request_id) ?? i) }
+    last
+}
+
+/// A row that had not ended, or waits for the person.
+fn unsure(rows: Rows, i: u64) -> bool { rows.known[i].open || rows.known[i].waits || rows.at(i).status == .Waiting }
+
 fn Settled.find(mut s: Settled, rows: Rows) {
+    s.first = 0
     s.to = 0
     s.runs = Set.new<str>()
     s.forms = Set.new<str>()
-    // The last row of each run.
-    let ends: Map<str, u64> = Map.new<str, u64>()
-    for k in 0..rows.len() {
-        let i = rows.len() - 1 - k
-        if rows.at(i).run_id is .Some(id) && !(i + 1 < rows.len() && same_run(rows, i + 1)) && !ends.contains(id) { ends.insert(id.clone(), i) }
-    }
-    // The last row of the runs so far, and of the forms the one that answers.
-    let given: Map<str, u64> = Map.new<str, u64>()
-    for i in 0..rows.len() { if rows.at(i).kind == .UserMessage && rows.at(i).secret is .Some(x) { given.insert(x.request_id.clone(), i) } }
+    let far = far_of(rows, rows.len())
     let reach: u64 = 0
     for i in 0..std.num.min(rows.older.len, rows.known.len) {
-        let r = rows.at(i)
-        if i > 0 && reach < i && begins(r) { s.to = i }
-        let fact = rows.known[i]
-        if fact.open || fact.waits || r.status == .Waiting { break }
-        if r.run_id is .Some(id) && !same_run(rows, i) { reach = std.num.max(reach, ends.get_cloned(id) ?? i) }
-        if fact.form && r.secret is .Some(x) { reach = std.num.max(reach, given.get_cloned(x.request_id) ?? i) }
+        if i > 0 && reach < i && begins(rows.at(i)) {
+            s.to = i
+            if s.first == 0 { s.first = i }
+        }
+        if unsure(rows, i) { break }
+        reach = std.num.max(reach, far.last_of(rows, i))
     }
-    for i in 0..s.to {
+    s.take_runs(rows, s.to)
+    s.opening = runs_of(rows, s.first)
+}
+
+/// Takes the `by` rows that came before the others: what stood between the two places stands on. False when it does not, as
+/// when a turn there has rows among the new ones too.
+fn Settled.grow(mut s: Settled, rows: Rows, by: u64, upto: u64) -> bool {
+    if rows.known.len < upto { return false }
+    for i in 0..by {
+        if unsure(rows, i) || rows.known[i].form || rows.known[i].gives { return false }
+        if rows.at(i).run_id is .Some(id) && !same_run(rows, i) && s.runs.contains(id) && !s.opening.contains(id) { return false }
+    }
+    let far = far_of(rows, upto)
+    let (first, reach): (u64, u64) = (upto, 0)
+    for i in 0..upto {
+        if i > 0 && reach < i && begins(rows.at(i)) { first = i; break }
+        reach = std.num.max(reach, far.last_of(rows, i))
+    }
+    s.older = rows.older.len
+    s.first = first
+    s.to += by
+    s.take_runs(rows, by)
+    s.opening = runs_of(rows, first)
+    !s.reached(rows)
+}
+
+/// Keeps the runs and the forms of the rows before `to`.
+fn Settled.take_runs(mut s: Settled, rows: Rows, to: u64) {
+    for i in 0..to {
         let r = rows.at(i)
         if r.run_id is .Some(id) && !same_run(rows, i) { let _ = s.runs.insert(id.clone()) }
         if rows.known[i].form && r.secret is .Some(x) { let _ = s.forms.insert(x.request_id.clone()) }
     }
+}
+
+fn runs_of(rows: Rows, to: u64) -> Set<str> {
+    let out = Set.new<str>()
+    for i in 0..to { if rows.at(i).run_id is .Some(id) && !same_run(rows, i) { let _ = out.insert(id.clone()) } }
+    out
 }
 
 /// Whether a row is a message of the person's that shows as one and began a turn.

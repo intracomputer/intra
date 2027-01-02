@@ -93,6 +93,12 @@ const providerOf = async (env: Env, user: string) =>
       .first<{ id: string }>()
   )?.id ?? "";
 
+/** What a device calls itself, "" for what can't be a name. */
+const labelOf = (name: unknown) => {
+  const label = typeof name === "string" ? name.trim() : "";
+  return label.length > 64 || /\p{C}/u.test(label) ? "" : label;
+};
+
 /** The device flow, RFC 8628. The full session Better Auth would hand out never leaves this Worker. */
 async function deviceFlow(request: Request, env: Env, path: string) {
   const auth = authFor(env);
@@ -108,9 +114,8 @@ async function deviceFlow(request: Request, env: Env, path: string) {
   await limit(env, `poll ${addressOf(request)}`, 60, 60);
   const { device_code, name, public_key, proof } = await body(request);
   // Checked before the code is spent.
-  const label = typeof name === "string" ? name.trim() : "";
-  if (typeof device_code !== "string" || !label || label.length > 64 || /\p{C}/u.test(label))
-    return refuse(400, "invalid_request");
+  const label = labelOf(name);
+  if (typeof device_code !== "string" || !label) return refuse(400, "invalid_request");
   if (typeof public_key !== "string" || !KEY.test(public_key))
     return refuse(400, "invalid_public_key");
   const at = new URL(request.url).origin;
@@ -231,6 +236,7 @@ async function route(request: Request, env: Env, path: string): Promise<Response
   // Every statement below names the account: a session of another one does not exist.
   const claims = { sub: who.user, dev: device, sid: id };
   if (action === "lease") {
+    const label = labelOf((await body(request)).name);
     // Only the device that made it: another of the same person can't put it out. One statement, so two of its hubs never get the same
     // number, and a device removed this moment gets none.
     const leased = await env.DB.prepare(
@@ -241,6 +247,13 @@ async function route(request: Request, env: Env, path: string): Promise<Response
       .bind(device, id, who.user)
       .first<{ epoch: number }>();
     if (!leased) return refuse(404, "not_found");
+    // The name it signed in with may be an old one, or none of its own: the others see the one it has now.
+    if (label)
+      await env.DB.prepare(
+        'UPDATE device SET name = ?1 WHERE id = ?2 AND "userId" = ?3 AND name <> ?1',
+      )
+        .bind(label, device, who.user)
+        .run();
     const signed = await relayToken(env, { ...claims, role: "host", epoch: leased.epoch });
     return Response.json({
       epoch: leased.epoch,

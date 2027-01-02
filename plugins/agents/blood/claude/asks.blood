@@ -161,11 +161,17 @@ fn wait_for_person(mut s: Session, mut t: Turn, ask: str, tool: str, name: str, 
     s.requests.push(Request { ask: ask.clone(), tool: tool.clone(), name: name.clone(), input: input.clone(), suggestions: suggestions.clone(), ceiling: t.input.runtime_policy.max_runtime_mode.is_some(), node, request: row.clone(), item })
 }
 
-/// The CLI doesn't want the answer any more, or can't hear it.
-fn withdraw(mut s: Session, ask: str) needs { contracts.AdapterEvents, std.sys.Clock } {
+/// The CLI doesn't want the answer any more, or can't hear it. `died`: its process ended by itself, so a question to the
+/// person still stands, and its answer goes as a message.
+fn withdraw(mut s: Session, ask: str, died: bool) needs { contracts.AdapterEvents, std.sys.Clock } {
     let kept: Vec<Request> = []
     for request in std.mem.replace(mut s.requests, []) {
         if !ask.is_empty() && request.ask != ask { kept.push(request.clone()); continue }
+        if request.answered is .Some(call) { untaken(mut s, call, request.request.id); continue }
+        if died && request.request.kind is .UserInput {
+            tell(s, .RuntimeRequestUpdated { driver: DRIVER, thread_id: .None, runtime_request: contracts.RuntimeRequest { response_capability: .Message, ..request.request.clone() } })
+            continue
+        }
         let now = contracts.now()
         let row = request.request.clone()
         row.status = .Cancelled
@@ -184,6 +190,20 @@ fn withdraw(mut s: Session, ask: str) needs { contracts.AdapterEvents, std.sys.C
     s.requests = kept
 }
 
+fn untaken(mut s: Session, call: u64, request_id: str) {
+    let fault = contracts.AdapterFault.RuntimeRequestResponse { request_id: request_id.clone() }
+    s.answer(call, .Refused { error: refused(fault, .Some("Claude ended before it took the answer to $request_id.")) })
+}
+
+/// The CLI prints a result for the call `tool`: where that call asked the person, it has their answer now.
+fn taken(mut s: Session, tool: str, failed: bool) {
+    let .Some(at) = s.requests.find_index { request => request.tool == tool && request.answered is .Some(_) } else { return }
+    let request = s.requests[at].clone()
+    let _ = try s.requests.remove(at)
+    let .Some(call) = request.answered else { return }
+    if failed { untaken(mut s, call, request.request.id) } else { s.answer(call, .Done { answer: .Done }) }
+}
+
 /// The person's word goes to the CLI. The core has already written it down.
 fn respond(mut s: Session, ask: u64, input: contracts.AdapterRuntimeRequestResponseInput) {
     let fault = contracts.AdapterFault.RuntimeRequestResponse { request_id: input.request_id.clone() }
@@ -198,7 +218,6 @@ fn respond(mut s: Session, ask: u64, input: contracts.AdapterRuntimeRequestRespo
         s.answer(ask, .Refused { error: refused(fault, .Some("Claude $kind request ${input.request_id} requires an approval decision.")) })
         return
     }
-    let _ = try s.requests.remove(at)
     if asked_person {
         let answers = Obj {}
         if input.answers is .Some(given) { given.for_each { question, answer => answers.text(question, answer_text(answer.text)) } }
@@ -206,7 +225,12 @@ fn respond(mut s: Session, ask: u64, input: contracts.AdapterRuntimeRequestRespo
         if json_at(request.input, "questions") is .Some(questions) { o.raw("questions", questions) }
         o.raw("answers", answers.done())
         allow(mut s, request.ask, request.tool, o.done(), "", "")
-    } else if request.request.kind is .McpElicitation {
+        // Sent is not taken: the call is answered when the CLI prints the question's result.
+        s.requests[at].answered = .Some(ask)
+        return
+    }
+    let _ = try s.requests.remove(at)
+    if request.request.kind is .McpElicitation {
         reply_ok(mut s, request.ask, match input.decision {
             .Some(.Accept) => "{\"action\":\"accept\",\"content\":{}}",
             .Some(.AcceptForSession) => "{\"action\":\"accept\",\"content\":{}}",

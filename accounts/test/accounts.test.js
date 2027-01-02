@@ -520,7 +520,11 @@ describe("devices and sessions", { concurrency: true }, () => {
     // Another device of the same person neither takes it over nor ends it.
     answered(await box.call(`/v1/sessions/${sid}/lease`, POST()), 404, "not_found");
     answered(await box.call(`/v1/sessions/${sid}`, DELETE), 404, "not_found");
-    assert.equal((await mac.call(`/v1/sessions/${sid}/lease`, POST())).json.epoch, 2);
+    // It is called as its computer is now, and keeps its name when that says none.
+    const again = POST({ name: "Ada's Mac" });
+    assert.equal((await mac.call(`/v1/sessions/${sid}/lease`, again)).json.epoch, 2);
+    const names = async () => (await mac.call("/v1/devices")).json.devices.map((d) => d.name);
+    assert.deepEqual((await names()).sort(), ["Ada's Mac", "Box"]);
     answered(await mac.call(`/v1/sessions/${sid}/renew`, POST({ epoch: 1 })), 409, "stale_lease");
     assert.deepEqual(
       (await mac.call("/v1/sessions")).json.sessions.map((s) => [s.id, s.host, s.epoch]),
