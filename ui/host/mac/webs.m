@@ -4,7 +4,8 @@
 // - no network: the policy below comes before the source, which cannot relax it;
 // - no way out: only our own load goes through; links, forms and scripts that go elsewhere, new windows and
 //   downloads are refused;
-// - no bridge: its one message is its height, a number, sent from a world the page neither sees nor posts to.
+// - no bridge: its height, a number, and what it says the person would send, which it writes on its own body, are read and
+//   sent from a world the page neither sees nor posts to. The app shows those words and sends them only on its own button.
 #import "host.h"
 #import "pages.h"
 
@@ -57,6 +58,16 @@ static NSString* const kHeight =
      "if(o){o.observe(document.documentElement);if(document.body)o.observe(document.body);}"
      "window.addEventListener('load',measure);window.addEventListener('resize',measure);measure();})();";
 
+// What the page says the person would send (`data-answer` on its body), each time it changes. A page that changes it
+// without end is no longer heard.
+static NSString* const kAnswer =
+    @"(function(){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.intraHeight;if(!h)return;"
+     "var said='',posts=0,since=0;"
+     "function read(){var b=document.body,w=String(b&&b.getAttribute('data-answer')||'').slice(0,400);if(w===said)return;"
+     "var t=Date.now();if(t-since>5000){since=t;posts=0;}if(++posts>300)return;said=w;h.postMessage(w);}"
+     "new MutationObserver(read).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['data-answer']});"
+     "window.addEventListener('load',read);read();})();";
+
 // The wheel scrolls the chat, unless the page is taller than its room or has all of it (it may scroll parts of its own). With Command or Control, and two fingers that pinch, it is
 // for what holds the page, which says how large it is.
 @interface IntraWeb : WKWebView
@@ -104,8 +115,14 @@ static NSString* const kHeight =
                                                                    injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
                                                                 forMainFrameOnly:YES
                                                                   inContentWorld:apart]];
+    [how.userContentController addUserScript:[[WKUserScript alloc] initWithSource:kAnswer
+                                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                                forMainFrameOnly:YES
+                                                                  inContentWorld:apart]];
   }];
   ((IntraWeb*)w.web).under = self.owner.ours;
+  // A view with no page yet is white: until its first one has loaded, what stands behind it shows.
+  [w.web setValue:@NO forKey:@"drawsBackground"];
   w.drawn = w.wants = CATransform3DIdentity;
   return w;
 }
@@ -140,6 +157,7 @@ static NSString* const kHeight =
 
 - (void)webView:(WKWebView*)web didFinishNavigation:(WKNavigation*)to {
   IntraWebAt* w = [self of:web];
+  [web setValue:@YES forKey:@"drawsBackground"];
   w.drawn = CATransform3DIdentity;
   [self draw:w];
   if (w.folds) [web evaluateJavaScript:[NSString stringWithFormat:kRefold, w.folds] inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"intra-height"] completionHandler:nil];
@@ -213,6 +231,14 @@ static NSString* const kHeight =
 }
 
 - (void)userContentController:(WKUserContentController*)from didReceiveScriptMessage:(WKScriptMessage*)said {
+  if ([said.body isKindOfClass:NSString.class]) {
+    IntraWebAt* at = [self of:said.webView];
+    NSData* words = [(NSString*)said.body dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    if (!at || !self.owner.shell) return;
+    shell_web_answers(self.owner.shell, at.slot, words.bytes, words.length);
+    [self.owner step];
+    return;
+  }
   if (![said.body isKindOfClass:NSNumber.class]) return;
   double tall = [said.body doubleValue];
   if (!isfinite(tall) || tall < 0) return;
