@@ -1,6 +1,7 @@
 // macOS-specific C interface on top of the shared WindowHost ABI (../ui_host_abi.h):
 // MacUnsafeHost native texture binding, optional Metal post-pass hook, a11y_mac.m, and metal_mac.m.
 #pragma once
+#include <CoreGraphics/CoreGraphics.h>
 #include "../ui_host_abi.h"
 
 #ifdef __cplusplus
@@ -161,6 +162,8 @@ bool     ui_metal_clear_external(UiMetal *m, uint32_t slot);
 // What `ui_movie_play` is asked.
 #define UI_MOVIE_PLAY 1uLL
 #define UI_MOVIE_LOUD 2uLL // its sound is heard
+// The first frame of the film at `url`, no larger than `side` pixels either way; NULL when it can't be read. The caller lets it go.
+CGImageRef ui_movie_first_frame(CFURLRef url, uint32_t side) CF_RETURNS_RETAINED;
 void    *ui_movie_open(UiMetal *m, uint32_t slot, const uint8_t *src, uint64_t len, bool live, void (*ready)(void *), void *ctx);
 // One of the web, by its https address (web_film_mac.m says where it may go). It is asked for at once: call it for a person's press
 // on Play alone. With no window it asks nobody, and waits.

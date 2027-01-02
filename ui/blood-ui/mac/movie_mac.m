@@ -45,6 +45,21 @@ static NSURL *movie_file(const uint8_t *src, uint64_t len) {
     return regular.boolValue ? url : nil;
 }
 
+CGImageRef ui_movie_first_frame(CFURLRef url, uint32_t side) {
+    NSNumber *regular = nil;
+    if (![((__bridge NSURL *)url).URLByResolvingSymlinksInPath getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] || !regular.boolValue) return NULL;
+    // It reads that file and nothing it names.
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:(__bridge NSURL *)url options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
+    AVAssetImageGenerator *from = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    from.appliesPreferredTrackTransform = YES;
+    from.maximumSize = CGSizeMake(side, side);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGImageRef still = [from copyCGImageAtTime:kCMTimeZero actualTime:NULL error:NULL];
+#pragma clang diagnostic pop
+    return still;
+}
+
 // How large it is, the way up it was filmed, from the file's own index: said before its first frame is here.
 static void movie_shape(UiMovie *v) {
 #pragma clang diagnostic push
