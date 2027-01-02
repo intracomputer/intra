@@ -3,10 +3,8 @@
 // - nothing is kept or shared: a data store in memory, no base address, so no site's cookies or storage;
 // - no network: the policy below comes before the source, which cannot relax it;
 // - no way out: only our own load goes through; links, forms and scripts that go elsewhere, new windows and
-//   downloads are refused. A page marked as `opens` (a lead's Home) has one thing more: the address of a link the
-//   person themself pressed is told to the app, which decides what to open;
-// - no bridge: its messages are its height, a number, and that address, both sent from a world the page neither sees
-//   nor posts to.
+//   downloads are refused;
+// - no bridge: its one message is its height, a number, sent from a world the page neither sees nor posts to.
 #import "host.h"
 #import "pages.h"
 
@@ -15,7 +13,6 @@ static NSString* const kPolicy =
      "script-src 'unsafe-inline'; img-src data:; font-src data:\">";
 static NSString* const kDiagrams = @"<script id=\"diagrams\"></script>";  // web.blood DIAGRAMS
 static NSString* const kFills = @"<script id=\"fills\"></script>";        // web.blood FILLS
-static NSString* const kOpens = @"<script id=\"opens\"></script>";        // web.blood OPENS
 static NSString* const kTheme = @"<style id=\"theme\">";                 // web.blood Theme.css
 
 // Our own faces, which a page with no way out can't fetch.
@@ -54,18 +51,11 @@ static NSString* const kHeight =
      "probe=null;last=height;at=view;chased=0;cleared=true;post(dh*dv>0&&Math.abs(dh)>=Math.abs(dv)-1?0:height);return;}"
      "if(height===last){if(view!==at){at=view;chased=0;}return;}"
      "chased=last!==undefined&&(height-last)*(view-at)>0?chased+1:0;var back=at;last=height;at=view;"
-     "if(chased>=2&&!cleared&&!r.hasAttribute('data-folds')){probe={view:view,height:height};post(back);return;}"
+     "if(chased>=2&&!cleared){probe={view:view,height:height};post(back);return;}"
      "post(height);}"
      "var o=window.ResizeObserver&&new ResizeObserver(measure);"
      "if(o){o.observe(document.documentElement);if(document.body)o.observe(document.body);}"
      "window.addEventListener('load',measure);window.addEventListener('resize',measure);measure();})();";
-
-// A link the person pressed, by their own hand or Return: a script's click is not trusted and says nothing. It is heard
-// in the world apart, before the page's own script sees the press.
-static NSString* const kWent =
-    @"document.addEventListener('click',function(e){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.intraWent;"
-     "var a=h&&e.isTrusted&&e.target.closest&&e.target.closest('a');if(!a)return;var u=a.href;if(u&&u.baseVal!==undefined)u=u.baseVal;"
-     "if(u){e.preventDefault();h.postMessage(String(u));}},true);";
 
 // The wheel scrolls the chat, unless the page is taller than its room or has all of it (it may scroll parts of its own). With Command or Control, and two fingers that pinch, it is
 // for what holds the page, which says how large it is.
@@ -91,7 +81,6 @@ static NSString* const kWent =
 // One of these pages: its own load is the only one that goes through.
 @interface IntraWebAt : IntraPageAt
 @property(nonatomic) BOOL loaded;
-@property(nonatomic) BOOL opens;       // a link the person presses is told to the app
 @property(nonatomic, copy) NSString* rest;  // what it was loaded with, apart from the theme
 @property(nonatomic, copy) NSString* folds;
 @property(nonatomic) unsigned turn;    // the load asked for last
@@ -111,11 +100,6 @@ static NSString* const kWent =
   IntraWebAt* w = [[IntraWebAt alloc] init];
   w.web = [self view:IntraWeb.class with:^(WKWebViewConfiguration* how) {
     [how.userContentController addScriptMessageHandler:self contentWorld:apart name:@"intraHeight"];
-    [how.userContentController addScriptMessageHandler:self contentWorld:apart name:@"intraWent"];
-    [how.userContentController addUserScript:[[WKUserScript alloc] initWithSource:kWent
-                                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                                forMainFrameOnly:YES
-                                                                  inContentWorld:apart]];
     [how.userContentController addUserScript:[[WKUserScript alloc] initWithSource:kHeight
                                                                    injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
                                                                 forMainFrameOnly:YES
@@ -177,7 +161,6 @@ static NSString* const kWent =
   }
   // Only a mark that stands first counts: what an agent wrote comes after the theme.
   BOOL fills = [said hasPrefix:kFills];
-  BOOL opens = [fills ? [said substringFromIndex:kFills.length] : said hasPrefix:kOpens];
   // Another theme alone is put into the page as it stands: nothing of it loads again, so what is open stays open.
   NSString* theme = nil;
   NSString* rest = said;
@@ -206,7 +189,6 @@ static NSString* const kWent =
     if (w.turn != turn || w.web != web) return;
     w.folds = folds;
     w.loaded = NO;
-    w.opens = opens;
     ((IntraWeb*)web).tall = 0;
     ((IntraWeb*)web).fills = fills;
     [web loadHTMLString:whole baseURL:nil];
@@ -231,14 +213,6 @@ static NSString* const kWent =
 }
 
 - (void)userContentController:(WKUserContentController*)from didReceiveScriptMessage:(WKScriptMessage*)said {
-  if ([said.name isEqualToString:@"intraWent"]) {
-    IntraWebAt* at = [self of:said.webView];
-    if (!at.opens || !self.owner.shell || ![said.body isKindOfClass:NSString.class]) return;
-    NSData* url = [said.body dataUsingEncoding:NSUTF8StringEncoding];
-    if (url) shell_web_went(self.owner.shell, at.slot, url.bytes, url.length);
-    [self.owner step];
-    return;
-  }
   if (![said.body isKindOfClass:NSNumber.class]) return;
   double tall = [said.body doubleValue];
   if (!isfinite(tall) || tall < 0) return;

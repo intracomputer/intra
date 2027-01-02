@@ -4,7 +4,7 @@ namespace program
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-struct ChangesInput { thread_id: Option<str> }
+struct ChangesInput { thread_id: Option<str>, lines: bool = true }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -17,6 +17,9 @@ struct WrotePlace { path: str, first: str, last: str }
 struct WrotePlaces { own: str, places: Vec<WrotePlace>, urls: Vec<str>, after: str, cwd: str }
 
 @derive(std.Json)
+struct StandingAsked { cwd: str, lines: bool }
+
+@derive(std.Json)
 struct Standing { root: str, main: str, branch: Option<str>, base: Option<str>, url: Option<str>, added: u64, removed: u64, commits: u64, since: u64 }
 
 @derive(std.Json)
@@ -24,9 +27,10 @@ struct StandingAnswer { standing: Option<Standing> }
 
 const DRAWN: str = "state mergedAt closedAt createdAt headRepository { nameWithOwner } number url title isDraft headRefName baseRefName additions deletions last: commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
 
-/// A folder that is gone, or that git can't read now, stands nowhere.
-fn standing_at(path: str) -> Option<Standing> needs { intra.Hub } {
-    let answer = ask<Folder, StandingAnswer>("git.standing", Folder { cwd: path.clone() }) catch { intra.Refusal { .. } => return .None }
+/// A folder that is gone, or that git can't read now, stands nowhere. `lines`: with what changed in its files, which git has to
+/// look at every one of them for; only for what somebody sees, or what is decided by it.
+fn standing_at(path: str, lines: bool) -> Option<Standing> needs { intra.Hub } {
+    let answer = ask<StandingAsked, StandingAnswer>("git.standing", StandingAsked { cwd: path.clone(), lines }) catch { intra.Refusal { .. } => return .None }
     answer.standing.clone()
 }
 
@@ -43,30 +47,34 @@ fn Standing.link(now: Standing, path: str, at: str, own: str) -> WorktreeLink {
     }
 }
 
-/// How the checkouts of the list stand now, with those the thread wrote in since.
-fn checkouts(links: Links, wrote: WrotePlaces) -> Vec<WorktreeLink> needs { intra.Hub } {
+/// How the checkouts of the list stand now, with those the thread wrote in since; and where it wrote too, but only the lines there
+/// say whether it belongs in the list. Without `lines` each keeps the count it had.
+fn checkouts(links: Links, wrote: WrotePlaces, lines: bool) -> (Vec<WorktreeLink>, Vec<WrotePlace>) needs { intra.Hub } {
     let all: Vec<WorktreeLink> = []
+    let left: Vec<WrotePlace> = []
     // By git's own word for it: the thread's folder may be spelled another way, or lie inside the checkout.
-    let own = if standing_at(wrote.own) is .Some(here) { here.root.clone() } else { "" }
+    let own = given((ask<Folder, Remote>("git.remote", Folder { cwd: wrote.own.clone() }) catch { intra.Refusal { .. } => Remote { url: .None, root: .None, oid: .None } }).root)
     for one in links.worktrees {
         let last = one.at.clone()
         for place in wrote.places { if place.path == one.path { last = place.last.clone() } }
-        let now = standing_at(one.path)
+        let now = standing_at(one.path, lines)
         if now is .Some(there) && (there.root != there.main || given(there.branch) == one.branch || there.was_there(last)) {
-            all.push(there.link(one.path, one.at, own))
+            let link = there.link(one.path, one.at, own)
+            if !lines { link.added = one.added; link.removed = one.removed }
+            all.push(link)
         } else {
-            let left = one.clone()
-            left.gone = true
-            all.push(left)
+            let gone = one.clone()
+            gone.gone = true
+            all.push(gone)
         }
     }
     for place in wrote.places {
         if links.worktrees.any({ one => one.path == place.path }) { continue }
-        let .Some(there) = standing_at(place.path) else { continue }
-        let holds = there.root != there.main || !there.on_default() || there.added + there.removed > 0
-        if holds && there.was_there(place.last) { all.push(there.link(place.path, place.first, own)) }
+        let .Some(there) = standing_at(place.path, lines) else { continue }
+        if !there.was_there(place.last) { continue }
+        if there.root != there.main || !there.on_default() || there.added + there.removed > 0 { all.push(there.link(place.path, place.first, own)) } else if !lines { left.push(place.clone()) }
     }
-    all
+    (all, left)
 }
 
 /// The pull requests to ask GitHub about: those not known to be over, those the thread made, and its branches' own.
@@ -120,10 +128,11 @@ fn asked_of_github(pulls: Vec<ChatPull>, home: str) -> Vec<PullLink> needs { int
 }
 
 fn changes(call: intra.Call, home: str) -> str needs { intra.Spawn, intra.Hub, std.sys.Process } fails { intra.Refusal } {
-    std.json.encode(Linked { links: brought_up(need(intra.input<ChangesInput>(call)?.thread_id, "threadId")?, home)? })
+    let input = intra.input<ChangesInput>(call)?
+    std.json.encode(Linked { links: brought_up(need(input.thread_id, "threadId")?, home, input.lines)? })
 }
 
-fn brought_up(id: str, home: str) -> Links needs { intra.Spawn, intra.Hub, std.sys.Process } fails { intra.Refusal } {
+fn brought_up(id: str, home: str, lines: bool) -> Links needs { intra.Spawn, intra.Hub, std.sys.Process } fails { intra.Refusal } {
     let before = links_of(id)?
     let after: Option<str> = .None
     let cwd: Option<str> = .None
@@ -132,8 +141,9 @@ fn brought_up(id: str, home: str) -> Links needs { intra.Spawn, intra.Hub, std.s
         cwd = .Some(read.cwd.clone())
     }
     let wrote = ask<PlacesAsked, WrotePlaces>("threads.places", PlacesAsked { thread_id: id.clone(), after, cwd })?
+    if before.read is .Some(read) { for place in read.left { if !wrote.places.any({ one => one.path == place.path }) { wrote.places.push(place.clone()) } } }
     before.name_repositories(wrote.own)
-    let trees = checkouts(before, wrote)
+    let (trees, left) = checkouts(before, wrote, lines)
     let pulls = asked_of_github(wanted(before, trees, wrote.urls), home)
     // Read again: a link may have been made while git and GitHub were asked.
     let links = links_of(id)?
@@ -141,7 +151,7 @@ fn brought_up(id: str, home: str) -> Links needs { intra.Spawn, intra.Hub, std.s
     links.name_repositories(wrote.own)
     for one in trees { links.put_worktree(one) }
     for one in pulls { links.put_pull(one) }
-    links.read = .Some(ReadTo { after: wrote.after.clone(), cwd: wrote.cwd.clone() })
+    links.read = .Some(ReadTo { after: wrote.after.clone(), cwd: wrote.cwd.clone(), left })
     if std.json.encode(links) != was { keep_links(links)? }
     links
 }
