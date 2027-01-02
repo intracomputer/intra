@@ -134,7 +134,7 @@ struct Asked<Msg> { id: u64, want: Want<Msg> }
 pub fn Slot.new<S: Screen<Msg>, Msg: std.Storable>(name: str, move screen: S) -> Slot<S, Msg> {
     let s = Slot.of<S, Msg>(name, move screen)
     let w = ()
-    s.settle(mut w, AsScreen<S, Msg> {}, [])
+    s.settle(mut w, AsScreen<S, Msg> {}, [], true)
     s
 }
 
@@ -148,9 +148,11 @@ fn Slot.ask<S, Msg: std.Storable>(mut s: Slot<S, Msg>, what: What, standing: boo
     id
 }
 
-/// Asks what the state newly reads, stops what it no longer does, and does the same inside it.
-fn Slot.settle<How: Runs<S, World, Msg>, S, World, Msg: std.Storable>(mut s: Slot<S, Msg>, mut w: World, how: How, again: Vec<Stale>) {
+/// Asks what the state newly reads, stops what it no longer does, and does the same inside it. Not `asks`: it only works out what
+/// follows from the state, for the screen around it, which settles this one again before anything is asked.
+fn Slot.settle<How: Runs<S, World, Msg>, S, World, Msg: std.Storable>(mut s: Slot<S, Msg>, mut w: World, how: How, again: Vec<Stale>, asks: bool) {
     Runs.catch_up(how, mut s.screen, w)
+    if !asks { let _ = s.visit(mut w, how, .None, again, false); return }
     let r = Reads<Msg> {}
     if !s.rests { Runs.reads(how, s.screen, w, mut r) }
     let Reads { wants, .. } = move r
@@ -166,7 +168,7 @@ fn Slot.settle<How: Runs<S, World, Msg>, S, World, Msg: std.Storable>(mut s: Slo
     for a in was {
         if !held.contains(a.id) { s.asks.push(Ask { id: a.id, what: .Stop }) }
     }
-    let _ = s.visit(mut w, how, .None, again)
+    let _ = s.visit(mut w, how, .None, again, true)
 }
 
 /// The message an answer becomes. A question asked once is over with it.
@@ -179,8 +181,8 @@ fn Slot.message<S, Msg: Takes + std.Storable>(mut s: Slot<S, Msg>, id: u64, answ
 }
 
 /// Runs one event through the screen, or the one inside it that asked. What it sends to itself is
-/// returned, for the caller to pass on.
-fn Slot.run<How: Runs<S, World, Msg>, S, World, Msg: Takes + std.Storable>(mut s: Slot<S, Msg>, mut w: World, how: How, move ev: Ev<Msg>) -> Sent<Msg> {
+/// returned, for the caller to pass on. Only the outermost `asks` what is read now: it goes through them all, once.
+fn Slot.run<How: Runs<S, World, Msg>, S, World, Msg: Takes + std.Storable>(mut s: Slot<S, Msg>, mut w: World, how: How, move ev: Ev<Msg>, asks: bool = false) -> Sent<Msg> {
     let msg = match move ev {
         .Say(m) | .Pick(m) | .Land(m) | .Laid(m) => m
         .At { msg, .. } => msg
@@ -189,8 +191,8 @@ fn Slot.run<How: Runs<S, World, Msg>, S, World, Msg: Takes + std.Storable>(mut s
         .Keep(_) | .Close => { return Sent<Msg> {} }
         .Back { id, answer } => {
             if (id & OWNER) != s.base {
-                let sent = s.visit(mut w, how, .Some(Back { id, answer: move answer }), [])
-                if sent.again.is_empty() { s.settle(mut w, how, []) }
+                let sent = s.visit(mut w, how, .Some(Back { id, answer: move answer }), [], false)
+                if sent.again.is_empty() { s.settle(mut w, how, [], asks) }
                 return sent
             }
             let .Some(m) = s.message(id, answer) else { return Sent<Msg> {} }
@@ -207,12 +209,12 @@ fn Slot.run<How: Runs<S, World, Msg>, S, World, Msg: Takes + std.Storable>(mut s
         s.calls.push(Asked<Msg> { id, want: move want })
     }
     // With something to ask again the window settles every screen, this one too.
-    if sent.again.is_empty() { s.settle(mut w, how, []) }
+    if sent.again.is_empty() { s.settle(mut w, how, [], asks) }
     sent
 }
 
 /// The screens inside a screen, named in `Screen.children`.
-pub struct Children<Msg> { priv asks: Vec<Ask> = [], priv back: Option<Back> = .None, priv sent: Sent<Msg> = Sent<Msg> {}, priv rests: bool = false, priv lend: Lend = .No, priv lent: Vec<LentInput> = [], priv again: Vec<Stale> = [], priv heard: bool = false }
+pub struct Children<Msg> { priv asks: Vec<Ask> = [], priv back: Option<Back> = .None, priv sent: Sent<Msg> = Sent<Msg> {}, priv rests: bool = false, priv lend: Lend = .No, priv lent: Vec<LentInput> = [], priv again: Vec<Stale> = [], priv heard: bool = false, priv reads: bool = false }
 
 struct Back { id: u64, answer: Answer }
 
@@ -240,7 +242,7 @@ fn Children.take<How: Runs<S, World, Msg>, S, World, Msg: Takes + std.Storable, 
     }
     slot.rests = c.rests
     // Its parent may have changed it, or what it reads.
-    if c.back is .None { slot.settle(mut w, how, c.again) }
+    if c.back is .None { slot.settle(mut w, how, c.again, c.reads) }
     if std.mem.replace(mut c.back, .None) is .Some(b) {
         let Back { id, answer } = move b
         if slot.owns(id) { c.heard = true; c.sent.pass(slot.run(mut w, how, .Back { id, answer: move answer }), wrap) } else { c.back = .Some(Back { id, answer: move answer }) }
@@ -256,8 +258,8 @@ pub fn Children.heard<Msg: std.Storable>(mut c: Children<Msg>, ms: u64, then: ||
 }
 
 /// Goes through the screens inside: takes what they ask, and gives `back` to the one it is for.
-fn Slot.visit<How: Runs<S, World, Msg>, S, World, Msg: std.Storable>(mut s: Slot<S, Msg>, mut w: World, how: How, move back: Option<Back>, again: Vec<Stale>) -> Sent<Msg> {
-    let c = Children<Msg> { back: move back, again: again.clone(), rests: s.rests }
+fn Slot.visit<How: Runs<S, World, Msg>, S, World, Msg: std.Storable>(mut s: Slot<S, Msg>, mut w: World, how: How, move back: Option<Back>, again: Vec<Stale>, asks: bool) -> Sent<Msg> {
+    let c = Children<Msg> { back: move back, again: again.clone(), rests: s.rests, reads: asks }
     Runs.children(how, mut s.screen, mut w, mut c)
     let Children { asks, sent, .. } = move c
     for a in move asks {
@@ -511,7 +513,7 @@ pub fn Stage.frame<S: Screen<Msg>, Msg: std.Clone + Takes + std.Storable>(mut s:
         let told = s.tell_rooms(mut scene)
         let followed = s.follow_hand(mut scene)
         let anew = s.land(mut scene) || followed || told || tipped || edged || sprung || changed || moved || under || hung
-        if !anew && !rolled && !slid { break }
+        if !anew && !rolled && !slid && !s.kept.slid { break }
         if anew { scene.invalidate() }
         kind = kind.join(scene.step_host_deferred(s, mut sh))
     }
@@ -614,7 +616,7 @@ pub fn Stage.frame_apart<S: Screen<Msg>, Msg: std.Clone + Takes + std.Storable, 
         let told = s.tell_rooms(mut scene)
         let followed = s.follow_hand(mut scene)
         let anew = s.land(mut scene) || followed || told || tipped || edged || sprung || changed || moved || under
-        if !anew && !slid { break }
+        if !anew && !slid && !s.kept.slid { break }
         if anew { scene.invalidate() }
         kind = step_apart(mut scene, s, mut shell, letters)
     }
@@ -961,10 +963,10 @@ priv fn Stage.hear<S: Screen<Msg>, Msg: std.Clone + Takes + std.Storable>(mut s:
     // A read of another computer that fails keeps what it last showed: one that is off says so on its chats.
     if ev is .Back { id, answer } && answer is .Failed { .. } && s.far.contains(id) { return }
     let w = ()
-    let Sent { later, focus, offer, show, floats, clip, unpick, again, renamed, hosts, .. } = s.slot.run(mut w, AsScreen<S, Msg> {}, ev.clone())
+    let Sent { later, focus, offer, show, floats, clip, unpick, again, renamed, hosts, .. } = s.slot.run(mut w, AsScreen<S, Msg> {}, ev.clone(), true)
     for r in renamed { s.kept.rename_picked(r.0, r.1) }
     for h in hosts { s.hosts.insert(h.0.clone(), h.1.clone()) }
-    if !again.is_empty() { s.slot.settle(mut w, AsScreen<S, Msg> {}, again) }
+    if !again.is_empty() { s.slot.settle(mut w, AsScreen<S, Msg> {}, again, true) }
     if unpick { s.unpick() }
     for f in move floats {
         let (name, of) = move f
