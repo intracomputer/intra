@@ -46,6 +46,10 @@ Var Updating
   ${EndIf}
 !macroend
 
+Function Reopen
+  ExecShell "" "$INSTDIR\chrome.exe" '--intra-root="$LOCALAPPDATA\Intra" --restore-last-session'
+FunctionEnd
+
 Function .onInit
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Intra"
   StrCpy $Updating 0
@@ -56,6 +60,9 @@ Function .onInit
     StrCpy $Updating 1
     ReadRegStr $2 HKCU "${REG}" "InstallBuild"
     ${If} ${BUILD} <= $2
+      ; Intra has already quit for this update: it is opened again as it was.
+      !insertmacro Close "$INSTDIR" 60
+      Call Reopen
       SetErrorLevel 2
       Abort
     ${EndIf}
@@ -127,12 +134,21 @@ SectionEnd
 ; An update opens Intra again with the windows it had, whether it went in or not.
 Function .onInstSuccess
   ${If} $Updating == 1
-    ExecShell "" "$INSTDIR\chrome.exe" '--intra-root="$LOCALAPPDATA\Intra" --restore-last-session'
+    Call Reopen
   ${EndIf}
 FunctionEnd
 Function .onInstFailed
   ${If} $Updating == 1
-    ExecShell "" "$INSTDIR\chrome.exe" '--intra-root="$LOCALAPPDATA\Intra" --restore-last-session'
+    Call Reopen
+  ${EndIf}
+FunctionEnd
+
+; In an uninstaller $INSTDIR is the folder it stands in: a copy run from another one must delete and close nothing there.
+Function un.onInit
+  ${If} $INSTDIR != "$LOCALAPPDATA\Programs\Intra"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "This only removes Intra from $LOCALAPPDATA\Programs\Intra. Nothing was changed." /SD IDOK
+    SetErrorLevel 2
+    Abort
   ${EndIf}
 FunctionEnd
 

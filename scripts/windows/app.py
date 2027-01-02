@@ -3,7 +3,7 @@ together around the built browser and, with --look, opens it on a desktop no scr
 
     python -I -X utf8 scripts\\windows\\app.py [library] [hub] [intra] [<plug-in>…] [--install] [--installer] [--look <name> <try.py's words>…]
 
-With no names all is built. --install puts the app on the machine for the person to open. --installer makes the one file a
+With no names all is built. --try, for a try alone, lets INTRA_UPDATE_FEED and INTRA_UPDATE_KEY name another list and key. --install puts the app on the machine for the person to open. --installer makes the one file a
 person installs it from (installer.nsi), in build\\installer. The checkout stands beside
 what it needs, in one folder (D:\\intra): the browser built in src\\out\\Default, Microsoft's tools in vs, a venv in py.
 Blood and LLVM are fetched from their official releases into it, their sums checked. All that is made goes to build\\, and
@@ -39,8 +39,10 @@ NSIS_SUM = "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1"
 RCEDIT_SUM = "3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a"
 # Where the installed app looks for a newer one, and the public half of the Ed25519 key its installer must be signed with:
 # the browser reads both from intra-bundle\update.json (WinSparkle). A try gives its own, with a key made for it.
-UPDATE_FEED = os.environ.get("INTRA_UPDATE_FEED", "https://github.com/intracomputer/intra/releases/latest/download/appcast-windows.xml")
-UPDATE_KEY = os.environ.get("INTRA_UPDATE_KEY", "1pu3Y49vNIPrdzeHq3VeIVmqsEW77nODASrnpNYYnGM=")
+FEED = "https://github.com/intracomputer/intra/releases/latest/download/appcast-windows.xml"
+KEY = "1pu3Y49vNIPrdzeHq3VeIVmqsEW77nODASrnpNYYnGM="
+UPDATE_FEED = os.environ.get("INTRA_UPDATE_FEED", FEED)
+UPDATE_KEY = os.environ.get("INTRA_UPDATE_KEY", KEY)
 
 
 def fetch(url, to, sum_):
@@ -263,7 +265,10 @@ def main(words):
     looked = None
     installed = "--install" in words
     packed = "--installer" in words
-    words = [one for one in words if one not in ("--install", "--installer")]
+    # One left over from a try would ship an app that never finds an update.
+    if "--try" not in words and (UPDATE_FEED, UPDATE_KEY) != (FEED, KEY):
+        sys.exit("app: INTRA_UPDATE_FEED or INTRA_UPDATE_KEY is set: a try says --try, the real build has neither")
+    words = [one for one in words if one not in ("--install", "--installer", "--try")]
     if "--look" in words:
         at = words.index("--look")
         words, looked = words[:at], words[at + 1:]
