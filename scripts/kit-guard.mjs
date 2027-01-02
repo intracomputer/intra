@@ -8,6 +8,15 @@ const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const SCREENS = ["ui/screens", "ui/shell", "ui/viewer"];
 /** The window itself, which has a rule of its own and none of the screens'. */
 const HOST = "ui/host";
+/** A muted line of its own, `wrap` or `w: .Fill`, that puts a value into a sentence: "Works in ${folder}". */
+const sentenceOf = (line) => {
+  const words =
+    /\bkit\.text\(mut v, cx, (?:"[^"]*"|\w+), "([^"]*\$[^"]*)".*\bMutedForeground\b/.exec(
+      line,
+    )?.[1];
+  if (!words || !/\bwrap: true\b|\bw: \.Fill\b/.test(line)) return false;
+  return (words.replace(/\$\{[^}]*\}|\$\w+/g, "").match(/\b[A-Za-z]{2,}\b/g) ?? []).length >= 2;
+};
 const RULES = [
   {
     is: /\b(?:hover|pressed)_(?:bg|border|opacity|color)\s*:/,
@@ -45,6 +54,14 @@ const RULES = [
       "ui/screens/code/chat/line.blood",
       "ui/screens/tasks/list.blood",
     ],
+  },
+  {
+    is: /\bkit\.text\(.*"(?:No|Nothing|None) .*\bMutedForeground\b/,
+    says: "a line that says there is nothing: draw no line (a whole empty page: kit.empty; what floats: kit.empty_in_popup)",
+  },
+  {
+    is: { test: (line) => sentenceOf(line) },
+    says: "a fact written as a sentence: its mark and its value, by kit.fact (ui/kit/chips.blood)",
   },
   {
     at: HOST,
