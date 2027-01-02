@@ -61,6 +61,8 @@ enum { SHELL_WEB_ROW = 15 };  // live.blood WEB_ROW
 uint64_t shell_webs(uint64_t shell, double* out, size_t n);
 uint64_t shell_web_page(uint64_t shell, uint32_t slot, uint8_t* out, size_t n);
 void shell_web_says(uint64_t shell, uint32_t slot, double tall);
+// The page of `slot` says what the person would send.
+void shell_web_answers(uint64_t shell, uint32_t slot, const uint8_t* words, size_t n);
 uint64_t shell_sites(uint64_t shell, double* out, size_t n);
 uint64_t shell_site_url(uint64_t shell, uint32_t slot, uint8_t* out, size_t n);
 enum { SHELL_SITE_ELSEWHERE = 1, SHELL_SITE_SILENT };  // web.blood NoSite
