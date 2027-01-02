@@ -1,6 +1,7 @@
 /// The other computers of the account: their chats stand in the one list, and a new chat can be started on them. This
 /// computer's hub passes each call on, so a route is asked "on" one (`kit.Route.on`), and a chat's own calls find their way
-/// by its id (`kit.Out.belongs`). Nothing of theirs is kept here.
+/// by its id (`kit.Out.belongs`). The one thing of theirs kept here is the list of their chats, so that it stands while one
+/// is off, also after Intra is opened again.
 namespace code
 
 /// A computer of the account, as `computers.list` tells of it.
@@ -10,6 +11,10 @@ pub struct Computer { pub id: str = "", pub name: str = "", pub on: bool = false
 @derive(std.Json)
 pub struct Computers { pub computers: Vec<Computer> = [] }
 
+/// What is kept of one: what it is called, and its chats.
+@derive(std.Json)
+struct KeptFar { name: str = "", threads: Vec<hub.Thread> = [], providers: Vec<hub.Provider> = [] }
+
 /// How often they are asked about: a computer that is turned on or off is seen within this.
 const COMPUTERS_MS: u64 = 10_000
 
@@ -18,6 +23,10 @@ priv struct Afar {
     threads: hub.ThreadsSnapshot = hub.ThreadsSnapshot { sequence: 0, threads: [] }
     served: hub.ProvidersSnapshot
     ready: bool = false
+    /// It answered since Intra was opened: what was kept of it is older.
+    heard: bool = false
+    /// Its chats changed since they were last kept.
+    unkept: bool = false
     projects: Vec<hub.Project> = []
 }
 
@@ -31,6 +40,16 @@ pub fn Shared.computer_name(s: Shared, id: str) -> str {
     for c in s.computers { if c.id == id { return c.name.clone() } }
     ""
 }
+
+/// Whether that computer is turned off: nothing can be done there until it answers again.
+pub fn Shared.off(s: Shared, id: str) -> bool {
+    for c in s.computers { if c.id == id { return !c.on } }
+    false
+}
+
+/// Whether a chat's rows can be asked for: not before what was kept says where each chat is, nor from a computer that is
+/// off. It is asked again once that computer answers.
+pub fn Shared.reaches(s: Shared, thread: str) -> bool { s.own.contains(FAR) && !s.off(s.host_of(thread)) }
 
 /// Notes that a chat is on another computer, before its list says so.
 pub fn Shared.belongs<M: std.Storable>(mut s: Shared, thread: str, computer: str, mut out: kit.Out<M>) {
@@ -83,10 +102,63 @@ pub fn Shared.ready_at(s: Shared, computer: str) -> bool {
     a.ready
 }
 
-fn Shared.heard_computers(mut s: Shared, a: kit.Answer) {
+fn Shared.heard_computers(mut s: Shared, a: kit.Answer, mut out: kit.Out<Msg>) {
     let got = a.read<Computers>() catch { kit.Refused { .. } => { return } }
     let Computers { computers } = move got
     s.computers = computers
+    s.forget_removed(mut out)
+    s.keep_theirs(mut out)
+}
+
+/// A computer the account no longer has takes its chats with it.
+fn Shared.forget_removed(mut s: Shared, mut out: kit.Out<Msg>) {
+    // Only a list with this computer in it is the account's whole one.
+    if !s.computers.any({ c => c.here }) { return }
+    let removed = [id.clone() for id in s.afar.keys() if !s.computers.any({ c => c.id == id })]
+    for id in removed {
+        let gone = [t.id.clone() for t in s.listed.now.threads if s.host_of(t.id) == id]
+        s.listed.drop_all(gone.view_of())
+        let _ = s.afar.remove(id)
+        out.tell(hub.data_delete(.{ plugin: .Some("code"), key: "$FAR$id" }))
+        s.heard_threads()
+    }
+}
+
+/// Writes down the chats of the computers that changed, once for each time the computers are asked about.
+fn Shared.keep_theirs(mut s: Shared, mut out: kit.Out<Msg>) {
+    for c in s.computers {
+        let .Some(far) = s.afar.remove(c.id) else { continue }
+        if far.unkept {
+            far.unkept = false
+            out.tell(keep("$FAR${c.id}", std.json.encode(KeptFar { name: c.name.clone(), threads: far.threads.threads.clone(), providers: far.served.providers.clone() })))
+        }
+        s.afar.insert(c.id.clone(), move far)
+    }
+}
+
+/// The chats each computer had when Intra last heard of them.
+fn Shared.recall_theirs(mut s: Shared, mut out: kit.Out<Msg>) {
+    let .Some(d) = s.own.get_view(FAR) else { return }
+    let kept = [(e.key[FAR.len()..].clone(), e.value.clone()) for e in d.entries]
+    let any = false
+    for one in kept {
+        let (computer, value) = one.clone()
+        let far = s.afar.remove(computer) ?? Afar.new()
+        if !far.heard && far.threads.threads.is_empty() {
+            let KeptFar { name, threads, providers } = std.json.decode<KeptFar>(value) catch { std.json.Bad { .. } => KeptFar {} }
+            far.threads.threads = move threads
+            // Its chats are still called by their models.
+            if !far.ready { far.served.providers = move providers }
+            // Until the account says how it is, as when there is no network, it is off.
+            if s.computer_name(computer).is_empty() { s.computers.push(Computer { id: computer.clone(), name, on: false, here: false }) }
+            s.belongs("@$computer", computer, mut out)
+            for t in far.threads.threads { if !s.ours.contains(t.id) { s.belongs(t.id, computer, mut out) } }
+            s.list_theirs(far.threads.threads)
+            any = true
+        }
+        s.afar.insert(computer.clone(), move far)
+    }
+    if any { s.heard_threads() }
 }
 
 fn Shared.afar_reads(s: Shared, mut r: kit.Reads<Msg>) {
@@ -104,7 +176,9 @@ fn Shared.their_threads(mut s: Shared, computer: str, a: kit.Answer, mut out: ki
     if a is .Failed { .. } { return }
     let far = s.afar.remove(computer) ?? Afar.new()
     let change = hub.fold(mut far.threads, a)
+    far.heard = true
     if change != .None {
+        far.unkept = true
         let there = Set.new<str>()
         for t in far.threads.threads { let _ = there.insert(t.id.clone()) }
         // Gone there.
