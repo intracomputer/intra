@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packs a built Chromium as intra-linux-x64.tar.xz. No Linux browser is released yet: publish it nowhere.
+# Packs a built Chromium as intra-linux-x64.tar.xz. It is published only inside a release that has been approved.
 #   packaging/linux-browser/pack.sh <src> <librune folder> <hub bundle> <out folder>
 # <librune folder> is what ui/host/try/linux/app.sh makes, <hub bundle> what `scripts/linux-hub.sh bundle` makes.
 # It wants python3, and Blood where `scripts/cloud-setup.sh` puts it, for the licences page.

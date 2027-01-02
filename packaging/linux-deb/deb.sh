@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes intra_<version>_<arch>.deb from the folder pack.sh makes. No Linux package is released yet: publish it nowhere.
+# Makes intra_<version>_<arch>.deb from the folder pack.sh makes. It is published only as part of a release that has been approved.
 #   packaging/linux-deb/deb.sh <intra-linux-x64 folder or its .tar.xz> <out folder>
 # With INTRA_APT_URL (where the list is served) and INTRA_APT_KEY (the file of the public key that signs it),
 # the package adds its own list of the system's updates (list.sh). Without them it adds none.
