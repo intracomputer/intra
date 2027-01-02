@@ -107,6 +107,27 @@ Errand *os_open(const char *url) {
     return widen(url, wide, 8192) ? shell(L"open", wide) : NULL;
 }
 
+static BOOL CALLBACK ours(HWND window, LPARAM out) {
+    DWORD program = 0;
+    WCHAR kind[32] = { 0 };
+    GetWindowThreadProcessId(window, &program);
+    GetClassNameW(window, kind, 32);
+    if (program != GetCurrentProcessId() || !IsWindowVisible(window) || GetWindow(window, GW_OWNER) || wcscmp(kind, L"Chrome_WidgetWin_1")) return TRUE;
+    *(HWND *)out = window;
+    return FALSE;
+}
+
+// Windows may only let our button on the taskbar blink.
+void os_front(const char *parent) {
+    (void)parent;
+    HWND window = NULL;
+    if (unseen()) return;
+    EnumWindows(ours, (LPARAM)&window);
+    if (!window) return;
+    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    SetForegroundWindow(window);
+}
+
 Errand *os_show(const char *folder) {
     WCHAR wide[PATH_BYTES];
     if (!os_absolute(folder) || !widen(folder, wide, PATH_BYTES)) return NULL;

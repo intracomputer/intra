@@ -114,3 +114,4 @@ PR: the new copy, then these commits again, minus what upstream took.
 | Linux: a base layer that an opaque fill over the whole window hides is not drawn (`linux/wgpu_linux.c`) | three hidden screenfuls under the welcome cost software Vulkan 10 ms a frame |
 | A step of a scroll in a list that shows the same rows only moves them (`Cmds.slide`, `Scene.slide`): painted, not drawn again | a long chat under a finger, on a phone |
 | A number `draw` needs only the two ends of (`View.lands`): `draw` runs when it lands, and `View.moves` paints what moves between | the screens of a phone that come over each other |
+| Enter and Space press the button the keyboard went to, before a `View.key` of the window is asked (`presses_focused` in `step.blood`) | Enter on the focused "Not now" did what the main button does |
