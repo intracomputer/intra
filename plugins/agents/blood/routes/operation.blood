@@ -1,0 +1,360 @@
+/// threads.operation: what a lead runs on, counted by plain code: the plans its threads use, this computer, its threads at work and
+/// how long its tasks took. It names no account: no email, no sign-in, only the provider's id and its plan.
+namespace routes
+
+const HOUR_MS: i64 = 3_600_000
+/// A thread burns far more than the others when it used this many times their middle, and at least this much, in the last hour.
+const FAR_MORE: u64 = 4
+const BURN_LEAST: u64 = 8_000_000
+/// A plan is not judged by its pace in its first part, where one long turn would say anything.
+const PACE_FROM: f64 = 0.05
+/// Nor is it cried over while this much of it is still there.
+const ALARM_FROM: f64 = 0.25
+const THREADS_SHOWN: u64 = 8
+
+@derive(std.Json)
+struct OperationInput { lead: Option<str> }
+
+@derive(std.Json)
+struct Alarm { key: str, thread: str, words: str }
+
+@derive(std.Json)
+struct Operation { text: str, alarms: Vec<Alarm> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PlanWindow { label: str, used_fraction: f64, resets_at: Option<str> }
+
+@derive(std.Json)
+struct PlanAccount { plan: Option<str>, usage: Vec<PlanWindow> = [] }
+
+/// What a thread's replies used: in the last hour, the last day and the day before that. `size`: how full its chat was at the end of
+/// the newest of them, which ended at `sized`.
+struct Used { hour: u64 = 0, day: u64 = 0, before: u64 = 0, size: u64 = 0, sized: i64 = 0 }
+
+/// Tokens as a plan counts them, about: what was read again from the cache is cheap and what is written is dear.
+fn weighed(used: contracts.TurnTokenUsage) -> u64 {
+    let input = used.input_tokens ?? 0
+    let cached = std.num.min(used.common.cached_input_tokens ?? 0, input)
+    let created = std.num.min(used.common.cache_creation_tokens ?? 0, input - cached)
+    let output = used.output_tokens ?? 0
+    if used.common.other_usage is .Some(other) {
+        input += other.input_tokens
+        output += other.output_tokens
+    }
+    input - cached - created + created * 5 / 4 + cached / 10 + output * 5
+}
+
+/// 1.4M, 180k.
+fn count(n: u64) -> str {
+    if n >= 1_000_000 { return "${(n + 50_000) / 1_000_000}.${(n + 50_000) % 1_000_000 / 100_000}M" }
+    if n >= 1_000 { return "${(n + 500) / 1_000}k" }
+    "$n"
+}
+
+/// 3d 4h, 2h 10m, 12m.
+fn span(ms: i64) -> str {
+    let minutes = std.num.max(ms, 0) / 60_000
+    if minutes >= 2_880 { return "${minutes / 1_440}d ${minutes % 1_440 / 60}h" }
+    if minutes >= 60 { return "${minutes / 60}h ${minutes % 60}m" }
+    "${minutes}m"
+}
+
+/// 0 for a text that is no time.
+fn at_ms(text: str) -> i64 {
+    let at = std.time.parse_rfc3339(text) catch { _ => return 0 }
+    at.ns / 1_000_000
+}
+
+/// How long a plan's window is, by what it is called. A name of a model is one of Claude's weekly ones. 0: not known.
+fn window_ms(provider: str, label: str) -> i64 {
+    match label {
+        "Session" => 5 * HOUR_MS,
+        "Weekly" => 168 * HOUR_MS,
+        "Monthly" => 720 * HOUR_MS,
+        _ => if provider.starts_with("claude") { 168 * HOUR_MS } else { 0 },
+    }
+}
+
+/// One window of a plan: its line, and whether it is to be cried over.
+fn window_line(name: str, provider: str, window: PlanWindow, now: i64) -> (str, Option<str>) {
+    let part = window.used_fraction
+    let line = "$name ${window.label}: ${(part * 100.0 + 0.5).to_i64()}% used"
+    let resets = at_ms(window.resets_at ?? "")
+    if resets <= now {
+        line.push(". When it resets is not known.")
+        return (line, .None)
+    }
+    line.push(", resets in ${span(resets - now)}")
+    let whole = window_ms(provider, window.label)
+    let passed = whole - (resets - now)
+    if whole <= 0 || passed <= 0 || passed.to_f64() < whole.to_f64() * PACE_FROM && part < 1.0 {
+        line.push(". Too early or not known whether it lasts.")
+        return (line, .None)
+    }
+    if part >= 1.0 {
+        line.push(". It is used up.")
+        return (line, .Some("plan:$provider:${window.label}:${hour_text(window)}"))
+    }
+    // Used evenly so far, it is gone after `passed / part`.
+    if part <= 0.0 || passed.to_f64() / part >= whole.to_f64() {
+        line.push(". At this pace it lasts.")
+        return (line, .None)
+    }
+    let gone_in = (passed.to_f64() / part).to_i64() - passed
+    line.push(". At this pace it runs out in ${span(gone_in)}, ${span(resets - now - gone_in)} before that.")
+    (line, if part >= ALARM_FROM { .Some("plan:$provider:${window.label}:${hour_text(window)}") } else { .None })
+}
+
+/// The hour it resets in, the nearest one: the agent says the time a little differently at each read.
+fn hour_text(window: PlanWindow) -> str { "${(at_ms(window.resets_at ?? "") + HOUR_MS / 2) / HOUR_MS}" }
+
+/// The lead and every thread under it: put under it by somebody, or started by one that is.
+fn under(shells: Vec<contracts.ThreadShell>, lead: str) -> Vec<contracts.ThreadShell> {
+    let found: Vec<contracts.ThreadShell> = []
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert(lead.clone())
+    for shell in shells { if shell.id == lead { found.push(shell.clone()) } }
+    let grew = true
+    while grew {
+        grew = false
+        for shell in shells {
+            if ids.contains(shell.id) { continue }
+            let above = if shell.lead is .Some(put) { put.clone() } else { shell.lineage.parent_thread_id.clone() ?? "" }
+            if above.is_empty() || !ids.contains(above) { continue }
+            let _ = ids.insert(shell.id.clone())
+            found.push(shell.clone())
+            grew = true
+        }
+    }
+    found
+}
+
+fn instance_of(shell: contracts.ThreadShell) -> str { next_selection(shell).instance_id.clone() }
+
+struct Plan { provider: str, account: Option<PlanAccount>, problem: Option<str> }
+
+fn read_plan(provider: str) -> Plan needs { contracts.Providers } {
+    let plan = Plan { provider: provider.clone(), account: .None, problem: .None }
+    try {
+        if contracts.Providers.account(provider, false)? is .Some(account) {
+            plan.account = (try std.json.decode<PlanAccount>(account.text)).ok()
+        }
+    } catch { contracts.ProviderError { reason } => plan.problem = .Some(reason.clone()) }
+    plan
+}
+
+fn plan_lines(mine: Vec<contracts.ThreadShell>, lead: str, now: i64, mut alarms: Vec<Alarm>) -> str needs { contracts.Providers, std.tasks.Tasks } {
+    let providers = contracts.Providers.all()
+    let used: Vec<str> = []
+    for shell in mine {
+        let id = provider_id(providers, instance_of(shell))
+        if !used.contains(id) { used.push(id) }
+    }
+    let plans = std.tasks.par_map(used, { id => read_plan(id) })
+    let out = "Plans your threads run on:"
+    for plan in plans {
+        let windows: Vec<PlanWindow> = if plan.account is .Some(account) { account.usage.clone() } else { [] }
+        if windows.is_empty() {
+            out.push("\n- ${plan.provider}: its limit is not known.")
+            continue
+        }
+        let kind = if plan.account is .Some(account) && account.plan is .Some(plan_name) { " ($plan_name)" } else { "" }
+        for window in windows {
+            let (line, key) = window_line("${plan.provider}$kind", plan.provider, window, now)
+            out.push("\n- $line")
+            if key is .Some(key) { alarms.push(Alarm { key: key.clone(), thread: lead.clone(), words: line.clone() }) }
+        }
+    }
+    out
+}
+
+/// A program's words, none when it can't be run or took too long.
+fn said(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = "/"
+    command.timeout_ns = 5_000_000_000
+    let out = std.sys.run_bytes(command, 4_194_304) catch { _ => return "" }
+    if out.timed_out || out.spawn is .Some(_) { return "" }
+    std.text.from_utf8(out.stdout.clone()) catch { _ => "" }
+}
+
+/// Whether a command line is a build that runs: the program that drives one, not each compiler under it.
+fn is_build(line: str) -> bool {
+    let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+    if words.is_empty() { return false }
+    let path = words[0].split("/")
+    let name = path[path.len() - 1].clone()
+    let verb = if words.len() > 1 { words[1].clone() } else { "" }
+    match name {
+        "ninja" | "xcodebuild" | "swift-build" => true,
+        "blood" | "cargo" | "go" => verb == "build" || verb == "test" || verb == "check",
+        _ => false,
+    }
+}
+
+fn computer_line() -> str needs { std.sys.Process, std.sys.Fs } {
+    let (cores, load, free) = match std.os.target() {
+        .MacOs => {
+            let sys = said("/usr/sbin/sysctl", ["-n", "hw.ncpu", "vm.loadavg"]).split("\n")
+            let averages: Vec<str> = if sys.len() > 1 { sys[1].replace("{", "").replace("}", "").trim().split(" ") } else { [] }
+            let pressure = said("/usr/bin/memory_pressure", ["-Q"]).split("free percentage:")
+            (if sys.len() > 0 { sys[0].trim().clone() } else { "" }, if averages.len() > 0 { averages[0].clone() } else { "" }, if pressure.len() > 1 { pressure[1].trim().clone() } else { "" })
+        },
+        .Linux => {
+            let info = std.sys.Fs.read_text("/proc/meminfo") catch { _ => "" }
+            let cpus = std.sys.Fs.read_text("/proc/cpuinfo") catch { _ => "" }
+            let averages = (std.sys.Fs.read_text("/proc/loadavg") catch { _ => "" }).split(" ")
+            let (total, left) = (kilobytes(info, "MemTotal:"), kilobytes(info, "MemAvailable:"))
+            let n = cpus.split("\n").filter({ l => l.starts_with("processor") }).len()
+            (if n > 0 { "$n" } else { "" }, if averages.len() > 0 { averages[0].clone() } else { "" }, if total > 0 { "${left * 100 / total}%" } else { "" })
+        },
+        _ => ("", "", ""),
+    }
+    if load.is_empty() { return "Computer: not known." }
+    let builds = said("/bin/ps", ["-Ao", "args="]).split("\n").filter({ line => is_build(line) }).len()
+    "Computer: load $load on $cores cores, ${if free.is_empty() { "memory not known" } else { "$free of memory free" }}, $builds ${if builds == 1 { "build" } else { "builds" }} running."
+}
+
+fn kilobytes(info: str, name: str) -> u64 {
+    for line in info.split("\n") {
+        if !line.starts_with(name) { continue }
+        let rest = line[name.len()..].clone().replace("kB", "")
+        return std.num.parse_u64(rest.trim()) catch { _ => 0 }
+    }
+    0
+}
+
+/// The middle one; 0 of none.
+fn middle(numbers: Vec<u64>) -> u64 {
+    if numbers.is_empty() { return 0 }
+    let sorted = numbers.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+fn used_of(spent: Map<str, Used>, id: str) -> (u64, u64, u64) { if spent.get_view(id) is .Some(u) { (u.hour, u.day, u.before) } else { (0, 0, 0) } }
+
+/// How full its agent's context is: what the agent keeps of it now, else as its newest ended reply left it.
+fn chat_size(shell: contracts.ThreadShell, spent: Map<str, Used>) -> str needs { contracts.Threads } fails { intra.Refusal } {
+    let kept = try { contracts.Threads.records(shell.id, [.ProviderThreads], contracts.RecordFilter {})? } catch { error => fail no_store(error) }
+    let active = shell.active_provider_thread_id.clone() ?? ""
+    for one in kept.provider_threads { if one.id == active && one.context_usage is .Some(fill) { return count(fill.used_tokens) } }
+    let size = if spent.get_view(shell.id) is .Some(used) { used.size } else { 0 }
+    if size > 0 { count(size) } else { "not known" }
+}
+
+fn thread_lines(mine: Vec<contracts.ThreadShell>, lead: str, spent: Map<str, Used>, mut alarms: Vec<Alarm>) -> str needs { contracts.Threads, contracts.Providers } fails { intra.Refusal } {
+    let shown = [shell.clone() for shell in mine if shell.active_run_id.is_some() || used_of(spent, shell.id.clone()).1 > 0 || used_of(spent, shell.id.clone()).0 > 0]
+    // The last hour first, then the last day.
+    shown.sort_by({ a, b =>
+        let (x, y) = (used_of(spent, a.id.clone()), used_of(spent, b.id.clone()))
+        if x.0 > y.0 || x.0 == y.0 && x.1 > y.1 { Ordering.Less } else if x.0 == y.0 && x.1 == y.1 { Ordering.Equal } else { Ordering.Greater }
+    })
+    let day: u64 = 0
+    let before: u64 = 0
+    for shell in mine {
+        let used = used_of(spent, shell.id.clone())
+        day += used.1
+        before += used.2
+    }
+    let providers = contracts.Providers.all()
+    let running = mine.filter({ shell => shell.active_run_id.is_some() }).len()
+    let out = "Your threads: $running at work. All used ${count(day)} in the last 24 h (${count(before)} in the 24 h before). Tokens are weighed as a plan counts them, about, and counted when a reply ends; one that was stopped is not counted."
+    for i in 0..std.num.min(shown.len(), THREADS_SHOWN) {
+        let shell = shown[i]
+        let used = used_of(spent, shell.id.clone())
+        let selection = next_selection(shell)
+        let effort = if effort_of(selection) is .Some(effort) { " $effort" } else { "" }
+        let name = if shell.id == lead { "You" } else { "\"${cut(shell.title, 60)}\" [${shell.id}]" }
+        out.push("\n- $name, ${if shell.active_run_id.is_some() { "at work" } else { "idle" }}, ${provider_id(providers, selection.instance_id)} ${selection.model}$effort, chat ${chat_size(shell, spent)?}, last hour ${count(used.0)}, 24 h ${count(used.1)}")
+    }
+    if shown.len() > THREADS_SHOWN { out.push("\n- and ${shown.len() - THREADS_SHOWN} more") }
+    // Burning far more than the others: by the last hour, against the middle of those that used anything.
+    for shell in shown {
+        let hour = used_of(spent, shell.id.clone()).0
+        if hour < BURN_LEAST { break }
+        let others = [used_of(spent, o.id.clone()).0 for o in mine if o.id != shell.id && used_of(spent, o.id.clone()).0 > 0]
+        if others.len() < 2 || hour < middle(others) * FAR_MORE { continue }
+        let name = if shell.id == lead { "Your own chat" } else { "\"${cut(shell.title, 60)}\" [${shell.id}]" }
+        alarms.push(Alarm { key: "burn:${shell.id}", thread: shell.id.clone(), words: "$name used ${count(hour)} in the last hour, the middle of your others ${count(middle(others))}. Its chat is ${chat_size(shell, spent)?}." })
+    }
+    out
+}
+
+/// The first `most` characters.
+fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${text[0..text.floor_char_boundary(most)]}…"
+}
+
+@derive(std.Json)
+struct Happening { at: str, kind: str }
+
+@derive(std.Json)
+struct Took { at: str, lead: str = "", threads: Vec<str> = [], state: str, happened: Vec<Happening> = [] }
+
+@derive(std.Json)
+struct TookList { tasks: Vec<Took> = [] }
+
+@derive(std.Json)
+struct DoneAsked { done: i64 }
+
+/// How long the done tasks of one week took: how many, and the middle from asked and from started.
+fn week_of(tasks: Vec<Took>, from: i64, to: i64) -> str {
+    let asked: Vec<u64> = []
+    let started: Vec<u64> = []
+    for task in tasks {
+        if task.state != "done" { continue }
+        let done = 0
+        for one in task.happened { if one.kind == "done" { done = at_ms(one.at) } }
+        if done < from || done >= to { continue }
+        asked.push((std.num.max(done - at_ms(task.at), 0)).to_u64())
+        if task.happened.find({ one => one.kind == "started" }) is .Some(first) { started.push((std.num.max(done - at_ms(first.at), 0)).to_u64()) }
+    }
+    if asked.is_empty() { return "none done" }
+    let words = "${asked.len()} done, asked to done ${span(middle(asked).to_i64())}"
+    if !started.is_empty() { words.push(", started to done ${span(middle(started).to_i64())}") }
+    words
+}
+
+fn task_line(mine: Vec<contracts.ThreadShell>, now: i64) -> str needs { intra.Hub } {
+    let answer = intra.Hub.call_within("tasks.list", std.json.encode(DoneAsked { done: 1_000 }), 3_000) catch { _ => return "Tasks: not known." }
+    let all = std.json.decode<TookList>(answer) catch { _ => return "Tasks: not known." }
+    let ids: Set<str> = Set.new()
+    for shell in mine { let _ = ids.insert(shell.id.clone()) }
+    let own = [t.clone() for t in all.tasks if ids.contains(t.lead) || t.threads.any({ id => ids.contains(id) })]
+    let week = 168 * HOUR_MS
+    "Tasks, middle times. Last 7 days: ${week_of(own, now - week, now + HOUR_MS)}. The 7 before: ${week_of(own, now - 2 * week, now - week)}."
+}
+
+fn operation(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Providers, intra.Hub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { intra.Refusal } {
+    let lead = or_else(read<OperationInput>(call)?.lead, who.thread)
+    if lead.is_empty() { fail invalid("lead: which one?") }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let shells = try { contracts.Threads.shells()? } catch { error => fail no_store(error) }
+    let mine = under(shells, lead)
+    if mine.is_empty() { fail invalid("no thread $lead") }
+    let oldest = contracts.stored_time(std.time.Timestamp { ns: (now - 48 * HOUR_MS) * 1_000_000 })
+    let turns = try { contracts.Threads.spent_since(oldest)? } catch { error => fail no_store(error) }
+    let spent: Map<str, Used> = Map.new()
+    for one in turns {
+        let .Some(used) = one.turn.turn_token_usage else { continue }
+        let at = at_ms(one.turn.completed_at.clone() ?? "")
+        let tokens = weighed(used)
+        let so_far = spent.remove(one.thread_id) ?? Used {}
+        if one.turn.token_usage is .Some(full) && at >= so_far.sized {
+            so_far.size = full.used_tokens
+            so_far.sized = at
+        }
+        if at >= now - HOUR_MS { so_far.hour += tokens }
+        if at >= now - 24 * HOUR_MS { so_far.day += tokens } else { so_far.before += tokens }
+        spent.insert(one.thread_id.clone(), so_far)
+    }
+    let alarms: Vec<Alarm> = []
+    let plans = plan_lines(mine, lead, now, mut alarms)
+    let threads = thread_lines(mine, lead, spent, mut alarms)?
+    let text = "$plans\n\n${computer_line()}\n\n$threads\n\n${task_line(mine, now)}"
+    std.json.encode(Operation { text, alarms })
+}
