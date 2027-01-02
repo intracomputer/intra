@@ -5,8 +5,8 @@
 # Our fork of Chromium comes from a repository of its own, INTRA_FORK. What a release holds of it is published beside that release.
 set -euo pipefail
 
-version=159.0.8154.59
-sum=48bfdad6a159fbd4b5525dc3392f91413645cc4f18b5d118491394b6a1dd5aa2
+version=159.0.8154.112
+sum=3a8baafad4d3c8d02d4be08255a64494e5f00487aaeb678a1a15f33b91d8b9ba
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(git -C "$here" rev-parse --show-toplevel)"
@@ -45,7 +45,7 @@ rm "$into/chromium.tar.xz"
 
 echo "fetch: our fork, then Linux"
 git -C "$repo" fetch -q --no-tags "${INTRA_FORK:-https://github.com/intracomputer/intra-ops.git}" wip/browser-source
-git -C "$repo" show FETCH_HEAD:fork.patch.xz | xz -d > "$into/fork.patch"
+git -C "$repo" show "FETCH_HEAD:$version/fork.patch.xz" | xz -d > "$into/fork.patch"
 # A repository of its own, so that git apply does not look for one above it.
 git -C "$src" init -q
 git -C "$src" apply --whitespace=nowarn "$into/fork.patch"
