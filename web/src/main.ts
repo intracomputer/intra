@@ -8,6 +8,8 @@ import { road } from "./road.js";
 const SENT = "intra-sent";
 /** The person wants to choose the computer, also when there is one alone. */
 const CHOOSES = "intra-chooses";
+/** The computer this load opens on, in place of the one picked, which is off. */
+const INSTEAD = "intra-instead";
 const LOOK_AGAIN_MS = 5000;
 /** How often the account is asked which computers it has: one just signed in shows within this. */
 const LOOK_OTHERS_MS = 60_000;
@@ -353,7 +355,12 @@ async function start() {
   at("leave").onclick = () => leaves?.go();
   const kept: { session: string; hub: Uint8Array } | undefined = await pinned();
   if (kept) leaves = another;
-  const to = kept ?? (await chosen(config));
+  const instead = sessionStorage.getItem(INSTEAD);
+  sessionStorage.removeItem(INSTEAD);
+  const other: { session: string; hub: string } | null = instead ? JSON.parse(instead) : null;
+  const to = other
+    ? { session: other.session, hub: fromBase64url(other.hub) }
+    : (kept ?? (await chosen(config)));
   if (!to) return;
 
   const key = await ownKey();
@@ -367,7 +374,7 @@ async function start() {
   const moved = async () => {
     const all = await computers(config).catch(() => null);
     const anew = all?.find((it) => it.hub.join() === to.hub.join() && it.session !== to.session);
-    if (anew && kept) {
+    if (anew && kept && !other) {
       await pin(anew);
       return location.reload();
     }
@@ -401,12 +408,17 @@ async function start() {
 
   /** This computer was reached since the page was opened. */
   let reached = false;
-  /** The computer the page was to open on is off and was never reached, and another is there: it opens on that one. */
+  /**
+   * The computer the page was to open on is off and was never reached, and another is there: this load opens on that one. The
+   * pick stays, as what the person arranged is kept there.
+   */
   const moveOn = () => {
-    const other = others.up();
-    if (reached || !other || (line.state !== "away" && line.state !== "silent")) return;
+    const there = others.up();
+    if (reached || !there || (line.state !== "away" && line.state !== "silent")) return;
     reached = true;
-    void pin(other).then(() => location.reload());
+    const { session, hub } = there;
+    sessionStorage.setItem(INSTEAD, JSON.stringify({ session, hub: toBase64url(hub) }));
+    location.reload();
   };
 
   const changed = (now: string, why: string) => {
@@ -418,7 +430,7 @@ async function start() {
       reached = true;
       carry?.up();
       // Pinned only now that it showed it holds the key.
-      void pin(to);
+      if (!other) void pin(to);
       for (const it of [SENT, CHOOSES]) sessionStorage.removeItem(it);
       leaves = another;
       over = true;

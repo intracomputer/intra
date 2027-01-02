@@ -54,7 +54,7 @@ message it drops what isn't it: that is of a line before.
 **Who is signed in to the person's account gets in.** No code, and no question at the computer. The account is the key to it.
 
 1. The client asks the accounts service for the person's computers (`GET /v1/computers`: a session and a public key each). With one it
-   goes on by itself; with more the person picks.
+   goes on by itself; with more the person picks. A page then joins each of the others the same way, by a line of its own.
 2. It joins that session with its own public key (`POST /v1/sessions/<id>/join`) and gets, beside the relay's token, a **grant**: 40 bytes
    that say that this key is of this account, for 10 minutes.
    A computer joins with its credential instead, for the public key it signed in with and no other.
