@@ -18,6 +18,7 @@ import contextlib
 import fcntl
 import json
 import os
+import pwd
 import re
 import socket
 import sys
@@ -535,6 +536,9 @@ def serve(folder):
         os.symlink(f"{REPO}/plugins/agents/test/others/grok", f"{others}/real/copilot")
     out = app.at("copilot-signed-out")
     write(out, "")
+    # A chat that starts a copy has the installed app's folder, and its `intra`, on PATH: a copy's `intra` is its own.
+    installed = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".intra")
+    path = ":".join(folder for folder in os.environ["PATH"].split(":") if not folder.startswith(installed))
     write(f"{others}/copilot", f"""#!/bin/sh
 if [ "$1" = login ]; then
   printf 'To sign in, open https://github.example/login/device\\nand enter the code 1A2B-3C4D.\\n\\nPress Enter once that is done. '
@@ -546,7 +550,7 @@ GROK_FAKE_SIGNED_OUT="{out}" exec /usr/bin/python3 "{others}/real/copilot" "$@"
     os.chmod(f"{others}/copilot", 0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("INTRA_", "DRIVE_", "DEV_", "RUNE_", "CLAUDE"))}
     env.update(
-        HOME=home, PATH=f"{others}:{os.environ['PATH']}", XDG_CONFIG_HOME=f"{home}/.config", XDG_DATA_HOME=f"{home}/.local/share", INTRA_HUB_PORT="0", DEV_HUB_PORT="0", TMPDIR=app.dir,
+        HOME=home, PATH=f"{others}:{path}", XDG_CONFIG_HOME=f"{home}/.config", XDG_DATA_HOME=f"{home}/.local/share", INTRA_HUB_PORT="0", DEV_HUB_PORT="0", TMPDIR=app.dir,
         ENGINE_DIR=REPO, APP=os.path.realpath(read(app.at("app"))), NO_SIGN="1",
         DRIVE=flow, DRIVE_URLS="", DRIVE_KEEP="1", WALK_EXIT_GRACE="0",
         DRIVE_FLAGS="--disable-gpu --intra-test-auto-confirm --intra-test-widevine-prompt",
