@@ -1,0 +1,95 @@
+/// The changed lines of the checkouts somebody looks at, kept until something in one changes. Counting them makes git look at every
+/// file there is, so a checkout that stands still is not read again, however often it is asked about, and a change in one is no
+/// reason to read another.
+namespace program
+
+@derive(Copy)
+struct Sum { added: u64, removed: u64 }
+
+/// `turn` goes back with what was counted.
+enum Known { Kept(Sum), Count { turn: u64 } }
+
+shareable service Counted {
+    /// What was counted against the same `from`, if nothing in the checkout changed since. Else it is to be counted now, and what
+    /// changes from here on is noticed. `index`: when git's list of its files was last written.
+    fn known(root: str, from: str, index: i64) -> Known;
+    fn keep(root: str, turn: u64, sum: Sum);
+}
+
+/// How long one nobody asks about any more is followed.
+const LOOKED_AT_NS: u64 = 1_800_000_000_000
+/// So many paths at once are a change without asking git about each.
+const MOST_PATHS: u64 = 2000
+
+linear struct Followed { root: str, from: str, index: i64, turn: u64, asked: u64, sum: Option<Sum>, ignored: gitcli.Ignored, watcher: watch.Watch }
+
+linear struct Checkouts { all: Vec<Followed>, turns: u64 }
+
+layer Counted.Kept: Counted needs { gitcli.Command, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let checkouts: std.sync.Shared<std.sync.Mutex<Checkouts>> = std.sync.Shared.new_mutex(Checkouts { all: Vec.new_linear(), turns: 0 })
+    defer drop_checkouts(move checkouts)
+
+    fn known(root: str, from: str, index: i64) -> Known { checkouts.with_mutex { mut now => now.known(root, from, index) } }
+    fn keep(root: str, turn: u64, sum: Sum) {
+        checkouts.with_mutex { mut now =>
+            for at in 0..now.all.len_linear() { if now.all[at].root == root && now.all[at].turn == turn { now.all[at].sum = .Some(sum) } }
+        }
+    }
+}
+
+fn drop_checkouts(move checkouts: std.sync.Shared<std.sync.Mutex<Checkouts>>) needs { std.sys.Fs } {
+    checkouts.release_mutex_with { move now =>
+        let Checkouts { all, .. } = move now
+        all.drain_with { move one => one.close() }
+    }
+}
+
+fn Followed.close(move one: Followed) needs { std.sys.Fs } {
+    let Followed { watcher, .. } = move one
+    watch.Watch.close(move watcher)
+}
+
+fn Checkouts.forget(mut now: Checkouts, at: u64) needs { std.sys.Fs } {
+    let gone = now.all.swap_remove(at) catch { _ => return }
+    gone.close()
+}
+
+fn Checkouts.known(mut now: Checkouts, root: str, from: str, index: i64) -> Known needs { gitcli.Command, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let time = std.sys.Clock.now()
+    let at: u64 = 0
+    while at < now.all.len_linear() {
+        let over = if now.all[at].root == root {
+            if now.all[at].stands(from, index) && now.all[at].sum is .Some(sum) {
+                now.all[at].asked = time
+                return .Kept(sum)
+            }
+            true
+        } else { time - now.all[at].asked > LOOKED_AT_NS }
+        if over { now.forget(at) } else { at += 1 }
+    }
+    now.turns += 1
+    let turn = now.turns
+    // Followed before it is counted, or a change made meanwhile would be missed. One that can't be followed is counted each time.
+    let w = try { watch.Watch.open(watch.Config { ignore: [], coalesce_ms: 0, gitignore: false })? } catch { _ => return .Count { turn } }
+    if w.attach(root).is_none() {
+        watch.Watch.close(move w)
+        return .Count { turn }
+    }
+    now.all.push_linear(Followed { root: root.clone(), from: from.clone(), index, turn, asked: time, sum: .None, ignored: gitcli.Ignored {}, watcher: move w })
+    .Count { turn }
+}
+
+/// Nothing changed in it but what git ignores.
+fn Followed.stands(mut one: Followed, from: str, index: i64) -> bool needs { gitcli.Command, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if one.from != from || one.index != index { return false }
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let _ = try { one.watcher.next_batch(mut events, 0)? } catch { _ => return false }
+    if one.watcher.take_overflow(mut lost) > 0 { return false }
+    let paths: Vec<str> = []
+    for event in events {
+        if !event.path.starts_with("${one.root}/") { return false }
+        paths.push(event.path[one.root.len() + 1..].clone())
+    }
+    paths.is_empty() || one.ignored.keep(one.root, paths, MOST_PATHS).is_empty()
+}
