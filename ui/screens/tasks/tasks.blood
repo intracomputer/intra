@@ -16,6 +16,8 @@ const DEEPEST: u64 = 8
 pub enum Msg {
     Open(bool)
     Clock(kit.Answer)
+    /// A done task not opened before has stood open for a moment.
+    Seen(kit.Answer)
     /// The rows of the thread whose words show, by its id.
     Rows(str, kit.Answer)
     Filter(str)
@@ -112,10 +114,13 @@ struct Loose { group: u8, thread: str, ask: str, title: str, since: str }
 
 /// The groups, from the top.
 const NEEDS: u8 = 0
-const WORKING: u8 = 1
-const TODO: u8 = 2
-const SUGGESTED: u8 = 3
-const DONE: u8 = 4
+/// Beside a lead: done, and not opened yet.
+const FRESH: u8 = 1
+const WORKING: u8 = 2
+const TODO: u8 = 3
+const SUGGESTED: u8 = 4
+const DONE: u8 = 5
+const GROUPS: u64 = 6
 
 fn group_state(g: u8) -> kit.TaskState { if g == NEEDS { .Asks } else if g == WORKING { .Working } else if g == TODO { .Todo } else if g == SUGGESTED { .Suggested } else { .Done } }
 
@@ -135,6 +140,9 @@ pub struct Tasks {
     /// Those of `shown` that a thread is at work on now, beside a lead's chat: what is said to run there, whatever its state.
     running: Vec<str> = []
     loose: Vec<Loose> = []
+    /// Beside a lead, what asks and what runs, counted by thread as the card over the box counts them.
+    asks_n: u64 = 0
+    runs_n: u64 = 0
     /// What shows, in the order of the list, and its lines.
     shown: Vec<hub.Task> = []
     lines: Vec<Line> = []
@@ -267,14 +275,21 @@ fn Tasks.work_out(mut s: Tasks, w: code.Shared) {
 fn Tasks.find_loose(mut s: Tasks, w: code.Shared, mine: Vec<hub.Task>) {
     let running: Vec<str> = []
     let loose: Vec<Loose> = []
+    s.asks_n = 0
+    s.runs_n = 0
     if !s.beside.is_empty() {
-        for pair in w.lead_asks(s.beside) {
+        let asks = w.lead_asks(s.beside)
+        let jobs = w.lead_jobs(s.beside)
+        s.runs_n = jobs.len()
+        // A task that waits with no question, such as one whose thread stopped, is one more.
+        s.asks_n = asks.len() + mine.count({ t => s.asking.contains(t.id) && !asks.any({ a => t.threads.contains(a.0) }) })
+        for pair in asks {
             let (thread, q) = (pair.0.clone(), pair.1.clone())
             if mine.any({ t => s.asking.contains(t.id) && t.threads.contains(thread) }) { continue }
             let title: str = if !q.questions.is_empty() { q.questions[0].text.split("\n")[0].clone() } else if w.thread(thread) is .Some(t) { t.title.clone() } else { "" }
             loose.push(Loose { group: NEEDS, thread: thread.clone(), ask: q.request_id.clone(), title: title.clone(), since: "" })
         }
-        for r in w.lead_jobs(s.beside) {
+        for r in jobs {
             if r.task is .Some(task) { running.push(task.clone()) }
             else if !loose.any({ x => x.thread == r.thread }) { loose.push(Loose { group: WORKING, thread: r.thread.clone(), ask: "", title: r.title.clone(), since: r.since.clone() }) }
         }
@@ -310,7 +325,8 @@ fn group_for(t: hub.Task, asks: bool) -> u8 { if asks { return NEEDS }; match t.
 /// Beside a lead's chat what runs is what a thread is at work on: one only marked as worked on is still to come.
 fn Tasks.group_of(s: Tasks, t: hub.Task) -> u8 {
     let group = group_for(t, s.asking.contains(t.id))
-    if s.beside.is_empty() || group == NEEDS || group == DONE { return group }
+    if s.beside.is_empty() || group == NEEDS { return group }
+    if group == DONE { return if t.unseen ?? false { FRESH } else { DONE } }
     if s.running.contains(t.id) { WORKING } else if group == WORKING { TODO } else { group }
 }
 
@@ -364,6 +380,12 @@ fn Tasks.lay_row(s: Tasks, i: u64, deep: u64, on: u64, mut lines: Vec<Line>) {
     for n in 0..all.len() { s.lay_row(all[n], deep + 1, if n + 1 < all.len() { on | (1 << deep) } else { on }, mut lines) }
 }
 
+/// What a group beside a lead counts where it is not its rows: threads, as the card over the box has it.
+fn Tasks.count_of(s: Tasks, group: u8) -> Option<u64> {
+    if s.beside.is_empty() { return .None }
+    if group == NEEDS && s.asks_n > 0 { .Some(s.asks_n) } else if group == WORKING && s.runs_n > 0 { .Some(s.runs_n) } else { .None }
+}
+
 fn Tasks.lay(mut s: Tasks) {
     let lines: Vec<Line> = []
     let tops: Vec<(u8, u64)> = []
@@ -371,14 +393,14 @@ fn Tasks.lay(mut s: Tasks) {
         let over = s.shown[i].parent ?? ""
         if over.is_empty() || !s.shown.any({ x => x.id == over }) { tops.push((s.group_with(s.shown[i]), i)) }
     }
-    for g in 0..5 {
+    for g in 0..GROUPS {
         let group = g.to_u8()
         let mine = [t.1 for t in tops if t.0 == group]
         let alone = [i for i in 0..s.loose.len() if s.loose[i].group == group]
         let n = mine.len() + alone.len()
         let naming = s.naming && group == TODO
         if n == 0 && !naming { continue }
-        lines.push(.Head(group, n))
+        lines.push(.Head(group, s.count_of(group) ?? n))
         if s.shut.contains(group) && !naming { continue }
         if naming { lines.push(.Naming) }
         let shows = if group == DONE && !s.all_done { std.num.min(mine.len(), if s.beside.is_empty() { DONE_SHOWN } else { DONE_BESIDE }) } else { mine.len() }
@@ -417,6 +439,7 @@ impl kit.Pane<code.Shared, Msg> for Tasks {
     fn reads(s: Tasks, w: code.Shared, mut r: kit.Reads<Msg>) {
         if !s.open { return }
         r.every(CLOCK_MS, Msg.Clock)
+        if w.task_states.get_view(s.one) is .Some(t) && (t.unseen ?? false) { r.every(READ_MS, Msg.Seen) }
         if !s.words.is_empty() && s.beats < READ_BEATS { r.every(READ_MS, Msg.Read) }
         if s.file.open { r.query_for(s.beside, hub.tasks_file(.{ thread: s.beside.clone() }), Msg.FileRead) }
         if !s.from.is_empty() { r.follow_for(s.from, hub.threads_follow(.{ thread_id: s.from.clone(), limit: .Some(50) }), Msg.Rows) }
@@ -445,6 +468,7 @@ impl kit.Pane<code.Shared, Msg> for Tasks {
                 let _ = hub.take(mut s.rows, a)
                 if s.question_id() != was { s.unasked() }
             }
+            .Seen(_) => s.saw(mut w, mut out)
             .Filter(path) => {
                 s.filter = path.clone()
                 s.work_out(w)
