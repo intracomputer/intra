@@ -17,7 +17,8 @@ Each chat drives its own copy of it, with its own data: no other chat restarts i
   key CHORD...               enter, esc, tab, up, cmd+k, cmd+shift+n ...
   drag WHAT TO [--rest]      TO is another WHAT, or +DX,+DY (--rest: stays there for a moment before
                              it lets go, as a hand does to put a row in another)
-                             WHAT may be a link's address, as from another app: --rest lets it go there
+                             WHAT may be a link's address or a file's path, as from another app: --rest
+                             lets it go there
   scroll WHAT DY [--mods cmd]   DY in lines: negative goes down the page
   swipe WHAT DX [--rest MS]  two fingers across the trackpad, DX points: negative is to the left; --rest: still there so long, then lifted
   pinch WHAT SCALE           two fingers on the trackpad: 2 makes it twice as large, 0.5 half
@@ -303,7 +304,7 @@ def act(app, args, verb):
         rests = flag(args, "--rest", False)
         if len(args) != 2:
             raise Miss('usage: ./dev qa drag WHAT TO (quote a label with spaces; TO is another WHAT or +DX,+DY)')
-        if args[0].startswith("http"):  # a link from another app, held there for a moment and let go
+        if args[0].startswith("http") or os.path.isfile(args[0]):  # from another app, held there for a moment and let go
             tx, ty = find(before, args[1])[:2]
             for _ in range(6):
                 said = app.ask(f"carry {tx} {ty} {args[0]}")
