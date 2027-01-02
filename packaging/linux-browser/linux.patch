@@ -77,6 +77,586 @@ diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
    }
  
    # Android and ChromeOS don't support multiple browser processes, so they don't
+diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/chrome_browser_interface_binders.h"
+ 
++#include "content/public/browser/intra_sealed.h"
++
+ #include <utility>
+ 
+ #include "base/feature_list.h"
+@@ -309,6 +311,10 @@ void ForwardToJavaFrame(content::RenderFrameHost* render_frame_host,
+ void BindNetworkHintsHandler(
+     content::RenderFrameHost* frame_host,
+     mojo::PendingReceiver<network_hints::mojom::NetworkHintsHandler> receiver) {
++  // A sealed page looks no name up ahead and connects to nothing ahead.
++  if (content::IsIntraSealed(frame_host->GetBrowserContext())) {
++    return;
++  }
+   predictors::NetworkHintsHandlerImpl::Create(frame_host, std::move(receiver));
+ }
+ 
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -4,6 +4,14 @@
+ 
+ #include "chrome/browser/chrome_content_browser_client.h"
+ 
++#include "chrome/browser/profiles/intra_sealed_profile.h"
++#include "content/public/browser/intra_sealed.h"
++#include "content/public/browser/url_loader_request_interceptor.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "mojo/public/cpp/system/data_pipe.h"
++#include "net/base/ip_endpoint.h"
++#include "third_party/re2/src/re2/re2.h"
++
+ #include <algorithm>
+ #include <iterator>
+ #include <map>
+@@ -1570,6 +1578,136 @@ std::optional<GURL> GetIwaCustomManifestUrl(
+ }
+ #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID)
+ 
++// What a navigation of any frame of a sealed page may do
++// (intra_page_views.h): asked before each, a redirect's included, and again
++// when the answer comes.
++class IntraSealedThrottle : public content::NavigationThrottle {
++ public:
++  explicit IntraSealedThrottle(content::NavigationThrottleRegistry& registry)
++      : content::NavigationThrottle(registry) {}
++
++  ThrottleCheckResult WillStartRequest() override { return Judge(); }
++  ThrottleCheckResult WillRedirectRequest() override { return Judge(); }
++  ThrottleCheckResult WillProcessResponse() override {
++    const net::HttpResponseHeaders* const headers =
++        navigation_handle()->GetResponseHeaders();
++    const std::string how =
++        headers ? headers->GetNormalizedHeader("content-disposition")
++                      .value_or(std::string())
++                : std::string();
++    if (navigation_handle()->IsDownload() ||
++        base::StartsWith(how, "attachment",
++                         base::CompareCase::INSENSITIVE_ASCII)) {
++      return CANCEL_AND_IGNORE;
++    }
++    return PROCEED;
++  }
++  const char* GetNameForLogging() override { return "IntraSealedThrottle"; }
++
++ private:
++  ThrottleCheckResult Judge() {
++    content::NavigationHandle* const handle = navigation_handle();
++    IntraSealedPage* const page =
++        IntraSealedPage::Of(handle->GetWebContents());
++    if (!page) {
++      return CANCEL_AND_IGNORE;
++    }
++    const GURL& url = handle->GetURL();
++    const bool main = handle->IsInPrimaryMainFrame();
++    bool goes = false;
++    if (page->kind == IntraSealedKind::kSite) {
++      goes = IntraIsHere(url);
++      if (!goes && main && page->refused) {
++        page->refused.Run();
++      }
++    } else if (url.SchemeIs(url::kHttpScheme) && url.host() == page->host &&
++               page->pages.contains(std::string(url.path()))) {
++      // Its own documents, once each, and nothing else into its frames.
++      goes = main == (url.path() == "/");
++    } else if (page->kind == IntraSealedKind::kApp && !main) {
++      // What the app writes itself, and an address declared for a frame.
++      goes = url.SchemeIsBlob() || url.IsAboutBlank() || url.IsAboutSrcdoc();
++      for (const std::string& address : page->frames) {
++        goes = goes || re2::RE2::PartialMatch(url.spec(), address);
++      }
++    }
++    return goes ? PROCEED : CANCEL_AND_IGNORE;
++  }
++};
++
++// A chat's page and an app come from memory, once each.
++class IntraSealedInterceptor : public content::URLLoaderRequestInterceptor {
++ public:
++  explicit IntraSealedInterceptor(content::FrameTreeNodeId node)
++      : node_(node) {}
++
++  void MaybeCreateLoader(const network::ResourceRequest& request,
++                         content::BrowserContext* browser_context,
++                         LoaderCallback callback) override {
++    content::WebContents* const contents =
++        content::WebContents::FromFrameTreeNodeId(node_);
++    IntraSealedPage* const page = IntraSealedPage::Of(contents);
++    if (!page || request.url.host() != page->host) {
++      std::move(callback).Run({});
++      return;
++    }
++    auto found = page->pages.find(std::string(request.url.path()));
++    if (found == page->pages.end()) {
++      std::move(callback).Run({});
++      return;
++    }
++    auto [body, policy] = std::move(found->second);
++    page->pages.erase(found);
++    std::move(callback).Run(base::BindOnce(&IntraSealedInterceptor::Give,
++                                           std::move(body), std::move(policy)));
++  }
++
++ private:
++  static void Give(
++      std::string body,
++      std::string policy,
++      const network::ResourceRequest& request,
++      mojo::PendingReceiver<network::mojom::URLLoader> loader,
++      mojo::PendingRemote<network::mojom::URLLoaderClient> client_remote) {
++    mojo::Remote<network::mojom::URLLoaderClient> client(
++        std::move(client_remote));
++    auto head = network::mojom::URLResponseHead::New();
++    head->headers = base::MakeRefCounted<net::HttpResponseHeaders>(
++        "HTTP/1.1 200 OK");
++    head->headers->SetHeader("Content-Type", "text/html; charset=utf-8");
++    head->headers->SetHeader("Content-Security-Policy", policy);
++    head->headers->SetHeader("Referrer-Policy", "no-referrer");
++    head->headers->SetHeader("X-Content-Type-Options", "nosniff");
++    head->mime_type = "text/html";
++    head->charset = "utf-8";
++    head->content_length = body.size();
++    // It is of this computer, so an app may ask an address of it that was
++    // declared.
++    head->remote_endpoint =
++        net::IPEndPoint(net::IPAddress::IPv4Localhost(), 80);
++    mojo::ScopedDataPipeProducerHandle producer;
++    mojo::ScopedDataPipeConsumerHandle consumer;
++    size_t size = body.size();
++    const MojoCreateDataPipeOptions options{
++        sizeof(MojoCreateDataPipeOptions), MOJO_CREATE_DATA_PIPE_FLAG_NONE, 1,
++        static_cast<uint32_t>(size + 1)};
++    if (mojo::CreateDataPipe(&options, producer, consumer) != MOJO_RESULT_OK ||
++        producer->WriteAllData(base::as_byte_span(body)) != MOJO_RESULT_OK) {
++      client->OnComplete(
++          network::URLLoaderCompletionStatus(net::ERR_INSUFFICIENT_RESOURCES));
++      return;
++    }
++    client->OnReceiveResponse(std::move(head), std::move(consumer),
++                              std::nullopt);
++    network::URLLoaderCompletionStatus status(net::OK);
++    status.decoded_body_length = base::ByteSize(size);
++    client->OnComplete(status);
++  }
++
++  const content::FrameTreeNodeId node_;
++};
++
++
+ }  // namespace
+ 
+ // static
+@@ -3379,6 +3517,36 @@ void ChromeContentBrowserClient::AppendExtraCommandLineSwitches(
+                                     switches::kChangeStackGuardOnForkEnabled);
+   }
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++  // What a sealed page's process is not given (intra_page_views.h). Each such
++  // page has its own context, and so its own processes.
++  // Only a renderer's: the zygote's is asked for before the browser has
++  // threads, and processes are looked up on the UI thread alone.
++  if (content::RenderProcessHost* const process =
++          command_line->GetSwitchValueASCII(switches::kProcessType) ==
++                  switches::kRendererProcess
++              ? content::RenderProcessHost::FromID(
++                    content::ChildProcessId(child_process_id))
++              : nullptr;
++      process && content::IsIntraSealed(process->GetBrowserContext())) {
++    const IntraSealedKind kind =
++        IntraSealedKindOf(process->GetBrowserContext());
++    command_line->AppendSwitchASCII(
++        "intra-sealed",
++        kind == IntraSealedKind::kSite ? "site" : "shut");
++    std::string off =
++        "WebAuth,WebBluetooth,WebHID,Serial,WebUSB,WebNFC,PaymentRequest,"
++        "Presentation,RemotePlayback,WebShare,FedCm,FileSystemAccess,"
++        "DocumentPictureInPictureAPI,ScriptedSpeechSynthesis,"
++        "ScriptedSpeechRecognition,UnprefixedSpeechRecognition";
++    const std::string already =
++        command_line->GetSwitchValueASCII(switches::kDisableBlinkFeatures);
++    if (!already.empty()) {
++      off = already + "," + off;
++    }
++    command_line->RemoveSwitch(switches::kDisableBlinkFeatures);
++    command_line->AppendSwitchASCII(switches::kDisableBlinkFeatures, off);
++  }
++
+ }
+ 
+ std::string
+@@ -4005,6 +4173,12 @@ void ChromeContentBrowserClient::AllowCertificateError(
+     bool is_primary_main_frame_request,
+     bool strict_enforcement,
+     base::OnceCallback<void(content::CertificateRequestResultType)> callback) {
++  if (web_contents &&
++      content::IsIntraSealed(web_contents->GetBrowserContext())) {
++    std::move(callback).Run(content::CERTIFICATE_REQUEST_RESULT_TYPE_DENY);
++    return;
++  }
++
+   CHECK(web_contents, base::NotFatalUntil::M163);
+   if (!is_primary_main_frame_request) {
+     // A sub-resource has a certificate error. The user doesn't really
+@@ -4275,6 +4449,12 @@ base::OnceClosure ChromeContentBrowserClient::SelectClientCertificate(
+     net::SSLCertRequestInfo* cert_request_info,
+     net::ClientCertIdentityList client_certs,
+     std::unique_ptr<content::ClientCertificateDelegate> delegate) {
++  // A certificate is a login of the person's.
++  if (content::IsIntraSealed(browser_context)) {
++    delegate->ContinueWithCertificate(nullptr, nullptr);
++    return base::OnceClosure();
++  }
++
+   prerender::NoStatePrefetchContents* no_state_prefetch_contents =
+       web_contents
+           ? prerender::ChromeNoStatePrefetchContentsDelegate::FromWebContents(
+@@ -4552,6 +4732,11 @@ bool ChromeContentBrowserClient::CanCreateWindow(
+     bool user_gesture,
+     bool opener_suppressed,
+     bool* no_javascript_access) {
++  if (content::IsIntraSealed(
++          opener->GetProcess()->GetBrowserContext())) {
++    return false;
++  }
++
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
+   CHECK(opener, base::NotFatalUntil::M163);
+ 
+@@ -4767,6 +4952,7 @@ void ChromeContentBrowserClient::OverrideWebPreferences(
+     WebContents* web_contents,
+     content::SiteInstance& main_frame_site,
+     WebPreferences* web_prefs) {
++
+   Profile* profile = GetProfileForWebPreferences(web_contents);
+   PrefService* prefs = profile->GetPrefs();
+ 
+@@ -5143,6 +5329,13 @@ void ChromeContentBrowserClient::OverrideWebPreferences(
+ 
+   web_prefs->is_xslt_deprecation_banner_suppressed =
+       prefs->GetBoolean(prefs::kXSLTDeprecationBannerSuppressed);
++  // Last, over whatever the settings said: a sealed page's.
++  if (content::IsIntraSealed(web_contents->GetBrowserContext())) {
++    web_prefs->javascript_can_access_clipboard = false;
++    web_prefs->dom_paste_enabled = false;
++    web_prefs->autoplay_policy =
++        blink::mojom::AutoplayPolicy::kDocumentUserActivationRequired;
++  }
+ }
+ 
+ bool ChromeContentBrowserClientParts::OverrideWebPreferencesAfterNavigation(
+@@ -5842,6 +6035,13 @@ void ChromeContentBrowserClient::RemovePresentationObserver(
+ 
+ void ChromeContentBrowserClient::CreateThrottlesForNavigation(
+     content::NavigationThrottleRegistry& registry) {
++  // A sealed page of the window is held by its own rule alone.
++  content::WebContents* const sealed =
++      registry.GetNavigationHandle().GetWebContents();
++  if (sealed && content::IsIntraSealed(sealed->GetBrowserContext())) {
++    registry.AddThrottle(std::make_unique<IntraSealedThrottle>(registry));
++    return;
++  }
+   CreateAndAddChromeThrottlesForNavigation(registry);
+ }
+ 
+@@ -6302,6 +6502,10 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+     content::NavigationUIData* navigation_ui_data,
+     content::FrameTreeNodeId frame_tree_node_id,
+     std::optional<int64_t> navigation_id) {
++  if (content::IsIntraSealed(browser_context)) {
++    return {};
++  }
++
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
+ 
+   std::vector<std::unique_ptr<blink::URLLoaderThrottle>> result;
+@@ -7017,6 +7221,11 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+     network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+     bool is_for_network_service) {
++  // A sealed page's requests pass no extension and nothing of the browser's.
++  if (content::IsIntraSealed(browser_context)) {
++    return;
++  }
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   auto* web_request_api =
+       extensions::BrowserContextKeyedAPIFactory<extensions::WebRequestAPI>::Get(
+@@ -7122,6 +7331,13 @@ ChromeContentBrowserClient::WillCreateURLLoaderRequestInterceptors(
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner) {
+   std::vector<std::unique_ptr<content::URLLoaderRequestInterceptor>>
+       interceptors;
++  if (content::WebContents* const sealed =
++          content::WebContents::FromFrameTreeNodeId(frame_tree_node_id);
++      sealed && content::IsIntraSealed(sealed->GetBrowserContext())) {
++    interceptors.push_back(
++        std::make_unique<IntraSealedInterceptor>(frame_tree_node_id));
++    return interceptors;
++  }
+ #if BUILDFLAG(ENABLE_OFFLINE_PAGES)
+   interceptors.push_back(
+       std::make_unique<offline_pages::OfflinePageURLLoaderRequestInterceptor>(
+@@ -7254,6 +7470,21 @@ void ChromeContentBrowserClient::WillCreateWebTransport(
+     mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>
+         handshake_client,
+     WillCreateWebTransportCallback callback) {
++  content::RenderProcessHost* const from =
++      content::RenderProcessHost::FromID(process_id);
++  const IntraSealedKind sealed =
++      from ? IntraSealedKindOf(from->GetBrowserContext())
++           : IntraSealedKind::kNone;
++  // Its packets would pass the proxy by.
++  if (sealed == IntraSealedKind::kWeb || sealed == IntraSealedKind::kApp) {
++    std::move(callback).Run(
++        std::move(handshake_client),
++        network::mojom::WebTransportError::New(
++            net::ERR_ACCESS_DENIED, quic::QUIC_INTERNAL_ERROR, "Refused",
++            /*safe_to_report_details=*/false));
++    return;
++  }
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
+   // TODO(crbug.com/40195467): Add a unit test which calls
+@@ -7601,6 +7832,10 @@ ChromeContentBrowserClient::CreateLoginDelegate(
+     bool do_not_prompt_for_login,
+     content::GuestPageHolder* guest,
+     content::LoginDelegate::LoginAuthRequiredCallback auth_required_callback) {
++  if (content::IsIntraSealed(browser_context)) {
++    return nullptr;
++  }
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   // Negotiate challenge is handled via GSSAPI library, which can not receive
+   // external credentials. However, on ChromeOS we can suggest the user to
+@@ -7655,6 +7890,11 @@ bool ChromeContentBrowserClient::HandleExternalProtocol(
+     content::RenderFrameHost* initiator_document,
+     const net::IsolationInfo& isolation_info,
+     mojo::PendingRemote<network::mojom::URLLoaderFactory>* out_factory) {
++  if (content::WebContents* const contents = web_contents_getter.Run();
++      contents && content::IsIntraSealed(contents->GetBrowserContext())) {
++    return false;
++  }
++
+   CHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
+ 
+   // Direct launch schemes (google-chrome:, chromium:) are not supported on
+diff --git a/chrome/browser/extensions/chrome_content_browser_client_extensions_part.cc b/chrome/browser/extensions/chrome_content_browser_client_extensions_part.cc
+--- a/chrome/browser/extensions/chrome_content_browser_client_extensions_part.cc
++++ b/chrome/browser/extensions/chrome_content_browser_client_extensions_part.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/extensions/chrome_content_browser_client_extensions_part.h"
+ 
++#include "chrome/browser/profiles/intra_sealed_profile.h"
++
+ #include <stddef.h>
+ 
+ #include <algorithm>
+@@ -749,6 +751,10 @@ bool ChromeContentBrowserClientExtensionsPart::IsBuiltinComponent(
+ // static
+ bool ChromeContentBrowserClientExtensionsPart::AreExtensionsDisabledForProfile(
+     content::BrowserContext* browser_context) {
++  if (IntraSealedKindOf(browser_context) != IntraSealedKind::kNone) {
++    return true;
++  }
++
+   return AreKeyedServicesDisabledForProfileByDefault(
+       Profile::FromBrowserContext(browser_context));
+ }
+diff --git a/chrome/browser/extensions/chrome_extensions_browser_client.cc b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+--- a/chrome/browser/extensions/chrome_extensions_browser_client.cc
++++ b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/extensions/chrome_extensions_browser_client.h"
+ 
++#include "chrome/browser/profiles/intra_sealed_profile.h"
++#include "content/public/browser/intra_sealed.h"
++
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -318,6 +321,15 @@ bool ChromeExtensionsBrowserClient::IsValidContext(void* context) {
+ bool ChromeExtensionsBrowserClient::IsSameContext(
+     content::BrowserContext* first,
+     content::BrowserContext* second) {
++  // No extension is of the context of a sealed page: no content script and no
++  // event reaches it.
++  if (first != second && (content::IsIntraSealed(first) ||
++                          content::IsIntraSealed(second) ||
++                          IntraSealedKindOf(first) != IntraSealedKind::kNone ||
++                          IntraSealedKindOf(second) != IntraSealedKind::kNone)) {
++    return false;
++  }
++
+   Profile* first_profile = Profile::FromBrowserContext(first);
+   Profile* second_profile = Profile::FromBrowserContext(second);
+   return first_profile->IsSameOrParent(second_profile);
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "chrome/browser/net/profile_network_context_service.h"
+ 
++#include "chrome/browser/profiles/intra_sealed_profile.h"
++#include "net/proxy_resolution/proxy_config.h"
++#include "net/proxy_resolution/proxy_config_with_annotation.h"
++
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -1472,7 +1476,33 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
+     network_context_params->hsts_policy_bypass_list.push_back(*string_value);
+   }
+ 
+-  proxy_config_monitor_->AddToNetworkContextParams(network_context_params);
++  std::string bypass;
++  const IntraSealedKind sealed = IntraSealedKindOf(profile_, &bypass);
++  if (sealed == IntraSealedKind::kWeb || sealed == IntraSealedKind::kApp) {
++    // A chat's page and an app reach no address but those an app's server
++    // declared: every other goes to a proxy that is not there, loopback's
++    // too, and no setting or extension is heard here after this. Nothing
++    // listens on port 1 but what the system's own user put there.
++    net::ProxyConfig shut;
++    shut.proxy_rules().ParseFromString("http://127.0.0.1:1");
++    shut.proxy_rules().bypass_rules.ParseFromString("<-loopback>" + bypass);
++    network_context_params->initial_proxy_config = net::ProxyConfigWithAnnotation(
++        shut, net::DefineNetworkTrafficAnnotation("intra_sealed_page", R"(
++          semantics {
++            sender: "Intra"
++            description: "Shuts the network of a page in a chat."
++            trigger: "A chat shows a page that is not ours."
++            data: "None."
++            destination: LOCAL
++          }
++          policy {
++            cookies_allowed: NO
++            setting: "None."
++            policy_exception_justification: "It only refuses."
++          })"));
++  } else {
++    proxy_config_monitor_->AddToNetworkContextParams(network_context_params);
++  }
+ 
+   network_context_params->enable_certificate_reporting = true;
+ 
+diff --git a/chrome/browser/profiles/intra_sealed_profile.h b/chrome/browser/profiles/intra_sealed_profile.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/profiles/intra_sealed_profile.h
+@@ -0,0 +1,103 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The profile of a sealed page (content/public/browser/intra_sealed.h). What the
++// page is stands in its id, because its network context is made while the
++// profile is: "IntraSealed::<kind>|<what the proxy lets by>|<a uuid>".
++
++#ifndef CHROME_BROWSER_PROFILES_INTRA_SEALED_PROFILE_H_
++#define CHROME_BROWSER_PROFILES_INTRA_SEALED_PROFILE_H_
++
++#include <map>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/supports_user_data.h"
++#include "chrome/browser/profiles/profile.h"
++#include "content/public/browser/web_contents.h"
++#include "url/gurl.h"
++
++inline constexpr char kIntraSealedPrefix[] = "IntraSealed::";
++
++enum class IntraSealedKind { kNone, kWeb, kSite, kApp };
++
++// `bypass` is a proxy bypass list, for the kinds whose network is shut but for
++// what it names; it holds no '|'.
++inline Profile::OTRProfileID IntraSealedProfileID(IntraSealedKind kind,
++                                                  const std::string& bypass) {
++  const char* const letter = kind == IntraSealedKind::kWeb    ? "w"
++                             : kind == IntraSealedKind::kSite ? "s"
++                                                              : "a";
++  return Profile::OTRProfileID::CreateUnique(std::string(kIntraSealedPrefix) +
++                                             letter + "|" + bypass + "|");
++}
++
++inline IntraSealedKind IntraSealedKindOf(content::BrowserContext* context,
++                                         std::string* bypass = nullptr) {
++  Profile* const profile = Profile::FromBrowserContext(context);
++  if (!profile || !profile->IsOffTheRecord()) {
++    return IntraSealedKind::kNone;
++  }
++  std::ostringstream said;
++  said << profile->GetOTRProfileID();
++  const std::string id = said.str();
++  const size_t at = id.find(kIntraSealedPrefix);
++  if (at == std::string::npos) {
++    return IntraSealedKind::kNone;
++  }
++  const size_t kind = at + sizeof(kIntraSealedPrefix) - 1;
++  const size_t from = kind + 2, to = id.rfind('|');
++  if (id.size() <= from || to == std::string::npos || to < from) {
++    // A sealed profile whose id can't be read is shut the most.
++    return IntraSealedKind::kWeb;
++  }
++  if (bypass) {
++    *bypass = id.substr(from, to - from);
++  }
++  return id[kind] == 's'   ? IntraSealedKind::kSite
++         : id[kind] == 'a' ? IntraSealedKind::kApp
++                           : IntraSealedKind::kWeb;
++}
++
++// Whether `url` is a page of this computer, as Preview takes one: http or https
++// on localhost, 127.0.0.0/8 or [::1], with no name or password in it.
++inline bool IntraIsHere(const GURL& url) {
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || url.has_username() ||
++      url.has_password()) {
++    return false;
++  }
++  const std::string_view host = url.host();
++  return host == "localhost" || host == "[::1]" ||
++         (url.HostIsIPAddress() && host.starts_with("127."));
++}
++
++// What the navigation of a sealed page is held to, kept on its WebContents.
++struct IntraSealedPage : public base::SupportsUserData::Data {
++  static constexpr char kKey[] = "intra-sealed-page";
++  IntraSealedPage();
++  ~IntraSealedPage() override;
++  static IntraSealedPage* Of(content::WebContents* contents) {
++    return contents ? static_cast<IntraSealedPage*>(contents->GetUserData(kKey))
++                    : nullptr;
++  }
++
++  IntraSealedKind kind = IntraSealedKind::kNone;
++  // A chat's page and an app: the host their own documents are served under.
++  std::string host;
++  // What is still to be served from memory, once each: path to body and policy.
++  std::map<std::string, std::pair<std::string, std::string>> pages;
++  // An app: what a frame inside it may show, as regular expressions.
++  std::vector<std::string> frames;
++  // A site: its page was sent somewhere that is not this computer.
++  base::RepeatingClosure refused;
++};
++
++inline IntraSealedPage::IntraSealedPage() = default;
++inline IntraSealedPage::~IntraSealedPage() = default;
++
++#endif  // CHROME_BROWSER_PROFILES_INTRA_SEALED_PROFILE_H_
 diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
 --- a/chrome/browser/renderer_preferences_util.cc
 +++ b/chrome/browser/renderer_preferences_util.cc
@@ -117,7 +697,7 @@ diff --git a/chrome/browser/shell_integration_linux.cc b/chrome/browser/shell_in
 diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
-@@ -523,66 +523,89 @@ source_set("horizontal_tab_strip_region_view") {
+@@ -523,66 +523,99 @@ source_set("horizontal_tab_strip_region_view") {
    ]
  }
  
@@ -128,22 +708,6 @@ diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/fr
 -      "intra_engine_shell.h",
 -      "intra_engine_shell.mm",
 -      "intra_gpui_shell_abi.h",
--    ]
--    deps = [
--      ":intra_shell",
--      "//base",
--      "//chrome/app:command_ids",
--      "//chrome/browser/profiles:profile",
--      "//chrome/browser/ui/browser_window",
--      "//chrome/browser/search",
--      "//chrome/browser/ui/tabs:tab_menu",
--      "//chrome/browser/ui/tabs:tab_strip",
--      "//chrome/browser/ui/views/toolbar",
--      "//chrome/browser/ui/views/location_bar",
--      "//chrome/browser/ui/views/omnibox",
--      "//chrome/browser/ui/views/tabs/tab",
--      "//components/favicon/content",
--      "//components/sessions",
 +# Intra: the window, drawn by its library as a child view.
 +source_set("intra_engine_shell") {
 +  sources = [
@@ -187,8 +751,31 @@ diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/fr
 +    sources += [ "intra_engine_window_mac.mm" ]
 +    frameworks = [ "AppKit.framework" ]
 +  } else if (is_linux || is_win) {
-+    sources += [ "intra_engine_window_aura.cc" ]
++    sources += [
++      "intra_engine_window_aura.cc",
++      "intra_page_views.cc",
++      "intra_page_views.h",
+     ]
+-    deps = [
+-      ":intra_shell",
+-      "//base",
+-      "//chrome/app:command_ids",
 +    deps += [
+       "//chrome/browser/profiles:profile",
+-      "//chrome/browser/ui/browser_window",
+-      "//chrome/browser/search",
+-      "//chrome/browser/ui/tabs:tab_menu",
+-      "//chrome/browser/ui/tabs:tab_strip",
+-      "//chrome/browser/ui/views/toolbar",
+-      "//chrome/browser/ui/views/location_bar",
+-      "//chrome/browser/ui/views/omnibox",
+-      "//chrome/browser/ui/views/tabs/tab",
+-      "//components/favicon/content",
+-      "//components/sessions",
++      "//chrome/common:intra_page_mojom",
++      "//content/public/common",
++      "//third_party/abseil-cpp:absl",
++      "//third_party/re2",
        "//components/viz/common",
 -      "//content/public/browser",
 -      "//skia",
@@ -211,6 +798,7 @@ diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/fr
 +      "//services/data_decoder/public/cpp",
 +      "//ui/base/dragdrop:types",
 +      "//ui/base/dragdrop/mojom",
++      "//ui/native_theme",
      ]
 -    frameworks = [ "AppKit.framework" ]
 -    # The Rune shell is librune_window.dylib in the app bundle, loaded at run
@@ -256,7 +844,7 @@ diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/fr
  }
  
  # Judging and painting over a frame, apart so its test builds alone.
-@@ -635,7 +658,6 @@ test("intra_page_unittests") {
+@@ -635,7 +668,6 @@ test("intra_page_unittests") {
      "intra_caller_unittest.cc",
      "intra_frame_cover_unittest.cc",
      "intra_held_back_unittest.cc",
@@ -264,7 +852,7 @@ diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/fr
      "intra_page_requests_unittest.cc",
      "intra_web_page_unittest.cc",
    ]
-@@ -653,6 +675,9 @@ test("intra_page_unittests") {
+@@ -653,6 +685,9 @@ test("intra_page_unittests") {
      "//ui/gfx:test_support",
      "//ui/gfx/codec",
    ]
@@ -274,7 +862,7 @@ diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/fr
  }
  
  source_set("vertical_tab_strip_region_view") {
-@@ -802,9 +827,7 @@ source_set("vertical_tab_strip_region_view") {
+@@ -802,9 +837,7 @@ source_set("vertical_tab_strip_region_view") {
      "//ui/views/controls/webview",
      "//url",
    ]
@@ -303,11 +891,12 @@ diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linu
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -192,10 +192,9 @@
+@@ -192,10 +192,10 @@
  #include "chrome/browser/ui/views/frame/top_controls_slide_controller.h"
  #include "chrome/browser/ui/views/frame/vertical_tab_strip_background_blur_backdrop.h"
  #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
 -#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/frame/intra_browser_routes.h"
  #include "chrome/browser/ui/views/frame/intra_engine_shell.h"
 +#include "chrome/browser/ui/views/frame/intra_engine_window.h"
  #include "chrome/browser/ui/views/frame/intra_gpui_shell_abi.h"
@@ -315,7 +904,7 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
  #include "chrome/browser/ui/views/frame/web_contents_close_handler.h"
  #include "chrome/browser/ui/views/fullscreen_control/fullscreen_control_host.h"
  #include "chrome/browser/ui/views/glic/glic_button_interface.h"
-@@ -1030,7 +1029,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -1030,7 +1030,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    auto* const vertical_tab_strip_state_controller =
        tabs::VerticalTabStripStateController::From(browser_);
    if (vertical_tab_strip_state_controller) {
@@ -324,10 +913,21 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
      // Intra: the engine draws the window's chrome; Chromium's models
      // feed it and its commands take its clicks. Every profile kind gets
      // it -- regular, incognito, the off-the-record Clean/Space profiles
-@@ -1039,6 +1038,11 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -1039,6 +1039,22 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
      // shell's rail/side wiring lives in the vertical tab strip region
      // view created below (and BrowserWindowFeatures creates the
      // controller for every TYPE_NORMAL window, whatever its profile).
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++    // The addresses on the command line that started us are links another app
++    // handed over, as the Mac's app delegate counts them: the window brings
++    // their page to the front.
++    static bool counted = false;
++    if (!counted) {
++      counted = true;
++      IntraLinksHanded(
++          base::CommandLine::ForCurrentProcess()->GetArgs().size());
++    }
++#endif
 +#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
 +    // A browser here has a hub only with --intra-root (intra_hub.cc), and
 +    // without one our window would have nothing to show: Chromium's own stays.
@@ -336,7 +936,7 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
      intra_engine_shell_ = std::make_unique<IntraEngineShell>(
          browser_.get(),
          base::BindRepeating(
-@@ -1061,7 +1065,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -1061,7 +1077,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
      }
      vertical_tab_strip_region_view_ =
          AddChildView(std::move(vertical_tab_strip_container));
@@ -345,7 +945,7 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
      if (intra_engine_shell_) {
        // Last of the header's views, so its area hit-tests to the engine.
        intra_header_region_ =
-@@ -2633,7 +2637,15 @@ void BrowserView::SetIntraPageRect(const gfx::Rect& rect) {
+@@ -2633,7 +2649,15 @@ void BrowserView::SetIntraPageRect(const gfx::Rect& rect) {
  }
  
  void BrowserView::FollowIntraPageFullscreen() {
@@ -361,7 +961,7 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
    if (!intra_engine_shell_ || full == GetProperty(kIntraPageFullscreenKey)) {
      return;
    }
-@@ -2641,6 +2653,7 @@ void BrowserView::FollowIntraPageFullscreen() {
+@@ -2641,6 +2665,7 @@ void BrowserView::FollowIntraPageFullscreen() {
    PlaceIntraPages();
    intra_engine_shell_->SetHidden(full);
    InvalidateLayout();
@@ -369,7 +969,7 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
  }
  
  void BrowserView::UpdateIntraPageUnderlay() {
-@@ -2688,7 +2701,7 @@ void BrowserView::SetFocusToLocationBar(bool is_user_initiated) {
+@@ -2688,7 +2713,7 @@ void BrowserView::SetFocusToLocationBar(bool is_user_initiated) {
    if (!IsLocationBarVisible()) {
      return;
    }
@@ -378,7 +978,7 @@ diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/v
    // The engine's address field is the location bar the person sees; the
    // hidden LocationBarView only hosts the omnibox model.
    if (intra_header_region_ && intra_header_region_->GetVisible()) {
-@@ -5120,6 +5133,15 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -5120,6 +5145,15 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
      return views::ClientView::NonClientHitTest(point);
    }
  #endif  // BUILDFLAG(IS_MAC)
@@ -656,7 +1256,7 @@ rename to chrome/browser/ui/views/frame/intra_engine_shell.cc
    }
  }
  
-@@ -293,22 +273,17 @@ void IntraEngineShell::Attach(views::Widget* widget) {
+@@ -293,22 +273,18 @@ void IntraEngineShell::Attach(views::Widget* widget) {
    if (shell_ || !widget) {
      return;
    }
@@ -681,11 +1281,12 @@ rename to chrome/browser/ui/views/frame/intra_engine_shell.cc
 +  gpui_shell_called(
 +      shell_, base::NumberToString(browser_->GetSessionID().id()).c_str(),
 +      browser_->GetProfile()->IsOffTheRecord());
++  IntraShellPagesFor(shell_, browser_->GetProfile());
 +#endif
    // A hub started again on the same address has a new app key, so both the
    // move and the reconnect are heard.
    hub_moved_subscription_ = AddIntraHubObserver(base::BindRepeating(
-@@ -344,13 +319,21 @@ void IntraEngineShell::Place(int region,
+@@ -344,13 +320,21 @@ void IntraEngineShell::Place(int region,
    if (!shell_) {
      return;
    }
@@ -707,7 +1308,7 @@ rename to chrome/browser/ui/views/frame/intra_engine_shell.cc
    }
  }
  
-@@ -520,12 +503,9 @@ void IntraEngineShell::FocusOmniboxNow() {
+@@ -520,12 +504,9 @@ void IntraEngineShell::FocusOmniboxNow() {
    }
    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
            "intra-test-trace-focus")) {
@@ -722,7 +1323,7 @@ rename to chrome/browser/ui/views/frame/intra_engine_shell.cc
    }
  }
  
-@@ -611,6 +591,9 @@ void IntraEngineShell::OnHubRead(IntraHubAddress hub) {
+@@ -611,6 +592,9 @@ void IntraEngineShell::OnHubRead(IntraHubAddress hub) {
    }
    gpui_shell_set_hub(shell_, hub.url.GetWithEmptyPath().spec().c_str(),
                       hub.token.c_str(), hub.app.c_str());
@@ -736,7 +1337,7 @@ diff --git a/chrome/browser/ui/views/frame/intra_engine_window.h b/chrome/browse
 new file mode 100644
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/intra_engine_window.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,49 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -751,6 +1352,7 @@ new file mode 100644
 +
 +#include "build/build_config.h"
 +
++class Profile;
 +struct GpuiShell;
 +
 +namespace views {
@@ -773,6 +1375,8 @@ new file mode 100644
 +#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
 +// Here the library has no views of its own: we show its frames and hand it the
 +// input, so we hear what the Mac's views learn from AppKit.
++// The profile whose pages stand in the window (intra_page_views.h).
++void IntraShellPagesFor(GpuiShell* shell, Profile* profile);
 +// Before the library's shell is destroyed.
 +void IntraShellGoes(GpuiShell* shell);
 +// Something was said to the library outside its own events: take a step.
@@ -787,7 +1391,7 @@ diff --git a/chrome/browser/ui/views/frame/intra_engine_window_aura.cc b/chrome/
 new file mode 100644
 --- /dev/null
 +++ b/chrome/browser/ui/views/frame/intra_engine_window_aura.cc
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,977 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -807,6 +1411,7 @@ new file mode 100644
 +#include <utility>
 +#include <vector>
 +
++#include "base/auto_reset.h"
 +#include "base/functional/bind.h"
 +#include "base/logging.h"
 +#include "base/compiler_specific.h"
@@ -823,6 +1428,7 @@ new file mode 100644
 +#include "base/timer/timer.h"
 +#include "chrome/browser/ui/views/frame/intra_engine_window.h"
 +#include "chrome/browser/ui/views/frame/intra_gpui_shell_abi.h"
++#include "chrome/browser/ui/views/frame/intra_page_views.h"
 +#include "components/viz/common/gpu/raster_context_provider.h"
 +#include "components/viz/common/resources/shared_image_format.h"
 +#include "components/viz/common/resources/transferable_resource.h"
@@ -1030,6 +1636,17 @@ new file mode 100644
 +
 +  views::Widget* widget() const { return widget_; }
 +
++  void PagesFor(Profile* profile) {
++    if (!widget_ || pages_) {
++      return;
++    }
++    pages_ = std::make_unique<IntraPageViews>(
++        shell_, content_.get(), profile,
++        base::BindRepeating(&Host::AskStep, weak_factory_.GetWeakPtr()),
++        base::BindRepeating(&Host::Scroll, weak_factory_.GetWeakPtr()));
++    AskStep();
++  }
++
 +  int HitTest(const gfx::Point& at) const {
 +#if BUILDFLAG(IS_LINUX)
 +    // We answer for every point, so Chromium's own resize borders are never
@@ -1060,6 +1677,9 @@ new file mode 100644
 +    }
 +    under_ = hidden;
 +    layer_->SetVisible(!hidden);
++    if (pages_) {
++      pages_->SetHidden(hidden);
++    }
 +    gpui_shell_under(shell_, hidden);
 +    AskStep();
 +  }
@@ -1093,6 +1713,7 @@ new file mode 100644
 +        }
 +        if (!At(at)) {
 +          page_held_ = true;
++          pressed_slot_ = SlotOf(*event);
 +          gpui_shell_page_pressed(shell_, at.x(), at.y());
 +          AskStep();
 +          return;
@@ -1105,6 +1726,10 @@ new file mode 100644
 +      }
 +      case ui::EventType::kMouseReleased: {
 +        page_held_ = false;
++        if (pages_ && pressed_slot_ && pressed_slot_ == SlotOf(*event)) {
++          pages_->Pressed(pressed_slot_);
++        }
++        pressed_slot_ = 0;
 +        if (!held_) {
 +          return;
 +        }
@@ -1117,7 +1742,7 @@ new file mode 100644
 +        return;
 +      }
 +      case ui::EventType::kMousewheel: {
-+        if (!At(at)) {
++        if (!At(at) && !ChatScrolls(*event)) {
 +          return;
 +        }
 +        // A notch is 120 to Chromium and 40 points to the library.
@@ -1136,7 +1761,7 @@ new file mode 100644
 +
 +  void OnScrollEvent(ui::ScrollEvent* event) override {
 +    if (!Ours(*event) || event->type() != ui::EventType::kScroll ||
-+        !At(event->root_location_f())) {
++        (!At(event->root_location_f()) && !ChatScrolls(*event))) {
 +      return;
 +    }
 +    gpui_shell_input(shell_, kEvScroll, Mods(event->flags()),
@@ -1171,7 +1796,11 @@ new file mode 100644
 +      event->StopPropagation();
 +      return;
 +    }
-+    if (gpui_shell_keys(shell_)) {
++    if (const uint32_t slot = gpui_shell_keys(shell_)) {
++      if (pages_ && !event->is_repeat() &&
++          (key == ui::VKEY_RETURN || key == ui::VKEY_SPACE)) {
++        pages_->Pressed(slot);
++      }
 +      gpui_shell_page_typed(shell_);
 +      AskStep();
 +      return;
@@ -1261,6 +1890,7 @@ new file mode 100644
 +    watch_.StopWatching();
 +#endif
 +    timer_.Stop();
++    pages_.reset();
 +    root_->RemovePreTargetHandler(this);
 +    content_observation_.Reset();
 +    widget_observation_.Reset();
@@ -1272,8 +1902,16 @@ new file mode 100644
 +    widget_ = nullptr;
 +  }
 +
-+  // Our layer above the page's and under a child window that is a bubble.
++  // Our layer above the page's and under a child window that is a bubble. The
++  // windows of the pages in it are over the tabs'.
 +  void Restack() {
++    if (restacking_) {
++      return;
++    }
++    base::AutoReset<bool> once(&restacking_, true);
++    if (pages_) {
++      pages_->Raise();
++    }
 +    content_->layer()->StackAtTop(layer_.get());
 +    for (aura::Window* child : content_->children()) {
 +      if (views::Widget::GetWidgetForNativeWindow(child) &&
@@ -1299,6 +1937,21 @@ new file mode 100644
 +      }
 +    }
 +    return false;
++  }
++
++  uint32_t SlotOf(const ui::Event& event) const {
++    return pages_ ? pages_->SlotOf(static_cast<aura::Window*>(event.target()))
++                  : 0;
++  }
++
++  bool ChatScrolls(const ui::Event& event) const {
++    const uint32_t slot = SlotOf(event);
++    return slot && pages_->WheelIsChats(slot, event.IsControlDown());
++  }
++
++  void Scroll(int32_t x, int32_t y) {
++    gpui_shell_input(shell_, kEvScroll, 0, x, y);
++    AskStep();
 +  }
 +
 +  bool At(const gfx::PointF& at) const {
@@ -1392,6 +2045,13 @@ new file mode 100644
 +    if (bits & kStepFrame) {
 +      Show();
 +    }
++    if (pages_) {
++      pages_->Place();
++      if (!widget_) {
++        return;
++      }
++      Restack();
++    }
 +    FollowKeys();
 +    const double wait = gpui_shell_wait(shell_);
 +    if (wait < 0) {
@@ -1421,9 +2081,17 @@ new file mode 100644
 +    if (!widget_ || !widget_->IsActive()) {
 +      return;
 +    }
-+    if (gpui_shell_keys(shell_) == 0) {
++    // A page of the window's own that is not a tab's has a slot past the tabs'
++    // (ui/host/shell.h).
++    const uint32_t slot = gpui_shell_keys(shell_);
++    const bool own = slot >= 512;
++    if (slot == 0 || own) {
 +      TakeKeys();
-+    } else if (took_keys_) {
++    }
++    if (pages_) {
++      pages_->Keys(own ? slot : 0);
++    }
++    if (slot && !own && took_keys_) {
 +      took_keys_ = false;
 +      widget_->GetFocusManager()->RestoreFocusedView();
 +    }
@@ -1603,6 +2271,9 @@ new file mode 100644
 +  raw_ptr<aura::Window> content_;
 +  scoped_refptr<viz::RasterContextProvider> context_;
 +  std::unique_ptr<ui::Layer> layer_;
++  std::unique_ptr<IntraPageViews> pages_;
++  uint32_t pressed_slot_ = 0;
++  bool restacking_ = false;
 +  raw_ptr<ui::LayerWithExternalTexture> texture_ = nullptr;
 +  SkBitmap frame_;
 +  // Where the pointer was last, in the window: a drag begins there.
@@ -1648,6 +2319,12 @@ new file mode 100644
 +  }
 +  Hosts()[shell] = std::make_unique<Host>(shell, widget);
 +  return shell;
++}
++
++void IntraShellPagesFor(GpuiShell* shell, Profile* profile) {
++  if (Host* host = HostOf(shell)) {
++    host->PagesFor(profile);
++  }
 +}
 +
 +void IntraShellGoes(GpuiShell* shell) {
@@ -1764,7 +2441,7 @@ new file mode 100644
 +      NSStringFromClass([window.firstResponder class]));
 +}
 diff --git a/chrome/browser/ui/views/frame/intra_gpui_loader.mm b/chrome/browser/ui/views/frame/intra_gpui_loader.cc
-similarity index 50%
+similarity index 43%
 rename from chrome/browser/ui/views/frame/intra_gpui_loader.mm
 rename to chrome/browser/ui/views/frame/intra_gpui_loader.cc
 --- a/chrome/browser/ui/views/frame/intra_gpui_loader.mm
@@ -1831,12 +2508,57 @@ rename to chrome/browser/ui/views/frame/intra_gpui_loader.cc
      static auto* const fn = Resolve<ret params>(#name);       \
      if (!fn) {                                                \
        return fallback;                                        \
-@@ -139,4 +159,132 @@ INTRA_FORWARD(void,
+@@ -139,4 +159,177 @@ INTRA_FORWARD(void,
                     (GpuiShell * shell, const char* thumbnail_json),
                     (shell, thumbnail_json),
                     void())
 +#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
 +// What only a host that composites the library calls (ui/host/linux/README.md).
++INTRA_FORWARD(uint64_t,
++              gpui_shell_page_rows,
++              (GpuiShell* s, uint32_t kind, double* out, uint64_t n),
++              (s, kind, out, n),
++              0)
++INTRA_FORWARD(uint64_t,
++              gpui_shell_page_of,
++              (GpuiShell* s, uint32_t kind, uint32_t slot, uint8_t* out, uint64_t cap),
++              (s, kind, slot, out, cap),
++              0)
++INTRA_FORWARD(uint64_t,
++              gpui_shell_page_part,
++              (GpuiShell* s, uint32_t part, uint8_t* out, uint64_t cap),
++              (s, part, out, cap),
++              0)
++INTRA_FORWARD(void,
++              gpui_shell_web_says,
++              (GpuiShell* s, uint32_t slot, double tall),
++              (s, slot, tall),
++              void())
++INTRA_FORWARD(void,
++              gpui_shell_site_says,
++              (GpuiShell* s, uint32_t slot, uint32_t what),
++              (s, slot, what),
++              void())
++INTRA_FORWARD(void,
++              gpui_shell_site_went,
++              (GpuiShell* s, uint32_t slot, const uint8_t* url, uint64_t n),
++              (s, slot, url, n),
++              void())
++INTRA_FORWARD(void,
++              gpui_shell_app_is,
++              (GpuiShell* s, uint32_t slot, uint32_t what),
++              (s, slot, what),
++              void())
++INTRA_FORWARD(uint64_t,
++              gpui_shell_app_says,
++              (GpuiShell* s, uint32_t slot, const uint8_t* json, uint64_t n, int32_t pressed),
++              (s, slot, json, n, pressed),
++              0)
++INTRA_FORWARD(uint64_t,
++              gpui_shell_app_word,
++              (GpuiShell* s, uint32_t* slot, uint8_t* out, uint64_t cap),
++              (s, slot, out, cap),
++              0)
 +INTRA_FORWARD(void,
 +              gpui_shell_input,
 +              (GpuiShell* s, uint32_t kind, uint32_t mods, int32_t a, int32_t b),
@@ -1976,7 +2698,7 @@ diff --git a/chrome/browser/ui/views/frame/intra_gpui_shell_abi.h b/chrome/brows
  #ifdef __cplusplus
  extern "C" {
  #endif
-@@ -169,6 +171,47 @@ int gpui_shell_snapshot(GpuiShell *shell, int region, const char *png_path);
+@@ -169,6 +171,58 @@ int gpui_shell_snapshot(GpuiShell *shell, int region, const char *png_path);
  // Removes both regions' views and frees everything. `shell` is invalid afterwards.
  void gpui_shell_destroy(GpuiShell *shell);
  
@@ -2019,6 +2741,17 @@ diff --git a/chrome/browser/ui/views/frame/intra_gpui_shell_abi.h b/chrome/brows
 +uint64_t gpui_shell_handed(GpuiShell* s, uint32_t* kind, uint8_t* out, uint64_t cap);
 +// Whether the clipboard has the picture or the file.
 +void gpui_shell_took(GpuiShell* s, uint32_t kind, int32_t ok);
++// The pages that are not tabs' (intra_page_views.h): where they stand, what they
++// load, and what they say. `kind` is 0 a chat's own, 1 a site, 2 an app.
++uint64_t gpui_shell_page_rows(GpuiShell* s, uint32_t kind, double* out, uint64_t n);
++uint64_t gpui_shell_page_of(GpuiShell* s, uint32_t kind, uint32_t slot, uint8_t* out, uint64_t cap);
++uint64_t gpui_shell_page_part(GpuiShell* s, uint32_t part, uint8_t* out, uint64_t cap);
++void gpui_shell_web_says(GpuiShell* s, uint32_t slot, double tall);
++void gpui_shell_site_says(GpuiShell* s, uint32_t slot, uint32_t what);
++void gpui_shell_site_went(GpuiShell* s, uint32_t slot, const uint8_t* url, uint64_t n);
++void gpui_shell_app_is(GpuiShell* s, uint32_t slot, uint32_t what);
++uint64_t gpui_shell_app_says(GpuiShell* s, uint32_t slot, const uint8_t* json, uint64_t n, int32_t pressed);
++uint64_t gpui_shell_app_word(GpuiShell* s, uint32_t* slot, uint8_t* out, uint64_t cap);
 +#endif
 +
  #ifdef __cplusplus
@@ -2474,6 +3207,1178 @@ new file mode 100644
 +  finished_ = true;
 +  std::move(done).Run(Written());
 +}
+diff --git a/chrome/browser/ui/views/frame/intra_page_views.cc b/chrome/browser/ui/views/frame/intra_page_views.cc
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/intra_page_views.cc
+@@ -0,0 +1,1080 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// These pages are written by agents or by strangers. What holds each of them:
++// - a profile of its own, off the record: its storage is in memory, its own and
++//   gone with it, and so is its renderer process. None of the person's cookies
++//   or logins, no extension, no agent's browser tool (intra_sealed.h);
++// - no tab, so none of the browser's tab parts, and no bridge: what it says is
++//   asked for by our script in a world the page neither sees nor posts to;
++// - no new window, download, permission, dialog, file chooser, print, drag,
++//   drop or clipboard of its own;
++// - Preview goes nowhere but to this computer, a chat's own page has no network
++//   at all, and an app has the addresses its server declared. The last two are
++//   held twice: by the page's policy, and by the profile's proxy, which leads
++//   nowhere for every other address.
++
++#include "chrome/browser/ui/views/frame/intra_page_views.h"
++
++#include <math.h>
++
++#include <algorithm>
++#include <array>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/base_switches.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/json/string_escape.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/uuid.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/intra_sealed_profile.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_destroyer.h"
++#include "chrome/browser/ui/views/frame/intra_gpui_shell_abi.h"
++#include "chrome/common/intra_page.mojom.h"
++#include "content/public/browser/file_select_listener.h"
++#include "content/public/browser/host_zoom_map.h"
++#include "content/public/browser/intra_sealed.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_process_host.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/render_widget_host_observer.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_delegate.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/common/result_codes.h"
++#include "mojo/public/cpp/bindings/associated_remote.h"
++#include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
++#include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
++#include "third_party/blink/public/common/input/web_input_event.h"
++#include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
++#include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
++#include "third_party/re2/src/re2/re2.h"
++#include "ui/aura/client/focus_client.h"
++#include "ui/aura/window.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/dragdrop/drop_target_event.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_solid_color.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/rect_conversions.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/native_theme/native_theme.h"
++#include "url/gurl.h"
++
++namespace {
++
++// The kinds, as the library numbers them (ui/host/embed/host.c).
++constexpr uint32_t kWeb = 0, kSite = 1, kApp = 2, kKinds = 3;
++// ui/host/shell.h.
++constexpr size_t kRow = 15, kMost = 32;
++constexpr uint32_t kSiteElsewhere = 1, kSiteSilent = 2;
++constexpr uint32_t kAppCame = 1, kAppFailed = 2, kAppStopped = 3;
++// How many out of sight stay loaded, for the scroll back.
++constexpr std::array<size_t, kKinds> kKeeps = {8, 0, 4};
++// The most messages an app is heard in a second: one that tells its height at
++// every frame stays far below.
++constexpr int kMostSaid = 400;
++// An app that answers nothing this many looks in a row is stopped.
++constexpr base::TimeDelta kEvery = base::Seconds(3);
++constexpr int kSilent = 3;
++constexpr base::TimeDelta kPressHolds = base::Seconds(5);
++
++// web.blood's marks.
++constexpr std::string_view kDiagrams = "<script id=\"diagrams\"></script>";
++constexpr std::string_view kFills = "<script id=\"fills\"></script>";
++constexpr std::string_view kTheme = "<style id=\"theme\">";
++
++constexpr char kWebPolicy[] =
++    "default-src 'none'; style-src 'unsafe-inline'; script-src "
++    "'unsafe-inline'; img-src data:; font-src data:";
++constexpr char kWebSandbox[] =
++    "sandbox allow-scripts allow-forms; form-action 'none'; webrtc 'block'; ";
++
++// What is queued for us to take, in the world apart.
++constexpr char kQueue[] =
++    "if(!globalThis.intraPost){let q=[],w=null;"
++    "globalThis.intraPost=function(k,v){if(q.length<1000)q.push([k,v]);"
++    "if(w){let f=w;w=null;f()}};"
++    "globalThis.intraNext=function(){return new Promise(function(r){"
++    "let take=function(){r(JSON.stringify(q.splice(0)))};"
++    "if(q.length)take();else w=take})}}";
++
++// The page's height, once it is laid and whenever it changes; 0 once when it
++// only follows its room (mac/webs.m kHeight).
++constexpr char kHeight[] =
++    "(function(){var h=globalThis.intraPost;"
++    "var last,at,chased=0,posts=0,since=0,probe,cleared=false,stopped=false;"
++    "function post(v){var t=Date.now();if(t-since>5000){since=t;posts=0;}"
++    "stopped=v===0||++posts>300;h('h',stopped?0:v);}"
++    "function measure(e){if(stopped||!window.innerWidth)return;"
++    "var r=document.documentElement,view=window.innerHeight;"
++    "var height=Math.ceil(r.scrollHeight>r.clientHeight?r.scrollHeight:"
++    "r.getBoundingClientRect().height);"
++    "if(probe){if(!e||e.type!=='resize'||view===probe.view)return;"
++    "var dv=view-probe.view,dh=height-probe.height;probe=null;last=height;"
++    "at=view;chased=0;cleared=true;"
++    "post(dh*dv>0&&Math.abs(dh)>=Math.abs(dv)-1?0:height);return;}"
++    "if(height===last){if(view!==at){at=view;chased=0;}return;}"
++    "chased=last!==undefined&&(height-last)*(view-at)>0?chased+1:0;"
++    "var back=at;last=height;at=view;"
++    "if(chased>=2&&!cleared&&!r.hasAttribute('data-folds')){"
++    "probe={view:view,height:height};post(back);return;}post(height);}"
++    "var o=window.ResizeObserver&&new ResizeObserver(measure);"
++    "if(o){o.observe(document.documentElement);"
++    "if(document.body)o.observe(document.body);}"
++    "window.addEventListener('load',measure);"
++    "window.addEventListener('resize',measure);measure();})();";
++
++constexpr char kFolds[] =
++    "JSON.stringify([...document.querySelectorAll('details')].map(function(d){"
++    "var s=d.querySelector('summary');return[s?s.textContent:'',d.open]}))";
++
++// Hears the app's frame and nothing else that can post to the page, and makes
++// that frame once it does. 256 KB is the most a message of the standard takes.
++constexpr char kHears[] =
++    "addEventListener('message',function(e){"
++    "if(!frames.length||e.source!==frames[0])return;var said;"
++    "try{said=JSON.stringify(e.data)}catch(_){return}"
++    "if(typeof said!=='string')return;if(new Blob([said]).size>262144){"
++    "if(e.data&&e.data.id!==undefined)frames[0].postMessage({jsonrpc:'2.0',"
++    "id:e.data.id,error:{code:-32600,message:'Message too large.'}},'*');"
++    "return}intraPost('a',said)});"
++    "var f=document.createElement('iframe');"
++    "f.setAttribute('sandbox','allow-scripts allow-forms');"
++    "f.referrerPolicy='no-referrer';f.src='/app';"
++    "document.body.appendChild(f);";
++
++// In the app's own frame: dark or light as the window is.
++constexpr char kLook[] =
++    "<script>if(parent===top&&self!==top){var intraLook=function(is){"
++    "if(is==='dark'||is==='light')"
++    "document.documentElement.style.colorScheme=is};intraLook('%s');"
++    "addEventListener('message',function(e){var m=e.data;"
++    "if(e.source!==parent||!m||m.jsonrpc!=='2.0')return;"
++    "intraLook(m.method==='ui/notifications/host-context-changed'?"
++    "m.params&&m.params.theme:m.result&&m.result.hostContext&&"
++    "m.result.hostContext.theme)})}</script>";
++
++std::string Quoted(std::string_view text) {
++  std::string out;
++  base::EscapeJSONString(text, /*put_in_quotes=*/true, &out);
++  return out;
++}
++
++// `scheme://host[:port]`, where the host may begin with `*.`: the program that
++// keeps the app made it so (plugins/agents/blood/contracts/mcp_app.blood).
++// Anything else is no address, and there is no app. Gives the expression a URL
++// of that address matches and the proxy's words that let it by.
++bool Reach(const std::string& address,
++           std::string* pattern,
++           std::string* bypass) {
++  static const base::NoDestructor<re2::RE2> kAddress(
++      "(https?|wss?)://(\\*\\.)?([a-z0-9-]+(?:\\.[a-z0-9-]+)*)(:[0-9]{1,5})?");
++  std::string scheme, any, host, port;
++  if (!re2::RE2::FullMatch(address, *kAddress, &scheme, &any, &host, &port)) {
++    return false;
++  }
++  // `http` covers `https` too, as it does in a policy.
++  std::vector<std::string> schemes = {scheme};
++  if (scheme == "http" || scheme == "ws") {
++    schemes.push_back(scheme + "s");
++  }
++  if (pattern) {
++    *pattern = base::StrCat(
++        {"^", base::JoinString(schemes, "|").insert(0, "(?:"), ")://",
++         any.empty() ? "" : "[^/:@?#]+\\.", re2::RE2::QuoteMeta(host), port,
++         "/"});
++  }
++  if (bypass) {
++    for (const std::string& each : schemes) {
++      const char* const usual =
++          each == "http" || each == "ws" ? ":80" : ":443";
++      base::StrAppend(bypass, {";", each, "://", any.empty() ? "" : "*.", host,
++                               port.empty() ? usual : port});
++    }
++  }
++  return true;
++}
++
++// `#rrggbbaa`, as the theme writes it.
++std::string Color(const std::string* said) {
++  static const base::NoDestructor<re2::RE2> kColor("#[0-9a-f]{8}");
++  return said && re2::RE2::FullMatch(*said, *kColor) ? *said : "Canvas";
++}
++
++}  // namespace
++
++// One page: its box, its profile and its contents.
++class IntraSealedView : public content::WebContentsDelegate,
++                        public content::WebContentsObserver,
++                        public content::RenderWidgetHost::InputEventObserver,
++                        public content::RenderWidgetHostObserver {
++ public:
++  IntraSealedView(IntraPageViews* owner, uint32_t kind, uint32_t slot)
++      : owner_(owner), kind_(kind), slot_(slot) {
++    // At its full size in a box as large as what shows of it, so that it never
++    // lays out again while it scrolls.
++    box_ = std::make_unique<aura::Window>(nullptr);
++    // Ours to delete, whatever becomes of the window it stands in.
++    box_->set_owned_by_parent(false);
++    box_->Init(ui::LAYER_SOLID_COLOR);
++    // Under a page that has drawn nothing, as when a site sends a download: an
++    // empty page, never a hole in the window.
++    const bool dark =
++        ui::NativeTheme::GetInstanceForNativeUi()->preferred_color_scheme() ==
++        ui::NativeTheme::PreferredColorScheme::kDark;
++    static_cast<ui::LayerSolidColor*>(box_->layer())
++        ->SetColor(dark ? SkColor4f{0.11f, 0.11f, 0.11f, 1} : SkColors::kWhite);
++    box_->layer()->SetMasksToBounds(true);
++    owner_->content_->AddChild(box_.get());
++  }
++  IntraSealedView(const IntraSealedView&) = delete;
++  IntraSealedView& operator=(const IntraSealedView&) = delete;
++  ~IntraSealedView() override { End(); }
++
++  uint32_t kind() const { return kind_; }
++  uint32_t slot() const { return slot_; }
++  bool shown() const { return !shows_.IsEmpty(); }
++  aura::Window* box() { return box_.get(); }
++  content::WebContents* contents() { return contents_.get(); }
++
++  double rev = -1;
++  uint64_t seen = 0;
++
++  void Lay(const gfx::RectF& full, const gfx::RectF& shows, float round) {
++    const gfx::Rect whole = gfx::ToEnclosingRect(full);
++    const gfx::Rect part = gfx::ToEnclosingRect(shows);
++    // Only the page's own end is round, and only while it shows.
++    const float corner = part.bottom() >= whole.bottom() - 1 ? round : 0;
++    if (whole == full_ && part == shows_ && corner == round_) {
++      return;
++    }
++    full_ = whole;
++    shows_ = part;
++    round_ = corner;
++    Arrange();
++  }
++
++  void Hide() {
++    if (!shows_.IsEmpty()) {
++      shows_ = gfx::Rect();
++      Arrange();
++    }
++  }
++
++  void Arrange() {
++    if (shows_.IsEmpty() || owner_->hidden_) {
++      box_->Hide();
++      return;
++    }
++    box_->SetBounds(shows_);
++    box_->layer()->SetRoundedCornerRadius(
++        gfx::RoundedCornersF(0, 0, round_, round_));
++    box_->layer()->SetIsFastRoundedCorner(true);
++    if (contents_) {
++      contents_->GetNativeView()->SetBounds(
++          gfx::Rect(full_.origin() - shows_.OffsetFromOrigin(), full_.size()));
++    }
++    box_->Show();
++  }
++
++  void Load() {
++    if (kind_ == kWeb) {
++      LoadWeb();
++    } else if (kind_ == kSite) {
++      LoadSite();
++    } else {
++      LoadApp();
++    }
++  }
++
++  // How large its page is laid out, and how a diagram in it is drawn.
++  void Stand(double page, double by, double x, double y) {
++    // One that is not a number is never equal to itself, and would be asked for
++    // again for ever.
++    if (!isfinite(page) || !isfinite(by) || !isfinite(x) || !isfinite(y) ||
++        kind_ != kWeb || !contents_) {
++      return;
++    }
++    if (zoom_ != page && page > 0) {
++      zoom_ = page;
++      content::HostZoomMap::SetZoomLevel(contents_.get(),
++                                         blink::ZoomFactorToZoomLevel(page));
++    }
++    wants_ = {by, x, y};
++    Draw();
++  }
++
++  bool WheelIsChats(bool sizes) const {
++    if (kind_ != kWeb) {
++      return false;
++    }
++    // The wheel scrolls the chat, unless the page is taller than its room or has
++    // all of it. With Ctrl it is for what holds the page.
++    return sizes || (!fills_ && tall_ <= full_.height() + 1);
++  }
++
++  void Pressed() { pressed_ = base::TimeTicks::Now(); }
++
++  void Tell(const base::DictValue& word) {
++    if (const base::Value* say = word.Find("say")) {
++      std::string json;
++      if (base::JSONWriter::Write(*say, &json)) {
++        Do(base::StrCat(
++            {"frames[0]&&frames[0].postMessage(", json, ",'*')"}));
++      }
++    }
++    if (word.contains("page")) {
++      Do(base::StrCat(
++          {"document.documentElement.style.background=",
++           Quoted(Color(word.FindString("page"))),
++           ";document.documentElement.style.colorScheme=",
++           word.contains("dark") ? "'dark'" : "'light'"}));
++    }
++  }
++
++  // One that never answers is stopped: it runs in a process of its own, so the
++  // window never waits for it.
++  void Look() {
++    if (kind_ != kApp || !contents_ || !app_frame_) {
++      return;
++    }
++    if (silent_ >= kSilent) {
++      Stop();
++      return;
++    }
++    if (silent_++) {
++      return;
++    }
++    ping_.reset();
++    app_frame_->GetRemoteAssociatedInterfaces()->GetInterface(&ping_);
++    ping_->Run("1", base::BindOnce(&IntraSealedView::Answered,
++                                   weak_factory_.GetWeakPtr()));
++  }
++
++  // content::WebContentsDelegate: nothing it asks for is given.
++  bool IsWebContentsCreationOverridden(
++      content::RenderFrameHost* opener,
++      content::SiteInstance* source_site_instance,
++      content::mojom::WindowContainerType window_container_type,
++      const GURL& opener_url,
++      const std::string& frame_name,
++      const GURL& target_url) override {
++    return true;
++  }
++  void CanDownload(const GURL& url,
++                   const std::string& request_method,
++                   base::OnceCallback<void(bool)> callback) override {
++    std::move(callback).Run(false);
++  }
++  bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
++                         const content::ContextMenuParams& params) override {
++    return true;
++  }
++  bool CanDragEnter(content::WebContents* source,
++                    const content::DropData& data,
++                    blink::DragOperationsMask operations_allowed) override {
++    return false;
++  }
++  void RunFileChooser(content::RenderFrameHost* render_frame_host,
++                      scoped_refptr<content::FileSelectListener> listener,
++                      const blink::mojom::FileChooserParams& params) override {
++    listener->FileSelectionCanceled();
++  }
++  bool ShouldSuppressDialogs(content::WebContents* source) override {
++    return true;
++  }
++  bool IsBackForwardCacheSupported(content::WebContents& web_contents) override {
++    return false;
++  }
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (kind_ == kApp && !handle->IsInPrimaryMainFrame()) {
++      // The app tried to take its own frame somewhere and was refused, which
++      // leaves Chromium's error page where the app stood: it is over.
++      if (handle->HasCommitted() && handle->IsErrorPage() &&
++          handle->GetFrameTreeNodeId() == app_node_) {
++        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++            FROM_HERE,
++            base::BindOnce(&IntraSealedView::Stop, weak_factory_.GetWeakPtr()));
++        return;
++      }
++      if (handle->HasCommitted() && !handle->IsErrorPage() &&
++          handle->GetURL().host() == host_ && handle->GetURL().path() == "/app") {
++        app_frame_ = handle->GetRenderFrameHost();
++        app_node_ = handle->GetFrameTreeNodeId();
++        Watch(app_frame_);
++        Say(kAppCame);
++      }
++      return;
++    }
++    if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted()) {
++      return;
++    }
++    if (handle->IsErrorPage()) {
++      Say(kind_ == kSite ? kSiteSilent : kAppFailed);
++      return;
++    }
++    Watch(handle->GetRenderFrameHost());
++    if (kind_ == kSite) {
++      came_ = true;
++      // It is there already: the address follows it, and loads nothing.
++      const GURL at = handle->GetURL();
++      if (IntraIsHere(at) && at != url_) {
++        url_ = at;
++        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++            FROM_HERE, base::BindOnce(&IntraSealedView::Went,
++                                      weak_factory_.GetWeakPtr(), at));
++      }
++    }
++  }
++
++  void DOMContentLoaded(content::RenderFrameHost* frame) override {
++    if (kind_ == kSite || !frame->IsInPrimaryMainFrame() ||
++        frame->GetLastCommittedURL().host() != host_) {
++      return;
++    }
++    page_.reset();
++    frame->GetRemoteAssociatedInterfaces()->GetInterface(&page_);
++    if (kind_ == kApp) {
++      Do(base::StrCat({kQueue, ";", kHears}));
++    } else {
++      Do(base::StrCat(
++          {kQueue, ";", kHeight,
++           folds_.empty()
++               ? ""
++               : base::StrCat(
++                     {"(function(was){var m=new Map(was);"
++                      "document.querySelectorAll('details').forEach("
++                      "function(d){var s=d.querySelector('summary'),"
++                      "k=s?s.textContent:'';if(m.has(k))d.open=m.get(k)})})(",
++                      folds_, ")"})}));
++      folds_.clear();
++      drawn_ = {1, 0, 0};
++      drawing_ = false;
++      Draw();
++    }
++    Listen();
++  }
++
++  void RenderFrameDeleted(content::RenderFrameHost* frame) override {
++    if (frame == app_frame_) {
++      app_frame_ = nullptr;
++      ping_.reset();
++    }
++  }
++
++  void PrimaryMainFrameRenderProcessGone(
++      base::TerminationStatus status) override {
++    if (kind_ == kApp) {
++      // Nothing loads it again but the person.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&IntraSealedView::Stop, weak_factory_.GetWeakPtr()));
++      return;
++    }
++    // It went away under us: the next step loads it again.
++    rest_.clear();
++    rev = -1;
++  }
++
++  // content::RenderWidgetHost::InputEventObserver: what an app does not scroll
++  // itself scrolls the chat, as from a frame in a page.
++  void OnInputEventAck(const content::RenderWidgetHost&,
++                       blink::mojom::InputEventResultSource,
++                       blink::mojom::InputEventResultState state,
++                       const blink::WebInputEvent& event) override {
++    if (event.GetType() != blink::WebInputEvent::Type::kMouseWheel ||
++        (state != blink::mojom::InputEventResultState::kNotConsumed &&
++         state != blink::mojom::InputEventResultState::kNoConsumerExists)) {
++      return;
++    }
++    const auto& wheel = static_cast<const blink::WebMouseWheelEvent&>(event);
++    // A notch is 120 to Chromium and 40 points to the library.
++    owner_->scroll_.Run(static_cast<int32_t>(wheel.delta_x * 40 * 16 / 120),
++                        static_cast<int32_t>(wheel.delta_y * 40 * 16 / 120));
++  }
++
++ private:
++  struct Drawn {
++    double by = 1, x = 0, y = 0;
++    bool operator==(const Drawn&) const = default;
++  };
++
++  GpuiShell* shell() const { return owner_->shell_; }
++
++  // A new profile and contents, with nothing of what was there.
++  void Make(IntraSealedKind kind, const std::string& bypass) {
++    End();
++    profile_ = owner_->profile_->GetOriginalProfile()->GetOffTheRecordProfile(
++        IntraSealedProfileID(kind, bypass), /*create_if_needed=*/true);
++    profile_->SetUserData(content::kIntraSealedKey,
++                          std::make_unique<base::SupportsUserData::Data>());
++    contents_ = content::WebContents::Create(
++        content::WebContents::CreateParams(profile_));
++    auto page = std::make_unique<IntraSealedPage>();
++    page->kind = kind;
++    if (kind == IntraSealedKind::kSite) {
++      page->refused = base::BindRepeating(
++          &IntraSealedView::Say, weak_factory_.GetWeakPtr(), kSiteElsewhere);
++    }
++    contents_->SetUserData(IntraSealedPage::kKey, std::move(page));
++    blink::RendererPreferences* const prefs =
++        contents_->GetMutableRendererPrefs();
++    prefs->webrtc_ip_handling_policy = blink::mojom::WebRtcIpHandlingPolicy::
++        kDisableNonProxiedUdp;
++    contents_->SyncRendererPrefs();
++    contents_->SetDelegate(this);
++    Observe(contents_.get());
++    box_->AddChild(contents_->GetNativeView());
++    contents_->GetNativeView()->Show();
++    contents_->WasShown();
++    zoom_ = 1;
++    if (!shows_.IsEmpty()) {
++      Arrange();
++    }
++  }
++
++  void End() {
++    weak_factory_.InvalidateWeakPtrs();
++    page_.reset();
++    ping_.reset();
++    app_frame_ = nullptr;
++    app_node_ = content::FrameTreeNodeId();
++    for (content::RenderWidgetHost* widget : watched_) {
++      widget->RemoveInputEventObserver(this);
++      widget->RemoveObserver(this);
++    }
++    watched_.clear();
++    Observe(nullptr);
++    if (contents_) {
++      contents_->SetDelegate(nullptr);
++      contents_.reset();
++    }
++    if (profile_) {
++      ProfileDestroyer::DestroyOTRProfileWhenAppropriate(
++          profile_.ExtractAsDangling());
++    }
++  }
++
++  void Watch(content::RenderFrameHost* frame) {
++    if (kind_ != kApp || !frame) {
++      return;
++    }
++    content::RenderWidgetHost* const widget = frame->GetRenderWidgetHost();
++    if (widget && watched_.insert(widget).second) {
++      widget->AddInputEventObserver(this);
++      widget->AddObserver(this);
++    }
++  }
++  void RenderWidgetHostDestroyed(content::RenderWidgetHost* widget) override {
++    widget->RemoveInputEventObserver(this);
++    widget->RemoveObserver(this);
++    watched_.erase(widget);
++  }
++
++  std::string PageOf() {
++    std::string out(gpui_shell_page_of(shell(), kind_, slot_, nullptr, 0), 0);
++    if (!out.empty()) {
++      gpui_shell_page_of(shell(), kind_, slot_,
++                         reinterpret_cast<uint8_t*>(out.data()), out.size());
++    }
++    return out;
++  }
++
++  std::string Part(uint32_t part) {
++    std::string out(gpui_shell_page_part(shell(), part, nullptr, 0), 0);
++    if (!out.empty()) {
++      gpui_shell_page_part(shell(), part,
++                           reinterpret_cast<uint8_t*>(out.data()), out.size());
++    }
++    return out;
++  }
++
++  // Serves `pages` from memory under a host made for this load, and goes there.
++  void Serve(std::map<std::string, std::pair<std::string, std::string>> pages,
++             std::vector<std::string> frames) {
++    host_ = base::Uuid::GenerateRandomV4().AsLowercaseString() + ".invalid";
++    IntraSealedPage* const sealed = IntraSealedPage::Of(contents_.get());
++    sealed->host = host_;
++    sealed->pages = std::move(pages);
++    sealed->frames = std::move(frames);
++    page_.reset();
++    contents_->GetController().LoadURL(
++        GURL(base::StrCat({"http://", host_, "/"})), content::Referrer(),
++        ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
++  }
++
++  void LoadWeb() {
++    std::string said = PageOf();
++    const size_t gap = said.find(kDiagrams);
++    if (gap != std::string::npos) {
++      said.replace(gap, kDiagrams.size(),
++                   base::StrCat({"<script>", Part(1), "</script>"}));
++    }
++    // Only a mark that stands first counts: what an agent wrote comes after the
++    // theme.
++    const bool fills = said.starts_with(kFills);
++    // Another theme alone is put into the page as it stands: nothing of it loads
++    // again, so what is open stays open.
++    std::string theme, rest = said;
++    const size_t from = said.find(kTheme);
++    if (from != std::string::npos) {
++      const size_t start = from + kTheme.size();
++      const size_t end = said.find("</style>", start);
++      if (end != std::string::npos) {
++        theme = said.substr(start, end - start);
++        rest.erase(start, end - start);
++      }
++    }
++    if (contents_ && page_.is_bound() && !theme.empty() &&
++        gap == std::string::npos && rest == rest_) {
++      Do(base::StrCat({"var t=document.getElementById('theme');if(t)t.textContent=",
++                       Quoted(theme)}));
++      return;
++    }
++    const bool again = contents_ && page_.is_bound() && !rest_.empty();
++    rest_ = std::move(rest);
++    fills_ = fills;
++    std::string whole = base::StrCat(
++        {"<!doctype html><meta http-equiv=\"Content-Security-Policy\" "
++         "content=\"",
++         kWebPolicy, "\">", Part(0), said});
++    const uint64_t turn = ++turn_;
++    if (!again) {
++      GoWeb(turn, std::move(whole), std::string());
++      return;
++    }
++    page_->Run(kFolds, base::BindOnce(&IntraSealedView::GoWeb,
++                                      weak_factory_.GetWeakPtr(), turn,
++                                      std::move(whole)));
++  }
++
++  void GoWeb(uint64_t turn, std::string whole, const std::string& folds) {
++    if (turn != turn_) {
++      return;
++    }
++    if (!contents_) {
++      Make(IntraSealedKind::kWeb, std::string());
++    }
++    folds_ = folds.starts_with("[") ? folds : std::string();
++    tall_ = 0;
++    Serve({{"/", {std::move(whole), base::StrCat({kWebSandbox, kWebPolicy})}}},
++          {});
++  }
++
++  void LoadSite() {
++    const GURL url(PageOf());
++    const bool here = IntraIsHere(url);
++    // One site: a page never stands under an address that is not its own, so
++    // another address starts from an empty view.
++    if (!contents_ || !here || (url_.is_valid() && url_ != url)) {
++      Make(IntraSealedKind::kSite, std::string());
++    }
++    url_ = here ? url : GURL();
++    came_ = false;
++    if (!here) {
++      Say(kSiteElsewhere);
++      return;
++    }
++    content::NavigationController::LoadURLParams params(url);
++    params.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
++    contents_->GetController().LoadURLWithParams(params);
++  }
++
++  void LoadApp() {
++    End();
++    silent_ = said_ = 0;
++    const std::optional<base::DictValue> page =
++        base::JSONReader::ReadDict(PageOf(), base::JSON_PARSE_RFC);
++    const std::string* html = page ? page->FindString("html") : nullptr;
++    const std::string* policy = page ? page->FindString("policy") : nullptr;
++    const base::ListValue* reaches =
++        page ? page->FindList("reaches") : nullptr;
++    if (!html || !policy || !reaches ||
++        policy->find_first_of("\r\n") != std::string::npos) {
++      Say(kAppFailed);
++      return;
++    }
++    std::string bypass;
++    for (const base::Value& address : *reaches) {
++      if (!address.is_string() ||
++          !Reach(address.GetString(), nullptr, &bypass)) {
++        Say(kAppFailed);
++        return;
++      }
++    }
++    std::vector<std::string> frames;
++    if (const base::ListValue* shows = page->FindList("frames")) {
++      for (const base::Value& address : *shows) {
++        std::string pattern;
++        if (address.is_string() &&
++            Reach(address.GetString(), &pattern, nullptr)) {
++          frames.push_back(std::move(pattern));
++        }
++      }
++    }
++    const bool dark = page->contains("dark");
++    const std::string ours = base::StrCat(
++        {"<!doctype html><style>html{background:", Color(page->FindString("page")),
++         ";color-scheme:", dark ? "dark" : "light",
++         "}html,body{margin:0;height:100%;overflow:hidden}iframe{border:0;"
++         "display:block;width:100%;height:100%}</style><body></body>"});
++    std::string app = *html;
++    std::string look = kLook;
++    base::ReplaceFirstSubstringAfterOffset(&look, 0, "%s",
++                                           dark ? "dark" : "light");
++    // After a doctype, which has to stand first.
++    size_t at = 0;
++    if (base::StartsWith(base::TrimWhitespaceASCII(app, base::TRIM_LEADING),
++                         "<!doctype", base::CompareCase::INSENSITIVE_ASCII)) {
++      const size_t end = app.find('>');
++      at = end == std::string::npos ? 0 : end + 1;
++    }
++    app.insert(at, look);
++    Make(IntraSealedKind::kApp, bypass);
++    Serve({{"/",
++            {ours,
++             "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; "
++             "webrtc 'block'"}},
++           {"/app",
++            {std::move(app),
++             base::StrCat({"sandbox allow-scripts allow-forms; webrtc 'block'; ",
++                           *policy})}}},
++          std::move(frames));
++  }
++
++  // The diagram moves in its page. One step at a time: while the page takes one,
++  // the last asked for waits.
++  void Draw() {
++    if (drawing_ || drawn_ == wants_ || !page_.is_bound()) {
++      return;
++    }
++    drawing_ = true;
++    page_->Run(
++        base::StrCat(
++            {"var d=document.getElementById('d');if(d){"
++             "document.documentElement.style.overflow='hidden';"
++             "d.style.transform='translate(",
++             base::NumberToString(wants_.x), "px,",
++             base::NumberToString(wants_.y), "px) scale(",
++             base::NumberToString(wants_.by), ")'}"}),
++        base::BindOnce(&IntraSealedView::DidDraw, weak_factory_.GetWeakPtr(),
++                       wants_));
++  }
++  void DidDraw(Drawn to, const std::string&) {
++    drawing_ = false;
++    drawn_ = to;
++    Draw();
++  }
++
++  void Do(const std::string& script) {
++    if (page_.is_bound()) {
++      page_->Run(script, base::DoNothing());
++    }
++  }
++
++  // One question stands at a time, and answers when the page has said something.
++  void Listen() {
++    if (page_.is_bound()) {
++      page_->Run("intraNext()", base::BindOnce(&IntraSealedView::Heard,
++                                               weak_factory_.GetWeakPtr()));
++    }
++  }
++
++  void Heard(const std::string& json) {
++    const std::optional<base::Value> all =
++        base::JSONReader::Read(json, base::JSON_PARSE_RFC);
++    if (!all || !all->is_list()) {
++      return;
++    }
++    for (const base::Value& each : all->GetList()) {
++      const base::ListValue* one = each.GetIfList();
++      if (!one || one->size() != 2 || !(*one)[0].is_string()) {
++        continue;
++      }
++      const std::string& kind = (*one)[0].GetString();
++      const base::Value& value = (*one)[1];
++      if (kind == "h" && kind_ == kWeb && (value.is_int() || value.is_double())) {
++        const double tall = value.GetDouble();
++        if (isfinite(tall) && tall >= 0) {
++          tall_ = tall;
++          gpui_shell_web_says(shell(), slot_, std::min(tall, 20000.0));
++        }
++      } else if (kind == "a" && kind_ == kApp && value.is_string()) {
++        // One that talks without end would have the window do nothing but
++        // listen.
++        const base::TimeTicks now = base::TimeTicks::Now();
++        if (now - since_ > base::Seconds(1)) {
++          since_ = now;
++          said_ = 0;
++        }
++        if (++said_ > kMostSaid) {
++          Stop();
++          return;
++        }
++        const std::string& text = value.GetString();
++        const bool pressed =
++            !pressed_.is_null() && now - pressed_ < kPressHolds;
++        // One press is good for one thing.
++        if (gpui_shell_app_says(
++                shell(), slot_, reinterpret_cast<const uint8_t*>(text.data()),
++                text.size(), pressed)) {
++          pressed_ = base::TimeTicks();
++        }
++      }
++    }
++    owner_->step_.Run();
++    Listen();
++  }
++
++  void Answered(const std::string&) { silent_ = 0; }
++
++  // Not left to end by itself: it would go on for as long as it likes.
++  void Stop() {
++    if (!contents_) {
++      return;
++    }
++    absl::flat_hash_set<content::RenderProcessHost*> processes;
++    contents_->GetPrimaryMainFrame()->ForEachRenderFrameHost(
++        [&processes](content::RenderFrameHost* frame) {
++          processes.insert(frame->GetProcess());
++        });
++    Observe(nullptr);
++    for (content::RenderProcessHost* process : processes) {
++      process->Shutdown(content::RESULT_CODE_KILLED);
++    }
++    End();
++    Say(kAppStopped);
++  }
++
++  // Why the page did not come, or how the app is. Never inside a step of ours.
++  void Say(uint32_t what) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&IntraSealedView::Said,
++                                  weak_factory_.GetWeakPtr(), what));
++  }
++  void Said(uint32_t what) {
++    if (kind_ == kApp) {
++      gpui_shell_app_is(shell(), slot_, what);
++    } else if (kind_ == kSite && !came_) {
++      gpui_shell_site_says(shell(), slot_, what);
++    }
++    owner_->step_.Run();
++  }
++
++  void Went(GURL at) {
++    if (url_ != at) {
++      return;
++    }
++    const std::string& url = at.spec();
++    gpui_shell_site_went(shell(), slot_,
++                         reinterpret_cast<const uint8_t*>(url.data()),
++                         url.size());
++    owner_->step_.Run();
++  }
++
++  const raw_ptr<IntraPageViews> owner_;
++  const uint32_t kind_;
++  const uint32_t slot_;
++  std::unique_ptr<aura::Window> box_;
++  raw_ptr<Profile> profile_ = nullptr;
++  std::unique_ptr<content::WebContents> contents_;
++  gfx::Rect full_, shows_;
++  float round_ = 0;
++  // A site's address; a chat's page and an app: the host of this load.
++  GURL url_;
++  std::string host_;
++  bool came_ = false;
++  bool fills_ = false;
++  // What a chat's page was loaded with, apart from the theme, and what stood
++  // open in it.
++  std::string rest_, folds_;
++  uint64_t turn_ = 0;
++  double tall_ = 0;
++  double zoom_ = 1;
++  Drawn drawn_, wants_;
++  bool drawing_ = false;
++  base::TimeTicks pressed_, since_;
++  int said_ = 0;
++  int silent_ = 0;
++  mojo::AssociatedRemote<chrome::mojom::IntraPage> page_, ping_;
++  raw_ptr<content::RenderFrameHost> app_frame_ = nullptr;
++  content::FrameTreeNodeId app_node_;
++  absl::flat_hash_set<content::RenderWidgetHost*> watched_;
++  base::WeakPtrFactory<IntraSealedView> weak_factory_{this};
++};
++
++IntraPageViews::IntraPageViews(
++    GpuiShell* shell,
++    aura::Window* content,
++    Profile* profile,
++    base::RepeatingClosure step,
++    base::RepeatingCallback<void(int32_t, int32_t)> scroll)
++    : shell_(shell),
++      content_(content),
++      profile_(profile),
++      step_(std::move(step)),
++      scroll_(std::move(scroll)) {}
++
++IntraPageViews::~IntraPageViews() {
++  views_.clear();
++}
++
++void IntraPageViews::Place() {
++  ++round_;
++  const gfx::RectF bounds(content_->bounds().width(),
++                          content_->bounds().height());
++  std::vector<double> rows(kRow * kMost);
++  for (uint32_t kind = 0; kind < kKinds; ++kind) {
++    const uint64_t n =
++        gpui_shell_page_rows(shell_, kind, rows.data(), rows.size());
++    for (uint64_t i = 0; i < n && i < kMost; ++i) {
++      const base::span<const double> r =
++          base::span(rows).subspan(static_cast<size_t>(i) * kRow, kRow);
++      const uint32_t slot = static_cast<uint32_t>(r[0]);
++      // Made before it is listed: its window's coming raises all that are.
++      auto found = views_.find({kind, slot});
++      if (found == views_.end()) {
++        auto made = std::make_unique<IntraSealedView>(this, kind, slot);
++        found = views_.emplace(std::pair(kind, slot), std::move(made)).first;
++      }
++      IntraSealedView* const view = found->second.get();
++      const bool fresh = view->rev != r[1];
++      view->seen = round_;
++      const gfx::RectF full(r[2], r[3], r[4], r[5]);
++      gfx::RectF shows(r[6], r[7], r[8], r[9]);
++      shows.Intersect(bounds);
++      view->Lay(full, shows, static_cast<float>(r[10]));
++      if (fresh) {
++        view->rev = r[1];
++        view->Load();
++      }
++      view->Stand(r[11], r[12], r[13], r[14]);
++    }
++  }
++  std::array<size_t, kKinds> away = {};
++  for (auto it = views_.begin(); it != views_.end();) {
++    IntraSealedView* const view = it->second.get();
++    if (view->seen == round_) {
++      ++it;
++      continue;
++    }
++    view->Hide();
++    if (++away[view->kind()] > kKeeps[view->kind()]) {
++      it = views_.erase(it);
++    } else {
++      ++it;
++    }
++  }
++  // What apps are to be told.
++  uint32_t slot = 0;
++  while (const uint64_t n = gpui_shell_app_word(shell_, &slot, nullptr, 0)) {
++    std::string word(n, 0);
++    if (gpui_shell_app_word(shell_, &slot,
++                            reinterpret_cast<uint8_t*>(word.data()), n) != n) {
++      break;
++    }
++    const std::optional<base::DictValue> said =
++        base::JSONReader::ReadDict(word, base::JSON_PARSE_RFC);
++    auto it = views_.find({kApp, slot});
++    if (said && it != views_.end()) {
++      it->second->Tell(*said);
++    }
++  }
++  const bool apps = std::ranges::any_of(
++      views_, [](const auto& each) { return each.first.first == kApp; });
++  if (apps && !watch_.IsRunning()) {
++    watch_.Start(FROM_HERE, kEvery, this, &IntraPageViews::Look);
++  } else if (!apps) {
++    watch_.Stop();
++  }
++}
++
++void IntraPageViews::Look() {
++  for (auto& [key, view] : views_) {
++    view->Look();
++  }
++}
++
++void IntraPageViews::SetHidden(bool hidden) {
++  hidden_ = hidden;
++  for (auto& [key, view] : views_) {
++    view->Arrange();
++  }
++}
++
++void IntraPageViews::Raise() {
++  for (auto& [key, view] : views_) {
++    content_->StackChildAtTop(view->box());
++  }
++}
++
++uint32_t IntraPageViews::SlotOf(const aura::Window* target) const {
++  for (const auto& [key, view] : views_) {
++    if (view->shown() && view->box()->Contains(target)) {
++      return view->slot();
++    }
++  }
++  return 0;
++}
++
++bool IntraPageViews::WheelIsChats(uint32_t slot, bool sizes) const {
++  for (const auto& [key, view] : views_) {
++    if (view->slot() == slot && view->shown()) {
++      return view->WheelIsChats(sizes);
++    }
++  }
++  return false;
++}
++
++void IntraPageViews::Pressed(uint32_t slot) {
++  for (auto& [key, view] : views_) {
++    if (view->slot() == slot) {
++      view->Pressed();
++    }
++  }
++}
++
++void IntraPageViews::Keys(uint32_t slot) {
++  if (slot == keys_) {
++    return;
++  }
++  keys_ = slot;
++  for (auto& [key, view] : views_) {
++    content::WebContents* const contents = view->contents();
++    if (!contents) {
++      continue;
++    }
++    if (view->slot() == slot && view->shown()) {
++      contents->Focus();
++      return;
++    }
++  }
++  aura::client::FocusClient* const focus =
++      aura::client::GetFocusClient(content_);
++  if (focus && focus->GetFocusedWindow() &&
++      SlotOf(focus->GetFocusedWindow())) {
++    focus->FocusWindow(content_);
++  }
++}
+diff --git a/chrome/browser/ui/views/frame/intra_page_views.h b/chrome/browser/ui/views/frame/intra_page_views.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/intra_page_views.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The pages in the shell's window that are not tabs' (Linux and Windows): Code's
++// Preview, a chat's own HTML and diagrams, and the apps of MCP servers. Each is
++// a web view of its own under the shell's layer, where the library says it
++// stands. What the Mac's host does in sites.m, webs.m, apps.m and pages.m, and
++// the contract in the head of each of those holds here.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_INTRA_PAGE_VIEWS_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_INTRA_PAGE_VIEWS_H_
++
++#include <stdint.h>
++
++#include <map>
++#include <memory>
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++
++struct GpuiShell;
++class Profile;
++
++namespace aura {
++class Window;
++}
++
++class IntraSealedView;
++
++class IntraPageViews {
++ public:
++  // `step` asks for a step of the library; `scroll` gives it a wheel turn that
++  // a page left to the chat, in sixteenths of a point.
++  IntraPageViews(GpuiShell* shell,
++                 aura::Window* content,
++                 Profile* profile,
++                 base::RepeatingClosure step,
++                 base::RepeatingCallback<void(int32_t, int32_t)> scroll);
++  IntraPageViews(const IntraPageViews&) = delete;
++  IntraPageViews& operator=(const IntraPageViews&) = delete;
++  ~IntraPageViews();
++
++  // After each step: where the pages stand, what they load, what apps are told.
++  void Place();
++  void SetHidden(bool hidden);
++  // Their windows over every other of the window's, the shell's layer aside.
++  void Raise();
++
++  // The slot of the page `target` is in, 0 for none.
++  uint32_t SlotOf(const aura::Window* target) const;
++  // Whether the wheel over the page in `slot` is the chat's, as it is held.
++  bool WheelIsChats(uint32_t slot, bool sizes) const;
++  // The person let go of a button in it, or pressed Return or Space in it.
++  void Pressed(uint32_t slot);
++  // Gives it the keys. Takes them from whichever page has them, with 0.
++  void Keys(uint32_t slot);
++
++ private:
++  friend class IntraSealedView;
++
++  void Look();
++
++  const raw_ptr<GpuiShell, DanglingUntriaged> shell_;
++  raw_ptr<aura::Window> content_;
++  const raw_ptr<Profile, DanglingUntriaged> profile_;
++  const base::RepeatingClosure step_;
++  const base::RepeatingCallback<void(int32_t, int32_t)> scroll_;
++  // By kind and slot.
++  std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<IntraSealedView>>
++      views_;
++  base::RepeatingTimer watch_;
++  uint32_t keys_ = 0;
++  uint64_t round_ = 0;
++  bool hidden_ = false;
++  base::WeakPtrFactory<IntraPageViews> weak_factory_{this};
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_INTRA_PAGE_VIEWS_H_
 diff --git a/chrome/browser/ui/views/frame/intra_preferences.cc b/chrome/browser/ui/views/frame/intra_preferences.cc
 --- a/chrome/browser/ui/views/frame/intra_preferences.cc
 +++ b/chrome/browser/ui/views/frame/intra_preferences.cc
@@ -2498,6 +4403,26 @@ diff --git a/chrome/browser/ui/views/frame/intra_preferences.cc b/chrome/browser
        base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
            ->StartSetAsDefault(base::DoNothing());
      }
+diff --git a/chrome/browser/ui/window_sizer/window_sizer.cc b/chrome/browser/ui/window_sizer/window_sizer.cc
+--- a/chrome/browser/ui/window_sizer/window_sizer.cc
++++ b/chrome/browser/ui/window_sizer/window_sizer.cc
+@@ -325,6 +325,16 @@ gfx::Rect WindowSizer::GetDefaultWindowBounds(
+                                kWindowMaxDefaultWidth);
+   int default_height = work_area.height() - 2 * kWindowTilePixels;
+ 
++  // Intra's first window, which the first start stands in: wide, in the middle,
++  // and inside the screen.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("intra-root")) {
++    gfx::Rect wide = work_area;
++    wide.ClampToCenteredSize(gfx::Size(
++        std::min(static_cast<int>(work_area.width() * 0.86), 1440),
++        std::min(static_cast<int>(work_area.height() * 0.9), 900)));
++    return wide;
++  }
++
+ #if !BUILDFLAG(IS_MAC)
+   // For wider aspect ratio displays at higher resolutions, we might size the
+   // window narrower to allow two windows to easily be placed side-by-side.
 diff --git a/chrome/common/chrome_paths_linux.cc b/chrome/common/chrome_paths_linux.cc
 --- a/chrome/common/chrome_paths_linux.cc
 +++ b/chrome/common/chrome_paths_linux.cc
@@ -2520,6 +4445,80 @@ diff --git a/chrome/common/chrome_paths_linux.cc b/chrome/common/chrome_paths_li
  #endif
    // LINT.ThenChange(//chrome/installer/linux/snap/build.py:ConfigDirName)
    *result = config_dir.Append(data_dir_basename + GetChannelSuffixForDataDir());
+diff --git a/chrome/common/intra_page.mojom b/chrome/common/intra_page.mojom
+--- a/chrome/common/intra_page.mojom
++++ b/chrome/common/intra_page.mojom
+@@ -22,6 +22,12 @@ struct IntraChildFrame {
+ // cannot be asked. A `ref` is one browser.snapshot gave an element of this
+ // document.
+ interface IntraPage {
++  // Runs `script` in the browser's own world of this frame, waiting for the
++  // promise it may return, and answers what it came to when that is a string:
++  // what a sealed page of the window is asked (intra_page_views.cc). The page
++  // neither sees that world nor posts to it.
++  Run(string script) => (string result);
++
+   // Whether the document ever held a password, whether one is drawn as plain
+   // text now, and the refs of the fields that are or were password fields.
+   Passwords() => (bool held, bool shown, array<string> refs);
+diff --git a/chrome/renderer/intra_page_agent.cc b/chrome/renderer/intra_page_agent.cc
+--- a/chrome/renderer/intra_page_agent.cc
++++ b/chrome/renderer/intra_page_agent.cc
+@@ -11,10 +11,14 @@
+ #include "base/json/string_escape.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
++#include "base/containers/span.h"
++#include "base/values.h"
+ #include "chrome/common/chrome_isolated_world_ids.h"
+ #include "components/autofill/content/renderer/form_autofill_util.h"
+ #include "content/public/renderer/render_frame.h"
+ #include "gin/converter.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "third_party/blink/public/mojom/script/script_evaluation_params.mojom-shared.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+ #include "third_party/blink/public/platform/file_path_conversion.h"
+ #include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
+@@ -94,6 +98,28 @@ WebElement IntraPageAgent::Find(const std::string& ref) {
+   return found.IsEmpty() ? WebElement() : WebElement::FromV8Value(isolate, found);
+ }
+ 
++void IntraPageAgent::Run(const std::string& script, RunCallback callback) {
++  const blink::WebScriptSource source(WebString::FromUtf8(script));
++  // A frame that goes drops the question, and the answer with it.
++  render_frame()->GetWebFrame()->RequestExecuteScript(
++      ISOLATED_WORLD_ID_CHROME_INTERNAL, base::span_from_ref(source),
++      blink::mojom::UserActivationOption::kDoNotActivate,
++      blink::mojom::EvaluationTiming::kSynchronous,
++      blink::mojom::LoadEventBlockingOption::kDoNotBlock,
++      base::BindOnce(
++          [](RunCallback done, std::optional<base::Value> result,
++             base::TimeTicks) {
++            std::move(done).Run(result && result->is_string()
++                                    ? result->GetString()
++                                    : std::string());
++          },
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
++                                                      std::string())),
++      blink::BackForwardCacheAware::kAllow,
++      blink::mojom::WantResultOption::kWantResult,
++      blink::mojom::PromiseResultOption::kAwait, WebString());
++}
++
+ void IntraPageAgent::Passwords(PasswordsCallback callback) {
+   blink::WebLocalFrame* frame = render_frame()->GetWebFrame();
+   const blink::WebDocument document = frame->GetDocument();
+diff --git a/chrome/renderer/intra_page_agent.h b/chrome/renderer/intra_page_agent.h
+--- a/chrome/renderer/intra_page_agent.h
++++ b/chrome/renderer/intra_page_agent.h
+@@ -28,6 +28,7 @@ class IntraPageAgent : public content::RenderFrameObserver,
+   void OnDestruct() override;
+ 
+   // chrome::mojom::IntraPage:
++  void Run(const std::string& script, RunCallback callback) override;
+   void Passwords(PasswordsCallback callback) override;
+   void Choose(const std::string& ref,
+               const std::vector<std::string>& values,
 diff --git a/chrome/utility/importer/chrome_importer.cc b/chrome/utility/importer/chrome_importer.cc
 --- a/chrome/utility/importer/chrome_importer.cc
 +++ b/chrome/utility/importer/chrome_importer.cc
@@ -2552,6 +4551,360 @@ diff --git a/chrome/utility/importer/chrome_importer.h b/chrome/utility/importer
    std::optional<SourceKey> source_key_;
  
    // Multiple URLs can share the same favicon; this is a map
+diff --git a/components/permissions/permission_context_base.cc b/components/permissions/permission_context_base.cc
+--- a/components/permissions/permission_context_base.cc
++++ b/components/permissions/permission_context_base.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "components/permissions/permission_context_base.h"
+ 
++#include "content/public/browser/intra_sealed.h"
++
+ #include <stddef.h>
+ 
+ #include <memory>
+@@ -119,6 +121,12 @@ PermissionContextBase::~PermissionContextBase() {
+ void PermissionContextBase::RequestPermission(
+     std::unique_ptr<PermissionRequestData> request_data,
+     BrowserPermissionCallback callback) {
++  if (content::IsIntraSealed(browser_context_)) {
++    std::move(callback).Run(content::PermissionResult(
++        PermissionStatus::DENIED, content::PermissionStatusSource::UNSPECIFIED));
++    return;
++  }
++
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+ 
+   content::RenderFrameHost* const rfh = content::RenderFrameHost::FromID(
+@@ -335,6 +343,12 @@ GURL PermissionContextBase::GetEffectiveEmbedderOrigin(
+ content::PermissionResult PermissionContextBase::GetPermissionStatus(
+     const PermissionRequestData& request_data,
+     content::RenderFrameHost* render_frame_host) const {
++  // What the person allowed a site is not a sealed page's.
++  if (content::IsIntraSealed(browser_context_)) {
++    return content::PermissionResult(
++        PermissionStatus::DENIED, content::PermissionStatusSource::UNSPECIFIED);
++  }
++
+   if (base::FeatureList::IsEnabled(blink::features::kGeolocationElement) &&
+       request_data.IsEligibleForHeuristicAutoGrant() &&
+       PermissionsClient::Get()
+@@ -361,6 +375,12 @@ content::PermissionResult PermissionContextBase::GetPermissionStatus(
+     content::RenderFrameHost* render_frame_host,
+     const GURL& requesting_origin,
+     const GURL& embedding_origin) const {
++  // What the person allowed a site is not a sealed page's.
++  if (content::IsIntraSealed(browser_context_)) {
++    return content::PermissionResult(
++        PermissionStatus::DENIED, content::PermissionStatusSource::UNSPECIFIED);
++  }
++
+   // If the permission has been disabled through Finch, block all requests.
+   if (IsPermissionKillSwitchOn()) {
+     return content::PermissionResult(
+diff --git a/content/browser/devtools/devtools_agent_host_impl.cc b/content/browser/devtools/devtools_agent_host_impl.cc
+--- a/content/browser/devtools/devtools_agent_host_impl.cc
++++ b/content/browser/devtools/devtools_agent_host_impl.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "content/browser/devtools/devtools_agent_host_impl.h"
+ 
++#include "content/public/browser/intra_sealed.h"
++
+ #include <map>
+ #include <vector>
+ 
+@@ -191,6 +193,11 @@ DevToolsAgentHost::List DevToolsAgentHost::GetOrCreateAll() {
+   DedicatedWorkerDevToolsAgentHost::AddAllAgentHosts(&result);
+   RenderFrameDevToolsAgentHost::AddAllAgentHosts(&result);
+   WebContentsDevToolsAgentHost::AddAllAgentHosts(&result);
++  // A sealed page of the window is no target: neither an agent's tool nor an
++  // extension's debugger finds it in the list.
++  std::erase_if(result, [](const scoped_refptr<DevToolsAgentHost>& host) {
++    return IsIntraSealed(host->GetBrowserContext());
++  });
+ 
+ #if DCHECK_IS_ON()
+   for (auto it : result) {
+diff --git a/content/browser/download/download_manager_impl.cc b/content/browser/download/download_manager_impl.cc
+--- a/content/browser/download/download_manager_impl.cc
++++ b/content/browser/download/download_manager_impl.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "content/browser/download/download_manager_impl.h"
+ 
++#include "content/public/browser/intra_sealed.h"
++
+ #include <iterator>
+ #include <utility>
+ 
+@@ -764,6 +766,10 @@ void DownloadManagerImpl::Shutdown() {
+ 
+ bool DownloadManagerImpl::InterceptDownload(
+     const download::DownloadCreateInfo& info) {
++  if (IsIntraSealed(browser_context_)) {
++    return true;
++  }
++
+   WebContents* web_contents = WebContentsImpl::FromRenderFrameHostID(
+       info.render_process_id, info.render_frame_id);
+   if (info.is_new_download &&
+@@ -1894,6 +1900,10 @@ void DownloadManagerImpl::BeginDownloadInternal(
+     scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
+     bool is_new_download,
+     const std::string& serialized_embedder_download_data) {
++  if (IsIntraSealed(browser_context_)) {
++    return;
++  }
++
+   // Check if the renderer is permitted to request the requested URL.
+   // Browser-initiated local file/content downloads where the caller explicitly
+   // cleared `initiator` (e.g. downloading a browser-selected local file while
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ 
++#include "content/public/browser/intra_sealed.h"
++
+ #include <algorithm>
+ #include <cstdint>
+ #include <limits>
+@@ -15192,6 +15194,10 @@ void RenderFrameHostImpl::CopyAXTreeUpdate(const ui::AXTreeUpdate& snapshot,
+ 
+ void RenderFrameHostImpl::CreatePaymentManager(
+     mojo::PendingReceiver<payments::mojom::PaymentManager> receiver) {
++  if (IsIntraSealed(GetBrowserContext())) {
++    return;
++  }
++
+   if (!IsFeatureEnabled(network::mojom::PermissionsPolicyFeature::kPayment)) {
+     mojo::ReportBadMessage("Permissions policy blocks Payment");
+     return;
+@@ -15217,6 +15223,10 @@ void RenderFrameHostImpl::CreateSecurePaymentConfirmationService(
+ 
+ void RenderFrameHostImpl::CreateWebUsbService(
+     mojo::PendingReceiver<blink::mojom::WebUsbService> receiver) {
++  if (IsIntraSealed(GetBrowserContext())) {
++    return;
++  }
++
+   if (!base::FeatureList::IsEnabled(features::kWebUsb)) {
+     return;
+   }
+@@ -15601,6 +15611,10 @@ void RenderFrameHostImpl::CreateDedicatedWorkerHostFactory(
+ 
+ void RenderFrameHostImpl::BindSerialService(
+     mojo::PendingReceiver<blink::mojom::SerialService> receiver) {
++  if (IsIntraSealed(GetBrowserContext())) {
++    return;
++  }
++
+   if (!IsFeatureEnabled(network::mojom::PermissionsPolicyFeature::kSerial)) {
+     mojo::ReportBadMessage("Permissions policy blocks access to Serial.");
+     return;
+@@ -15629,6 +15643,10 @@ void RenderFrameHostImpl::BindSerialService(
+ 
+ void RenderFrameHostImpl::GetHidService(
+     mojo::PendingReceiver<blink::mojom::HidService> receiver) {
++  if (IsIntraSealed(GetBrowserContext())) {
++    return;
++  }
++
+   HidService::Create(this, std::move(receiver));
+ }
+ 
+@@ -15886,6 +15904,10 @@ void RenderFrameHostImpl::GetFontAccessManager(
+ 
+ void RenderFrameHostImpl::GetFileSystemAccessManager(
+     mojo::PendingReceiver<blink::mojom::FileSystemAccessManager> receiver) {
++  if (IsIntraSealed(GetBrowserContext())) {
++    return;
++  }
++
+   CHECK_CURRENTLY_ON(BrowserThread::UI);
+   auto* manager = GetStoragePartition()->GetFileSystemAccessManager();
+   manager->BindReceiver(
+@@ -15921,6 +15943,10 @@ void RenderFrameHostImpl::CreatePermissionService(
+ 
+ void RenderFrameHostImpl::GetWebAuthenticationService(
+     mojo::PendingReceiver<blink::mojom::Authenticator> receiver) {
++  if (IsIntraSealed(GetBrowserContext())) {
++    return;
++  }
++
+   if (!IsActive()) {
+     return;
+   }
+diff --git a/content/public/browser/intra_sealed.h b/content/public/browser/intra_sealed.h
+new file mode 100644
+--- /dev/null
++++ b/content/public/browser/intra_sealed.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// A browser context that holds one page that is not the person's and not ours:
++// a site Preview shows, a chat's own page or an app (intra_page_views.h). Its
++// profile carries this from the start, and every part of the browser that could
++// give such a page more than a page asks here. Header only, so that asking needs
++// no new dependency.
++
++#ifndef CONTENT_PUBLIC_BROWSER_INTRA_SEALED_H_
++#define CONTENT_PUBLIC_BROWSER_INTRA_SEALED_H_
++
++#include "base/supports_user_data.h"
++#include "content/public/browser/browser_context.h"
++
++namespace content {
++
++inline constexpr char kIntraSealedKey[] = "intra-sealed";
++
++inline bool IsIntraSealed(BrowserContext* context) {
++  return context && context->GetUserData(kIntraSealedKey) != nullptr;
++}
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_INTRA_SEALED_H_
+diff --git a/third_party/blink/renderer/core/editing/commands/clipboard_commands.cc b/third_party/blink/renderer/core/editing/commands/clipboard_commands.cc
+--- a/third_party/blink/renderer/core/editing/commands/clipboard_commands.cc
++++ b/third_party/blink/renderer/core/editing/commands/clipboard_commands.cc
+@@ -31,6 +31,8 @@
+ 
+ #include "third_party/blink/renderer/core/editing/commands/clipboard_commands.h"
+ 
++#include "base/command_line.h"
++
+ #include "base/auto_reset.h"
+ #include "base/memory/raw_ptr.h"
+ #include "third_party/blink/public/platform/web_content_settings_client.h"
+@@ -141,6 +143,12 @@ DataTransfer* CreateBeforeInputDataTransfer(
+ 
+ bool ClipboardCommands::CanReadClipboard(LocalFrame& frame,
+                                          EditorCommandSource source) {
++  // A sealed page's script copies and pastes nothing; the person does.
++  if (source == EditorCommandSource::kDom &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("intra-sealed")) {
++    return false;
++  }
++
+   if (frame.GetDocument() && frame.GetDocument()->IsPrerendering()) {
+     return false;
+   }
+@@ -157,6 +165,12 @@ bool ClipboardCommands::CanReadClipboard(LocalFrame& frame,
+ 
+ bool ClipboardCommands::CanWriteClipboard(LocalFrame& frame,
+                                           EditorCommandSource source) {
++  // A sealed page's script copies and pastes nothing; the person does.
++  if (source == EditorCommandSource::kDom &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("intra-sealed")) {
++    return false;
++  }
++
+   if (frame.GetDocument() && frame.GetDocument()->IsPrerendering()) {
+     return false;
+   }
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -26,6 +26,8 @@
+ 
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ 
++#include "base/command_line.h"
++
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -1511,6 +1513,10 @@ Element* LocalDOMWindow::frameElement() const {
+ }
+ 
+ void LocalDOMWindow::print(ScriptState* script_state) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("intra-sealed")) {
++    return;
++  }
++
+   // Don't try to print if there's no frame attached anymore.
+   if (!GetFrame()) {
+     return;
+diff --git a/third_party/blink/renderer/core/page/drag_controller.cc b/third_party/blink/renderer/core/page/drag_controller.cc
+--- a/third_party/blink/renderer/core/page/drag_controller.cc
++++ b/third_party/blink/renderer/core/page/drag_controller.cc
+@@ -26,6 +26,8 @@
+ 
+ #include "third_party/blink/renderer/core/page/drag_controller.h"
+ 
++#include "base/command_line.h"
++
+ #include <memory>
+ 
+ #include "base/memory/scoped_refptr.h"
+@@ -1461,6 +1463,10 @@ bool DragController::StartDrag(LocalFrame* frame,
+                                const DragState& state,
+                                const WebMouseEvent& drag_event,
+                                const gfx::Point& drag_initiation_location) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("intra-sealed")) {
++    return false;
++  }
++
+   CHECK(frame && state.drag_type_ != kDragSourceActionNone);
+   if (!frame->View() || !frame->ContentLayoutObject()) {
+     return false;
+diff --git a/third_party/blink/renderer/modules/clipboard/clipboard_promise.cc b/third_party/blink/renderer/modules/clipboard/clipboard_promise.cc
+--- a/third_party/blink/renderer/modules/clipboard/clipboard_promise.cc
++++ b/third_party/blink/renderer/modules/clipboard/clipboard_promise.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/clipboard/clipboard_promise.h"
+ 
++#include "base/command_line.h"
++
+ #include <memory>
+ #include <utility>
+ 
+@@ -672,6 +674,12 @@ void ClipboardPromise::ValidatePreconditions(
+     bool will_be_sanitized,
+     base::OnceCallback<void(mojom::blink::PermissionStatusWithDetailsPtr)>
+         callback) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("intra-sealed")) {
++    script_promise_resolver_->RejectWithDOMException(
++        DOMExceptionCode::kNotAllowedError, "Not allowed here.");
++    return;
++  }
++
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(script_promise_resolver_);
+   DCHECK(permission == mojom::blink::PermissionName::CLIPBOARD_READ ||
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+@@ -30,6 +30,8 @@
+ 
+ #include "third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h"
+ 
++#include "base/command_line.h"
++
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+@@ -689,6 +691,13 @@ RTCPeerConnection* RTCPeerConnection::Create(
+     ExecutionContext* context,
+     const RTCConfiguration* rtc_configuration,
+     ExceptionState& exception_state) {
++  if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          "intra-sealed") == "shut") {
++    exception_state.ThrowDOMException(DOMExceptionCode::kNotAllowedError,
++                                      "Not allowed here.");
++    return nullptr;
++  }
++
+   if (context->IsContextDestroyed()) {
+     exception_state.ThrowDOMException(
+         DOMExceptionCode::kNotSupportedError,
 diff --git a/ui/base/clipboard/clipboard.cc b/ui/base/clipboard/clipboard.cc
 --- a/ui/base/clipboard/clipboard.cc
 +++ b/ui/base/clipboard/clipboard.cc

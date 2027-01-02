@@ -37,6 +37,11 @@ typedef void (*TellFn)(void *ctx, const char *json);
 // A page that shows, as last told: where, how wide it is laid out and how wide it shows, and its corners.
 typedef struct { int tab, x, y, wide, shown, h; float round; } Place;
 
+// The pages that are not tabs', by kind, as the host asks for them: a chat's own, Preview's sites, apps.
+enum { KIND_WEB, KIND_SITE, KIND_APP, KINDS, WEBS_MOST = 32 };
+// What shows of one, and how round its bottom corners are while its own end shows.
+typedef struct { float x, y, w, h, round; } Hole;
+
 typedef struct {
     uint64_t surface, shell;
     TellFn tell;
@@ -45,6 +50,8 @@ typedef struct {
     ShellLook look;
     Place places[SHELL_PAGES_MOST];  // the pages that show, from the left
     size_t shown, used;   // how many, and which one is in use
+    Hole holes[KINDS * WEBS_MOST];  // where a page that is not a tab's shows
+    size_t holed;
     uint64_t frames;      // the last one the host has read
     double wait, due;     // seconds, and when that is over, 0 for never
     bool hidden, paste;
@@ -588,13 +595,95 @@ static void serve(Shell *s) {
     }
 }
 
-// The chat's apps and the Preview's sites need a web view of their own, which the host does not give yet: each says so.
-static void refuse_pages(Shell *s) {
-    double rows[SHELL_WEB_ROW * 32];
-    uint64_t n = shell_apps(s->shell, rows, sizeof rows / sizeof *rows);
-    for (uint64_t i = 0; i < n; i++) shell_app_is(s->shell, (uint32_t)rows[i * SHELL_WEB_ROW], SHELL_APP_FAILED);
-    n = shell_sites(s->shell, rows, sizeof rows / sizeof *rows);
-    for (uint64_t i = 0; i < n; i++) shell_site_says(s->shell, (uint32_t)rows[i * SHELL_WEB_ROW], SHELL_SITE_SILENT);
+// ---- The pages that are not tabs' (kit/web.blood, kit/app.blood). The host stands a view of its own in each one's place, as
+// mac/pages.m does; what each may do is the host's to hold. We say where they are, hand over what they load, and hear them.
+
+static uint64_t rows_of(const Shell *s, uint32_t kind, double *out, size_t n) {
+    return kind == KIND_WEB ? shell_webs(s->shell, out, n) : kind == KIND_SITE ? shell_sites(s->shell, out, n)
+         : kind == KIND_APP ? shell_apps(s->shell, out, n) : 0;
+}
+
+// `SHELL_WEB_ROW` numbers for each page of `kind` the last draw wants (shell.h): how many.
+uint64_t shell_embed_page_rows(Shell *s, uint32_t kind, double *out, uint64_t n) { return rows_of(s, kind, out, n); }
+
+// What the page of `slot` loads: a chat's page, a site's address or an app's JSON. Its length; all of it when `cap` holds it.
+uint64_t shell_embed_page_of(Shell *s, uint32_t kind, uint32_t slot, uint8_t *out, uint64_t cap) {
+    return kind == KIND_WEB ? shell_web_page(s->shell, slot, out, cap) : kind == KIND_SITE ? shell_site_url(s->shell, slot, out, cap)
+         : kind == KIND_APP ? shell_app_page(s->shell, slot, out, cap) : 0;
+}
+
+// A page of a chat can't reach a file: our faces go ahead of its source, and what draws diagrams into it (mac/webs.m).
+static void add_face(Text *t, const char *family, const char *weight, const char *file) {
+    char path[PATH_BYTES], name[64];
+    snprintf(name, sizeof name, "fonts/%s", file);
+    os_beside(path, sizeof path, name);
+    size_t size = 0;
+    uint8_t *data = whole(path, MOST_PICTURE, &size);
+    if (!data) {
+        fprintf(stderr, "intra: a face of ours is missing: %s\n", file);
+        return;
+    }
+    char head[128];
+    snprintf(head, sizeof head, "@font-face{font-family:'%s';font-weight:%s;src:url(data:font/ttf;base64,", family, weight);
+    say(t, head);
+    say_base64(t, data, size);
+    say(t, ")}");
+    free(data);
+}
+
+// Part 0 is the style with our faces, part 1 the library that draws diagrams. Its length; copied when `cap` holds it all.
+uint64_t shell_embed_page_part(Shell *s, uint32_t part, uint8_t *out, uint64_t cap) {
+    (void)s;
+    static uint8_t *made[2];
+    static size_t size[2];
+    if (part > 1) return 0;
+    if (!made[part] && part == 0) {
+        Text t = { 0 };
+        say(&t, "<style>");
+        add_face(&t, "Host Grotesk", "100 900", "HostGrotesk.ttf");
+        add_face(&t, "CommitMono", "400", "CommitMono-400.ttf");
+        add_face(&t, "CommitMono", "500", "CommitMono-500.ttf");
+        say(&t, "</style>");
+        if (!t.lost) made[0] = (uint8_t *)t.at, size[0] = t.n;
+        else free(t.at);
+    } else if (!made[part]) {
+        char path[PATH_BYTES];
+        os_beside(path, sizeof path, "fonts/mermaid.js");
+        made[1] = whole(path, MOST_PICTURE, &size[1]);
+        if (!made[1]) fprintf(stderr, "intra: what draws diagrams is missing: %s\n", path);
+    }
+    if (!made[part]) return 0;
+    if (cap >= size[part]) memcpy(out, made[part], size[part]);
+    return size[part];
+}
+
+void shell_embed_web_says(Shell *s, uint32_t slot, double tall) { shell_web_says(s->shell, slot, tall); tick(s); }
+void shell_embed_site_says(Shell *s, uint32_t slot, uint32_t what) { shell_site_says(s->shell, slot, what); tick(s); }
+void shell_embed_site_went(Shell *s, uint32_t slot, const uint8_t *url, uint64_t n) { shell_site_went(s->shell, slot, url, n); tick(s); }
+void shell_embed_app_is(Shell *s, uint32_t slot, uint32_t what) { shell_app_is(s->shell, slot, what); tick(s); }
+uint64_t shell_embed_app_says(Shell *s, uint32_t slot, const uint8_t *json, uint64_t n, int32_t pressed) {
+    bool used = shell_app_says(s->shell, slot, json, n, pressed != 0);
+    tick(s);
+    return used;
+}
+uint64_t shell_embed_app_word(Shell *s, uint32_t *slot, uint8_t *out, uint64_t cap) { return shell_app_word(s->shell, slot, out, cap); }
+
+// Where those pages show, for the ground under ours: as `pages.m` cuts the glass.
+static void find_holes(Shell *s) {
+    s->holed = 0;
+    for (uint32_t kind = 0; kind < KINDS; kind++) {
+        double rows[SHELL_WEB_ROW * WEBS_MOST];
+        uint64_t n = rows_of(s, kind, rows, sizeof rows / sizeof *rows);
+        for (uint64_t i = 0; i < n; i++) {
+            const double *r = rows + i * SHELL_WEB_ROW;
+            float x = fmaxf(floorf((float)r[6]), 0), y = fmaxf(floorf((float)r[7]), 0);
+            float x1 = fminf(ceilf((float)(r[6] + r[8])), (float)s->w), y1 = fminf(ceilf((float)(r[7] + r[9])), (float)s->h);
+            if (!(r[8] > 0 && r[9] > 0 && x1 > x && y1 > y)) continue;
+            // Only the page's own end is round, and only while it shows.
+            bool end = y1 >= (float)(r[3] + r[5]) - 0.5f;
+            s->holes[s->holed++] = (Hole){ x, y, x1 - x, y1 - y, end ? (float)r[10] : 0 };
+        }
+    }
 }
 
 // Takes what waits, draws, and tells the page's place when it moved. Call it after input, when `gpui_shell_bell` turns
@@ -605,8 +694,8 @@ uint64_t shell_embed_step(Shell *s) {
     if (moving || (s->due > 0 && now >= s->due)) tick(s);
     double wait = shell_step(s->shell, &s->look, SHELL_LOOK);
     serve(s);
-    refuse_pages(s);
     wait = shell_step(s->shell, &s->look, SHELL_LOOK);
+    find_holes(s);
     ShellPage pages[SHELL_PAGES_MOST];
     set_places(s, pages, shell_web_pages(s->shell, pages, SHELL_PAGES_MOST * SHELL_PAGE_ROW));
     // An open dialog's answer wakes nothing of ours: it is looked for.
@@ -656,6 +745,15 @@ static void ground(const Shell *s, uint8_t *out, int w, int h) {
                 if (!(px >= hx && py >= hy && px < hx + hw && py < hy + hh)) continue;
                 float r = fminf(p->round * scale, fminf(hw, hh) / 2);
                 float dx = fmaxf(fmaxf(hx + r - px, px - (hx + hw - r)), 0), dy = fmaxf(fmaxf(hy + r - py, py - (hy + hh - r)), 0);
+                under = dx == 0 || dy == 0 ? 0 : fminf(fmaxf(sqrtf(dx * dx + dy * dy) - r + 0.5f, 0), 1);
+                break;
+            }
+            for (size_t i = 0; i < s->holed && under > 0; i++) {
+                const Hole *p = &s->holes[i];
+                float hx = p->x * scale, hy = p->y * scale, hw = p->w * scale, hh = p->h * scale;
+                if (!(px >= hx && py >= hy && px < hx + hw && py < hy + hh)) continue;
+                float r = fminf(p->round * scale, fminf(hw, hh) / 2);
+                float dx = fmaxf(fmaxf(hx + r - px, px - (hx + hw - r)), 0), dy = fmaxf(py - (hy + hh - r), 0);
                 under = dx == 0 || dy == 0 ? 0 : fminf(fmaxf(sqrtf(dx * dx + dy * dy) - r + 0.5f, 0), 1);
                 break;
             }
