@@ -1,14 +1,16 @@
 """app.py, on the Windows machine, in its checkout: builds what changed of our screens and programs, puts the app
 together around the built browser and, with --look, opens it on a desktop no screen shows.
 
-    python -I -X utf8 scripts\\windows\\app.py [library] [hub] [intra] [<plug-in>…] [--install] [--look <name> <try.py's words>…]
+    python -I -X utf8 scripts\\windows\\app.py [library] [hub] [intra] [<plug-in>…] [--install] [--installer] [--look <name> <try.py's words>…]
 
-With no names all is built. --install puts the app on the machine for the person to open. The checkout stands beside
+With no names all is built. --install puts the app on the machine for the person to open. --installer makes the one file a
+person installs it from (installer.nsi), in build\\installer. The checkout stands beside
 what it needs, in one folder (D:\\intra): the browser built in src\\out\\Default, Microsoft's tools in vs, a venv in py.
 Blood and LLVM are fetched from their official releases into it, their sums checked. All that is made goes to build\\, and
 the app to %LOCALAPPDATA%\\IntraTry\\app. It writes nowhere else but what --install does."""
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -31,6 +33,14 @@ version = (repo / "plugins/blood-sdk/VERSION").read_text().strip()
 # Blood 0.0.27's code is refused by the clang 24 that Chromium's source brings, so a released LLVM stands beside it.
 LLVM = "23.1.7"
 LLVM_SUM = "525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322"
+# NSIS makes the installer (zlib), and rcedit puts Intra's icon on the browser (MIT): both from their makers' releases.
+NSIS = "3.11"
+NSIS_SUM = "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1"
+RCEDIT_SUM = "3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a"
+# Where the installed app looks for a newer one, and the public half of the Ed25519 key its installer must be signed with:
+# the browser reads both from intra-bundle\update.json (WinSparkle). A try gives its own, with a key made for it.
+UPDATE_FEED = os.environ.get("INTRA_UPDATE_FEED", "https://github.com/intracomputer/intra/releases/latest/download/appcast-windows.xml")
+UPDATE_KEY = os.environ.get("INTRA_UPDATE_KEY", "1pu3Y49vNIPrdzeHq3VeIVmqsEW77nODASrnpNYYnGM=")
 
 
 def fetch(url, to, sum_):
@@ -155,6 +165,8 @@ def beside():
         shutil.copy2(catalogue, to / catalogue.name)
     said = subprocess.run(["git", "-c", "safe.directory=*", "-C", str(repo), "log", "-1", "--format=%h %ct", "--abbrev=12"], capture_output=True, text=True, check=True)
     (bundle / "version").write_text(said.stdout)
+    shutil.copy2(repo / "VERSION", bundle / "app-version")
+    (bundle / "update.json").write_text(json.dumps({"feed": UPDATE_FEED, "key": UPDATE_KEY}) + "\n")
     subprocess.run([sys.executable, "-I", "-X", "utf8", str(repo / "scripts/lib/app-fonts.py"), repo.as_posix(), (out / "library/fonts").as_posix()], check=True)
 
 
@@ -202,6 +214,38 @@ def install():
     print(f"app: installed in {to}, opened by {link}", flush=True)
 
 
+def installer():
+    """The one file a person installs Intra from: the app as made, without what only a build or a try needs."""
+    got = base / "get"
+    nsis = got / f"nsis-{NSIS}" / "makensis.exe"
+    if not nsis.exists():
+        fetch(f"https://downloads.sourceforge.net/project/nsis/NSIS%203/{NSIS}/nsis-{NSIS}.zip", got / "nsis.zip", NSIS_SUM)
+        with zipfile.ZipFile(got / "nsis.zip") as z:
+            z.extractall(got)
+    rcedit = got / "rcedit-x64.exe"
+    if not rcedit.exists():
+        fetch("https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe", rcedit, RCEDIT_SUM)
+    to = build / "installer"
+    staged = to / "app"
+    shutil.rmtree(staged, ignore_errors=True)
+    shutil.copytree(app, staged, ignore=shutil.ignore_patterns("*.lib", "*.log", "drive.exe", "VkLayer_khronos_validation.dll", "VkICD_mock_icd.dll"))
+    for name, as_ in (("LICENSE", "LICENSE.txt"), ("NOTICE", "NOTICE.txt"), ("scripts/windows/LICENSE-winsparkle", "LICENSE-winsparkle.txt")):
+        shutil.copy2(repo / name, staged / as_)
+    here = repo / "scripts/windows"
+    subprocess.run([str(rcedit), str(staged / "chrome.exe"), "--set-icon", str(here / "intra.ico")], check=True)
+    version = (repo / "VERSION").read_text().strip()
+    made = (staged / "intra-bundle/version").read_text().split()[1]
+    size = sum(file.stat().st_size for file in staged.rglob("*") if file.is_file()) // 1024
+    out = to / f"Intra-{version}-Setup.exe"
+    began = time.time()
+    subprocess.run([str(nsis), "/V2", "/WX", f"/DAPP={staged}", f"/DOUT={out}", f"/DVERSION={version}", f"/DBUILD={made}", f"/DSIZE={size}",
+                    str(here / "installer.nsi")], check=True)
+    with open(out, "rb") as file:
+        sum_ = hashlib.file_digest(file, "sha256").hexdigest()
+    (to / f"{out.name}.json").write_text(json.dumps({"version": version, "build": made, "key": UPDATE_KEY, "sha256": sum_}) + "\n")
+    print(f"installer: {out}, build {made}, {out.stat().st_size} bytes, sha256 {sum_} ({time.time() - began:.0f} s)", flush=True)
+
+
 def look(name, words):
     """One try of the app as the person (try.py): SSH gives an administrator, which the app is never run as."""
     here = repo / "scripts/windows"
@@ -218,7 +262,8 @@ def look(name, words):
 def main(words):
     looked = None
     installed = "--install" in words
-    words = [one for one in words if one != "--install"]
+    packed = "--installer" in words
+    words = [one for one in words if one not in ("--install", "--installer")]
     if "--look" in words:
         at = words.index("--look")
         words, looked = words[:at], words[at + 1:]
@@ -239,6 +284,8 @@ def main(words):
     print(f"app: {app} ({time.time() - began:.0f} s)", flush=True)
     if installed:
         install()
+    if packed:
+        installer()
     if looked is not None:
         look(looked[0], looked[1:])
 
