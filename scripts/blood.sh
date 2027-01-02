@@ -66,6 +66,8 @@ clone=(-c)
 [[ $OSTYPE == darwin* ]] || clone=(--reflink=auto)
 free_gb() { df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }'; }
 export INTRA_BLOOD_BUILT="${BLOOD_PKG_CACHE:h}/built" INTRA_BLOOD="$blood"
+# The Mac keeps its passes on a volume of their own (blood-kept.py). Linux has none, and lost every pass without a word.
+[[ $OSTYPE == darwin* ]] || export INTRA_CHECK_CACHE="${INTRA_CHECK_CACHE:-${BLOOD_PKG_CACHE:h}/passes}"
 # A copy's store. Blood refuses one inside the workspace it is of, so it stands beside the copies.
 db_of() { print -rn -- "${copies:h}/db/${1:t}"; }
 for from in "$copies"/*/.from(N); do
