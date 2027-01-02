@@ -1,4 +1,4 @@
-/// threads.operation: what a lead runs on, counted by plain code: the plans its threads use, this computer, its threads at work and
+/// threads.operation: what a lead runs on, counted by plain code: every account it can start a thread on, with its plan and models, this computer, its threads at work and
 /// how long its tasks took. It names no account: no email, no sign-in, only the provider's id and its plan.
 namespace routes
 
@@ -11,19 +11,53 @@ const PACE_FROM: f64 = 0.05
 /// Nor is it cried over while this much of it is still there.
 const ALARM_FROM: f64 = 0.25
 const THREADS_SHOWN: u64 = 8
+const MODELS_SHOWN: u64 = 6
 
 @derive(std.Json)
-struct OperationInput { lead: Option<str> }
+struct OperationInput { lead: Option<str>, parts: Option<bool> }
 
 @derive(std.Json)
 struct Alarm { key: str, thread: str, words: str }
 
 @derive(std.Json)
-struct Operation { text: str, alarms: Vec<Alarm> }
+struct Operation { text: str, alarms: Vec<Alarm>, parts: Option<Parts> }
+
+/// The same, for a screen to draw.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Parts {
+    windows: Vec<PartWindow> = [],
+    threads: Vec<PartThread> = [],
+    @std.Json(omit_empty: true)
+    computer: Option<Computer>,
+    @std.Json(omit_empty: true)
+    task_ms: Option<u64>,
+    @std.Json(omit_empty: true)
+    task_before_ms: Option<u64>,
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-struct PlanWindow { label: str, used_fraction: f64, resets_at: Option<str> }
+struct PartWindow { provider: str, window: PlanWindow }
+
+@derive(std.Json)
+struct PartThread { thread: str, title: str, hour: u64, burns: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Computer { load: str, cores: str, memory_free: str, builds: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PlanWindow {
+    label: str,
+    used_fraction: f64,
+    resets_at: Option<str>,
+    @std.Json(omit_empty: true)
+    passed_fraction: Option<f64>,
+    @std.Json(omit_empty: true)
+    runs_out_in_ms: Option<i64>,
+}
 
 @derive(std.Json)
 struct PlanAccount { plan: Option<str>, usage: Vec<PlanWindow> = [] }
@@ -76,33 +110,41 @@ fn window_ms(provider: str, label: str) -> i64 {
     }
 }
 
-/// One window of a plan: its line, and whether it is to be cried over.
-fn window_line(name: str, provider: str, window: PlanWindow, now: i64) -> (str, Option<str>) {
+/// The window with how it goes: how much of its time has passed, and when it is gone if that is before it resets, used evenly
+/// as so far. Neither when it is not known or too early to say.
+fn paced(provider: str, window: PlanWindow, now: i64) -> PlanWindow {
+    let out = window.clone()
+    let resets = at_ms(window.resets_at ?? "")
+    let whole = window_ms(provider, window.label)
+    let passed = whole - (resets - now)
     let part = window.used_fraction
-    let line = "$name ${window.label}: ${(part * 100.0 + 0.5).to_i64()}% used"
+    if resets <= now || whole <= 0 || passed <= 0 || passed.to_f64() < whole.to_f64() * PACE_FROM && part < 1.0 { return out }
+    out.passed_fraction = .Some(passed.to_f64() / whole.to_f64())
+    if part >= 1.0 { out.runs_out_in_ms = .Some(0) }
+    else if part > 0.0 && passed.to_f64() / part < whole.to_f64() { out.runs_out_in_ms = .Some((passed.to_f64() / part).to_i64() - passed) }
+    out
+}
+
+/// One window of a plan: its line, and whether it is to be cried over.
+fn window_line(window: PlanWindow, now: i64, provider: str) -> (str, Option<str>) {
+    let part = window.used_fraction
+    let line = "${window.label}: ${(part * 100.0 + 0.5).to_i64()}% used"
     let resets = at_ms(window.resets_at ?? "")
     if resets <= now {
         line.push(". When it resets is not known.")
         return (line, .None)
     }
     line.push(", resets in ${span(resets - now)}")
-    let whole = window_ms(provider, window.label)
-    let passed = whole - (resets - now)
-    if whole <= 0 || passed <= 0 || passed.to_f64() < whole.to_f64() * PACE_FROM && part < 1.0 {
+    if window.passed_fraction is .None {
         line.push(". Too early or not known whether it lasts.")
         return (line, .None)
     }
-    if part >= 1.0 {
-        line.push(". It is used up.")
-        return (line, .Some("plan:$provider:${window.label}:${hour_text(window)}"))
-    }
-    // Used evenly so far, it is gone after `passed / part`.
-    if part <= 0.0 || passed.to_f64() / part >= whole.to_f64() {
+    let .Some(gone_in) = window.runs_out_in_ms else {
         line.push(". At this pace it lasts.")
         return (line, .None)
     }
-    let gone_in = (passed.to_f64() / part).to_i64() - passed
-    line.push(". At this pace it runs out in ${span(gone_in)}, ${span(resets - now - gone_in)} before that.")
+    if gone_in <= 0 { line.push(". It is used up.") }
+    else { line.push(". At this pace it runs out in ${span(gone_in)}, ${span(resets - now - gone_in)} before that.") }
     (line, if part >= ALARM_FROM { .Some("plan:$provider:${window.label}:${hour_text(window)}") } else { .None })
 }
 
@@ -144,27 +186,51 @@ fn read_plan(provider: str) -> Plan needs { contracts.Providers } {
     plan
 }
 
-fn plan_lines(mine: Vec<contracts.ThreadShell>, lead: str, now: i64, mut alarms: Vec<Alarm>) -> str needs { contracts.Providers, std.tasks.Tasks } {
-    let providers = contracts.Providers.all()
+/// The account's own name when it says more than the id does. A sign-in's address is never said.
+fn label_of(provider: contracts.Provider) -> str {
+    if provider.name.is_empty() || provider.name == provider.id || provider.name.contains("@") { "" } else { " \"${provider.name}\"" }
+}
+
+/// What a thread there can be started with.
+fn models_line(provider: contracts.Provider) -> str {
+    let current = [m.clone() for m in provider.models if !m.legacy]
+    if current.is_empty() { return "" }
+    let ids = [current[i].id.clone() for i in 0..std.num.min(current.len(), MODELS_SHOWN)]
+    let line = "\n  Models: ${std.text.join(ids, ", ")}"
+    if current.len() > MODELS_SHOWN { line.push(" and ${current.len() - MODELS_SHOWN} more") }
+    if !current[0].levels.is_empty() { line.push(". Reasoning: ${std.text.join(current[0].levels.clone(), ", ")}") }
+    line
+}
+
+/// Every account the person has signed in, and the ones the threads run on. Only a plan in use is cried over.
+fn account_lines(mine: Vec<contracts.ThreadShell>, lead: str, now: i64, mut alarms: Vec<Alarm>, mut parts: Parts) -> str needs { contracts.Providers, std.tasks.Tasks } {
+    let all = contracts.Providers.all()
     let used: Vec<str> = []
     for shell in mine {
-        let id = provider_id(providers, instance_of(shell))
+        let id = provider_id(all, instance_of(shell))
         if !used.contains(id) { used.push(id) }
     }
-    let plans = std.tasks.par_map(used, { id => read_plan(id) })
-    let out = "Plans your threads run on:"
+    let known = [p.clone() for p in contracts.Providers.listed() if p.installed && !(p.signed_in is .Some(false))]
+    let ids = [p.id.clone() for p in known]
+    for id in used { if !ids.contains(id) { ids.push(id.clone()) } }
+    let plans = std.tasks.par_map(ids, { id => read_plan(id) })
+    let out = "The person's accounts. Each is a `provider` you can start a thread on, with one of its models:"
     for plan in plans {
         let windows: Vec<PlanWindow> = if plan.account is .Some(account) { account.usage.clone() } else { [] }
-        if windows.is_empty() {
-            out.push("\n- ${plan.provider}: its limit is not known.")
-            continue
-        }
         let kind = if plan.account is .Some(account) && account.plan is .Some(plan_name) { " ($plan_name)" } else { "" }
-        for window in windows {
-            let (line, key) = window_line("${plan.provider}$kind", plan.provider, window, now)
-            out.push("\n- $line")
-            if key is .Some(key) { alarms.push(Alarm { key: key.clone(), thread: lead.clone(), words: line.clone() }) }
+        let runs = used.contains(plan.provider)
+        let found = known.find({ p => p.id == plan.provider })
+        let label = if found is .Some(p) { label_of(p) } else { "" }
+        out.push("\n- ${plan.provider}$label$kind${if runs { ", your threads run on it" } else { "" }}")
+        if windows.is_empty() { out.push("\n  Its limit is not known.") }
+        for one in windows {
+            let window = paced(plan.provider, one, now)
+            if runs { parts.windows.push(PartWindow { provider: plan.provider.clone(), window: window.clone() }) }
+            let (line, key) = window_line(window, now, plan.provider)
+            out.push("\n  $line")
+            if key is .Some(key) && runs { alarms.push(Alarm { key: key.clone(), thread: lead.clone(), words: "${plan.provider}$kind $line" }) }
         }
+        if found is .Some(p) { out.push(models_line(p)) }
     }
     out
 }
@@ -194,7 +260,7 @@ fn is_build(line: str) -> bool {
     }
 }
 
-fn computer_line() -> str needs { std.sys.Process, std.sys.Fs } {
+fn computer() -> Option<Computer> needs { std.sys.Process, std.sys.Fs } {
     let (cores, load, free) = match std.os.target() {
         .MacOs => {
             let sys = said("/usr/sbin/sysctl", ["-n", "hw.ncpu", "vm.loadavg"]).split("\n")
@@ -212,9 +278,14 @@ fn computer_line() -> str needs { std.sys.Process, std.sys.Fs } {
         },
         _ => ("", "", ""),
     }
-    if load.is_empty() { return "Computer: not known." }
+    if load.is_empty() { return .None }
     let builds = said("/bin/ps", ["-Ao", "args="]).split("\n").filter({ line => is_build(line) }).len()
-    "Computer: load $load on $cores cores, ${if free.is_empty() { "memory not known" } else { "$free of memory free" }}, $builds ${if builds == 1 { "build" } else { "builds" }} running."
+    .Some(Computer { load, cores, memory_free: free, builds })
+}
+
+fn computer_line(computer: Option<Computer>) -> str {
+    let .Some(c) = computer else { return "Computer: not known." }
+    "Computer: load ${c.load} on ${c.cores} cores, ${if c.memory_free.is_empty() { "memory not known" } else { "${c.memory_free} of memory free" }}, ${c.builds} ${if c.builds == 1 { "build" } else { "builds" }} running."
 }
 
 fn kilobytes(info: str, name: str) -> u64 {
@@ -245,7 +316,7 @@ fn chat_size(shell: contracts.ThreadShell, spent: Map<str, Used>) -> str needs {
     if size > 0 { count(size) } else { "not known" }
 }
 
-fn thread_lines(mine: Vec<contracts.ThreadShell>, lead: str, spent: Map<str, Used>, mut alarms: Vec<Alarm>) -> str needs { contracts.Threads, contracts.Providers } fails { intra.Refusal } {
+fn thread_lines(mine: Vec<contracts.ThreadShell>, lead: str, spent: Map<str, Used>, mut alarms: Vec<Alarm>, mut parts: Parts) -> str needs { contracts.Threads, contracts.Providers } fails { intra.Refusal } {
     let shown = [shell.clone() for shell in mine if shell.active_run_id.is_some() || used_of(spent, shell.id.clone()).1 > 0 || used_of(spent, shell.id.clone()).0 > 0]
     // The last hour first, then the last day.
     shown.sort_by({ a, b =>
@@ -278,7 +349,16 @@ fn thread_lines(mine: Vec<contracts.ThreadShell>, lead: str, spent: Map<str, Use
         let others = [used_of(spent, o.id.clone()).0 for o in mine if o.id != shell.id && used_of(spent, o.id.clone()).0 > 0]
         if others.len() < 2 || hour < middle(others) * FAR_MORE { continue }
         let name = if shell.id == lead { "Your own chat" } else { "\"${cut(shell.title, 60)}\" [${shell.id}]" }
+        parts.threads.push(PartThread { thread: shell.id.clone(), title: cut(shell.title, 60), hour, burns: true })
         alarms.push(Alarm { key: "burn:${shell.id}", thread: shell.id.clone(), words: "$name used ${count(hour)} in the last hour, the middle of your others ${count(middle(others))}. Its chat is ${chat_size(shell, spent)?}." })
+    }
+    // Those that burn come first; two more say what is usual.
+    let burning = parts.threads.len()
+    for shell in shown {
+        if parts.threads.len() >= burning + 2 { break }
+        let hour = used_of(spent, shell.id.clone()).0
+        if hour == 0 || parts.threads.any({ t => t.thread == shell.id }) { continue }
+        parts.threads.push(PartThread { thread: shell.id.clone(), title: cut(shell.title, 60), hour, burns: false })
     }
     out
 }
@@ -302,7 +382,9 @@ struct TookList { tasks: Vec<Took> = [] }
 struct DoneAsked { done: i64 }
 
 /// How long the done tasks of one week took: how many, and the middle from asked and from started.
-fn week_of(tasks: Vec<Took>, from: i64, to: i64) -> str {
+struct Week { done: u64 = 0, asked: u64 = 0, started: Option<u64> }
+
+fn week_of(tasks: Vec<Took>, from: i64, to: i64) -> Week {
     let asked: Vec<u64> = []
     let started: Vec<u64> = []
     for task in tasks {
@@ -313,24 +395,32 @@ fn week_of(tasks: Vec<Took>, from: i64, to: i64) -> str {
         asked.push((std.num.max(done - at_ms(task.at), 0)).to_u64())
         if task.happened.find({ one => one.kind == "started" }) is .Some(first) { started.push((std.num.max(done - at_ms(first.at), 0)).to_u64()) }
     }
-    if asked.is_empty() { return "none done" }
-    let words = "${asked.len()} done, asked to done ${span(middle(asked).to_i64())}"
-    if !started.is_empty() { words.push(", started to done ${span(middle(started).to_i64())}") }
+    Week { done: asked.len(), asked: middle(asked), started: if started.is_empty() { .None } else { .Some(middle(started)) } }
+}
+
+fn week_words(week: Week) -> str {
+    if week.done == 0 { return "none done" }
+    let words = "${week.done} done, asked to done ${span(week.asked.to_i64())}"
+    if week.started is .Some(started) { words.push(", started to done ${span(started.to_i64())}") }
     words
 }
 
-fn task_line(mine: Vec<contracts.ThreadShell>, now: i64) -> str needs { intra.Hub } {
+fn task_line(mine: Vec<contracts.ThreadShell>, now: i64, mut parts: Parts) -> str needs { intra.Hub } {
     let answer = intra.Hub.call_within("tasks.list", std.json.encode(DoneAsked { done: 1_000 }), 3_000) catch { _ => return "Tasks: not known." }
     let all = std.json.decode<TookList>(answer) catch { _ => return "Tasks: not known." }
     let ids: Set<str> = Set.new()
     for shell in mine { let _ = ids.insert(shell.id.clone()) }
     let own = [t.clone() for t in all.tasks if ids.contains(t.lead) || t.threads.any({ id => ids.contains(id) })]
     let week = 168 * HOUR_MS
-    "Tasks, middle times. Last 7 days: ${week_of(own, now - week, now + HOUR_MS)}. The 7 before: ${week_of(own, now - 2 * week, now - week)}."
+    let (last, before) = (week_of(own, now - week, now + HOUR_MS), week_of(own, now - 2 * week, now - week))
+    if last.done > 0 { parts.task_ms = .Some(last.asked) }
+    if before.done > 0 { parts.task_before_ms = .Some(before.asked) }
+    "Tasks, middle times. Last 7 days: ${week_words(last)}. The 7 before: ${week_words(before)}."
 }
 
 fn operation(call: intra.Call, who: Who) -> str needs { contracts.Threads, contracts.Providers, intra.Hub, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { intra.Refusal } {
-    let lead = or_else(read<OperationInput>(call)?.lead, who.thread)
+    let input = read<OperationInput>(call)?
+    let lead = or_else(input.lead, who.thread)
     if lead.is_empty() { fail invalid("lead: which one?") }
     let now = std.sys.Clock.wall().ns / 1_000_000
     let shells = try { contracts.Threads.shells()? } catch { error => fail no_store(error) }
@@ -353,8 +443,11 @@ fn operation(call: intra.Call, who: Who) -> str needs { contracts.Threads, contr
         spent.insert(one.thread_id.clone(), so_far)
     }
     let alarms: Vec<Alarm> = []
-    let plans = plan_lines(mine, lead, now, mut alarms)
-    let threads = thread_lines(mine, lead, spent, mut alarms)?
-    let text = "$plans\n\n${computer_line()}\n\n$threads\n\n${task_line(mine, now)}"
-    std.json.encode(Operation { text, alarms })
+    let parts = Parts { computer: .None, task_ms: .None, task_before_ms: .None }
+    let plans = account_lines(mine, lead, now, mut alarms, mut parts)
+    let threads = thread_lines(mine, lead, spent, mut alarms, mut parts)?
+    let this = computer()
+    parts.computer = this.clone()
+    let text = "$plans\n\n${computer_line(this)}\n\n$threads\n\n${task_line(mine, now, mut parts)}"
+    std.json.encode(Operation { text, alarms, parts: if input.parts ?? false { .Some(parts) } else { .None } })
 }

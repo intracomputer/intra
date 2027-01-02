@@ -90,7 +90,7 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define WIDTH_MAX_BYTES   96
 #define CTFRAME_CACHE_SIZE 128
 // Image ids are 1..MAX_IMAGES; 0 names none.
-#define MAX_IMAGES       256
+#define MAX_IMAGES       1024
 // TextRun.face slots 0..6 are the system faces; from FACE_USER on an app registers its own.
 #define FACE_MONO         4
 #define FACE_LIGHT        5
@@ -2072,6 +2072,11 @@ static double picture_scale(double nw, double nh, uint32_t w, uint32_t h, uint32
     return fit == UI_PICTURE_OWN && still ? fmin(by, most) : by;
 }
 
+// Whether `src` is a film of this Mac, whose picture is its first frame.
+static bool picture_is_film(NSString *src) {
+    return ([src hasPrefix:@"/"] || [src hasPrefix:@"file://"]) && [@[@"mp4", @"mov", @"m4v", @"webm"] containsObject:src.pathExtension.lowercaseString];
+}
+
 // A picture's own size in pixels, the way up it says, from its header alone: nothing is decoded. False when it says none.
 static bool picture_natural(CGImageSourceRef from, double *nw, double *nh) {
     NSDictionary *is = from ? CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(from, 0, NULL)) : nil;
@@ -2083,6 +2088,8 @@ static bool picture_natural(CGImageSourceRef from, double *nw, double *nh) {
 
 // The same for what `src` names, packed as a size that is still on its way (UI_PICTURE_SHAPE); 0 when the header says none.
 static uint64_t picture_shape(NSString *src) {
+    // A film says it with its still, off this thread.
+    if (picture_is_film(src)) return 0u;
     CGImageSourceRef from = NULL;
     if ([src hasPrefix:@"data:"]) {
         NSData *data = picture_bytes(src);
@@ -2112,12 +2119,17 @@ static uint64_t picture_raster(NSString *src, uint32_t w, uint32_t h, uint32_t f
     // An app has no picture in it to read: AppKit says its icon.
     BOOL is_folder = NO;
     bool is_app = [src hasPrefix:@"/"] && [src hasSuffix:@".app"] && [NSFileManager.defaultManager fileExistsAtPath:src isDirectory:&is_folder] && is_folder;
-    NSData *data = is_app ? nil : picture_bytes(src);
-    if (!is_app && data.length == 0) return UI_PICTURE_FAILED;
+    bool is_film = picture_is_film(src);
+    NSData *data = is_app || is_film ? nil : picture_bytes(src);
+    if (!is_app && !is_film && data.length == 0) return UI_PICTURE_FAILED;
     NSImage *svg = nil;
     CGImageRef still = NULL;
     double nw = 0.0, nh = 0.0;
-    if (is_app) {
+    if (is_film) {
+        NSURL *url = [src hasPrefix:@"/"] ? [NSURL fileURLWithPath:src] : [NSURL URLWithString:src];
+        still = ui_movie_first_frame((__bridge CFURLRef)url, MAX(w, h));
+        if (still) { nw = CGImageGetWidth(still); nh = CGImageGetHeight(still); }
+    } else if (is_app) {
         // Its icons are shared, and keep what they were drawn as.
         svg = [[NSWorkspace.sharedWorkspace iconForFile:src] copy];
         nw = svg.size.width;
