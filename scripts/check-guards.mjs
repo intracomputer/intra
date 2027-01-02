@@ -1,9 +1,9 @@
+import { spawnSync } from "node:child_process";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { main as addressGuard } from "./address-guard.mjs";
 import { main as brandGuard } from "./brand-guard.mjs";
 import { main as browserBuilds } from "./browser-builds-guard.mjs";
-import { main as busyGuard } from "./busy-guard.mjs";
 import { main as dataGuard } from "./data-guard.mjs";
 import { main as featureMap } from "./feature-map-check.mjs";
 import { main as irisGuard } from "./iris-guard.mjs";
@@ -15,6 +15,12 @@ import { main as storySize } from "./story-size.mjs";
 import { main as pluginBoundary } from "./plugin-boundary.mjs";
 import { main as wordGuard } from "./word-guard.mjs";
 
+// busy-guard times itself, so it has a process of its own: what the guards before it leave in this one reads as its cost.
+function busyGuard() {
+  const script = NodeURL.fileURLToPath(new URL("./busy-guard.mjs", import.meta.url));
+  return spawnSync(process.execPath, [script], { stdio: "inherit" }).status ?? 1;
+}
+
 export function runCheckGuards(touched = []) {
   const steps = [
     ["address-guard", () => addressGuard([])],
@@ -23,7 +29,7 @@ export function runCheckGuards(touched = []) {
     ["kit-guard", () => kitGuard([])],
     ["story-size", () => storySize([])],
     ["story-locator-lint", () => locatorLint([])],
-    ["busy-guard", () => busyGuard([])],
+    ["busy-guard", busyGuard],
     ["stash-guard", () => stashGuard([])],
     ["launch-guard", () => launchGuard([])],
     ...(touched.length ? [["data-guard", () => dataGuard(touched)]] : []),
