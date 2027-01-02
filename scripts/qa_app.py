@@ -396,7 +396,9 @@ class App:
         files = {}
         if "hub" in parts:
             build([*blood, os.path.join(REPO, "hub"), f"{made}/hub"], "the hub")
+            build([*blood, os.path.join(REPO, "hub"), f"{made}/intra", "command"], "the intra command")
             files["hub"] = f"{made}/hub"
+            files["intra"] = f"{made}/intra"
             sums["engine"] = version
         programs = [p.split(":")[1] for p in parts if p.startswith("program:")]
         for p in programs:
