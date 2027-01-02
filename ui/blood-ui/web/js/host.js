@@ -1244,7 +1244,9 @@ export async function start(opts = {}) {
           fingers = lastInputWasPointer = true
           if (kind === 'pointerdown') { try { surface.setPointerCapture(e.pointerId) } catch {} }
           const [x, y] = place(e)
-          touch[does](e.pointerId, x, y, e.timeStamp)
+          // A slow frame hands on many places as one move; how fast the finger went is in all of them.
+          const between = does === 'move' ? e.getCoalescedEvents?.().slice(0, -1).map(one => { const [x, y] = place(one); return { t: one.timeStamp, x, y } }) : undefined
+          touch[does](e.pointerId, x, y, e.timeStamp, between)
         })
       }
       // The mouse a browser makes up after a tap would press again, and take the focus with it.
