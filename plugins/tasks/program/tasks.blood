@@ -3,7 +3,7 @@ namespace program
 
 const DONE_SHOWN: u64 = 10
 
-fn tasks_call(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+fn tasks_call(book: Book, call: intra.Call) -> str needs { intra.Hub, intra.Computers, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
     take_turn(book)
     let answer = try {
         load(book)?
@@ -68,6 +68,7 @@ fn named(thread: Option<Seen>) -> str {
 fn join(book: Book, mut task: Task, thread: Seen, now: str) needs { intra.Hub } fails { intra.Refusal } {
     if task.threads.contains(thread.id) { return }
     task.threads.push(thread.id.clone())
+    if !thread.computer.is_empty() { task.away.push(Away { thread: thread.id.clone(), computer: thread.computer.clone() }) }
     add_happened(mut task, "linked", "Linked to ${named(.Some(thread.clone()))}", now)
     if at_work(thread) { keep_watch(book, thread.id, Watch { busy: true, ..watch_of(book, thread.id) ?? Watch {} })? }
 }
@@ -76,6 +77,7 @@ fn join(book: Book, mut task: Task, thread: Seen, now: str) needs { intra.Hub } 
 fn unlink(mut task: Task, id: str, thread: Option<Seen>, now: str) {
     if !task.threads.contains(id) { return }
     task.threads.retain({ one => one != id })
+    task.away.retain({ one => one.thread != id })
     if task.threads.is_empty() { task.pulls = [] }
     add_happened(mut task, "linked", "Unlinked from ${named(thread)}", now)
 }
@@ -181,7 +183,7 @@ fn suggest_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.
 }
 
 @derive(std.Json)
-struct ChangeInput { task: str = "", title: Option<str>, body: Option<str>, when: Option<str>, thread: str = "", unlink: str = "", state: str = "", lead: Option<str>, before: Option<str>, parent: Option<str>, result: Option<str>, log: Option<str>, seen: Option<bool>, labels: Option<Vec<str>> }
+struct ChangeInput { task: str = "", title: Option<str>, body: Option<str>, when: Option<str>, thread: str = "", computer: str = "", unlink: str = "", state: str = "", lead: Option<str>, before: Option<str>, parent: Option<str>, result: Option<str>, log: Option<str>, seen: Option<bool>, labels: Option<Vec<str>> }
 
 const PERSONS: str = "Dismissing, and making a task a suggestion, are the person's."
 const BY_HAND: str = "Whose it is and where it stands among the others are the person's to change."
@@ -189,7 +191,7 @@ const NO_RESULT: str = "result: before you set it done, write what came of it (m
 const OF_PARTS: str = "It has sub-issues, so its state follows theirs: it is done when they all are."
 const NOT_STARTED: str = "It is only suggested: the person starts it or dismisses it. Don't begin before."
 
-fn change_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Clock } fails { intra.Refusal } {
+fn change_task(book: Book, call: intra.Call) -> str needs { intra.Hub, intra.Computers, std.sys.Clock } fails { intra.Refusal } {
     let input = intra.input<ChangeInput>(call)?
     let was = task_of(book, input.task)?
     let states: Vec<str> = ["", "suggested", "todo", "done", "dismissed"]
@@ -203,7 +205,12 @@ fn change_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.C
         if input.lead.is_some() || input.before.is_some() { fail refused(-32003, BY_HAND) }
     }
     let joins = if input.thread.is_empty() { Option<Seen>.None } else { thread_now(book, input.thread)? }
-    if !input.thread.is_empty() && joins.is_none() { fail intra.bad_input("thread: there is no thread ${input.thread}") }
+    if !input.thread.is_empty() && joins.is_none() && !input.computer.is_empty() {
+        let far = read_away(input.computer, .Some(call.clone()), input.thread)?
+        see(book, far)
+        joins = .Some(far)
+    }
+    if !input.thread.is_empty() && joins.is_none() { fail intra.bad_input("thread: there is no thread ${input.thread}; for one on another computer, say which with `computer`") }
     let now = now_text()
     let task = was.clone()
     if input.title is .Some(_) { task.title = title_of(input.title)? }
@@ -353,7 +360,7 @@ fn place_before(book: Book, task: Task, before: str) -> i64 needs { intra.Hub, s
 }
 
 @derive(std.Json)
-struct StartInput { task: str = "", shown: Option<str>, text: str = "", provider: str = "", model: str = "", reasoning: str = "", permission: str = "", branch: str = "", repo: str = "" }
+struct StartInput { task: str = "", computer: str = "", folder: str = "", shown: Option<str>, text: str = "", provider: str = "", model: str = "", reasoning: str = "", permission: str = "", branch: str = "", repo: str = "" }
 
 @derive(std.Json)
 struct Worktree { branch: str, @std.Json(omit_empty: true) repo: str }
@@ -389,6 +396,38 @@ struct Providers { providers: Vec<Provider> = [] }
 @derive(std.Json)
 struct Started { task: Task, thread: str }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Root { workspace_root: str }
+
+@derive(std.Json)
+struct Roots { projects: Vec<Root> = [] }
+
+/// The folder of the same project on another computer: the same path, else the one folder there of the same name.
+fn folder_there(computer: str, call: intra.Call, folder: str) -> str needs { intra.Computers } fails { intra.Refusal } {
+    let all = [one.workspace_root.clone() for one in ask_far<NoInput, Roots>(computer, .Some(call.clone()), "projects.list", NoInput {})?.projects]
+    if all.contains(folder) { return folder.clone() }
+    let name = name_of(folder)
+    let same = all.filter { one => name_of(one) == name }
+    if same.len() != 1 { fail intra.bad_input("folder: $computer has ${if same.is_empty() { "no" } else { "more than one" }} project called $name; say which with `folder` (projects_list with `computer` names them)") }
+    same[0].clone()
+}
+
+/// A folder's name, from a path of either kind.
+fn name_of(folder: str) -> str {
+    let parts = folder.replace("\\", "/").split("/").filter({ p => !p.is_empty() })
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// The account to run on there when none was named: the same one, else one of the same agent. Its ids are that computer's own.
+fn provider_there(computer: str, call: intra.Call, wanted: str) -> str needs { intra.Computers } fails { intra.Refusal } {
+    let all = ask_far<NoInput, Providers>(computer, .Some(call.clone()), "providers.list", NoInput {})?.providers.clone()
+    if all.any({ p => p.id == wanted }) { return wanted.clone() }
+    let kind = wanted.split(":")[0].clone()
+    if all.find({ p => p.id.split(":")[0] == kind }) is .Some(one) { return one.id.clone() }
+    fail intra.bad_input("provider: $computer has none of the kind of $wanted; name one of providers_list with `computer`")
+}
+
 /// The thread a new one takes after: the lead's, the caller's own, else the one that changed last.
 fn take_after(book: Book, call: intra.Call, lead: str) -> Option<Seen> needs { intra.Hub } fails { intra.Refusal } {
     for id in [lead.clone(), own_thread(call)] { if thread_now(book, id)? is .Some(thread) { return .Some(thread) } }
@@ -396,7 +435,7 @@ fn take_after(book: Book, call: intra.Call, lead: str) -> Option<Seen> needs { i
     listed.get_cloned(0)
 }
 
-fn start_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
+fn start_task(book: Book, call: intra.Call) -> str needs { intra.Hub, intra.Computers, std.sys.Clock, std.sys.Fs } fails { intra.Refusal } {
     let input = intra.input<StartInput>(call)?
     let was = task_of(book, input.task)?
     let person = is_person(call)
@@ -406,8 +445,12 @@ fn start_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Cl
     if input.shown is .Some(shown) && shown != "${was.title}\n${was.body}" { fail refused(-32003, "The task's words are others by now: read them again.") }
     let lead = if !was.lead.is_empty() { was.lead.clone() } else if own_lead(call)? is .Some(own) { own.thread.clone() } else { "" }
     let after = take_after(book, call, lead)?
+    // Naming this computer is naming none: the caller's own chat is read there only if it is this one.
+    let computer: str = input.computer.clone()
+    let own = own_thread(call)
+    if !computer.is_empty() && !own.is_empty() && (try read_away(computer, .Some(call.clone()), own)) is .Ok(_) { computer = "" }
     let provider = input.provider.clone()
-    if provider.is_empty() && after is .Some(one) { provider = one.provider.clone() }
+    if provider.is_empty() && after is .Some(one) { provider = if computer.is_empty() { one.provider.clone() } else { provider_there(computer, call, one.provider)? } }
     if provider.is_empty() {
         let all = ask<NoInput, Providers>("providers.list", NoInput {})?.providers.clone()
         let .Some(first) = all.get_cloned(0) else { fail intra.bad_input("provider: there is none to run it on") }
@@ -422,8 +465,10 @@ fn start_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Cl
         // What an agent wrote for no project works in none when the person starts it: its page said so.
         if folder.is_empty() && !(person && was.by == "agent") { folder = one.project_path.clone() }
     }
+    let here = folder.clone()
+    if !input.folder.is_empty() { folder = input.folder.clone() } else if !computer.is_empty() && !folder.is_empty() { folder = folder_there(computer, call, folder)? }
     if !input.branch.is_empty() && folder.is_empty() { fail intra.bad_input("branch: the task has no project to make a worktree of") }
-    let keeps = "This is task ${was.id} in Tasks. It shows In progress by itself while you work; set it done with tasks_change once it is. End the commit or pull request that finishes it with \"Closes ${was.id}\"; a part of it only names the id. When you hand work to the next one, such as a design or a build, write it with tasks_change log, pictures by whole path. Write what came of the task with tasks_change result before you set it done."
+    let keeps = if !computer.is_empty() { "This is task ${was.id} of a lead on another computer of the account. It isn't in this computer's Tasks: don't call tasks_change for it. It shows In progress there by itself while you work. Commit what you make and push it; a commit or pull request that finishes it ends with \"Closes ${was.id}\". End your last message with what came of it and what you did not try: the lead reads it there." } else { "This is task ${was.id} in Tasks. It shows In progress by itself while you work; set it done with tasks_change once it is. End the commit or pull request that finishes it with \"Closes ${was.id}\"; a part of it only names the id. When you hand work to the next one, such as a design or a build, write it with tasks_change log, pictures by whole path. Write what came of the task with tasks_change result before you set it done." }
     let words: Vec<str> = [lead_words_for(lead), was.title.clone(), was.body.clone(), input.text.clone(), keeps]
     let start = ThreadStart {
         provider, model, cwd: if folder.is_empty() { .None } else { .Some(folder.clone()) }, title: was.title.clone(),
@@ -431,17 +476,23 @@ fn start_task(book: Book, call: intra.Call) -> str needs { intra.Hub, std.sys.Cl
         worktree: if input.branch.is_empty() { .None } else { .Some(Worktree { branch: input.branch.clone(), repo: input.repo.clone() }) },
     }
     // An agent starts it as itself: nobody gets more than they may.
-    let thread = if person { ask<ThreadStart, ThreadStarted>("threads.start", start)?.thread.clone() } else { ask_as<ThreadStart, ThreadStarted>(call, "threads.start", start)?.thread.clone() }
+    let thread = if !computer.is_empty() { ask_far<ThreadStart, ThreadStarted>(computer, .Some(call.clone()), "threads.start", start)?.thread.clone() } else if person { ask<ThreadStart, ThreadStarted>("threads.start", start)?.thread.clone() } else { ask_as<ThreadStart, ThreadStarted>(call, "threads.start", start)?.thread.clone() }
+    thread.computer = computer.clone()
     // Kept as at work before it goes under its lead, which the follower hears as a change: its end is then heard, however soon.
     keep_watch(book, thread.id, Watch { busy: true })?
     // It runs either way: a lead that was put away since leaves it standing by itself.
-    if !lead.is_empty() && lead != thread.id { let _ = try ask<Under, Anything>("threads.lead", Under { thread_id: thread.id.clone(), lead_id: lead.clone() }) }
+    if computer.is_empty() && !lead.is_empty() && lead != thread.id { let _ = try ask<Under, Anything>("threads.lead", Under { thread_id: thread.id.clone(), lead_id: lead.clone() }) }
     let now = now_text()
     let task = was.clone()
     task.lead = lead
-    if task.project.is_empty() { task.project = folder }
+    // A task's project is a folder of this computer.
+    if task.project.is_empty() { task.project = if computer.is_empty() { folder } else { here } }
     if task.state == "suggested" { task.note = "" }
     if !task.threads.contains(thread.id) { task.threads.push(thread.id.clone()) }
+    if !computer.is_empty() {
+        task.away.push(Away { thread: thread.id.clone(), computer: computer.clone() })
+        see(book, Seen { lead_id: if task.lead.is_empty() { .None } else { .Some(task.lead.clone()) }, ..thread.clone() })
+    }
     // Open; that it is worked on follows from the thread.
     task.state = "todo"
     task.changed_at = now.clone()
