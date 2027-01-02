@@ -1,4 +1,4 @@
-// The page a phone opens: who the person is, which computer is theirs, and the line to it. The screen itself is
+// The page a phone opens: who the person is, which computer is theirs, and the lines to it and to their others. The screen itself is
 // ui/webchat's wasm, the line ui/webline's, and ui/hub/road.js carries one over the other.
 import { open } from "./boot.js";
 import { forget, fromBase64url, Line, ownKey, pin, pinned, toBase64url } from "./line.js";
@@ -9,6 +9,8 @@ const SENT = "intra-sent";
 /** The person wants to choose the computer, also when there is one alone. */
 const CHOOSES = "intra-chooses";
 const LOOK_AGAIN_MS = 5000;
+/** How often the account is asked which computers it has: one just signed in shows within this. */
+const LOOK_OTHERS_MS = 60_000;
 
 /** Every state that is not the chats: a title, what to do (in steps, if there are any), and at most one thing to press. */
 const SAYS = {
@@ -183,6 +185,105 @@ async function computers({ accounts }: Config): Promise<Computer[] | null> {
   return found.computers.map((it) => ({ ...it, hub: fromBase64url(it.key) }));
 }
 
+/** A relay token for `session`, and what the computer lets this browser in by; or the status that said no. */
+async function admission(
+  { accounts }: Config,
+  session: string,
+  key: Uint8Array,
+): Promise<{ token: string; grant: string } | number> {
+  const answer = await ask(`${accounts}/v1/sessions/${session}/join`, {
+    method: "POST",
+    body: JSON.stringify({ public_key: toBase64url(key) }),
+  });
+  if (answer.status === 401 || answer.status === 404) return answer.status;
+  if (!answer.ok) throw new Error(`the accounts service answered ${answer.status}`);
+  return answer.json();
+}
+
+/**
+ * The account's other computers, each reached by a line of its own, so that their chats stand in the one list beside those of
+ * `here`. A computer is known by its key, as the hubs know each other. `changed` hears each state of each line.
+ */
+function elsewhere(
+  config: Config,
+  key: Awaited<ReturnType<typeof ownKey>>,
+  here: { hub: Uint8Array },
+  on: () => boolean,
+  changed: () => void,
+) {
+  const mine = toBase64url(here.hub);
+  const lines = new Map<string, Computer & { line: Line }>();
+  let listed: Computer[] | undefined;
+  let looked = 0;
+
+  const open = (it: Computer) => {
+    let grant = "";
+    const line: Line = new Line({
+      relay: config.relay,
+      session: it.session,
+      hub: it.hub,
+      key,
+      name: ownName(),
+      grant: () => grant,
+      token: async () => {
+        const said = await admission(config, it.session, key.publicKey);
+        // Signed out, or no longer there: this computer's own line says the one, the next look finds the other.
+        if (typeof said === "number") {
+          line.close();
+          throw new Error(`the accounts service answered ${said}`);
+        }
+        grant = said.grant;
+        return said.token;
+      },
+      changed: changed as () => void,
+    });
+    return line;
+  };
+
+  const look = async () => {
+    if (Date.now() - looked < LOOK_OTHERS_MS) return;
+    looked = Date.now();
+    const all = await computers(config).catch(() => undefined);
+    if (!all) return;
+    listed = all;
+    const there = new Map(all.map((it) => [toBase64url(it.hub), it]));
+    there.delete(mine);
+    for (const [id, was] of lines)
+      if (there.get(id)?.session !== was.session) {
+        was.line.close();
+        lines.delete(id);
+      }
+    for (const [id, it] of there) if (!lines.has(id)) lines.set(id, { ...it, line: open(it) });
+  };
+
+  return {
+    line: (id: string) => lines.get(id)?.line,
+    /** What `computers.list` answers, as the computer's own hub would. */
+    async list() {
+      await look();
+      if (!listed) throw new Error("the accounts service did not answer");
+      // One just reached for is waited for a moment: the screen asks again only after a while.
+      for (
+        let n = 0;
+        n < 12 && [...lines.values()].some((it) => it.line.state === "connecting");
+        n++
+      )
+        await new Promise((done) => setTimeout(done, 250));
+      const name = listed.find((it) => toBase64url(it.hub) === mine)?.name ?? "";
+      const others = [...lines].map(([id, it]) => ({
+        id,
+        name: it.name,
+        on: it.line.state === "up",
+        here: false,
+      }));
+      return { computers: [{ id: mine, name, on: on(), here: true }, ...others] };
+    },
+    /** One that is there now. */
+    up: () => [...lines.values()].find((it) => it.line.state === "up"),
+    wake: () => lines.forEach((it) => it.line.wake()),
+  };
+}
+
 /** To where a person signs in: once by itself, then when they press. */
 function signIn({ accounts }: Config) {
   // The code on the computer's screen says which of the ways in it uses (`#google`): that one is offered first.
@@ -277,18 +378,14 @@ async function start() {
   /** What the accounts service said of this phone's key as it gave the last token: with it the computer lets it in. */
   let grant = "";
   const token = async () => {
-    const answer = await ask(`${config.accounts}/v1/sessions/${to.session}/join`, {
-      method: "POST",
-      body: JSON.stringify({ public_key: toBase64url(key.publicKey) }),
-    });
-    if (answer.status === 401 || answer.status === 404) {
+    const said = await admission(config, to.session, key.publicKey);
+    if (typeof said === "number") {
       stopped = true;
       line.close();
-      if (answer.status === 401) signIn(config);
+      if (said === 401) signIn(config);
       else await moved();
+      throw new Error(`the accounts service answered ${said}`);
     }
-    if (!answer.ok) throw new Error(`the accounts service answered ${answer.status}`);
-    const said: { token: string; grant: string } = await answer.json();
     grant = said.grant;
     return said.token;
   };
@@ -302,12 +399,23 @@ async function start() {
       telling = window.setTimeout(() => later && show(later, true), SAID_AFTER_MS);
   };
 
+  /** This computer was reached since the page was opened. */
+  let reached = false;
+  /** The computer the page was to open on is off and was never reached, and another is there: it opens on that one. */
+  const moveOn = () => {
+    const other = others.up();
+    if (reached || !other || (line.state !== "away" && line.state !== "silent")) return;
+    reached = true;
+    void pin(other).then(() => location.reload());
+  };
+
   const changed = (now: string, why: string) => {
     if (stopped) return;
     const state = now === "lost" ? (served ? "service" : "offline") : now;
     later = undefined;
     clearTimeout(telling);
     if (state === "up") {
+      reached = true;
       carry?.up();
       // Pinned only now that it showed it holds the key.
       void pin(to);
@@ -316,6 +424,7 @@ async function start() {
       over = true;
       return show(null);
     }
+    moveOn();
     // It goes on by itself; what the computer didn't answer stands until it does.
     if (state === "connecting" && document.documentElement.dataset.state === "silent") return;
     go = () => line.wake();
@@ -345,6 +454,13 @@ async function start() {
     show("elsewhere");
   };
 
+  const others = elsewhere(
+    config,
+    key,
+    to,
+    () => line.state === "up",
+    () => moveOn(),
+  );
   if (over) {
     show(null);
     later = "connecting";
@@ -362,7 +478,10 @@ async function start() {
   });
 
   const looked = () => {
-    if (!document.hidden) line.wake();
+    if (!document.hidden) {
+      line.wake();
+      others.wake();
+    }
     tell();
   };
   at("again").onclick = () => line.wake();
@@ -370,7 +489,7 @@ async function start() {
   for (const it of ["online", "pageshow"]) addEventListener(it, looked);
 
   const app = await open((deliver: (id: string, kind: number, text: string) => void) => {
-    carry = road(line, deliver);
+    carry = road(line, deliver, others);
     if (line.state === "up") carry.up();
     return carry;
   });
