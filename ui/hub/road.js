@@ -12,7 +12,9 @@ const PATIENCE = 32;
 /** Asking the same again gets the same answer (ui/link/line.blood, `final`). */
 const FINAL = ["-32602", "invalid", "-32003", "forbidden", "-32601", "contract"];
 
-export function road(line, deliver) {
+/** `others`: the account's other computers, for a page that reaches them itself: `line(id)` to one, and `list()`, what
+ * `computers.list` answers. A route of another computer says which: "<id>/<route>". */
+export function road(line, deliver, others) {
   const running = new Map();
   /** Whether it was ever up: before that, what is asked waits for the first line. */
   let was = false;
@@ -35,10 +37,20 @@ export function road(line, deliver) {
     });
 
   /** Whether the line is up, or comes up soon. Rests are counted, not time: a page nobody looks at stands still. */
-  async function back(signal) {
-    for (let n = 0; n < PATIENCE && line.state !== "up" && !signal.aborted; n++)
+  async function back(signal, to = line) {
+    for (let n = 0; n < PATIENCE && to.state !== "up" && !signal.aborted; n++)
       await rest(REST_FIRST, signal);
-    return line.state === "up" && !signal.aborted;
+    return to.state === "up" && !signal.aborted;
+  }
+
+  const listing = { state: "up", stopped: false, call: () => others.list() };
+
+  /** The line a route goes by, and its name there. None: the account no longer has that computer. */
+  function at(route) {
+    if (others && route === "computers.list") return [listing, route];
+    const cut = route.indexOf("/");
+    if (cut < 0) return [line, route];
+    return [others?.line(route.slice(0, cut)), route.slice(cut + 1)];
   }
 
   async function media(threadId, path, from, small = false) {
@@ -53,12 +65,14 @@ export function road(line, deliver) {
     }
   }
 
-  async function follow(id, route, input, signal) {
+  async function follow(id, asked, input, signal) {
+    const [to, route] = at(asked);
+    if (!to) return failed(id, "unreachable", "Not sent: that computer is not connected");
     let told = false;
     let ms = REST_FIRST;
     while (!signal.aborted) {
       try {
-        for await (const { event, data } of line.follow(
+        for await (const { event, data } of to.follow(
           route,
           { watch: true, ...input },
           { signal },
@@ -70,7 +84,7 @@ export function road(line, deliver) {
         if (signal.aborted) return;
         if (!told) failed(id, "unavailable", "Intra stopped answering");
       } catch (error) {
-        if (signal.aborted || line.stopped) return;
+        if (signal.aborted || to.stopped) return;
         if (error.name === "CallError") {
           if (!told) refused(id, error);
           if (FINAL.includes(codeOf(error))) return;
@@ -87,7 +101,9 @@ export function road(line, deliver) {
   }
 
   /** A read a screen stands on (`standing`, `every`) is safe to ask again. Any other call is sent once, whatever becomes of it. */
-  async function call(id, { route, input, standing, every }, signal) {
+  async function call(id, { route: asked, input, standing, every }, signal) {
+    const [to, route] = at(asked);
+    if (!to) return failed(id, "unreachable", "Not sent: that computer is not connected");
     let said;
     const say = (kind, text) => {
       if (every && said === `${kind}${text}`) return;
@@ -96,16 +112,16 @@ export function road(line, deliver) {
     };
     while (!signal.aborted) {
       // It waits a little for a line that is being made again. Kept for longer it would be sent long after it was asked for.
-      if (!standing && !every && was && !(await back(signal)))
+      if (!standing && !every && was && !(await back(signal, to)))
         return (
           signal.aborted || failed(id, "unreachable", "Not sent: your computer is not connected")
         );
       try {
-        const result = await line.call(route, input);
+        const result = await to.call(route, input);
         if (signal.aborted) return;
         say(OK, JSON.stringify(result));
       } catch (error) {
-        if (signal.aborted || line.stopped) return;
+        if (signal.aborted || to.stopped) return;
         if (error.name === "CallError")
           say(
             FAILED,
