@@ -73,9 +73,10 @@ pub enum Msg {
 /// How many lines a chat opens with.
 const FIRST: u64 = 60
 
-/// What the settled turns gave, which stands at every piece of an answer: how many lines they are, whether the last is a message
-/// of the person's, and what their replies hold. The rest says what the lines were made with.
-struct Past { lines: u64 = 0, asks: bool = false, shelf: Shelf, holds: Holds = Holds {}, root: str = "", theirs: u64 = 0 }
+/// What the settled turns gave, which stands at every piece of an answer: how many lines they are, and how many of those an older
+/// page makes anew (`Settled.first`); whether the last is a message of the person's, and what their replies hold. The rest says
+/// what the lines were made with.
+struct Past { lines: u64 = 0, head: u64 = 0, asks: bool = false, shelf: Shelf, holds: Holds = Holds {}, root: str = "", theirs: u64 = 0 }
 
 /// What replies have to ask about: the words of their code, the pages they link to and the films they show.
 struct Holds { words: Vec<str> = [], pages: Vec<str> = [], films: Vec<str> = [] }
@@ -260,19 +261,18 @@ fn Chat.work_out(mut c: Chat, f: code.Follow, w: code.Shared, t: About) {
     let marks: u64 = 0
     for r in answered { marks = marks.wrapping_mul(31).wrapping_add(r.id.hash()).wrapping_mul(31).wrapping_add(r.updated_at.hash()) }
     let root = kit.bare(t.cwd)
-    if c.settled.learn(f.id, f.joins, rows) || stale || c.past.root != root || c.past.theirs != marks {
+    let learnt = c.settled.learn(f.id, f.joins, rows)
+    if learnt == .Anew || stale || c.past.root != root || c.past.theirs != marks {
         c.past = Past { shelf: Shelf.new(), root: root.clone(), theirs: marks }
         c.lines = []
         if c.settled.to > 0 {
-            let before = timeline.Rows { to: .Some(c.settled.to), ..rows }
-            let lines = timeline.lines(before, .Idle, c.open, root, false)
-            c.past.asks = lines.len() > 0 && lines[lines.len() - 1].kind is .Ask { .. }
-            c.lines = with_theirs(with_told(move lines, before, c.told), before, answered)
+            let to = c.settled.to
+            c.past.asks = c.say_settled(rows, to, answered)
             c.past.lines = c.lines.len()
-            c.past.shelf.fill(before)
-            c.past.holds = c.gather(rows, 0, Holds {})
+            c.past.shelf.fill(timeline.Rows { to: .Some(to), ..rows })
+            c.past.holds = c.gather(rows, 0, c.past.lines, Holds {})
         }
-    }
+    } else if learnt is .Grown { by, upto } { c.put_before(rows, by, upto, answered) }
     c.lines.truncate(c.past.lines)
     let after = timeline.Rows { from: c.settled.to, ..rows }
     c.lines.append_move(with_theirs(with_told(timeline.lines(after, t.status, c.open, root, c.past.asks), after, c.told), after, answered))
@@ -280,7 +280,7 @@ fn Chat.work_out(mut c: Chat, f: code.Follow, w: code.Shared, t: About) {
     c.shelf.fill(after)
     c.seen = move now
     c.rev += 1
-    let holds = c.gather(rows, c.past.lines, c.past.holds.clone())
+    let holds = c.gather(rows, c.past.lines, c.lines.len(), c.past.holds.clone())
     let Holds { words, pages, films } = move holds
     c.words = move words
     c.pages = move pages
@@ -288,11 +288,59 @@ fn Chat.work_out(mut c: Chat, f: code.Follow, w: code.Shared, t: About) {
     if c.find.open { c.look_for(w, false) }
 }
 
-/// Takes the words and the pages to ask about from the replies from line `from` on, reading again only those that changed.
-/// `had` is what those before them hold.
-fn Chat.gather(mut c: Chat, rows: timeline.Rows, from: u64, move had: Holds) -> Holds {
+/// Writes the lines of the settled rows before `to`, and says whether the last is a message of the person's.
+fn Chat.say_settled(mut c: Chat, rows: timeline.Rows, to: u64, answered: [hub.Row]) -> bool {
+    c.lines = []
+    let asks = c.say_stretch(rows, 0, c.settled.first, false, answered)
+    c.past.head = c.lines.len()
+    if to > c.settled.first { asks = c.say_stretch(rows, c.settled.first, to, asks, answered) }
+    asks
+}
+
+/// Adds the lines of the settled rows from `from` up to `to`. `after`: a message of the person's is the line before them.
+fn Chat.say_stretch(mut c: Chat, rows: timeline.Rows, from: u64, to: u64, after: bool, answered: [hub.Row]) -> bool {
+    let part = timeline.Rows { from, to: .Some(to), ..rows }
+    let lines = timeline.lines(part, .Idle, c.open, c.past.root, after)
+    let asks = lines.len() > 0 && lines[lines.len() - 1].kind is .Ask { .. }
+    c.lines.append_move(with_theirs(with_told(move lines, part, c.told), part, answered))
+    asks
+}
+
+/// An older page came, of `by` rows: it has its lines, with those of the rows up to `upto`, and all after them stand as they are.
+fn Chat.put_before(mut c: Chat, rows: timeline.Rows, by: u64, upto: u64, answered: [hub.Row]) {
+    let had = std.mem.replace(mut c.lines, [])
+    had.truncate(c.past.lines)
+    let old = c.past.head
+    let asks = c.say_settled(rows, upto, answered)
+    if upto == c.settled.to { c.past.asks = asks }
+    let fresh = c.lines.len()
+    let (at, met): (u64, bool) = (0, false)
+    for l in move had {
+        at += 1
+        if at <= old { continue }
+        let line = move l
+        // What happened to a task is about no row, and an answer given elsewhere is no row of this chat.
+        if line.kind != .Task && line.opens != THEIRS { line.move_down(by) }
+        if !met && line.kind is .Ask { next, .. } { line.kind = .Ask { next, prev: asks }; met = true }
+        c.lines.push(move line)
+    }
+    c.past.lines = c.lines.len()
+    let new = Shelf.new()
+    new.fill(timeline.Rows { to: .Some(by), ..rows })
+    // Which page is the newer one of another is counted from the first.
+    if !new.all.is_empty() {
+        c.past.shelf = Shelf.new()
+        c.past.shelf.fill(timeline.Rows { to: .Some(c.settled.to), ..rows })
+    }
+    let holds = std.mem.replace(mut c.past.holds, Holds {})
+    c.past.holds = c.gather(rows, 0, fresh, move holds)
+}
+
+/// Takes the words and the pages to ask about from the replies from line `from` up to `to`, reading again only those that changed.
+/// `had` is what was taken before.
+fn Chat.gather(mut c: Chat, rows: timeline.Rows, from: u64, to: u64, move had: Holds) -> Holds {
     let Holds { words: all, pages, films: filmed } = move had
-    for at in from..c.lines.len() {
+    for at in from..to {
         let l = c.lines[at]
         if !(l.kind is .Reply { .. } | .Ask { .. }) { continue }
         let r = rows.at(l.row)
