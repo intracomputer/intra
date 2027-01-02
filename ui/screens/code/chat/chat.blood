@@ -73,6 +73,13 @@ pub enum Msg {
 /// How many lines a chat opens with.
 const FIRST: u64 = 60
 
+/// What the settled turns gave, which stands at every piece of an answer: how many lines they are, whether the last is a message
+/// of the person's, and what their replies hold. The rest says what the lines were made with.
+struct Past { lines: u64 = 0, asks: bool = false, shelf: Shelf, holds: Holds = Holds {}, root: str = "", theirs: u64 = 0 }
+
+/// What replies have to ask about: the words of their code, the pages they link to and the films they show.
+struct Holds { words: Vec<str> = [], pages: Vec<str> = [], films: Vec<str> = [] }
+
 /// What the lines were worked out from.
 @derive(Eq)
 struct Seen { id: str = "", rev: u64 = 0, status: hub.ThreadStatus = .Idle, sent: Vec<str> = [], folds: u64 = 0, tasks: u64 = 0, theirs: Vec<str> = [] }
@@ -104,6 +111,8 @@ pub struct Chat {
     shelf: Shelf
     /// What the rows of the older pages are.
     priv facts: timeline.Known = timeline.Known {}
+    priv settled: timeline.Settled
+    priv past: Past
     priv folds: u64 = 0
     /// Counts the plans opened, to be read from their start.
     priv held: u64 = 0
@@ -137,7 +146,7 @@ const PAGES_MOST: u64 = 500
 /// The most words one question names (`WORDS_MAX` in plugins/terminal/program/main.blood).
 const ASKED_MOST: u64 = 256
 
-pub fn Chat.new() -> Chat { Chat { read_for: Map.new<str, Words>(), films: Map.new<str, kit.Parts>(), open: Set.new<str>(), rows_open: Set.new<str>(), coded: Set.new<str>(), shelf: Shelf.new(), path: kit.line(""), find: Finding { field: kit.line("") }, save: kit.Slot.of(PLAN_SAVE, panel.SavePlan.of("", "", "", "")) } }
+pub fn Chat.new() -> Chat { Chat { read_for: Map.new<str, Words>(), films: Map.new<str, kit.Parts>(), open: Set.new<str>(), rows_open: Set.new<str>(), coded: Set.new<str>(), shelf: Shelf.new(), settled: timeline.Settled.new(), past: Past { shelf: Shelf.new() }, path: kit.line(""), find: Finding { field: kit.line("") }, save: kit.Slot.of(PLAN_SAVE, panel.SavePlan.of("", "", "", "")) } }
 
 fn flip(mut s: Set<str>, id: str) { if s.contains(id) { let _ = s.remove(id) } else { let _ = s.insert(id.clone()) } }
 
@@ -232,24 +241,54 @@ fn Chat.work_out(mut c: Chat, f: code.Follow, w: code.Shared, t: About) {
     let theirs = w.sent_asks(f.id)
     let now = Seen { id: f.id.clone(), rev: f.rev, status: t.status, sent: [r.id.clone() for r in sent], theirs: theirs.clone(), folds: c.folds, tasks: if !c.side && w.leads.contains(f.id) { w.tasks.rev.wrapping_mul(1_000_003).wrapping_add(w.moves) } else { 0 } }
     if now == c.seen { return }
+    let stale = now.id != c.seen.id || now.folds != c.seen.folds
     if now.id != c.seen.id { c.shown = if f.back { std.u64.MAX } else { FIRST } }
-    if now.tasks != c.seen.tasks || now.id != c.seen.id { c.told = if now.tasks > 0 { told_of(w, f.id) } else { [] } }
+    if now.tasks != c.seen.tasks || now.id != c.seen.id {
+        let told: Vec<Told> = if now.tasks > 0 { told_of(w, f.id) } else { [] }
+        if told != c.told { c.told = move told; stale = true }
+    }
     c.sent = move sent
     let live: [hub.Row] = if f.live.value is .Some(s) { s.rows.view_of() } else { [] }
     c.facts.learn(f.id, f.joins, f.older.view_of())
     let rows = timeline.Rows { older: f.older.view_of(), live, sent: c.sent.view_of(), known: c.facts.all.view_of(), theirs: theirs.view_of() }
-    c.lines = with_theirs(with_told(timeline.lines(rows, t.status, c.open, kit.bare(t.cwd)), rows, c.told), rows, f.answered.rows.view_of())
-    c.shelf = Shelf.fill(rows)
+    let answered = f.answered.rows.view_of()
+    let marks: u64 = 0
+    for r in answered { marks = marks.wrapping_mul(31).wrapping_add(r.id.hash()).wrapping_mul(31).wrapping_add(r.updated_at.hash()) }
+    let root = kit.bare(t.cwd)
+    if c.settled.learn(f.id, f.joins, rows) || stale || c.past.root != root || c.past.theirs != marks {
+        c.past = Past { shelf: Shelf.new(), root: root.clone(), theirs: marks }
+        c.lines = []
+        if c.settled.to > 0 {
+            let before = timeline.Rows { to: .Some(c.settled.to), ..rows }
+            let lines = timeline.lines(before, .Idle, c.open, root, false)
+            c.past.asks = lines.len() > 0 && lines[lines.len() - 1].kind is .Ask { .. }
+            c.lines = with_theirs(with_told(move lines, before, c.told), before, answered)
+            c.past.lines = c.lines.len()
+            c.past.shelf.fill(before)
+            c.past.holds = c.gather(rows, 0, Holds {})
+        }
+    }
+    c.lines.truncate(c.past.lines)
+    let after = timeline.Rows { from: c.settled.to, ..rows }
+    c.lines.append_move(with_theirs(with_told(timeline.lines(after, t.status, c.open, root, c.past.asks), after, c.told), after, answered))
+    c.shelf = c.past.shelf.clone()
+    c.shelf.fill(after)
     c.seen = move now
     c.rev += 1
-    c.gather(rows)
+    let holds = c.gather(rows, c.past.lines, c.past.holds.clone())
+    let Holds { words, pages, films } = move holds
+    c.words = move words
+    c.pages = move pages
+    c.filmed = move films
     if c.find.open { c.look_for(w, false) }
 }
 
-/// Takes the words and the pages to ask about from the replies, reading again only those that changed.
-fn Chat.gather(mut c: Chat, rows: timeline.Rows) {
-    let (all, filmed, pages): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
-    for l in c.lines {
+/// Takes the words and the pages to ask about from the replies from line `from` on, reading again only those that changed.
+/// `had` is what those before them hold.
+fn Chat.gather(mut c: Chat, rows: timeline.Rows, from: u64, move had: Holds) -> Holds {
+    let Holds { words: all, pages, films: filmed } = move had
+    for at in from..c.lines.len() {
+        let l = c.lines[at]
         if !(l.kind is .Reply { .. } | .Ask { .. }) { continue }
         let r = rows.at(l.row)
         if r.text.contains("/recordings/") { for s in segs_of(r.text, "", "") { if s is .Still(p) && p.clip && hub.is_filmed(p.src) && !filmed.contains(p.src) { filmed.push(p.src.clone()) } } }
@@ -270,9 +309,7 @@ fn Chat.gather(mut c: Chat, rows: timeline.Rows) {
             for page in w.pages { if !pages.contains(page) && pages.len() < PAGES_MOST { pages.push(page.clone()) } }
         }
     }
-    c.words = move all
-    c.pages = move pages
-    c.filmed = move filmed
+    Holds { words: move all, pages: move pages, films: move filmed }
 }
 
 impl kit.Pane<code.Shared, Msg> for Chat {
@@ -291,7 +328,7 @@ impl kit.Pane<code.Shared, Msg> for Chat {
         let t = about(w, c.side, c.paned)
         // One the list does not have yet keeps what it showed while it was starting.
         let known = with_rows(w, c.side, c.paned) { f => if t is .Some(now) { c.work_out(f, w, now); true } else { f.id == c.seen.id } } ?? false
-        if !known { c.lines = []; c.seen = Seen {} }
+        if !known { c.lines = []; c.past.lines = 0; c.seen = Seen {} }
         let waits = w.waits_of(c.seen.id)
         if waits != c.waits { c.waits = move waits; c.rev += 1 }
         let left = with_rows(w, c.side, c.paned) { f => if f.live.value is .Some(s) { s.thread.background.clone() } else { [] } } ?? []
