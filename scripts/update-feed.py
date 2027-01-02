@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""update-feed.py <Intra.dmg> <folder> [--key-file <file>]: writes <folder>/appcast.xml, the file by which an Intra on a
+"""update-feed.py <Intra.dmg or Intra-…-Setup.exe> <folder> [--key-file <file>]: writes <folder>/appcast.xml, the file by which an Intra on a
 person's Mac learns of this version, and signs the download in it. Publishes nothing.
 
 Who reads it is Sparkle, the updater in the browser (chrome/browser/mac/sparkle_glue.mm): it takes a version whose
@@ -9,7 +9,10 @@ from the last one or could not update itself again, whose Chromium is behind, or
 
 The key: Sparkle's `generate_keys` makes it once and keeps it in the keychain; it prints the public half, which is the
 browser's build flag sparkle_ed_key. --key-file is for a test's made-up key. The names on GitHub follow from the version:
-the release is v<version>, and holds this DMG and this appcast.xml."""
+the release is v<version>, and holds this DMG and this appcast.xml.
+
+For Windows it writes appcast-windows.xml, which WinSparkle reads (scripts/windows/installer.nsi is what it runs). What the
+app is, is read from <installer>.json, which scripts/windows/app.py writes beside the installer it makes."""
 
 import contextlib
 import fcntl
@@ -140,14 +143,80 @@ def behind(chromium, chrome):
     return None
 
 
+def signed_by(tools, file, key_file, key):
+    """The download's signature, once it is seen to hold for the key the app carries (the Mac's SUPublicEDKey)."""
+    sign = [f"{tools}/bin/sign_update", "-p", *(["--ed-key-file", key_file] if key_file else []), file]
+    signed = subprocess.run(sign, check=True, capture_output=True, text=True).stdout.strip()
+    with tempfile.TemporaryDirectory() as work:
+        with open(f"{work}/verify.swift", "w") as to:
+            to.write(VERIFY)
+        if subprocess.run(["xcrun", "swift", f"{work}/verify.swift", key, signed, file]).returncode:
+            stop("the key that signed is not the one the app knows (SUPublicEDKey, on Windows update.json): no app would take it")
+    return signed
+
+
+def write(out, version, build, needs, url, download, signed, releases):
+    lines = [f"<sparkle:version>{escape(build)}</sparkle:version>", f"<sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>",
+             *([f"<sparkle:minimumSystemVersion>{escape(needs)}</sparkle:minimumSystemVersion>"] if needs else []),
+             f"<sparkle:fullReleaseNotesLink>{escape(releases)}/tag/v{escape(version)}</sparkle:fullReleaseNotesLink>",
+             f'<enclosure url={quoteattr(url)} length="{os.path.getsize(download)}" type="application/octet-stream" sparkle:edSignature={quoteattr(signed)}/>']
+    inside = "".join(f"\n      {line}" for line in lines)
+    feed = f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Intra</title>
+    <item>
+      <title>Intra {escape(version)}</title>
+      <pubDate>{formatdate(time.time())}</pubDate>{inside}
+    </item>
+  </channel>
+</rss>
+"""
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    with open(f"{out}.{os.getpid()}", "w") as file:
+        file.write(feed)
+    os.replace(f"{out}.{os.getpid()}", out)
+
+
+def higher(out, build):
+    if os.path.exists(out):
+        with open(out) as file:
+            last = re.search(r"<sparkle:version>([\d.]+)<", file.read())
+        if not last or number(build) <= number(last[1]):
+            stop(f"the last version in {out} is {last and last[1]}, and {build} is not higher: no app would take it")
+
+
+def windows(words):
+    out = f"{words.folder}/appcast-windows.xml"
+    with open(f"{words.download}.json") as file:
+        app = json.load(file)
+    build, version, key = str(app["build"]), app["version"], app["key"]
+    if not re.fullmatch(r"\d+", build) or not re.fullmatch(r"\d+(\.\d+)*", version) or not key:
+        stop(f"{words.download}.json does not say the app's version, build and key")
+    with open(words.download, "rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != app["sha256"]:
+            stop(f"{words.download} is not the installer {words.download}.json was written for")
+    name = os.path.basename(words.download)
+    if name != f"Intra-{version}-Setup.exe":
+        stop(f"the installer is named {name}, not Intra-{version}-Setup.exe")
+    higher(out, build)
+    signed = signed_by(sparkle(), words.download, words.key_file, key)
+    url = f"{words.releases}/download/v{version}/{name}"
+    write(out, version, build, None, url, words.download, signed, words.releases)
+    print(f"update-feed: {out}: Intra {version} ({build}) for Windows, {url}")
+
+
 def main():
     words = argparse.ArgumentParser(usage=__doc__.split(": writes")[0])
-    words.add_argument("dmg")
+    words.add_argument("download")
     words.add_argument("folder")
     words.add_argument("--key-file")
     words.add_argument("--releases", default=RELEASES, help="where the downloads lie; a test gives its own")
     words.add_argument("--chrome", default=CHROME, help="the list of Chrome's releases; a test gives its own")
     words = words.parse_args()
+    if words.download.endswith(".exe"):
+        return windows(words)
+    words.dmg = words.download
     out = f"{words.folder}/appcast.xml"
     tools = sparkle()
     with tempfile.TemporaryDirectory() as work:
@@ -165,41 +234,13 @@ def main():
             stop(f"the app counts itself at {counts or 'no address'}: make it with INTRA_COUNT={COUNT}")
         if not key:
             stop("the app holds no SUPublicEDKey: whoever installs it could never update it")
-        if os.path.exists(out):
-            with open(out) as file:
-                last = re.search(r"<sparkle:version>([\d.]+)<", file.read())
-            if not last or number(build) <= number(last[1]):
-                stop(f"the last version in {out} is {last and last[1]}, and {build} is not higher: no app would take it")
+        higher(out, build)
         name = os.path.basename(words.dmg)
         if name != f"Intra-{version}.dmg":
             stop(f"the DMG is named {name}, not Intra-{version}.dmg")
-        sign = [f"{tools}/bin/sign_update", "-p", *(["--ed-key-file", words.key_file] if words.key_file else []), words.dmg]
-        signed = subprocess.run(sign, check=True, capture_output=True, text=True).stdout.strip()
-        with open(f"{work}/verify.swift", "w") as file:
-            file.write(VERIFY)
-        if subprocess.run(["xcrun", "swift", f"{work}/verify.swift", key, signed, words.dmg]).returncode:
-            stop("the key that signed is not the one the app knows (SUPublicEDKey): no app would take it")
+        signed = signed_by(tools, words.dmg, words.key_file, key)
     url = f"{words.releases}/download/v{version}/{name}"
-    feed = f"""<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-  <channel>
-    <title>Intra</title>
-    <item>
-      <title>Intra {escape(version)}</title>
-      <pubDate>{formatdate(time.time())}</pubDate>
-      <sparkle:version>{escape(build)}</sparkle:version>
-      <sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>{escape(needs)}</sparkle:minimumSystemVersion>
-      <sparkle:fullReleaseNotesLink>{escape(words.releases)}/tag/v{escape(version)}</sparkle:fullReleaseNotesLink>
-      <enclosure url={quoteattr(url)} length="{os.path.getsize(words.dmg)}" type="application/octet-stream" sparkle:edSignature={quoteattr(signed)}/>
-    </item>
-  </channel>
-</rss>
-"""
-    os.makedirs(words.folder, exist_ok=True)
-    with open(f"{out}.{os.getpid()}", "w") as file:
-        file.write(feed)
-    os.replace(f"{out}.{os.getpid()}", out)
+    write(out, version, build, needs, url, words.dmg, signed, words.releases)
     print(f"update-feed: {out}: Intra {version} ({build}), macOS {needs} or later, {url}")
 
 
