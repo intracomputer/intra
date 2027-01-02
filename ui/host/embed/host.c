@@ -724,6 +724,7 @@ void shell_embed_dusk(Shell *s, int32_t night) {
 void shell_embed_unseen(Shell *s, int32_t unseen) {
     s->hidden = unseen != 0;
     shell_unseen(s->shell, s->hidden);
+    shell_away(s->shell, s->hidden);
     tick(s);
 }
 

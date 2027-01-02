@@ -12,6 +12,7 @@ void shell_again(uint64_t shell, bool stays);
 void shell_dusk(uint64_t shell, bool night);
 void shell_bars(uint64_t shell, bool stay);
 void shell_unseen(uint64_t shell, bool unseen);
+void shell_away(uint64_t shell, bool away);
 void shell_under(uint64_t shell, bool under);
 void shell_full(uint64_t shell, bool full);
 void shell_ends(uint64_t shell, bool large);

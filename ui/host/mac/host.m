@@ -101,6 +101,8 @@ static NSSelectionDirection gComing = NSDirectSelection;
   unsigned _timer;       // bumped by every step, so an older timer is dropped
   dispatch_source_t _bell;  // the hub has something for us
   BOOL _quiet;              // and it is heard at the next beat (`rung`)
+  __weak NSWindow* _watched;  // the window whose coming and going is told (`goes`), and whether it showed once
+  BOOL _cameUp;
   BOOL _ticks;              // so is the time, which a light in the window waits for (`step`)
   IntraWebs* _webs;
   IntraSites* _sites;
@@ -194,7 +196,7 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
   _shell = shell_open(_surface, self.bounds.size.width, self.bounds.size.height, (const uint8_t*)fonts, strlen(fonts),
                       NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, Night(), Fresh(root), (const uint8_t*)kept, strlen(kept));
   shell_bars(_shell, BarsStay());
-  shell_unseen(_shell, self.covered);
+  [self goes];
   TellAbout(_shell);
   [self listen];
 }
@@ -315,6 +317,7 @@ static void OnEvent(void* ctx) { [(__bridge IntraView*)ctx step]; }
 
 - (void)observeValueForKeyPath:(NSString*)path ofObject:(id)of change:(NSDictionary*)change context:(void*)ctx {
   if (!_shell) return;
+  if (of == _watched) { [self goes]; if (!self.covered) [self step]; return; }
   shell_dusk(_shell, Night());
   [self step];
 }
@@ -605,11 +608,32 @@ static const double kLate = 0.025, kNew = 0.05;
 // full screen), nothing is ours.
 
 // Behind other windows, or the display sleeps: a frame that waits is asked for again once it shows.
-- (BOOL)covered { return self.window.screen && !(self.window.occlusionState & NSWindowOcclusionStateVisible); }
+- (BOOL)covered {
+  NSWindow* w = self.window;
+  return w && ((_cameUp && !w.visible) || (w.screen && !(w.occlusionState & NSWindowOcclusionStateVisible)));
+}
 - (void)uncovered:(NSNotification*)n {
   if (!_shell || n.object != self.window) return;
-  shell_unseen(_shell, self.covered);
+  [self goes];
   if (!self.covered) [self step];
+}
+// Each space has a window of its own, and the one the person is in is the only one that shows. One never shown yet draws already, so
+// that it has its picture when it comes, but is not where they are.
+- (void)goes {
+  NSWindow* w = self.window;
+  if (w.visible) _cameUp = YES;
+  shell_unseen(_shell, self.covered);
+  shell_away(_shell, w && (!w.visible || self.covered));
+}
+- (void)viewWillMoveToWindow:(NSWindow*)next {
+  [super viewWillMoveToWindow:next];
+  [_watched removeObserver:self forKeyPath:@"visible"];
+  _watched = next;
+  [next addObserver:self forKeyPath:@"visible" options:0 context:NULL];
+}
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  if (_shell) [self goes];
 }
 - (BOOL)offScreen { return self.isHiddenOrHasHiddenAncestor; }
 - (unsigned)at:(NSPoint)p { return _shell ? shell_at(_shell, p.x, p.y) : SHELL_AT_PAGE; }
