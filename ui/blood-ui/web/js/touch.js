@@ -3,9 +3,57 @@
 const SLOP = 8            // points a finger may wander and still tap
 const HOLD_MS = 450
 const EDGE = 16           // `EDGE_W` of ui/shell/phone.blood: from here a sideways move is a drag
-const KEEPS = 0.998       // of the speed after each millisecond, as iOS has it
-const SLOWEST = 0.03      // points a millisecond: slower is still
-const LOOKS_BACK_MS = 100 // how much of the way before it let go tells the speed
+
+// A list coasts as a page does in Chrome on Android, by Chromium's own rules (ui/events: mobile_scroller.cc, fling_booster.cc,
+// velocity_tracker.cc). A point is Android's dp; a speed is points a second.
+const HORIZON_MS = 100    // of the way before it let go, what tells the speed
+const SEEN = 20           // and at most so many places of it
+const STOOD_MS = 40       // a gap this long between two places: it stood there, and what came before tells nothing
+const RESTED_MS = 80      // still this long before it let go: nothing coasts
+const SLOWEST = 50, FASTEST = 8000
+// A flick on a list that still coasts the same way goes on from it: both have to be fast, and the finger may not dawdle.
+const ADDS = 350, KEEPS = 150, SOON_MS = 50
+const RATE = Math.log(0.78) / Math.log(0.9), INFLEXION = 0.35
+const FRICTION = 0.015 * 9.80665 * 39.37 * 160 * 0.84
+
+// Android's spline: how far of its way a fling is at each hundredth of its time.
+const SPLINE = Array.from({ length: 101 }, (_, i) => {
+  if (i === 100) return 1
+  let low = 0, high = 1
+  for (let n = 0; n < 30; n++) {
+    const s = (low + high) / 2
+    if (3 * s * (1 - s) * ((1 - s) * 0.5 * INFLEXION + s * INFLEXION) + s ** 3 > i / 100) high = s; else low = s
+  }
+  return 3 * low * (1 - low) * ((1 - low) * 0.5 + low) + low ** 3
+})
+
+/** Where a fling that starts at `speed` is after `ms`: how far, how fast then, and whether it is there. */
+export function fling(speed, ms) {
+  const slows = Math.log(INFLEXION * speed / FRICTION)
+  const whole = 1000 * Math.exp(slows / (RATE - 1)), far = FRICTION * Math.exp(RATE / (RATE - 1) * slows)
+  const u = Math.max(ms, 0) / whole * 100, i = Math.floor(u)
+  if (i >= 100) return { far, now: 0, done: true }
+  const step = SPLINE[i + 1] - SPLINE[i], at = far * (SPLINE[i] + (u - i) * step)
+  return { far: at, now: step * 100 * far / whole * 1000, done: far - at < 0.1 }
+}
+
+// The finger's speed along `axis` as it let go: a curve of second order through the places it was last at (least squares).
+function speedOf(trail, axis) {
+  const last = trail[trail.length - 1]
+  let n = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, p0 = 0, p1 = 0, p2 = 0, after = last.t
+  for (let i = trail.length - 1; i >= 0 && n < SEEN; i--) {
+    const one = trail[i]
+    if (last.t - one.t > HORIZON_MS || after - one.t >= STOOD_MS) break
+    after = one.t
+    const t = (one.t - last.t) / 1000, p = one[axis] - last[axis]
+    n++; t1 += t; t2 += t * t; t3 += t ** 3; t4 += t ** 4; p0 += p; p1 += t * p; p2 += t * t * p
+  }
+  const a = t2 * t4 - t3 * t3, b = t1 * t4 - t2 * t3, c = t1 * t3 - t2 * t2
+  const whole = n * a - t1 * b + t2 * c
+  if (n > 2 && Math.abs(whole) > 1e-18) return (-p0 * b + p1 * (n * t4 - t2 * t2) - p2 * (n * t3 - t1 * t2)) / whole
+  const line = n * t2 - t1 * t1
+  return line > 0 ? (n * p1 - t1 * p0) / line : 0
+}
 
 // `down`, `move`, `up`, `cancel` press the surface; `held` is the right button there. `drag(x, y, dx, dy, pulls)` scrolls and says whether
 // anything moved. `next(step)` calls it before the next frame is drawn. `words(x, y)`: whether words that can be picked are there; `grip(x, y)`: whether what is there is drawn along.
@@ -13,40 +61,49 @@ export function bindTouch({ down, move, up, cancel, held, drag, next, words, gri
   let finger = null, coast = null, holding = 0
 
   const still = () => {
-    const was = coast !== null
+    const was = coast
     coast = null
     return was
   }
   const release = () => { clearTimeout(holding); finger = null }
 
-  function fling(f, now) {
-    const to = f.trail[f.trail.length - 1]
+  // Whether the flick under way may still add to the coast it caught. `by`: how far it went since the place before.
+  function adds(f, t, by) {
+    const on = f.on
+    if (!on) return
+    if (t > on.until || by * on.from <= 0 || (on.seen !== null && t - on.seen >= 1 && Math.abs(by) * 1000 / (t - on.seen) < KEEPS)) f.on = null
+    else { on.until = t + SOON_MS; on.seen = t }
+  }
+
+  function lets(f, t) {
     // It rested before it let go.
-    if (now - to.t > LOOKS_BACK_MS) return
-    // Between two places it was told at, never the last against itself: a slow phone tells them further apart than this looks back.
-    const from = f.trail.find((p, i) => to.t - p.t <= LOOKS_BACK_MS || i === f.trail.length - 2)
-    const ms = to.t - from.t
-    if (ms <= 0) return
-    let vx = f.across ? (to.x - from.x) / ms : 0, vy = f.across ? 0 : (to.y - from.y) / ms
-    let last = now
+    if (t - f.trail[f.trail.length - 1].t >= RESTED_MS) return
+    const axis = f.across ? 'x' : 'y'
+    let v = Math.max(-FASTEST, Math.min(FASTEST, speedOf(f.trail, axis)))
+    if (Math.abs(v) < SLOWEST) return
+    const on = f.on
+    if (on && t <= on.until && on.across === f.across && v * on.from > 0 && Math.abs(v) >= ADDS && Math.abs(on.now) >= ADDS) v += on.from
+    const sign = Math.sign(v), by = (points, pulls) => drag(f.x0, f.y0, f.across ? -points : 0, f.across ? 0 : -points, pulls)
+    const mine = coast = { across: f.across, from: v, now: v }
+    let went = 0
+    // Where it is follows from the time since it let go alone, so a late frame lands where an early one would have.
     const step = at => {
-      if (coast !== step) return
-      coast = null
-      const dt = Math.min(Math.max(at - last, 1), 64)
-      last = at
-      const kept = KEEPS ** dt
-      // The way it goes while it slows down, whatever the frame's length.
-      const way = (1 - kept) / -Math.log(KEEPS)
-      const moved = drag(f.x0, f.y0, -vx * way, -vy * way, false)
-      vx *= kept; vy *= kept
-      if (!moved) {
-        // What is left of its speed runs into the end, and springs back.
-        if (vy) drag(f.x0, f.y0, 0, -vy * 30, true)
-        return
+      if (coast !== mine) return
+      const to = fling(Math.abs(v), at - t)
+      mine.now = sign * to.now
+      if (Math.abs(to.far - went) >= 0.1) {
+        if (!by(sign * (to.far - went), false)) {
+          // What is left of its speed runs into the end, and springs back.
+          coast = null
+          if (!f.across) by(mine.now * 0.03, true)
+          return
+        }
+        went = to.far
       }
-      if (Math.hypot(vx, vy) > SLOWEST) next(coast = step)
+      if (to.done) coast = null
+      else next(step)
     }
-    if (Math.hypot(vx, vy) > SLOWEST) next(coast = step)
+    next(step)
   }
 
   function rests() {
@@ -68,28 +125,40 @@ export function bindTouch({ down, move, up, cancel, held, drag, next, words, gri
     down(id, x, y, t) {
       if (finger) { if (finger.what === 'drags' || finger.what === 'picks') cancel(); release(); return }
       const caught = still()
-      finger = { id, x0: x, y0: y, x, y, what: caught ? 'caught' : 'rests', across: false, trail: [{ t, x, y }] }
+      const on = caught && { ...caught, until: t + SOON_MS, seen: null }
+      finger = { id, x0: x, y0: y, x, y, what: caught ? 'caught' : 'rests', across: false, trail: [{ t, x, y }], on }
       if (!caught) holding = setTimeout(rests, HOLD_MS)
     },
-    move(id, x, y, t) {
+    // `between`: the places the finger was at since the last call, which the browser hands on in one go.
+    move(id, x, y, t, between = []) {
       const f = finger
       if (!f || f.id !== id) return
-      const [dx, dy] = [x - f.x, y - f.y]
       if (f.what === 'picks' || f.what === 'drags') { f.x = x; f.y = y; move(x, y); return }
+      if (f.what === 'done') return
+      f.trail.push(...between, { t, x, y })
+      if (f.trail.length > 64) f.trail.splice(0, f.trail.length - 64)
       if (f.what === 'rests' || f.what === 'caught') {
         const [ax, ay] = [Math.abs(x - f.x0), Math.abs(y - f.y0)]
-        if (Math.max(ax, ay) < SLOP) return
+        if (Math.max(ax, ay) <= SLOP) return
         clearTimeout(holding)
         f.across = ax > ay
         if ((f.across && f.x0 < EDGE && x > f.x0) || grip(f.x0, f.y0)) { f.what = 'drags'; f.x = x; f.y = y; down(f.x0, f.y0); move(x, y); return }
-        // The way it wandered before it counted is not made up for: that would be a jump.
-        f.what = 'scrolls'; f.x = x; f.y = y; f.trail.push({ t, x, y })
-        return
+        f.what = 'scrolls'
+        // The way it wandered before it counted is not made up for: that would be a jump. The rest of this move is.
+        f.x = f.across ? f.x0 + Math.sign(x - f.x0) * SLOP : x
+        f.y = f.across ? y : f.y0 + Math.sign(y - f.y0) * SLOP
       }
-      if (f.what !== 'scrolls') return
+      const [dx, dy] = [x - f.x, y - f.y]
       f.x = x; f.y = y
-      f.trail.push({ t, x, y })
-      if (f.trail.length > 32) f.trail.shift()
+      // Each place by its own time: a slow frame hands on several at once, and the last alone would look like a finger that dawdled.
+      const axis = f.across ? 'x' : 'y'
+      let before = axis === 'x' ? f.x - dx : f.y - dy
+      for (const one of [...between, { t, x, y }]) {
+        const by = one[axis] - before
+        if (!by || Math.abs(one[axis] - f[axis + '0']) <= SLOP) continue
+        adds(f, one.t, by)
+        before = one[axis]
+      }
       drag(f.x0, f.y0, f.across ? -dx : 0, f.across ? 0 : -dy, true)
     },
     up(id, x, y, t) {
@@ -99,7 +168,7 @@ export function bindTouch({ down, move, up, cancel, held, drag, next, words, gri
       if (f.what === 'rests') { down(x, y); up(x, y) }
       else if (f.what === 'drags') up(x, y)
       else if (f.what === 'picks') { up(x, y); held(x, y) }
-      else if (f.what === 'scrolls') fling(f, t)
+      else if (f.what === 'scrolls') lets(f, t)
     },
     cancel(id) {
       const f = finger
