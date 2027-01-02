@@ -3123,6 +3123,7 @@ static void push_key_down(MacShell **dstp, uint64_t dst_handle, NSEvent *e, uint
     int32_t named = named_key_code(e.keyCode);
     int32_t hw_kc = (int32_t)e.keyCode;
     bool by_ime = false;
+    bool sent = false;
     if ((mods & (1u | 8u)) == 0 && dst->metal_view) {
         pthread_mutex_lock(&dst->mu);
         // Space is a letter where one writes, and an input method may have its own for it. With Option it stays a key.
@@ -3138,6 +3139,15 @@ static void push_key_down(MacShell **dstp, uint64_t dst_handle, NSEvent *e, uint
             dst->ime_key_repeat = (e.isARepeat == YES);
         }
         pthread_mutex_unlock(&dst->mu);
+        // Option types a character, and may also be a shortcut's: the key goes first, so a bound one takes it and
+        // its character is not typed as well.
+        if (ime_on && named == 0 && (mods & 4u) != 0u && dst->ime_preedit_len == 0u) {
+            uint32_t ch = first_scalar([e charactersByApplyingModifiers:0]);
+            if (ch >= '0' && ch <= '9') {
+                inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
+                sent = true;
+            }
+        }
         if (ime_on) {
             NSView *mv = dst->metal_view;
             end_shell_borrow(dst);
@@ -3156,8 +3166,8 @@ static void push_key_down(MacShell **dstp, uint64_t dst_handle, NSEvent *e, uint
             }
         }
     }
-    if (!dst || by_ime) {
-        // closed during dispatch, or handled by the NSTextInputClient IME
+    if (!dst || by_ime || sent) {
+        // sent already, closed during dispatch, or handled by the NSTextInputClient IME
     } else if (named != 0) {
         inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = named, .b = hw_kc, .t_ns = ts });
     } else if ((mods & (1u | 4u | 8u)) != 0) {
